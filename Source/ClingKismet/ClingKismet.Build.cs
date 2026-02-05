@@ -1,4 +1,4 @@
-﻿using UnrealBuildTool;
+using UnrealBuildTool;
 
 public class ClingKismet : ModuleRules
 {
@@ -26,7 +26,7 @@ public class ClingKismet : ModuleRules
                 "Kismet",
                 "ClingLibrary",
                 "ClingRuntime", 
-                "SourceCodeAccess"
+                "ClingSourceAccess"
             }
         );
     }
