@@ -1,0 +1,68 @@
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">  
+  <defs>  
+    <!-- 纸张渐变 (保留你的修改) -->  
+    <linearGradient id="paperGrad" x1="96" y1="30" x2="256" y2="90" gradientUnits="userSpaceOnUse">  
+      <stop offset="0" stop-color="#888888"/>  
+      <stop offset="1" stop-color="#E0E0E0"/>  
+    </linearGradient>  
+  
+    <!-- 书脊渐变 (保留你的修改) -->  
+    <linearGradient id="spineGrad" x1="40" y1="30" x2="40" y2="226" gradientUnits="userSpaceOnUse">  
+      <stop offset="0" stop-color="#DDDDDD"/>  
+      <stop offset="1" stop-color="#AAAAAA"/>  
+    </linearGradient>  
+      
+    <!-- C++ 的渐变定义 -->  
+    <!-- 这是一个垂直渐变，你可以修改 stop-color 来调整效果 -->  
+    <linearGradient id="plusGrad" x1="180" y1="130" x2="180" y2="170" gradientUnits="userSpaceOnUse">  
+      <stop offset="0" stop-color="#777777"/> <!-- 上部较亮 -->  
+      <stop offset="1" stop-color="#444444"/> <!-- 下部较暗 -->  
+    </linearGradient>
+    
+    <linearGradient id="C_Grad" x1="80" y1="130" x2="180" y2="130" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#777777"/> <!-- 上部较亮 -->
+      <stop offset="1" stop-color="#444444"/> <!-- 下部较暗 -->
+    </linearGradient>
+
+  </defs>  
+    
+  <!-- 1. 左侧书脊 (Spine) -->
+  <path d="M 80 226 H 35 L 35 40 L 80 35 V 106 A 51 51 0 0 0 80 194 Z" fill="url(#spineGrad)"/>
+<!--  <rect x="35" y="30" width="45" height="196" rx="2" fill="url(#spineGrad)" /> -->
+<!--        mask="url(#spineMask)"/>  -->
+  
+<!--  <path d="M 38 42 V224" stroke="white" stroke-opacity="0.2" stroke-width="2" stroke-linecap="round"/>  -->
+    
+  <!-- 2. 右侧纸张 (Paper) -->  
+  <rect x="90" y="30" width="131" height="196" rx="2" fill="url(#paperGrad)"/>  
+  <rect x="110" y="60" width="80" height="4" rx="2" fill="#DDDDDD" fill-opacity="0.7"/>  
+  <rect x="110" y="80" width="100" height="4" rx="2" fill="#DDDDDD" fill-opacity="0.7"/>  
+  <rect x="110" y="100" width="60" height="4" rx="2" fill="#DDDDDD" fill-opacity="0.7"/>  
+    
+  <!-- 3. C 图标 -->  
+  <g>  
+    <!-- 使用修复后的 ShapeC -->  
+    <use href="#ShapeC" fill="#6B6B6B"/>  
+  </g>  
+    
+  <!-- 4. ++ 符号 -->  
+  <!-- 【修改】这里将 fill 改为了 url(#plusGrad) -->  
+  <g fill="url(#plusGrad)">
+    <!-- C 的几何形状 -->
+<!--    <path d="M152 146 H184 V154 H152 V146 Z"/>  -->
+<!--    <path d="M162 134 H174 V166 H162 V134 Z"/>  -->
+<!--    <path d="M188 146 H216 V154 H188 V146 Z"/>  -->
+<!--    <path d="M194 134 H206 V166 H194 V134 Z"/>  -->
+    <rect x="138" y="144" width="40" height="12" rx="2"/>
+    <rect x="154" y="130" width="12" height="40" rx="2"/>
+    <rect x="180" y="144" width="40" height="12" rx="2"/>
+    <rect x="194" y="130" width="12" height="40" rx="2"/>
+  </g>
+  <g fill="url(#C_Grad)">
+<!--    <path d="M 108 104 C 83 104 62 124 62 150 C 62 176 83 196 108 196 C 128 196 144 183 150 169 C 151 167 151 164 150 164 L 132 164 C 128 172 118 178 108 178 C 92 178 80 165 80 150 C 80 135 92 122 108 122 C 118 122 128 128 132 136 L 150 136 C 151 136 151 134 150 131 C 144 117 128 104 108 104 Z" />-->
+    <path d="M108 104C83 104 62 124 62 150 62 176 83 196 108 196 128 196 141 184 146 176 147 174 146 173 143 171L137 167C134 165 132 165 131 166 126 173 118 178 108 178 92 178 80 165 80 150 80 135 92 122 108 122 118 122 126 127 131 134 132 135 134 135 137 133L143 129C146 127 147 126 146 124 141 116 128 104 108 104Z" />
+  </g>
+</svg>
+
+
+        
