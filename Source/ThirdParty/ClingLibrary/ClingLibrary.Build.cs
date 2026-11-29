@@ -12,6 +12,7 @@ public class ClingLibrary : ModuleRules
 	public ClingLibrary(ReadOnlyTargetRules Target) : base(Target)
 	{
 		Type = ModuleType.External;
+		PublicIncludePaths.Add(Path.Combine(ModuleDirectory, "Public"));
 		PublicSystemIncludePaths.Add("$(ModuleDir)/LLVM/include");
 		
 		List<string> Libs = new List<string>();

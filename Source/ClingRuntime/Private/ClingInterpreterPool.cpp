@@ -53,6 +53,11 @@ ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireA
 
 CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHProfile)
 {
+	return TryAcquireImmediate(PCHProfile, true);
+}
+
+CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHProfile, bool bRefillOnHit)
+{
 	if (PCHProfile.IsNone()) PCHProfile = TEXT("Default");
 
 	FScopeLock Lock(&PoolLock);
@@ -61,8 +66,10 @@ CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHPr
 		if (Pool->Num() > 0)
 		{
 			CppImpl::CppInterpWrapper Interp = Pool->Pop();
-			// Refill asynchronously if we dropped below target
-			AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this]() { Refill(); });
+			if (bRefillOnHit)
+			{
+				AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this]() { Refill(); });
+			}
 			return Interp;
 		}
 	}

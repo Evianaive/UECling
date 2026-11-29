@@ -36,16 +36,18 @@ FText FClingCommandExecutor::GetHintText() const
 	return LOCTEXT("ClingCommandExecutorHintText", "Enter Cpp Script");
 }
 
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 void FClingCommandExecutor::GetAutoCompleteSuggestions(const TCHAR* Input, TArray<FString>& Out)
 {
 }
+#endif
 
 void FClingCommandExecutor::GetExecHistory(TArray<FString>& Out)
 {
 	IConsoleManager::Get().GetConsoleHistory(TEXT("Cling"), Out);
 }
 
-	bool FClingCommandExecutor::Exec(const TCHAR* Input)
+bool FClingCommandExecutor::Exec(const TCHAR* Input)
 {
 	SCOPED_NAMED_EVENT(Cling_EXEC, FColor::Red);
 	IConsoleManager::Get().AddConsoleHistoryEntry(TEXT("Cling"), Input);
@@ -55,6 +57,15 @@ void FClingCommandExecutor::GetExecHistory(TArray<FString>& Out)
 	{
 		if(RestartInterpreter.IsBound())
 			Interpreter = RestartInterpreter.Execute();
+		return true;
+	}
+	if (!Interpreter.IsValid() && AcquireInterpreter.IsBound())
+	{
+		Interpreter = AcquireInterpreter.Execute();
+	}
+	if (!Interpreter.IsValid())
+	{
+		UE_LOG(LogTemp, Error, TEXT("Unable to start the C++ interpreter"));
 		return true;
 	}
 	// else if(InputString.StartsWith(".pch"))

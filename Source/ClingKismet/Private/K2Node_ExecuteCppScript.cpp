@@ -141,7 +141,13 @@ public:
 			return;
 		}
 		auto& Module = FClingRuntimeModule::Get();
-		CppImpl::CppInterpWrapper& Wrapper = Module.GetInterp();
+		CppImpl::CppInterpWrapper& RecordedInterp = Module.GetInterp();
+		CppImpl::CppInterpWrapper& Wrapper = RecordedInterp.IsValid() ? RecordedInterp : Module.EnsureBaseInterpreter();
+		if (!Wrapper.IsValid())
+		{
+			LogInformation = NSLOCTEXT("KismetCompiler", "CppScriptInterpreterUnavailable", "Unable to start the C++ interpreter.").ToString();
+			return;
+		}
 		
 		Wrapper.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
 		int32 CompilationResult = Wrapper.Declare(StringCast<ANSICHAR>(*FunctionDeclare).Get());

@@ -16,6 +16,9 @@ BEGIN_SLATE_FUNCTION_BUILD_OPTIMIZATION
 
 #include "CoreMinimal.h"
 #include "Framework/Text/SlateTextLayout.h"
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+#include "Framework/Text/SlateAsyncFontLoadingTypes.h"
+#endif
 #include "Styling/SlateTypes.h"
 
 /**
@@ -74,6 +77,19 @@ public:
     const FTextBlockStyle& GetLineNumberStyle() const { return LineNumberStyle; }
 
 protected:
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+    // The installed Slate DLL does not export the base virtual implementation.
+    void HandleAllFontFacesFinishLoading() override
+    {
+        const auto Metadata = GetChildren()->GetOwner()
+            .GetMetaData<FSlateTextLayoutPendingFontFacesLoadingMetaData>();
+        if (Metadata)
+        {
+            Metadata->OnAllFontFacesFinishLoading.ExecuteIfBound();
+        }
+    }
+#endif
+
     FLineNumberTextLayout(SWidget* InOwner, FTextBlockStyle InDefaultTextStyle)
         : FSlateTextLayout(InOwner, MoveTemp(InDefaultTextStyle))
         , bShowLineNumbers(true)

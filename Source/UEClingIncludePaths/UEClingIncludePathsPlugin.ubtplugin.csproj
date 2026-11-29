@@ -64,7 +64,6 @@
     <PropertyGroup>
 <!--    we use property above to support engines with different dotnet version-->
 <!--    <TargetFramework>net6.0</TargetFramework>-->
-        <TargetFramework>net8.0</TargetFramework>
 <!--        <BuildVersionPath>$(EngineDir)\Build\Build.version</BuildVersionPath>-->
         <Configuration Condition=" '$(Configuration)' == '' ">Development</Configuration>
         <OutputType>Library</OutputType>
@@ -93,9 +92,6 @@
         <DebugSymbols>true</DebugSymbols>
         <DebugType>full</DebugType>
     </PropertyGroup>
-    <ItemGroup>
-        <PackageReference Include="Microsoft.CSharp" Version="4.7.0" />
-    </ItemGroup>
     <ItemGroup>
         <Reference Include="EpicGames.Build">
             <HintPath>$(EngineDir)\Binaries\DotNET\UnrealBuildTool\EpicGames.Build.dll</HintPath>
