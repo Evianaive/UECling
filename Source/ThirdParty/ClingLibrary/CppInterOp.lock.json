@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/Evianaive/CppInterOp.git",
+  "submodule_path": "Source/ThirdParty/ClingLibrary/LLVM/CppInterOp",
+  "branch": "pch-counters",
+  "commit": "2891f49b4cda8970e3d8f72cb769b6a62a03d9dc",
+  "base_commit": "38d2c6a61f3e7dd272116fbcdf938b15f6f4b620",
+  "build_id": "20261124-125852-llvm22-cppinterop-pch-counters",
+  "configuration": "Win64 RelWithDebInfo",
+  "dll_path": "bin/RelWithDebInfo/clangCppInterOp.dll",
+  "dll_sha256": "7DF8B7EA18B40FB92773817A0C2BDD4A49E16983EB283D58E963BF9D0F47A1FC",
+  "source_run_id": "20261124-125852-pch-reader-counters-build",
+  "source_patch_sha256": "D0753570C4901C3CA9BC3BBE370F4155C8B9E6C11F2E1A3E3AA632DA91F0AF6E",
+  "llvm": {
+    "base_commit": "bf0a10baa993ec41b2413d6e5ef54f9eb9f22746",
+    "source_run_id": "20261124-125852-pch-reader-counters-build",
+    "source_patch_sha256": "41B50AEA0B080648DB364EB61025975741477D73EB03B892439915171B203753"
+  }
+}
