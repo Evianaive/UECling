@@ -9,6 +9,7 @@
 #include "JsonObjectConverter.h"
 #include "ClingLog/ClingLog.h"
 #include "HAL/FileManagerGeneric.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "Interfaces/IPluginManager.h"
 #include "ClingCompileSetting.h"
 
@@ -152,6 +153,9 @@ void AppendCompileArgs(T& InOutCompileArgs)
 		"-Wno-tautological-undefined-compare",
 		"-Wno-gnu-string-literal-operator-template",
 		"-Wno-unused-value",
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		"-Wno-missing-template-arg-list-after-template-kw",
+#endif
 		
 		"-fms-compatibility", "-fms-extensions",
 #if !USE_THREADSAFE_STATICS
@@ -320,8 +324,11 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 			Define.ReplaceCharInline('=',' ');
 			OutPCHLines.Add(TEXT("#define ") + Define);
 		}
-		FString MacroDefine = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper() + TEXT("_API ");
-		OutPCHLines.Add(MacroDefine);
+		const FString MacroPrefix = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper();
+		OutPCHLines.Add(MacroPrefix + TEXT("_API"));
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		OutPCHLines.Add(MacroPrefix + TEXT("_NON_ATTRIBUTED_API"));
+#endif
 	}
 
 	// fix msvc
@@ -436,26 +443,31 @@ void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bFor
 	}
 }
 
-void UClingSetting::UpdateBuildGlobalDefinesFile(bool bForce)
+void UClingSetting::UpdateBuildGlobalDefinesFile([[maybe_unused]] bool bForce)
 {
-	// global defines
-	FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
-	FString FileSource = EngineDir/TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
-
-	FString CopyDest = GetGlobalBuildDefinsPath();
+	const FString CopyDest = GetGlobalBuildDefinsPath();
 	auto& FM = FFileManagerGeneric::Get();
-	if (!FM.FileExists(*FileSource))
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+	if (!FM.FileExists(*CopyDest))
 	{
-		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h source file does not exist at: %s"), *FileSource);
+		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h was not exported by UBT to: %s"), *CopyDest);
+	}
+#else
+	if (!bForce && FM.FileExists(*CopyDest))
+	{
 		return;
 	}
-	if (FM.FileExists(*CopyDest) && !bForce)
+
+	const FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	const FString FileSource = EngineDir / TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
+	if (!FM.FileExists(*FileSource))
 	{
-		UE_LOG(LogCling, Verbose, TEXT("BuildGlobalDefines.h already exists at destination: %s, skipping copy"), *CopyDest);
+		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h legacy source does not exist at: %s"), *FileSource);
 		return;
 	}
 	FM.Copy(*CopyDest,*FileSource,true,true);
 	UE_LOG(LogCling, Log, TEXT("BuildGlobalDefines.h copy to destination: %s"), *CopyDest);
+#endif
 }
 
 void UClingSetting::GeneratePCH(bool bForce)
