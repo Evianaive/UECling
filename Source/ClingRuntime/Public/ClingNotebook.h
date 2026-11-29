@@ -165,6 +165,24 @@ struct FClingNotebookCellData
 	UPROPERTY(Transient)
 	FClingCellCompilationResult LastCompilationResult;
 
+	UPROPERTY(Transient)
+	int32 DraftSemanticRevision = 0;
+
+	UPROPERTY(Transient)
+	int32 AppliedDraftSemanticRevision = INDEX_NONE;
+
+	UPROPERTY(Transient)
+	bool bDraftSemanticRequestPending = false;
+
+	UPROPERTY(Transient)
+	int32 DraftSemanticParentEpoch = 0;
+
+	UPROPERTY(Transient)
+	TArray<FClingSemanticToken> DraftSemanticTokens;
+
+	UPROPERTY(Transient)
+	FGuid RuntimeCellId;
+
 #if WITH_EDITORONLY_DATA
 	UPROPERTY(EditAnywhere, Category = "Cling")
 	FClingFunctionSignatures SavedSignatures;
@@ -213,6 +231,8 @@ public:
 
 	DECLARE_MULTICAST_DELEGATE_OneParam(FOnCellSelectionChanged, int32);
 	FOnCellSelectionChanged OnCellSelectionChanged;
+	DECLARE_MULTICAST_DELEGATE_OneParam(FOnDraftSemanticHighlightChanged, int32);
+	FOnDraftSemanticHighlightChanged OnDraftSemanticHighlightChanged;
 
 	void SetSelectedCell(int32 Index);
 
@@ -238,6 +258,15 @@ private:
 	// Parameters are copied into the coroutine frame (unlike lambda captures which
 	// store a pointer to the stack-allocated closure object).
 	static ClingCoro::TClingTask<void> ProcessCellCoro(TWeakObjectPtr<UClingNotebook> WeakThis, int32 CellIndex);
+	static ClingCoro::TClingTask<void> RequestDraftSemanticHighlightCoro(
+		TWeakObjectPtr<UClingNotebook> WeakThis,
+		int32 CellIndex,
+		FGuid CellId,
+		int32 Revision,
+		int32 ParentEpoch,
+		FString Code,
+		FString VirtualFileName);
+	FGuid GetOrAssignRuntimeCellId(int32 CellIndex);
 
 #if WITH_EDITOR
 	void UpdateCellSignatures(int32 CellIndex);
@@ -261,6 +290,12 @@ public:
 #if WITH_EDITOR
 	void ExecuteFunction(const FClingFunctionSignature& Signature);
 #endif
+	void RequestDraftSemanticHighlight(int32 CellIndex);
+	void ApplyDraftSemanticHighlightResult(int32 CellIndex, FGuid CellId, int32 Revision, int32 ParentEpoch, TArray<FClingSemanticToken> Tokens);
+	void InvalidateDraftSemanticState(int32 CellIndex);
+	void InvalidateAllDraftSemanticState();
+	const TArray<FClingSemanticToken>* GetCurrentDraftSemanticTokens(int32 CellIndex) const;
+	bool HasCurrentDraftSemanticTokens(int32 CellIndex) const;
 
 	// State Queries
 	FClingNotebookCellData* GetSelectedCellData();
@@ -277,4 +312,5 @@ public:
 
 private:
 	CppImpl::CppInterpWrapper Interpreter;
+	int32 DraftSemanticParentEpoch = 0;
 };

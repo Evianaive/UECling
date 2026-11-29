@@ -12,7 +12,16 @@ public class ClingLibrary : ModuleRules
 	public ClingLibrary(ReadOnlyTargetRules Target) : base(Target)
 	{
 		Type = ModuleType.External;
-		PublicSystemIncludePaths.Add("$(ModuleDir)/LLVM/include");
+		PublicIncludePaths.Add(Path.Combine(ModuleDirectory, "Public"));
+		string LLVMRoot = Path.Combine(ModuleDirectory, "LLVM");
+		string StagedIncludeDir = Path.Combine(LLVMRoot, "include");
+		string CppInterOpSourceDir = Path.Combine(LLVMRoot, "CppInterOp");
+
+		// CppInterOp source now lives in the LLVM/CppInterOp submodule.
+		// The build script stages headers and binaries back into LLVM/include|lib|bin
+		// so the runtime-facing integration keeps a stable layout.
+		PublicSystemIncludePaths.Add(StagedIncludeDir);
+		PublicDefinitions.Add($"CPPINTEROP_SUBMODULE_DIR=\"{CppInterOpSourceDir.Replace('\\', '/')}\"");
 		
 		List<string> Libs = new List<string>();
 		Libs.AddRange(new string[]
@@ -33,12 +42,14 @@ public class ClingLibrary : ModuleRules
 
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
+			string StagedLibDir = Path.Combine(LLVMRoot, "lib", ConfigurationType);
+			string StagedBinDir = Path.Combine(LLVMRoot, "bin", ConfigurationType);
 			foreach (var Lib in Libs)
 			{
-				string filePath = Path.Combine(ModuleDirectory, "LLVM", "lib", ConfigurationType, Lib + ".lib");
+				string filePath = Path.Combine(StagedLibDir, Lib + ".lib");
 				PublicAdditionalLibraries.Add(filePath);
 			}
-			string LLVMBinDir = Path.Combine(ModuleDirectory, "LLVM", "bin", ConfigurationType);
+			string LLVMBinDir = StagedBinDir;
 			PrivateRuntimeLibraryPaths.Add(LLVMBinDir);
 			foreach (var dll in Libs)
 			{
