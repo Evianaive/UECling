@@ -38,6 +38,10 @@ void SClingNotebookCell::Construct(const FArguments& InArgs)
 	OnContentChangedDelegate = InArgs._OnContentChanged;
 	OnSelectedDelegate = InArgs._OnSelected;
 	IsSelected = InArgs._IsSelected;
+	if (NotebookAsset)
+	{
+		NotebookAsset->OnDraftSemanticHighlightChanged.AddSP(this, &SClingNotebookCell::OnDraftSemanticHighlightChanged);
+	}
 
 	UpdateCellUI();
 }
@@ -227,7 +231,17 @@ void SClingNotebookCell::UpdateCellUI()
 				SAssignNew(CodeTextBox, SCppMultiLineEditableTextBox)
 				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
 					FSyntaxTextStyle::GetSyntaxTextStyle(),
-					NotebookAsset->GetUsableSemanticInfoProvider()						
+					NotebookAsset->GetUsableSemanticInfoProvider(),
+					[this]() -> const TArray<FClingSemanticToken>*
+					{
+						return NotebookAsset ? NotebookAsset->GetCurrentDraftSemanticTokens(CellIndex) : nullptr;
+					},
+					[this]() -> bool
+					{
+						return CellData && CellData->CompilationState == EClingCellCompilationState::Completed;
+					},
+					nullptr,
+					CellData->CompilationState == EClingCellCompilationState::Completed
 					))
 				.Text(FText::FromString(CellData->Content))
 				//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
@@ -303,8 +317,8 @@ TSharedRef<SWidget> SClingNotebookCell::GetSignaturesWidget()
 		DetailsViewArgs.bShowScrollBar = false;
 
 		FStructureDetailsViewArgs StructViewArgs;
-		StructViewArgs.bShowObjects = true;
-		StructViewArgs.bShowAssets = false;
+		StructViewArgs.bShowObjects = false;
+		StructViewArgs.bShowAssets = true;
 		StructViewArgs.bShowClasses = true;
 
 		TSharedPtr<FStructOnScope> StructOnScope = MakeShared<FStructOnScope>(FClingFunctionSignatures::StaticStruct(), (uint8*)&CellData->SavedSignatures);
@@ -361,7 +375,19 @@ FReply SClingNotebookCell::OnToggleExpandClicked()
 void SClingNotebookCell::OnCodeTextChanged(const FText& InText)
 {
 	CellData->Content = InText.ToString();
+	if (NotebookAsset)
+	{
+		NotebookAsset->RequestDraftSemanticHighlight(CellIndex);
+	}
 	OnContentChangedDelegate.ExecuteIfBound(InText);
+}
+
+void SClingNotebookCell::OnDraftSemanticHighlightChanged(int32 UpdatedCellIndex)
+{
+	if (UpdatedCellIndex == CellIndex && CodeTextBox.IsValid())
+	{
+		CodeTextBox->Invalidate(EInvalidateWidgetReason::Layout);
+	}
 }
 
 FReply SClingNotebookCell::OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
@@ -377,6 +403,7 @@ void SClingNotebookDetailsPanel::Construct(const FArguments& InArgs)
 	if (NotebookAsset)
 	{
 		NotebookAsset->OnCellSelectionChanged.AddSP(this, &SClingNotebookDetailsPanel::OnSelectionChanged);
+		NotebookAsset->OnDraftSemanticHighlightChanged.AddSP(this, &SClingNotebookDetailsPanel::OnDraftSemanticHighlightChanged);
 	}
 
 	Refresh();
@@ -385,6 +412,14 @@ void SClingNotebookDetailsPanel::Construct(const FArguments& InArgs)
 void SClingNotebookDetailsPanel::OnSelectionChanged(int32 NewIndex)
 {
 	Refresh();
+}
+
+void SClingNotebookDetailsPanel::OnDraftSemanticHighlightChanged(int32 UpdatedCellIndex)
+{
+	if (NotebookAsset && UpdatedCellIndex == NotebookAsset->SelectedCellIndex && DetailCodeTextBox.IsValid())
+	{
+		DetailCodeTextBox->Invalidate(EInvalidateWidgetReason::Layout);
+	}
 }
 
 void SClingNotebookDetailsPanel::Refresh()
@@ -471,13 +506,32 @@ void SClingNotebookDetailsPanel::Refresh()
 					SAssignNew(DetailCodeTextBox, SCppMultiLineEditableTextBox)
 					.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
 						FSyntaxTextStyle::GetSyntaxTextStyle(),
-						NotebookAsset->GetUsableSemanticInfoProvider()							
+						NotebookAsset->GetUsableSemanticInfoProvider(),
+						[this]() -> const TArray<FClingSemanticToken>*
+						{
+							return NotebookAsset ? NotebookAsset->GetCurrentDraftSemanticTokens(NotebookAsset->SelectedCellIndex) : nullptr;
+						},
+						[this]() -> bool
+						{
+							if (!NotebookAsset)
+							{
+								return false;
+							}
+							const FClingNotebookCellData* CurrentSelectedData = NotebookAsset->GetSelectedCellData();
+							return CurrentSelectedData && CurrentSelectedData->CompilationState == EClingCellCompilationState::Completed;
+						},
+						nullptr,
+						SelectedData->CompilationState == EClingCellCompilationState::Completed
 						))
 					//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
 					.Text(FText::FromString(SelectedData->Content))
 					.OnTextChanged_Lambda([this, SelectedData](const FText& InText) {
 						SelectedData->Content = InText.ToString();
-						if (NotebookAsset) NotebookAsset->MarkPackageDirty();
+						if (NotebookAsset)
+						{
+							NotebookAsset->RequestDraftSemanticHighlight(NotebookAsset->SelectedCellIndex);
+							NotebookAsset->MarkPackageDirty();
+						}
 					})
 					.IsReadOnly_Lambda([this]() {
 						if (NotebookAsset)
@@ -522,6 +576,10 @@ void SClingNotebookDetailsPanel::Refresh()
 void SNumericNotebook::Construct(const FArguments& InArgs)
 {
 	NotebookAsset = InArgs._NotebookAsset;
+	if (NotebookAsset)
+	{
+		NotebookAsset->OnDraftSemanticHighlightChanged.AddSP(this, &SNumericNotebook::OnDraftSemanticHighlightChanged);
+	}
 
 	ChildSlot
 	[
@@ -754,9 +812,22 @@ FReply SNumericNotebook::OnRefreshHighlightingButtonClicked()
 	if (NotebookAsset)
 	{
 		NotebookAsset->SemanticInfoProvider.Refresh(NotebookAsset->GetInterpreter());
+		if (NotebookAsset->Cells.IsValidIndex(NotebookAsset->SelectedCellIndex))
+		{
+			NotebookAsset->RequestDraftSemanticHighlight(NotebookAsset->SelectedCellIndex);
+		}
 		UpdateDocumentUI();
 	}
 	return FReply::Handled();
+}
+
+void SNumericNotebook::OnDraftSemanticHighlightChanged(int32 UpdatedCellIndex)
+{
+	(void)UpdatedCellIndex;
+	if (ScrollBox.IsValid())
+	{
+		ScrollBox->Invalidate(EInvalidateWidgetReason::Layout);
+	}
 }
 
 FReply SNumericNotebook::OnFoldAllButtonClicked()

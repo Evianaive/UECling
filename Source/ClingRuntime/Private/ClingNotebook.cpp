@@ -21,6 +21,40 @@
 #include "UObject/UObjectGlobals.h"
 #endif
 
+namespace
+{
+EClingSemanticSymbolKind ToDraftSemanticSymbolKind(CppImpl::CppInterpWrapper::SemanticTokenKind InKind)
+{
+	switch (InKind)
+	{
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Namespace:
+		return EClingSemanticSymbolKind::Namespace;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Class:
+		return EClingSemanticSymbolKind::Class;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Struct:
+		return EClingSemanticSymbolKind::Struct;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Union:
+		return EClingSemanticSymbolKind::Union;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Enum:
+		return EClingSemanticSymbolKind::Enum;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Function:
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Method:
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Constructor:
+		return EClingSemanticSymbolKind::Function;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Variable:
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Field:
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Parameter:
+		return EClingSemanticSymbolKind::Variable;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::TypeAlias:
+		return EClingSemanticSymbolKind::TypeAlias;
+	case CppImpl::CppInterpWrapper::SemanticTokenKind::Template:
+		return EClingSemanticSymbolKind::Template;
+	default:
+		return EClingSemanticSymbolKind::Unknown;
+	}
+}
+}
+
 namespace ClingNotebookFile
 {
 	FString GetPluginDir()
@@ -1152,14 +1186,6 @@ namespace ClingNotebookSymbols
 				OutDesc.bSupported = true;
 				return true;
 			}
-			if (BaseType == TEXT("UObject"))
-			{
-				OutDesc.ValueType = EClingPropertyBagPropertyType::Object;
-				OutDesc.ValueTypeObject = UObject::StaticClass();
-				OutDesc.ContainerTypes = InOutContainers;
-				OutDesc.bSupported = true;
-				return true;
-			}
 			if (BaseType == TEXT("UClass"))
 			{
 				OutDesc.ValueType = EClingPropertyBagPropertyType::Class;
@@ -1880,6 +1906,8 @@ ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterA
 	if (NewInterpreter.IsValid())
 	{
 		Notebook->SemanticInfoProvider.Refresh(NewInterpreter);
+		Notebook->DraftSemanticParentEpoch = 0;
+		Notebook->InvalidateAllDraftSemanticState();
 		UE_LOG(LogTemp, Log, TEXT("[Notebook] Interpreter ready, semantic info refreshed."));
 	}
 
@@ -1940,7 +1968,21 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 	{
 		Interp.DirtyFile(TCHAR_TO_UTF8(*IncludePath));
 	}
-	const FString Code = FString::Printf(TEXT("#undef COMPILE\n#define COMPILE %d\n#include \"%s\"\n"), CellIndex, *IncludePath);
+	// Temporarily override COMPILE around the generated include and restore when push/pop is available.
+	const FString Code = FString::Printf(TEXT(
+		"#if defined(_MSC_VER) || defined(__clang__) || defined(__GNUC__)\n"
+		"#pragma push_macro(\"COMPILE\")\n"
+		"#define UECLING_INTERNAL_HAS_PUSHPOP_COMPILE 1\n"
+		"#endif\n"
+		"#undef COMPILE\n"
+		"#define COMPILE %d\n"
+		"#include \"%s\"\n"
+		"#ifdef UECLING_INTERNAL_HAS_PUSHPOP_COMPILE\n"
+		"#pragma pop_macro(\"COMPILE\")\n"
+		"#undef UECLING_INTERNAL_HAS_PUSHPOP_COMPILE\n"
+		"#else\n"
+		"#undef COMPILE\n"
+		"#endif\n"), CellIndex, *IncludePath);
 
 	bool bRunInGameThread = Cells[CellIndex].bExecuteInGameThread;
 	TWeakObjectPtr<UClingNotebook> WeakThis(this);
@@ -1977,6 +2019,87 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 		}
 		co_return Result;
 	}
+}
+
+ClingCoro::TClingTask<void> UClingNotebook::RequestDraftSemanticHighlightCoro(
+	TWeakObjectPtr<UClingNotebook> WeakThis,
+	int32 CellIndex,
+	FGuid CellId,
+	int32 Revision,
+	int32 ParentEpoch,
+	FString Code,
+	FString VirtualFileName)
+{
+	if (!WeakThis.IsValid())
+	{
+		co_return;
+	}
+
+	FClingInterpreterResult InterpResult = co_await WeakThis->GetInterpreterAsync();
+	if (!WeakThis.IsValid())
+	{
+		co_return;
+	}
+
+	TArray<FClingSemanticToken> CollectedTokens;
+	if (InterpResult.bSuccess && InterpResult.Interpreter.IsValid() && !Code.IsEmpty())
+	{
+		co_await ClingCoro::MoveToBackgroundTask();
+
+#if defined(CPPINTEROP_HAS_SEMANTIC_TOKENS)
+		{
+			FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
+			InterpResult.Interpreter.GetSemanticTokensForCode(
+				[&CollectedTokens](const CppImpl::CppInterpWrapper::SemanticTokenInfo* Tokens, size_t Count)
+				{
+					if (!Tokens || Count == 0)
+					{
+						return;
+					}
+
+					CollectedTokens.Reserve(static_cast<int32>(Count));
+					for (size_t TokenIndex = 0; TokenIndex < Count; ++TokenIndex)
+					{
+						const CppImpl::CppInterpWrapper::SemanticTokenInfo& Src = Tokens[TokenIndex];
+						FClingSemanticToken Dst;
+						Dst.Line = static_cast<int32>(Src.line);
+						Dst.Column = static_cast<int32>(Src.column);
+						Dst.Length = static_cast<int32>(Src.length);
+						Dst.Spelling = Src.spelling ? UTF8_TO_TCHAR(Src.spelling) : TEXT("");
+						Dst.Kind = ToDraftSemanticSymbolKind(Src.kind);
+						CollectedTokens.Add(MoveTemp(Dst));
+					}
+				},
+				TCHAR_TO_UTF8(*Code),
+				TCHAR_TO_UTF8(*VirtualFileName),
+				0U,
+				0U);
+		}
+#endif
+
+		co_await ClingCoro::MoveToGameThread();
+	}
+
+	if (WeakThis.IsValid())
+	{
+		WeakThis->ApplyDraftSemanticHighlightResult(CellIndex, CellId, Revision, ParentEpoch, MoveTemp(CollectedTokens));
+	}
+}
+
+FGuid UClingNotebook::GetOrAssignRuntimeCellId(int32 CellIndex)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return FGuid();
+	}
+
+	FClingNotebookCellData& CellData = Cells[CellIndex];
+	if (!CellData.RuntimeCellId.IsValid())
+	{
+		CellData.RuntimeCellId = FGuid::NewGuid();
+	}
+
+	return CellData.RuntimeCellId;
 }
 
 #if WITH_EDITOR
@@ -2128,6 +2251,103 @@ void UClingNotebook::ExecuteFunction(const FClingFunctionSignature& Signature)
 }
 #endif
 
+void UClingNotebook::RequestDraftSemanticHighlight(int32 CellIndex)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	FClingNotebookCellData& CellData = Cells[CellIndex];
+	++CellData.DraftSemanticRevision;
+	CellData.AppliedDraftSemanticRevision = INDEX_NONE;
+	CellData.bDraftSemanticRequestPending = true;
+	CellData.DraftSemanticParentEpoch = DraftSemanticParentEpoch;
+	CellData.DraftSemanticTokens.Reset();
+
+	const FString CodeSnapshot = CellData.Content;
+	if (CodeSnapshot.TrimStartAndEnd().IsEmpty())
+	{
+		CellData.bDraftSemanticRequestPending = false;
+		return;
+	}
+
+	const int32 Revision = CellData.DraftSemanticRevision;
+	const FGuid CellId = GetOrAssignRuntimeCellId(CellIndex);
+	const int32 ParentEpoch = DraftSemanticParentEpoch;
+	const FString VirtualFileName = FString::Printf(TEXT("%s_DraftCell_%d.cc"), *GetName(), CellIndex);
+	RequestDraftSemanticHighlightCoro(MakeWeakObjectPtr(this), CellIndex, CellId, Revision, ParentEpoch, CodeSnapshot, VirtualFileName)
+		.Launch(TEXT("RequestDraftSemanticHighlight"));
+}
+
+void UClingNotebook::ApplyDraftSemanticHighlightResult(int32 CellIndex, FGuid CellId, int32 Revision, int32 ParentEpoch, TArray<FClingSemanticToken> Tokens)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	FClingNotebookCellData& CellData = Cells[CellIndex];
+	if (CellData.RuntimeCellId != CellId || Revision != CellData.DraftSemanticRevision || ParentEpoch != DraftSemanticParentEpoch)
+	{
+		return;
+	}
+
+	CellData.AppliedDraftSemanticRevision = Revision;
+	CellData.bDraftSemanticRequestPending = false;
+	CellData.DraftSemanticParentEpoch = ParentEpoch;
+	CellData.DraftSemanticTokens = MoveTemp(Tokens);
+	OnDraftSemanticHighlightChanged.Broadcast(CellIndex);
+}
+
+void UClingNotebook::InvalidateDraftSemanticState(int32 CellIndex)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	FClingNotebookCellData& CellData = Cells[CellIndex];
+	CellData.AppliedDraftSemanticRevision = INDEX_NONE;
+	CellData.bDraftSemanticRequestPending = false;
+	CellData.DraftSemanticParentEpoch = DraftSemanticParentEpoch;
+	CellData.DraftSemanticTokens.Reset();
+}
+
+void UClingNotebook::InvalidateAllDraftSemanticState()
+{
+	for (int32 CellIndex = 0; CellIndex < Cells.Num(); ++CellIndex)
+	{
+		InvalidateDraftSemanticState(CellIndex);
+	}
+}
+
+const TArray<FClingSemanticToken>* UClingNotebook::GetCurrentDraftSemanticTokens(int32 CellIndex) const
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return nullptr;
+	}
+
+	const FClingNotebookCellData& CellData = Cells[CellIndex];
+	if (CellData.AppliedDraftSemanticRevision != CellData.DraftSemanticRevision)
+	{
+		return nullptr;
+	}
+
+	if (CellData.DraftSemanticParentEpoch != DraftSemanticParentEpoch)
+	{
+		return nullptr;
+	}
+
+	return CellData.DraftSemanticTokens.IsEmpty() ? nullptr : &CellData.DraftSemanticTokens;
+}
+
+bool UClingNotebook::HasCurrentDraftSemanticTokens(int32 CellIndex) const
+{
+	return GetCurrentDraftSemanticTokens(CellIndex) != nullptr;
+}
+
 void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCellCompilationResult& Result)
 {
 	if (!Cells.IsValidIndex(CellIndex))
@@ -2145,7 +2365,10 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 	if (Result.bSuccess)
 	{
 		CellData.CompilationState = EClingCellCompilationState::Completed;
+		++DraftSemanticParentEpoch;
+		InvalidateAllDraftSemanticState();
 		SemanticInfoProvider.Refresh(GetInterpreter());
+		SemanticInfoProvider.RefreshSemanticHighlightKinds(GetInterpreter(), CellData.Content);
 #if WITH_EDITOR
 		UpdateCellSignatures(CellIndex);
 #endif
@@ -2166,6 +2389,9 @@ void UClingNotebook::RestartInterpreter()
 		Interpreter.DeleteInterpreter();
 	}
 	Interpreter = FClingRuntimeModule::Get().StartNewInterp(PCHProfile);
+	SemanticInfoProvider.Refresh(Interpreter);
+	++DraftSemanticParentEpoch;
+	InvalidateAllDraftSemanticState();
 
 	// Reset status for all cells
 	for (auto& Cell : Cells)
@@ -2182,6 +2408,7 @@ void UClingNotebook::AddNewCell(int32 InIndex)
 	FClingNotebookCellData NewCellData;
 	NewCellData.bIsExpanded = true;
 	NewCellData.CompilationState = EClingCellCompilationState::Idle;
+	NewCellData.RuntimeCellId = FGuid::NewGuid();
 
 	if (InIndex == -1 || InIndex >= Cells.Num())
 	{
@@ -2192,6 +2419,9 @@ void UClingNotebook::AddNewCell(int32 InIndex)
 		Cells.Insert(NewCellData, InIndex);
 	}
 
+	++DraftSemanticParentEpoch;
+	InvalidateAllDraftSemanticState();
+
 	MarkPackageDirty();
 }
 
@@ -2200,6 +2430,8 @@ void UClingNotebook::DeleteCell(int32 InIndex)
 	if (Cells.IsValidIndex(InIndex))
 	{
 		Cells.RemoveAt(InIndex);
+		++DraftSemanticParentEpoch;
+		InvalidateAllDraftSemanticState();
 
 		// Adjust selection
 		if (SelectedCellIndex == InIndex)
@@ -2284,6 +2516,8 @@ void UClingNotebook::UndoToHere(int32 InIndex)
 			Interp.Undo(UndoCount);
 			UE_LOG(LogTemp, Log, TEXT("ClingNotebook: After Undo, PTU count: %d"), Interp.GetPTUCounts());
 			SemanticInfoProvider.Refresh(Interp);
+			++DraftSemanticParentEpoch;
+			InvalidateAllDraftSemanticState();
 		}
 	}
 
@@ -2510,6 +2744,7 @@ void UClingNotebook::BackFromIDE()
 		if (Parsed)
 		{
 			Cells[Index].Content = *Parsed;
+			RequestDraftSemanticHighlight(Index);
 		}
 	}
 
