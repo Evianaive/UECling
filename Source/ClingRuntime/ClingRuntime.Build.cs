@@ -15,7 +15,7 @@ public class ClingRuntime : ModuleRules
 		// Let UBT export GlobalDefines of build
 		var Field = Target.GetType().GetField("Inner",BindingFlags.Instance|BindingFlags.NonPublic);
 		TargetRules TargetInner = (TargetRules) Field.GetValue(Target);
-		TargetInner.ExportPublicHeader = "UECling/BuildGlobalDefines.h";
+		TargetInner.ExportPublicHeader = Path.GetFullPath(Path.Combine(ModuleDirectory, "..", "BuildGlobalDefines.h"));
 		
 		// Create Bat of runt UBT JsonExport mode
 		string JsonFile = Path.Combine(ModuleDirectory,"..","..","ModuleBuildInfos.json");
