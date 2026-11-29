@@ -144,6 +144,10 @@ struct FClingNotebookCellData
 {
 	GENERATED_BODY()
 
+	/** Stable identity used by the IDE source projection. Never use the array index as a source identity. */
+	UPROPERTY(EditAnywhere, Category = "Cling")
+	FGuid CellId;
+
 	UPROPERTY(EditAnywhere, Category = "Cling")
 	FString Content;
 
@@ -193,6 +197,7 @@ class CLINGRUNTIME_API UClingNotebook : public UObject
 	GENERATED_BODY()
 
 public:
+	virtual void PostLoad() override;
 	virtual void FinishDestroy() override;
 
 	UPROPERTY(EditAnywhere, Category = "Cling")
@@ -229,6 +234,9 @@ public:
 	void RestartInterpreter();
 
 private:
+	void EnsureCellIds();
+	void ResetExecutionStateForReplay();
+
 	// Async operations using Coroutines
 	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
 	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex);
@@ -277,4 +285,6 @@ public:
 
 private:
 	CppImpl::CppInterpWrapper Interpreter;
+	/** A reset interpreter must replay all required prefix cells before a later cell can run safely. */
+	bool bRequiresReplay = false;
 };

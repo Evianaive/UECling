@@ -1,16 +1,22 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "ClingRuntime.h"
+#include "CoreGlobals.h"
 #include "Misc/MessageDialog.h"
 #include "Modules/ModuleManager.h"
 #include "Interfaces/IPluginManager.h"
+#include "Misc/CommandLine.h"
+#include "Misc/CoreDelegates.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Async/TaskGraphInterfaces.h"
 #include <algorithm>
 #include "Engine/Engine.h"
 #include "CppInterOp/CppInterOp.h"
 #include "ClingSetting.h"
+#include "ClingScriptCache.h"
 #include "ClingLog/ClingLog.h"
 #include "ClingLog/LogRedirector.h"
 
@@ -32,18 +38,21 @@ FString GetLLVMInclude()
 
 void FClingRuntimeModule::StartupModule()
 {
-	// This code will execute after your module is loaded into memory; the exact timing is specified in the .uplugin file per-module
-	FString RelativePath = FPaths::ConvertRelativePathToFull(TEXT(".."));
-	
-	FLogRedirector::RedirectToUELog();	
-	UClingSetting* Setting = GetMutableDefault<UClingSetting>();	
-	// Load file contains all module build infos
-	Setting->RefreshIncludePaths();
-	Setting->GenerateAllPCHProfiles();	
-	// Cpp::EnableDebugOutput();
-	BaseInterp = StartInterpreterInternal();
-	// Initial pool fill
-	InterpreterPool.Refill();
+	FLogRedirector::RedirectToUELog();
+	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
+	bScriptCacheConfigured = ClingScriptCache::HasActiveIndex();
+	bDeferCompilerStartup = bScriptCacheConfigured ||
+		FParse::Param(FCommandLine::Get(), TEXT("UEClingDeferStartup"));
+	UE_LOG(LogCling, Display, TEXT("startup_compiler mode=%s"),
+		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"));
+	StartupReadyHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FClingRuntimeModule::LogStartupReady);
+	if (!bDeferCompilerStartup)
+	{
+		Setting->RefreshIncludePaths();
+		Setting->GenerateAllPCHProfiles();
+		BaseInterp = StartInterpreterInternal();
+		InterpreterPool.Refill();
+	}
 	CppImpl::CppInterpWrapper::EnableDebugOutput();
 	FString TempDllPDBPath = GetLLVMDir()/TEXT("Temp");
 	// CppImpl::CppInterpWrapper* NullWrapper{nullptr};
@@ -53,6 +62,7 @@ void FClingRuntimeModule::StartupModule()
 
 void FClingRuntimeModule::ShutdownModule()
 {
+	FCoreDelegates::GetOnPostEngineInit().Remove(StartupReadyHandle);
 	InterpreterPool.Shutdown();
 
 	FScopeLock CppLock(&CppInterOpLock);
@@ -61,8 +71,34 @@ void FClingRuntimeModule::ShutdownModule()
 	// CppInterpWrapper destructor will handle cleanup
 }
 
+bool FClingRuntimeModule::SupportsDynamicReloading()
+{
+	return !ClingScriptCache::HasInstalledTypes();
+}
+
+bool FClingRuntimeModule::IsConfiguredScriptCacheUnavailable() const
+{
+	return bScriptCacheConfigured && !ClingScriptCache::HasInstalledTypes();
+}
+
+bool FClingRuntimeModule::ReinstanceScriptCache(TFunctionRef<void(const TMap<UClass*, UClass*>&)> ReinstanceClasses)
+{
+	return ClingScriptCache::ReinstanceCurrentGeneration(ReinstanceClasses);
+}
+
+void FClingRuntimeModule::LogStartupReady()
+{
+	ClingScriptCache::Install();
+	UE_LOG(LogCling, Display, TEXT("startup_editor_ready mode=%s elapsed_ms=%.3f"),
+		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"), (FPlatformTime::Seconds() - GStartTime) * 1000.0);
+}
+
 CppImpl::CppInterpWrapper& FClingRuntimeModule::GetInterp(int Version)
 {
+	if (Interps.IsEmpty())
+	{
+		return BaseInterp;
+	}
 	const int id = Interps.Num()-Version-1;
 	if(Interps.IsValidIndex(id))
 		return Interps[id];
@@ -70,14 +106,55 @@ CppImpl::CppInterpWrapper& FClingRuntimeModule::GetInterp(int Version)
 	return Interps[Interps.Num()-1];
 }
 
+CppImpl::CppInterpWrapper& FClingRuntimeModule::EnsureBaseInterpreter()
+{
+	FScopeLock Lock(&CppInterOpLock);
+	if (!BaseInterp.IsValid())
+	{
+		BaseInterp = StartNewInterp();
+	}
+	return BaseInterp;
+}
+
+bool FClingRuntimeModule::PrepareDeferredCompiler(FName PCHProfile)
+{
+	FScopeLock Lock(&CompilerPreparationLock);
+	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
+	if (!bIncludePathsReady)
+	{
+		Setting->RefreshIncludePaths();
+		bIncludePathsReady = true;
+	}
+
+	const FClingPCHProfile& Profile = Setting->GetProfile(PCHProfile);
+	if (!Profile.bEnabled)
+	{
+		return true;
+	}
+	if (!PreparedPCHProfiles.Contains(Profile.ProfileName) || !FPaths::FileExists(Profile.GetPCHBinaryPath()))
+	{
+		Setting->GeneratePCHForProfile(Profile.ProfileName);
+		if (!FPaths::FileExists(Profile.GetPCHBinaryPath()))
+		{
+			return false;
+		}
+		PreparedPCHProfiles.Add(Profile.ProfileName);
+	}
+	return true;
+}
+
 CppImpl::CppInterpWrapper FClingRuntimeModule::StartNewInterp(FName PCHProfile)
 {
+	if (bDeferCompilerStartup && !PrepareDeferredCompiler(PCHProfile))
+	{
+		return {};
+	}
 	return StartInterpreterInternal(PCHProfile);
 }
 
 CppImpl::CppInterpWrapper& FClingRuntimeModule::StartNewRecordInterp(FName PCHProfile)
 {
-	return Interps.Add_GetRef(StartInterpreterInternal(PCHProfile));
+	return Interps.Add_GetRef(StartNewInterp(PCHProfile));
 }
 
 void FClingRuntimeModule::DeleteInterp(int32 Index)
@@ -109,7 +186,11 @@ FClingRuntimeModule& FClingRuntimeModule::Get()
 
 struct FClingSemanticInfoProvider* FClingRuntimeModule::GetDefaultSemanticInfoProvider()
 {
-	return GetSemanticInfoProvider(BaseInterp);
+	if (FClingSemanticInfoProvider* Provider = GetSemanticInfoProvider(BaseInterp))
+	{
+		return Provider;
+	}
+	return &EmptySemanticInfoProvider;
 }
 
 struct FClingSemanticInfoProvider* FClingRuntimeModule::GetSemanticInfoProvider(CppImpl::CppInterpWrapper& InInterp)
@@ -164,9 +245,19 @@ CppImpl::CppInterpWrapper FClingRuntimeModule::StartInterpreterInternal(FName PC
 	CppImpl::CppInterpWrapper Interp;
 	{
 		SCOPED_NAMED_EVENT(TrueStart, FColor::Red);
-		Interp.CreateInterpreter(&Argv[0], Argv.Num(),nullptr,0);
-		Interp.EnableDebug(true);
-		UE_LOG(LogCling,Log,TEXT("CreateInterpreter %p"), Interp.GetInterpreter());
+		const double StartSeconds = FPlatformTime::Seconds();
+		const bool bCreated = Interp.CreateInterpreter(Argv.GetData(), Argv.Num(), nullptr, 0);
+		const double ElapsedMs = (FPlatformTime::Seconds() - StartSeconds) * 1000.0;
+		if (!bCreated || !Interp.IsValid())
+		{
+			UE_LOG(LogCling, Error, TEXT("CreateInterpreter failed for PCH profile [%s] in %.3f ms"), *Profile.ProfileName.ToString(), ElapsedMs);
+			return Interp;
+		}
+		UE_LOG(LogCling, Log, TEXT("CreateInterpreter %p for PCH profile [%s] in %.3f ms"), Interp.GetInterpreter(), *Profile.ProfileName.ToString(), ElapsedMs);
+		if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoJITPDB")))
+		{
+			Interp.EnableDebug(true);
+		}
 	}
 	{
 		SCOPED_NAMED_EVENT(DeclareOverride, FColor::Red);

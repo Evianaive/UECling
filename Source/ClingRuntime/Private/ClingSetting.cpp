@@ -9,6 +9,7 @@
 #include "JsonObjectConverter.h"
 #include "ClingLog/ClingLog.h"
 #include "HAL/FileManagerGeneric.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "ClingCompileSetting.h"
 
@@ -152,6 +153,9 @@ void AppendCompileArgs(T& InOutCompileArgs)
 		"-Wno-tautological-undefined-compare",
 		"-Wno-gnu-string-literal-operator-template",
 		"-Wno-unused-value",
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		"-Wno-missing-template-arg-list-after-template-kw",
+#endif
 		
 		"-fms-compatibility", "-fms-extensions",
 #if !USE_THREADSAFE_STATICS
@@ -320,8 +324,11 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 			Define.ReplaceCharInline('=',' ');
 			OutPCHLines.Add(TEXT("#define ") + Define);
 		}
-		FString MacroDefine = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper() + TEXT("_API ");
-		OutPCHLines.Add(MacroDefine);
+		const FString MacroPrefix = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper();
+		OutPCHLines.Add(MacroPrefix + TEXT("_API"));
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		OutPCHLines.Add(MacroPrefix + TEXT("_NON_ATTRIBUTED_API"));
+#endif
 	}
 
 	// fix msvc
@@ -358,7 +365,6 @@ void GenerateCommonRspContent(TArray<FString>& OutRspLines, const UClingSetting*
 	// align with clang-repl
 	OutRspLines.Add(TEXT("-Xclang"));
 	OutRspLines.Add(TEXT("-fincremental-extensions"));
-	OutRspLines.Add(TEXT("-v"));
 }
 
 void UClingSetting::GenerateRspFile()
@@ -438,20 +444,18 @@ void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bFor
 
 void UClingSetting::UpdateBuildGlobalDefinesFile(bool bForce)
 {
-	// global defines
-	FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
-	FString FileSource = EngineDir/TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
-
-	FString CopyDest = GetGlobalBuildDefinsPath();
+	const FString CopyDest = GetGlobalBuildDefinsPath();
 	auto& FM = FFileManagerGeneric::Get();
-	if (!FM.FileExists(*FileSource))
+	if (!bForce && FM.FileExists(*CopyDest))
 	{
-		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h source file does not exist at: %s"), *FileSource);
 		return;
 	}
-	if (FM.FileExists(*CopyDest) && !bForce)
+
+	const FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	const FString FileSource = EngineDir / TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
+	if (!FM.FileExists(*FileSource))
 	{
-		UE_LOG(LogCling, Verbose, TEXT("BuildGlobalDefines.h already exists at destination: %s, skipping copy"), *CopyDest);
+		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h legacy source does not exist at: %s"), *FileSource);
 		return;
 	}
 	FM.Copy(*CopyDest,*FileSource,true,true);
@@ -466,6 +470,7 @@ void UClingSetting::GeneratePCH(bool bForce)
 void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 {
 	SCOPED_NAMED_EVENT(GeneratePCH, FColor::Red)
+	const double StartSeconds = FPlatformTime::Seconds();
 	UpdateBuildGlobalDefinesFile(false);
 	GeneratePCHHeaderFileForProfile(ProfileName, false);
 	GenerateRspFileForProfile(ProfileName);
@@ -480,20 +485,26 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 	auto BuildGlobalDefinesTime = FM.GetTimeStamp(*GetGlobalBuildDefinsPath());
 	auto PCHTime = FM.GetTimeStamp(*PCHBinaryPath);
 
-	if (bForce)
+	if (!bForce && FM.FileExists(*PCHBinaryPath) && BuildGlobalDefinesTime <= PCHTime && PCHSourceFileTime <= PCHTime)
 	{
-		UE_LOG(LogCling, Log, TEXT("Force generate PCH [%s], regenerating"), *ProfileName.ToString());
-		CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+		UE_LOG(LogCling, Log, TEXT("PCH [%s] generation skipped in %.3f ms (timestamps up to date): %s"),
+			*ProfileName.ToString(), (FPlatformTime::Seconds() - StartSeconds) * 1000.0, *PCHBinaryPath);
+		return;
 	}
-	else if (BuildGlobalDefinesTime > PCHTime || PCHSourceFileTime > PCHTime)
+
+	const double CompilerStartSeconds = FPlatformTime::Seconds();
+	const int CompilerExitCode = CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+	const double EndSeconds = FPlatformTime::Seconds();
+	const double CompilerMs = (EndSeconds - CompilerStartSeconds) * 1000.0;
+	const double TotalMs = (EndSeconds - StartSeconds) * 1000.0;
+	if (CompilerExitCode != 0 || !FM.FileExists(*PCHBinaryPath))
 	{
-		UE_LOG(LogCling, Log, TEXT("PCH [%s] source files newer than binary, regenerating"), *ProfileName.ToString());
-		CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+		UE_LOG(LogCling, Error, TEXT("PCH [%s] generation failed (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
+			*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
+		return;
 	}
-	else
-	{
-		UE_LOG(LogCling, Log, TEXT("PCH [%s] is up-to-date, skip generation"), *ProfileName.ToString());
-	}
+	UE_LOG(LogCling, Log, TEXT("PCH [%s] generated (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
+		*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
 }
 
 void UClingSetting::GenerateAllPCHProfiles(bool bForce)

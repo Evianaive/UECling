@@ -23,6 +23,16 @@
 
 namespace ClingNotebookFile
 {
+	struct FNotebookProjection
+	{
+		FString Content;
+		TArray<int32> CellStartLines;
+		int32 SelectedCellStartLine = 1;
+	};
+
+	static const TCHAR* CellBeginMarker = TEXT("// <UECLING-CELL id=\"");
+	static const TCHAR* CellEndMarker = TEXT("// </UECLING-CELL>");
+
 	FString GetPluginDir()
 	{
 		static FString PluginDir = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(UE_PLUGIN_NAME)->GetBaseDir());
@@ -45,14 +55,17 @@ namespace ClingNotebookFile
 		return GetNotebookDir() / (Notebook->GetName() + TEXT(".h"));
 	}
 
-	bool BuildNotebookFileContent(const UClingNotebook* Notebook, FString& OutContent, int32* OutSelectedLine)
+	bool BuildNotebookFileContent(const UClingNotebook* Notebook, FNotebookProjection& OutProjection)
 	{
 		int32 CurrentLine = 1;
-		int32 SelectedLine = 1;
+		OutProjection.Content.Reset();
+		OutProjection.CellStartLines.Reset();
+		OutProjection.CellStartLines.Init(1, Notebook->Cells.Num());
+		OutProjection.SelectedCellStartLine = 1;
 
-		auto AppendWithLineCount = [&OutContent, &CurrentLine](const FString& Text)
+		auto AppendWithLineCount = [&OutProjection, &CurrentLine](const FString& Text)
 		{
-			OutContent += Text;
+			OutProjection.Content += Text;
 			for (TCHAR Ch : Text)
 			{
 				if (Ch == TEXT('\n'))
@@ -68,36 +81,35 @@ namespace ClingNotebookFile
 			const FClingPCHProfile& DefaultProfile = Setting->GetProfile(Notebook->PCHProfile);
 			PCHIncludePath = NormalizeIncludePath(DefaultProfile.GetPCHHeaderPath());
 		}
-		AppendWithLineCount(TEXT("#if !defined(COMPILE)\n"));
-		AppendWithLineCount(FString::Printf(TEXT("#include \"%s\"\n"), *PCHIncludePath));
-		AppendWithLineCount(TEXT("#endif\n\n"));
+		if (!PCHIncludePath.IsEmpty())
+		{
+			AppendWithLineCount(FString::Printf(TEXT("#include \"%s\"\n\n"), *PCHIncludePath));
+		}
 
 		for (int32 Index = 0; Index < Notebook->Cells.Num(); ++Index)
 		{
-			AppendWithLineCount(FString::Printf(TEXT("#if !defined(COMPILE) || COMPILE == %d\n"), Index));
-			if (OutSelectedLine && Index == Notebook->SelectedCellIndex)
+			const FClingNotebookCellData& Cell = Notebook->Cells[Index];
+			AppendWithLineCount(FString::Printf(TEXT("%s%s\">\n"), CellBeginMarker, *Cell.CellId.ToString(EGuidFormats::DigitsWithHyphensLower)));
+			OutProjection.CellStartLines[Index] = CurrentLine;
+			if (Index == Notebook->SelectedCellIndex)
 			{
-				SelectedLine = CurrentLine;
+				OutProjection.SelectedCellStartLine = CurrentLine;
 			}
 
-			FString CellContent = Notebook->Cells[Index].Content;
+			FString CellContent = Cell.Content;
 			CellContent.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
 			if (!CellContent.EndsWith(TEXT("\n")))
 			{
 				CellContent += TEXT("\n");
 			}
 			AppendWithLineCount(CellContent);
-			AppendWithLineCount(TEXT("#endif\n\n"));
+			AppendWithLineCount(FString::Printf(TEXT("%s\n\n"), CellEndMarker));
 		}
 
-		if (OutSelectedLine)
-		{
-			*OutSelectedLine = SelectedLine;
-		}
 		return true;
 	}
 
-	bool WriteNotebookFile(const UClingNotebook* Notebook, FString& OutFilePath, int32* OutSelectedLine)
+	bool WriteNotebookFile(UClingNotebook* Notebook, FString& OutFilePath, int32* OutSelectedLine = nullptr, TArray<int32>* OutCellStartLines = nullptr)
 	{
 		const FString NotebookDir = GetNotebookDir();
 		if (!IFileManager::Get().MakeDirectory(*NotebookDir, true))
@@ -107,152 +119,113 @@ namespace ClingNotebookFile
 
 		OutFilePath = GetNotebookFilePath(Notebook);
 
-		FString FileContent;
-		BuildNotebookFileContent(Notebook, FileContent, OutSelectedLine);
+		FNotebookProjection Projection;
+		BuildNotebookFileContent(Notebook, Projection);
+		if (OutSelectedLine)
+		{
+			*OutSelectedLine = Projection.SelectedCellStartLine;
+		}
+		if (OutCellStartLines)
+		{
+			*OutCellStartLines = Projection.CellStartLines;
+		}
 		if (FPaths::FileExists(OutFilePath))
 		{
 			const int64 ExistingFileSize = IFileManager::Get().FileSize(*OutFilePath);
-			FTCHARToUTF8 Converted(*FileContent);
+			FTCHARToUTF8 Converted(*Projection.Content);
 			const int64 NewContentSize = Converted.Length();
 			if (ExistingFileSize == NewContentSize)
 			{
 				FString ExistingContent;
 				if (FFileHelper::LoadFileToString(ExistingContent, *OutFilePath))
 				{
-					if (ExistingContent == FileContent)
+					if (ExistingContent == Projection.Content)
 					{
 						return true;
 					}
 				}
 			}
 		}
-		return FFileHelper::SaveStringToFile(FileContent, *OutFilePath, FFileHelper::EEncodingOptions::ForceUTF8);
-	}
-
-	bool WriteNotebookCompileFile(const UClingNotebook* Notebook, int32 SectionIndex, FString& OutFilePath)
-	{
-		return WriteNotebookFile(Notebook, OutFilePath, nullptr);
+		return FFileHelper::SaveStringToFile(Projection.Content, *OutFilePath, FFileHelper::EEncodingOptions::ForceUTF8);
 	}
 }
 
 #if WITH_EDITOR
 namespace ClingNotebookIDE
 {
-	bool TryParseSectionIndex(const FString& Line, int32& OutIndex)
+	bool TryParseCellBeginMarker(const FString& Line, FGuid& OutCellId)
 	{
 		FString Trimmed = Line;
 		Trimmed.TrimStartAndEndInline();
-		if (!Trimmed.StartsWith(TEXT("#if")))
+		if (!Trimmed.StartsWith(ClingNotebookFile::CellBeginMarker) || !Trimmed.EndsWith(TEXT("\">")))
 		{
 			return false;
 		}
-		if (!Trimmed.Contains(TEXT("COMPILE")))
-		{
-			return false;
-		}
-		const int32 EqPos = Trimmed.Find(TEXT("=="));
-		if (EqPos == INDEX_NONE)
-		{
-			return false;
-		}
-		FString Right = Trimmed.Mid(EqPos + 2);
-		Right.TrimStartAndEndInline();
-
-		FString Digits;
-		for (const TCHAR Ch : Right)
-		{
-			if (!FChar::IsDigit(Ch))
-			{
-				break;
-			}
-			Digits.AppendChar(Ch);
-		}
-		if (Digits.IsEmpty())
-		{
-			return false;
-		}
-		OutIndex = FCString::Atoi(*Digits);
-		return true;
+		const int32 IdStart = FCString::Strlen(ClingNotebookFile::CellBeginMarker);
+		const FString IdText = Trimmed.Mid(IdStart, Trimmed.Len() - IdStart - 2);
+		return FGuid::Parse(IdText, OutCellId);
 	}
 
-	bool IsIfLine(const FString& Line)
+	bool IsCellEndMarker(const FString& Line)
 	{
 		FString Trimmed = Line;
 		Trimmed.TrimStartAndEndInline();
-		return Trimmed.StartsWith(TEXT("#if"));
+		return Trimmed == ClingNotebookFile::CellEndMarker;
 	}
 
-	bool IsEndifLine(const FString& Line)
+	bool ParseCellsFromLines(const TArray<FString>& Lines, TMap<FGuid, FString>& OutCells)
 	{
-		FString Trimmed = Line;
-		Trimmed.TrimStartAndEndInline();
-		return Trimmed.StartsWith(TEXT("#endif"));
-	}
+		OutCells.Reset();
 
-	bool ParseSectionsFromLines(const TArray<FString>& Lines, TMap<int32, FString>& OutSections)
-	{
-		OutSections.Reset();
-
-		bool bInSection = false;
-		int32 CurrentIndex = INDEX_NONE;
-		int32 Depth = 0;
+		bool bInCell = false;
+		FGuid CurrentCellId;
 		TArray<FString> CurrentLines;
 
 		for (const FString& Line : Lines)
 		{
-			if (!bInSection)
+			if (!bInCell)
 			{
-				int32 SectionIndex = INDEX_NONE;
-				if (TryParseSectionIndex(Line, SectionIndex))
+				FGuid CellId;
+				if (TryParseCellBeginMarker(Line, CellId))
 				{
-					bInSection = true;
-					CurrentIndex = SectionIndex;
-					Depth = 1;
+					if (OutCells.Contains(CellId))
+					{
+						return false;
+					}
+					bInCell = true;
+					CurrentCellId = CellId;
 					CurrentLines.Reset();
 				}
 				continue;
 			}
 
-			if (IsIfLine(Line))
+			if (IsCellEndMarker(Line))
 			{
-				++Depth;
-				CurrentLines.Add(Line);
-				continue;
-			}
-
-			if (IsEndifLine(Line))
-			{
-				--Depth;
-				if (Depth == 0)
-				{
-					OutSections.Add(CurrentIndex, FString::Join(CurrentLines, TEXT("\n")));
-					bInSection = false;
-					CurrentIndex = INDEX_NONE;
-					continue;
-				}
-				CurrentLines.Add(Line);
+				OutCells.Add(CurrentCellId, FString::Join(CurrentLines, TEXT("\n")));
+				bInCell = false;
+				CurrentCellId.Invalidate();
 				continue;
 			}
 
 			CurrentLines.Add(Line);
 		}
 
-		if (bInSection)
+		if (bInCell)
 		{
-			OutSections.Add(CurrentIndex, FString::Join(CurrentLines, TEXT("\n")));
+			return false;
 		}
 
-		return OutSections.Num() > 0;
+		return OutCells.Num() > 0;
 	}
 
-	bool LoadSectionsFromFile(const FString& FilePath, TMap<int32, FString>& OutSections)
+	bool LoadCellsFromFile(const FString& FilePath, TMap<FGuid, FString>& OutCells)
 	{
 		TArray<FString> Lines;
 		if (!FFileHelper::LoadFileToStringArray(Lines, *FilePath))
 		{
 			return false;
 		}
-		return ParseSectionsFromLines(Lines, OutSections);
+		return ParseCellsFromLines(Lines, OutCells);
 	}
 }
 #endif
@@ -1792,6 +1765,12 @@ namespace ClingNotebookSymbols
 }
 #endif
 
+void UClingNotebook::PostLoad()
+{
+	Super::PostLoad();
+	EnsureCellIds();
+}
+
 void UClingNotebook::FinishDestroy()
 {
 	if (Interpreter.GetInterpreter())
@@ -1819,6 +1798,55 @@ void UClingNotebook::SetSelectedCell(int32 Index)
 		SelectedCellIndex = Index;
 		OnCellSelectionChanged.Broadcast(SelectedCellIndex);
 	}
+}
+
+void UClingNotebook::EnsureCellIds()
+{
+	bool bChanged = false;
+	for (FClingNotebookCellData& Cell : Cells)
+	{
+		if (!Cell.CellId.IsValid())
+		{
+			Cell.CellId = FGuid::NewGuid();
+			bChanged = true;
+		}
+	}
+
+	if (bChanged && !HasAnyFlags(RF_ClassDefaultObject))
+	{
+		MarkPackageDirty();
+	}
+}
+
+void UClingNotebook::ResetExecutionStateForReplay()
+{
+	ExecutionQueue.Reset();
+	CompilingCells.Reset();
+	bIsCompiling = false;
+	bIsProcessingQueue = false;
+	bIsInitializingInterpreter = false;
+
+	if (Interpreter.IsValid())
+	{
+		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
+		Interpreter.DeleteInterpreter();
+	}
+	Interpreter = CppImpl::CppInterpWrapper();
+	SemanticInfoProvider = FClingSemanticInfoProvider();
+
+	for (FClingNotebookCellData& Cell : Cells)
+	{
+		Cell.CompilationState = EClingCellCompilationState::Idle;
+		Cell.LastCompilationResult = FClingCellCompilationResult();
+		Cell.bHasOutput = false;
+		Cell.Output.Empty();
+#if WITH_EDITORONLY_DATA
+		Cell.SavedSignatures.Signatures.Empty();
+#endif
+	}
+
+	bRequiresReplay = true;
+	MarkPackageDirty();
 }
 
 CppImpl::CppInterpWrapper& UClingNotebook::GetInterpreter()
@@ -1896,7 +1924,7 @@ FClingCellCompilationResult UClingNotebook::ExecuteCellCompilation(CppImpl::CppI
 
 	Interp.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
 	UE_LOG(LogTemp, Log, TEXT("ClingNotebook: Before Process, PTU count: %d"), Interp.GetPTUCounts());
-	int32 ResultCode = Interp.Process(TCHAR_TO_ANSI(*Code));
+	int32 ResultCode = Interp.Process(TCHAR_TO_UTF8(*Code));
 	UE_LOG(LogTemp, Log, TEXT("ClingNotebook: After Process, PTU count: %d"), Interp.GetPTUCounts());
 	Interp.EndStdStreamCapture([](const char* Result)
 	{
@@ -1921,26 +1949,25 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 		co_return ErrorResult;
 	}
 
-	// Generate compilation file
-	const FString PredictedNotebookFilePath = ClingNotebookFile::GetNotebookFilePath(this);
-	const FDateTime BeforeWriteTimeStamp = IFileManager::Get().GetTimeStamp(*PredictedNotebookFilePath);
-
+	// File A is a stable IDE/debug projection only. It is never re-included by
+	// the interpreter: each cell is processed directly from an in-memory input.
+	EnsureCellIds();
 	FString NotebookFilePath;
-	if (!ClingNotebookFile::WriteNotebookCompileFile(this, CellIndex, NotebookFilePath))
+	TArray<int32> CellStartLines;
+	if (!ClingNotebookFile::WriteNotebookFile(this, NotebookFilePath, nullptr, &CellStartLines)
+		|| !CellStartLines.IsValidIndex(CellIndex))
 	{
 		FClingCellCompilationResult ErrorResult;
-		ErrorResult.ErrorOutput = TEXT("Failed to generate compilation file");
+		ErrorResult.ErrorOutput = TEXT("Failed to write notebook source projection");
 		ErrorResult.bSuccess = false;
 		co_return ErrorResult;
 	}
 
-	const FString IncludePath = ClingNotebookFile::NormalizeIncludePath(NotebookFilePath);
-	const FDateTime AfterWriteTimeStamp = IFileManager::Get().GetTimeStamp(*NotebookFilePath);
-	if (AfterWriteTimeStamp != BeforeWriteTimeStamp)
-	{
-		Interp.DirtyFile(TCHAR_TO_UTF8(*IncludePath));
-	}
-	const FString Code = FString::Printf(TEXT("#undef COMPILE\n#define COMPILE %d\n#include \"%s\"\n"), CellIndex, *IncludePath);
+	FString DebugFilePath = ClingNotebookFile::NormalizeIncludePath(NotebookFilePath);
+	DebugFilePath.ReplaceInline(TEXT("\""), TEXT("\\\""));
+	FString CellCode = Cells[CellIndex].Content;
+	CellCode.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
+	const FString Code = FString::Printf(TEXT("#line %d \"%s\"\n%s\n"), CellStartLines[CellIndex], *DebugFilePath, *CellCode);
 
 	bool bRunInGameThread = Cells[CellIndex].bExecuteInGameThread;
 	TWeakObjectPtr<UClingNotebook> WeakThis(this);
@@ -2161,25 +2188,17 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 
 void UClingNotebook::RestartInterpreter()
 {
-	if (Interpreter.IsValid())
+	if (bIsCompiling)
 	{
-		Interpreter.DeleteInterpreter();
+		return;
 	}
-	Interpreter = FClingRuntimeModule::Get().StartNewInterp(PCHProfile);
-
-	// Reset status for all cells
-	for (auto& Cell : Cells)
-	{
-		Cell.CompilationState = EClingCellCompilationState::Idle;
-		Cell.bHasOutput = false;
-		Cell.Output.Empty();
-	}
-	MarkPackageDirty();
+	ResetExecutionStateForReplay();
 }
 
 void UClingNotebook::AddNewCell(int32 InIndex)
 {
 	FClingNotebookCellData NewCellData;
+	NewCellData.CellId = FGuid::NewGuid();
 	NewCellData.bIsExpanded = true;
 	NewCellData.CompilationState = EClingCellCompilationState::Idle;
 
@@ -2219,6 +2238,11 @@ void UClingNotebook::RunCell(int32 InIndex)
 {
 	if (!Cells.IsValidIndex(InIndex)) return;
 	if (ExecutionQueue.Contains(InIndex) || CompilingCells.Contains(InIndex)) return;
+	if (bRequiresReplay)
+	{
+		RunToHere(InIndex);
+		return;
+	}
 
 	ExecutionQueue.Add(InIndex);
 	Cells[InIndex].CompilationState = EClingCellCompilationState::Compiling;
@@ -2254,53 +2278,10 @@ void UClingNotebook::UndoToHere(int32 InIndex)
 	if (!Cells.IsValidIndex(InIndex)) return;
 	if (bIsCompiling) return;
 
-	int32 UndoCount = 0;
-	bool bNeedsReset = false;
-	for (int32 i = InIndex; i < Cells.Num(); ++i)
-	{
-		if (Cells[i].CompilationState == EClingCellCompilationState::Completed)
-		{
-			UndoCount++;
-#if WITH_EDITORONLY_DATA
-			if (Cells[i].SavedSignatures.Signatures.Num() > 0)
-			{
-				UndoCount++;
-			}
-#endif
-		}
-		if (Cells[i].CompilationState != EClingCellCompilationState::Idle || Cells[i].bHasOutput)
-		{
-			bNeedsReset = true;
-		}
-	}
-
-	if (UndoCount > 0)
-	{
-		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-		CppImpl::CppInterpWrapper& Interp = GetInterpreter();
-		if (Interp.GetInterpreter())
-		{
-			UE_LOG(LogTemp, Log, TEXT("ClingNotebook: Undoing %d steps starting from cell %d, PTU count before: %d"), UndoCount, InIndex, Interp.GetPTUCounts());
-			Interp.Undo(UndoCount);
-			UE_LOG(LogTemp, Log, TEXT("ClingNotebook: After Undo, PTU count: %d"), Interp.GetPTUCounts());
-			SemanticInfoProvider.Refresh(Interp);
-		}
-	}
-
-	if (bNeedsReset)
-	{
-		for (int32 i = InIndex; i < Cells.Num(); ++i)
-		{
-			Cells[i].CompilationState = EClingCellCompilationState::Idle;
-			Cells[i].bHasOutput = false;
-			Cells[i].Output.Empty();
-#if WITH_EDITORONLY_DATA
-			Cells[i].SavedSignatures.Signatures.Empty();
-#endif
-		}
-
-		MarkPackageDirty();
-	}
+	// A cell can create more than one partial translation unit (for example
+	// callable wrappers), so counting Undo() operations is not reliable. Start
+	// from a pristine interpreter and replay the required prefix on the next run.
+	ResetExecutionStateForReplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -2367,6 +2348,19 @@ void UClingNotebook::ProcessNextInQueue()
 		if (!bIsProcessingQueue)
 		{
 			bIsCompiling = (CompilingCells.Num() > 0);
+			if (!bIsCompiling && bRequiresReplay)
+			{
+				bool bHasFailedReplayCell = false;
+				for (const FClingNotebookCellData& Cell : Cells)
+				{
+					if (Cell.bHasOutput && !Cell.LastCompilationResult.bSuccess)
+					{
+						bHasFailedReplayCell = true;
+						break;
+					}
+				}
+				bRequiresReplay = bHasFailedReplayCell;
+			}
 
 			// Notebook is idle: queue empty and no active compilation.
 			// Safe to refill the interpreter pool now �?pool workers hold CppInterOpLock
@@ -2435,6 +2429,7 @@ bool UClingNotebook::IsCellAddableBelow(int32 Index) const
 #if WITH_EDITOR
 void UClingNotebook::OpenInIDE()
 {
+	EnsureCellIds();
 	FClingSourceFileOpener FileOpener;
 	ClingNotebookFile::WriteNotebookFile(this, FileOpener.FilePath, &FileOpener.LineNumber);
 }
@@ -2454,10 +2449,11 @@ void UClingNotebook::BackFromIDE()
 		return;
 	}
 
-	TMap<int32, FString> ParsedSections;
-	if (!ClingNotebookIDE::LoadSectionsFromFile(FilePath, ParsedSections))
+	EnsureCellIds();
+	TMap<FGuid, FString> ParsedCells;
+	if (!ClingNotebookIDE::LoadCellsFromFile(FilePath, ParsedCells))
 	{
-		FMessageDialog::Open(EAppMsgType::Ok, INVTEXT("No notebook sections found in the IDE file."));
+		FMessageDialog::Open(EAppMsgType::Ok, INVTEXT("No valid UECling cell markers were found in the IDE file."));
 		return;
 	}
 
@@ -2473,7 +2469,7 @@ void UClingNotebook::BackFromIDE()
 
 	for (int32 Index = 0; Index < Cells.Num(); ++Index)
 	{
-		const FString* Parsed = ParsedSections.Find(Index);
+		const FString* Parsed = ParsedCells.Find(Cells[Index].CellId);
 		if (!Parsed)
 		{
 			continue;
@@ -2506,7 +2502,7 @@ void UClingNotebook::BackFromIDE()
 
 	for (int32 Index : ChangedIndices)
 	{
-		const FString* Parsed = ParsedSections.Find(Index);
+		const FString* Parsed = ParsedCells.Find(Cells[Index].CellId);
 		if (Parsed)
 		{
 			Cells[Index].Content = *Parsed;
@@ -2524,13 +2520,18 @@ bool UClingNotebook::TryGetSectionContentFromFile(int32 SectionIndex, FString& O
 		return false;
 	}
 
-	TMap<int32, FString> ParsedSections;
-	if (!ClingNotebookIDE::LoadSectionsFromFile(FilePath, ParsedSections))
+	TMap<FGuid, FString> ParsedCells;
+	if (!ClingNotebookIDE::LoadCellsFromFile(FilePath, ParsedCells))
 	{
 		return false;
 	}
 
-	const FString* Parsed = ParsedSections.Find(SectionIndex);
+	if (!Cells.IsValidIndex(SectionIndex))
+	{
+		return false;
+	}
+
+	const FString* Parsed = ParsedCells.Find(Cells[SectionIndex].CellId);
 	if (!Parsed)
 	{
 		return false;

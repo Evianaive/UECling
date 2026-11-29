@@ -27,6 +27,9 @@ public:
 	/** Non-blocking attempt to get from pool. Returns invalid wrapper if empty. */
 	CppImpl::CppInterpWrapper TryAcquireImmediate(FName PCHProfile);
 
+	/** Optionally leave the acquired slot empty to avoid scheduling a refill. */
+	CppImpl::CppInterpWrapper TryAcquireImmediate(FName PCHProfile, bool bRefillOnHit);
+
 	/** Ensure pools are filled according to settings */
 	void Refill();
 
