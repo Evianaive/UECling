@@ -360,7 +360,14 @@ FReply SClingNotebookCell::OnToggleExpandClicked()
 
 void SClingNotebookCell::OnCodeTextChanged(const FText& InText)
 {
-	CellData->Content = InText.ToString();
+	if (NotebookAsset)
+	{
+		NotebookAsset->SetCellContent(CellIndex, InText.ToString());
+	}
+	else
+	{
+		CellData->Content = InText.ToString();
+	}
 	OnContentChangedDelegate.ExecuteIfBound(InText);
 }
 
@@ -476,8 +483,14 @@ void SClingNotebookDetailsPanel::Refresh()
 					//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
 					.Text(FText::FromString(SelectedData->Content))
 					.OnTextChanged_Lambda([this, SelectedData](const FText& InText) {
-						SelectedData->Content = InText.ToString();
-						if (NotebookAsset) NotebookAsset->MarkPackageDirty();
+						if (NotebookAsset)
+						{
+							NotebookAsset->SetCellContent(NotebookAsset->SelectedCellIndex, InText.ToString());
+						}
+						else
+						{
+							SelectedData->Content = InText.ToString();
+						}
 					})
 					.IsReadOnly_Lambda([this]() {
 						if (NotebookAsset)

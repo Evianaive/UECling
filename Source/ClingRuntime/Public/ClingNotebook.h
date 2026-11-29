@@ -144,6 +144,10 @@ struct FClingNotebookCellData
 {
 	GENERATED_BODY()
 
+	/** Stable identity used by the IDE source projection. Never use the array index as a source identity. */
+	UPROPERTY(VisibleAnywhere, Category = "Cling")
+	FGuid CellId;
+
 	UPROPERTY(EditAnywhere, Category = "Cling")
 	FString Content;
 
@@ -193,6 +197,7 @@ class CLINGRUNTIME_API UClingNotebook : public UObject
 	GENERATED_BODY()
 
 public:
+	virtual void PostLoad() override;
 	virtual void FinishDestroy() override;
 
 	UPROPERTY(EditAnywhere, Category = "Cling")
@@ -229,6 +234,10 @@ public:
 	void RestartInterpreter();
 
 private:
+	void EnsureCellIds();
+	void ResetExecutionStateForReplay(int32 FirstInvalidatedCell);
+	bool DoesCellEditRequireReplay(int32 CellIndex) const;
+
 	// Async operations using Coroutines
 	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
 	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex);
@@ -251,6 +260,7 @@ public:
 	// Cell Management
 	void AddNewCell(int32 InIndex = -1);
 	void DeleteCell(int32 InIndex);
+	void SetCellContent(int32 InIndex, const FString& NewContent);
 
 	// Execution Logic
 	void RunCell(int32 InIndex);
@@ -277,4 +287,12 @@ public:
 
 private:
 	CppImpl::CppInterpWrapper Interpreter;
+	/** A reset interpreter must replay all required prefix cells before a later cell can run safely. */
+	bool bRequiresReplay = false;
+	/** First Cell whose old execution state was discarded (may be one past the final Cell after deletion). Prefix cells remain a logical checkpoint for UI purposes. */
+	int32 FirstInvalidatedCell = INDEX_NONE;
+	/** Highest Cell that must be replayed before the new interpreter can be used normally. */
+	int32 ReplayRequiredThroughCell = INDEX_NONE;
+	/** Current forced replay request; used to decide whether a clean interpreter is ready. */
+	int32 ActiveReplayTargetCell = INDEX_NONE;
 };

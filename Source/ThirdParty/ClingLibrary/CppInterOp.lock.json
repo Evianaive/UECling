@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/Evianaive/CppInterOp.git",
+  "submodule_path": "Source/ThirdParty/ClingLibrary/LLVM/CppInterOp",
+  "branch": "jitpdb",
+  "commit": "785acf7a25d550439e567d87eec7617c35fa2d49",
+  "base_commit": "38d2c6a61f3e7dd272116fbcdf938b15f6f4b620",
+  "build_id": "20261124-113703-llvm22-cppinterop-jjjj-pss-win64-relwithdebinfo",
+  "configuration": "Win64 RelWithDebInfo",
+  "dll_path": "bin/clangCppInterOp.dll",
+  "dll_sha256": "5AD0A9D4CD8D8E9A2B423480A3241EFA878A5860F88D80D2D41B3049E765DEC9",
+  "source_run_id": "20261124-113459-cppinterop-jjjj-stage0",
+  "source_patch_sha256": "7CEF3F93AA8BC787A7BA3130E34C4106EBD3C34C846E68386F9772BCD8793CBD",
+  "llvm": {
+    "base_commit": "bf0a10baa993ec41b2413d6e5ef54f9eb9f22746",
+    "source_run_id": "20261124-095944-llvm-local-stage0-probe-dependency",
+    "source_patch_sha256": "B035CF0EE04CA7889AEB7BD75061F2609194D3A0A5AEF4FAC87400117C9BA0F6"
+  }
+}
