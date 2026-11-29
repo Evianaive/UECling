@@ -36,9 +36,11 @@ FText FClingCommandExecutor::GetHintText() const
 	return LOCTEXT("ClingCommandExecutorHintText", "Enter Cpp Script");
 }
 
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 void FClingCommandExecutor::GetAutoCompleteSuggestions(const TCHAR* Input, TArray<FString>& Out)
 {
 }
+#endif
 
 void FClingCommandExecutor::GetExecHistory(TArray<FString>& Out)
 {
