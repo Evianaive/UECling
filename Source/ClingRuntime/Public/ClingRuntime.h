@@ -32,11 +32,14 @@ public:
 	void DeleteInterp(int32 Index);
 	int32 FindInterpIndex(CppImpl::CppInterpWrapper& InInterp);
 	static FClingRuntimeModule& Get();
+	static bool IsShuttingDown();
 
 	FClingInterpreterPool& GetPool() { return InterpreterPool; }
 
 	FClingSemanticInfoProvider* GetSemanticInfoProvider(CppImpl::CppInterpWrapper& InInterp);
 	FClingSemanticInfoProvider* GetDefaultSemanticInfoProvider();
+	int32 AddSearchPathsForCode(CppImpl::CppInterpWrapper& InInterp, const FString& CodeText);
+	void AddAllSearchPaths(CppImpl::CppInterpWrapper& InInterp);
 
 	/** Get the global lock for CppInterOp calls */
 	FCriticalSection& GetCppInterOpLock() { return CppInterOpLock; }
@@ -44,8 +47,11 @@ public:
 	static CppImpl::CppInterpWrapper StartInterpreterInternal(FName PCHProfile = TEXT("Default"));
 
 private:
+	static void HandlePreExit();
+
 	FCriticalSection CppInterOpLock;
 	TMap<void*, FClingSemanticInfoProvider> SemanticInfoProviders;
+	TMap<void*, TSet<FString>> LoadedSearchPaths;
 
 	FClingInterpreterPool InterpreterPool;
 };

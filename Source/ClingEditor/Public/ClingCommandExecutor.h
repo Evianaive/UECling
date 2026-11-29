@@ -1,5 +1,7 @@
 #pragma once
 #include "CppInterOp/CppInterOp.h"
+#include "HAL/IConsoleManager.h"
+#include "Runtime/Launch/Resources/Version.h"
 
 DECLARE_DELEGATE_RetVal(CppImpl::CppInterpWrapper, FRestartInterpreter)
 /**
@@ -15,7 +17,11 @@ public:
 	virtual FText GetDisplayName() const override;
 	virtual FText GetDescription() const override;
 	virtual FText GetHintText() const override;
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 	virtual void GetAutoCompleteSuggestions(const TCHAR* Input, TArray<FString>& Out) override;
+#else
+	void GetAutoCompleteSuggestions(const TCHAR* Input, TArray<FString>& Out);
+#endif
 	virtual void GetExecHistory(TArray<FString>& Out) override;
 	virtual bool Exec(const TCHAR* Input) override;
 	virtual bool AllowHotKeyClose() const override;

@@ -16,6 +16,12 @@ public:
 	 * @return The full path to the file if found, or an empty string otherwise.
 	 */
 	static FString FindIncludeFilePath(const FString& IncludePath);
+	static TArray<FString> ExtractIncludeDirectives(const FString& CodeText);
+	static void ResolveModulesFromCode(
+		const FString& CodeText,
+		class UClingSetting* Setting,
+		TArray<FName>& OutModuleNames,
+		TArray<FString>& OutSearchPaths);
 
 private:
 	/** Cache for found file paths to improve performance */

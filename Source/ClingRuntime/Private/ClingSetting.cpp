@@ -4,13 +4,17 @@
 #include "ClingSetting.h"
 #include "ClingRuntime.h"
 
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+
 #include <CppInterOp/CppInterOp.h>
 
 #include "JsonObjectConverter.h"
 #include "ClingLog/ClingLog.h"
 #include "HAL/FileManagerGeneric.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "Interfaces/IPluginManager.h"
 #include "ClingCompileSetting.h"
+#include "ClingIncludeUtils.h"
 
 FString GetPluginDir()
 {
@@ -152,6 +156,9 @@ void AppendCompileArgs(T& InOutCompileArgs)
 		"-Wno-tautological-undefined-compare",
 		"-Wno-gnu-string-literal-operator-template",
 		"-Wno-unused-value",
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		"-Wno-missing-template-arg-list-after-template-kw",
+#endif
 		
 		"-fms-compatibility", "-fms-extensions",
 #if !USE_THREADSAFE_STATICS
@@ -297,6 +304,9 @@ void UClingSetting::RefreshModuleIncludePaths()
 	{
 		UE_LOG(LogTemp, Error, TEXT("Failed to deserialize JSON!"));
 	}
+
+	// 解析完模块信息后立即构建反向索引
+	BuildFilePathIndex();
 }
 
 void UClingSetting::RefreshGeneratedHeaderIncludePaths()
@@ -320,8 +330,11 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 			Define.ReplaceCharInline('=',' ');
 			OutPCHLines.Add(TEXT("#define ") + Define);
 		}
-		FString MacroDefine = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper() + TEXT("_API ");
-		OutPCHLines.Add(MacroDefine);
+		const FString MacroPrefix = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper();
+		OutPCHLines.Add(MacroPrefix + TEXT("_API"));
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		OutPCHLines.Add(MacroPrefix + TEXT("_NON_ATTRIBUTED_API"));
+#endif
 	}
 
 	// fix msvc
@@ -338,8 +351,10 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 }
 
 // Common RSP content generation (shared include paths)
-void GenerateCommonRspContent(TArray<FString>& OutRspLines, const UClingSetting* Settings)
+void GenerateCommonRspContent(TArray<FString>& OutRspLines, UClingSetting* Settings, FName ProfileName)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(Cling::GenerateRspFile)
+	
 	OutRspLines.Add(TEXT("D:/clang.exe"));
 	OutRspLines.Add(TEXT("-x c++-header"));
 
@@ -348,11 +363,67 @@ void GenerateCommonRspContent(TArray<FString>& OutRspLines, const UClingSetting*
 	{
 		OutRspLines.Add(TEXT("-I \"") + Include.Replace(TEXT("\\"),TEXT("/")) + TEXT("\""));
 	};
-	const_cast<UClingSetting*>(Settings)->IterThroughIncludePaths(AddInclude);
+	
+	// Determine path strategy based on bEnableDynamicSearchPaths
+	if (Settings->bEnableDynamicSearchPaths)
+	{
+		// On-demand path mode: only include paths for modules actually referenced by PCH header
+		const FClingPCHProfile& Profile = Settings->GetProfile(ProfileName);
+		
+		// Read PCH header file content
+		FString PCHContent;
+		if (FFileHelper::LoadFileToString(PCHContent, *Profile.GetPCHHeaderPath()))
+		{
+			// Resolve modules and search paths from PCH content
+			TArray<FName> ModuleNames;
+			TArray<FString> SearchPaths;
+			FClingIncludeUtils::ResolveModulesFromCode(PCHContent, Settings, ModuleNames, SearchPaths);
+			
+			// Add engine source root directory
+			FString EngineSourceDir = FPaths::ConvertRelativePathToFull(FPaths::EngineSourceDir());
+			AddInclude(EngineSourceDir);
+			
+			// Add resolved module search paths
+			for (const FString& Path : SearchPaths)
+			{
+				AddInclude(Path);
+			}
+			
+			// Add generated header include paths
+			for (const FString& GeneratedPath : Settings->GeneratedHeaderIncludePaths)
+			{
+				AddInclude(GeneratedPath);
+			}
+			
+			UE_LOG(LogCling, Log, TEXT("GenerateRspFileForProfile [%s]: Using on-demand paths, resolved %d modules, %d paths (bEnableDynamicSearchPaths=true)"),
+				*ProfileName.ToString(), ModuleNames.Num(), SearchPaths.Num() + Settings->GeneratedHeaderIncludePaths.Num() + 1);
+			
+			// Fallback: if no modules resolved, use full paths
+			if (SearchPaths.Num() == 0)
+			{
+				UE_LOG(LogCling, Warning, TEXT("GenerateRspFileForProfile [%s]: No modules resolved from PCH content, falling back to full paths"),
+					*ProfileName.ToString());
+				Settings->IterThroughIncludePaths(AddInclude);
+			}
+		}
+		else
+		{
+			UE_LOG(LogCling, Warning, TEXT("GenerateRspFileForProfile [%s]: Failed to load PCH header, falling back to full paths"),
+				*ProfileName.ToString());
+			Settings->IterThroughIncludePaths(AddInclude);
+		}
+	}
+	else
+	{
+		// Full path mode: include all module paths (legacy behavior)
+		Settings->IterThroughIncludePaths(AddInclude);
+		
+		UE_LOG(LogCling, Log, TEXT("GenerateRspFileForProfile [%s]: Using full paths (bEnableDynamicSearchPaths=false)"), *ProfileName.ToString());
+	}
 
 	// Add compile arguments
 	TArray<FString> CompileArgs;
-	const_cast<UClingSetting*>(Settings)->AppendCompileArgs(CompileArgs);
+	Settings->AppendCompileArgs(CompileArgs);
 	OutRspLines.Append(CompileArgs);
 
 	// align with clang-repl
@@ -369,7 +440,7 @@ void UClingSetting::GenerateRspFile()
 void UClingSetting::GenerateRspFileForProfile(FName ProfileName)
 {
 	TArray<FString> RspLines;
-	GenerateCommonRspContent(RspLines, this);
+	GenerateCommonRspContent(RspLines, this, ProfileName);
 
 	// Get profile and generate paths
 	const FClingPCHProfile& Profile = GetProfile(ProfileName);
@@ -436,26 +507,31 @@ void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bFor
 	}
 }
 
-void UClingSetting::UpdateBuildGlobalDefinesFile(bool bForce)
+void UClingSetting::UpdateBuildGlobalDefinesFile([[maybe_unused]] bool bForce)
 {
-	// global defines
-	FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
-	FString FileSource = EngineDir/TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
-
-	FString CopyDest = GetGlobalBuildDefinsPath();
+	const FString CopyDest = GetGlobalBuildDefinsPath();
 	auto& FM = FFileManagerGeneric::Get();
-	if (!FM.FileExists(*FileSource))
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+	if (!FM.FileExists(*CopyDest))
 	{
-		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h source file does not exist at: %s"), *FileSource);
+		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h was not exported by UBT to: %s"), *CopyDest);
+	}
+#else
+	if (!bForce && FM.FileExists(*CopyDest))
+	{
 		return;
 	}
-	if (FM.FileExists(*CopyDest) && !bForce)
+
+	const FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	const FString FileSource = EngineDir / TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
+	if (!FM.FileExists(*FileSource))
 	{
-		UE_LOG(LogCling, Verbose, TEXT("BuildGlobalDefines.h already exists at destination: %s, skipping copy"), *CopyDest);
+		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h legacy source does not exist at: %s"), *FileSource);
 		return;
 	}
 	FM.Copy(*CopyDest,*FileSource,true,true);
 	UE_LOG(LogCling, Log, TEXT("BuildGlobalDefines.h copy to destination: %s"), *CopyDest);
+#endif
 }
 
 void UClingSetting::GeneratePCH(bool bForce)
@@ -549,4 +625,173 @@ void UClingSetting::IterThroughIncludePaths(TFunction<void(const FString&)> InFu
 	{
 		InFunc(GeneratedHeaderIncludePath);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 反向索引：绝对路径 → 模块名
+// ---------------------------------------------------------------------------
+
+/** 将路径标准化为小写的 / 分隔符形式，用于反向索引键 */
+static FString NormalizePathForIndex(const FString& InPath)
+{
+	FString Result = FPaths::ConvertRelativePathToFull(InPath);
+	FPaths::NormalizeFilename(Result);   // 统一为 / 分隔符
+	return Result.ToLower();             // Windows 大小写不敏感
+}
+
+/** 扫描给定目录（非递归）下所有 .h 文件，写入 OutMap */
+static void ScanDirForHeaders(const FString& Directory, FName ModuleName, TMap<FString, FName>& OutMap)
+{
+	if (Directory.IsEmpty())
+	{
+		return;
+	}
+
+	IFileManager& FM = IFileManager::Get();
+	if (!FM.DirectoryExists(*Directory))
+	{
+		return;
+	}
+
+	// FindFiles 仅搜索当前一层，不递归
+	TArray<FString> FoundFiles;
+	FM.FindFiles(FoundFiles, *(Directory / TEXT("*.h")), true, false);
+
+	for (const FString& FileName : FoundFiles)
+	{
+		FString FullPath = Directory / FileName;
+		FString Key = NormalizePathForIndex(FullPath);
+		// 首次映射的模块优先（避免路径重复覆盖）
+		OutMap.FindOrAdd(Key, ModuleName);
+	}
+}
+
+void UClingSetting::BuildFilePathIndex()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Cling::BuildFilePathIndex)
+
+	FilePathToModuleName.Reset();
+	// 预留空间，减少 rehash（每模块平均约 20 个头文件）
+	FilePathToModuleName.Reserve(ModuleBuildInfos.Num() * 20);
+
+	for (const auto& Pair : ModuleBuildInfos)
+	{
+		const FName& ModName = Pair.Key;
+		const FModuleCompileInfo& Info = Pair.Value;
+
+		// 1. 扫描 PublicIncludePaths
+		for (const FString& Dir : Info.PublicIncludePaths)
+		{
+			ScanDirForHeaders(Dir, ModName, FilePathToModuleName);
+		}
+
+		// 2. 扫描 PublicSystemIncludePaths
+		for (const FString& Dir : Info.PublicSystemIncludePaths)
+		{
+			ScanDirForHeaders(Dir, ModName, FilePathToModuleName);
+		}
+
+		// 3. 扫描模块根目录（与 IterThroughIncludePaths 一致的过滤规则）
+		if (!Info.Directory.IsEmpty() && !Info.Directory.Contains(TEXT("Engine/Source")))
+		{
+			ScanDirForHeaders(Info.Directory, ModName, FilePathToModuleName);
+		}
+	}
+
+	UE_LOG(LogTemp, Log, TEXT("[ClingRuntime] FilePathToModuleName index built: %d entries from %d modules"),
+		FilePathToModuleName.Num(), ModuleBuildInfos.Num());
+}
+
+bool UClingSetting::TryGetModuleByFilePath(const FString& AbsoluteFilePath, FName& OutModuleName) const
+{
+	FString Key = NormalizePathForIndex(AbsoluteFilePath);
+	if (const FName* Found = FilePathToModuleName.Find(Key))
+	{
+		OutModuleName = *Found;
+		return true;
+	}
+	return false;
+}
+
+const FModuleCompileInfo* UClingSetting::GetModuleInfo(FName ModuleName) const
+{
+	return ModuleBuildInfos.Find(ModuleName);
+}
+
+void UClingSetting::GetModuleSearchPaths(FName ModuleName, TArray<FString>& OutPaths, bool bIncludeDependencies) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Cling::GetModuleSearchPaths)
+	// 用 TSet 防止重复和循环依赖
+	TSet<FName> VisitedModules;
+	TSet<FString> AddedPaths;
+
+	// 递归 lambda（通过指针自引用）
+	TFunction<void(FName)> CollectPaths = [&](FName CurModule)
+	{
+		if (VisitedModules.Contains(CurModule))
+		{
+			return;
+		}
+		VisitedModules.Add(CurModule);
+
+		const FModuleCompileInfo* Info = ModuleBuildInfos.Find(CurModule);
+		if (!Info)
+		{
+			return;
+		}
+
+		// 添加 PublicIncludePaths
+		for (const FString& Dir : Info->PublicIncludePaths)
+		{
+			if (!Dir.IsEmpty())
+			{
+				bool bAlreadyAdded = false;
+				AddedPaths.Add(Dir, &bAlreadyAdded);
+				if (!bAlreadyAdded)
+				{
+					OutPaths.Add(Dir);
+				}
+			}
+		}
+
+		// 添加 PublicSystemIncludePaths
+		for (const FString& Dir : Info->PublicSystemIncludePaths)
+		{
+			if (!Dir.IsEmpty())
+			{
+				bool bAlreadyAdded = false;
+				AddedPaths.Add(Dir, &bAlreadyAdded);
+				if (!bAlreadyAdded)
+				{
+					OutPaths.Add(Dir);
+				}
+			}
+		}
+
+		// 添加模块根目录（与 IterThroughIncludePaths 一致）
+		if (!Info->Directory.IsEmpty() && !Info->Directory.Contains(TEXT("Engine/Source")))
+		{
+			bool bAlreadyAdded = false;
+			AddedPaths.Add(Info->Directory, &bAlreadyAdded);
+			if (!bAlreadyAdded)
+			{
+				OutPaths.Add(Info->Directory);
+			}
+		}
+
+		// 递归处理公共依赖
+		if (bIncludeDependencies)
+		{
+			for (const FString& DepName : Info->PublicDependencyModules)
+			{
+				CollectPaths(FName(*DepName));
+			}
+			for (const FString& DepName : Info->PublicIncludePathModules)
+			{
+				CollectPaths(FName(*DepName));
+			}
+		}
+	};
+
+	CollectPaths(ModuleName);
 }

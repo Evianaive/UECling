@@ -69,6 +69,7 @@ private:
 
 	// Content Change Event
 	void OnCodeTextChanged(const FText& InText);
+	void OnDraftSemanticHighlightChanged(int32 UpdatedCellIndex);
 };
 
 /**
@@ -88,6 +89,7 @@ private:
 	
 	void OnSelectionChanged(int32 NewIndex);
 	void Refresh();
+	void OnDraftSemanticHighlightChanged(int32 UpdatedCellIndex);
 
 	TSharedPtr<SMultiLineEditableTextBox> DetailCodeTextBox;
 
@@ -133,6 +135,7 @@ private:
 	FReply OnAddNewCellButtonClicked();
 	FReply OnRestartInterpButtonClicked();
 	FReply OnRefreshHighlightingButtonClicked();
+	void OnDraftSemanticHighlightChanged(int32 UpdatedCellIndex);
 	
 	// PCH Profile selection
 	TSharedRef<SWidget> GeneratePCHProfileMenu();

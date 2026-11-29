@@ -10,6 +10,7 @@
 #include "CppInterOp/CppInterOp.h"
 #include "UObject/UObjectIterator.h"
 #include "Internationalization/Regex.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "ClingSetting.h"
 #include "HAL/FileManager.h"
@@ -278,30 +279,374 @@ const TCHAR* PreProcessorKeywords[] =
 	TEXT("#undef"),
 };
 
-TSharedRef< FCppRichTextSyntaxHighlightMarshaller > FCppRichTextSyntaxHighlightMarshaller::Create(
-	const FSyntaxTextStyle& InSyntaxTextStyle, const FClingSemanticInfoProvider& InProvider)
+static void AddDefaultTokenizerRules(TArray<FSyntaxTokenizer::FRule>& TokenizerRules)
 {
-	TArray<FSyntaxTokenizer::FRule> TokenizerRules;
-
-	// operators
-	for(const auto& Operator : Operators)
+	for (const auto& Operator : Operators)
 	{
 		TokenizerRules.Emplace(FSyntaxTokenizer::FRule(Operator));
-	}	
+	}
 
-	// keywords
-	for(const auto& Keyword : Keywords)
+	for (const auto& Keyword : Keywords)
 	{
 		TokenizerRules.Emplace(FSyntaxTokenizer::FRule(Keyword));
 	}
 
-	// Pre-processor Keywords
-	for(const auto& PreProcessorKeyword : PreProcessorKeywords)
+	for (const auto& PreProcessorKeyword : PreProcessorKeywords)
 	{
 		TokenizerRules.Emplace(FSyntaxTokenizer::FRule(PreProcessorKeyword));
 	}
+}
 
-	return MakeShareable(new FCppRichTextSyntaxHighlightMarshaller(FSyntaxTokenizer::Create(TokenizerRules), InSyntaxTextStyle, InProvider));
+static bool IsCppKeywordToken(const FString& TokenText)
+{
+	for (int32 KeywordIndex = 0; KeywordIndex < sizeof(Keywords) / sizeof(Keywords[0]); ++KeywordIndex)
+	{
+		if (TokenText == Keywords[KeywordIndex])
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static FString GetRunTypeNameForSemanticKind(EClingSemanticSymbolKind Kind)
+{
+	switch (Kind)
+	{
+	case EClingSemanticSymbolKind::Namespace:
+		return TEXT("SyntaxHighlight.CPP.Namespace");
+	case EClingSemanticSymbolKind::Class:
+		return TEXT("SyntaxHighlight.CPP.Class");
+	case EClingSemanticSymbolKind::Struct:
+	case EClingSemanticSymbolKind::Union:
+		return TEXT("SyntaxHighlight.CPP.Struct");
+	case EClingSemanticSymbolKind::Enum:
+		return TEXT("SyntaxHighlight.CPP.Enum");
+	case EClingSemanticSymbolKind::TypeAlias:
+		return TEXT("SyntaxHighlight.CPP.Type");
+	case EClingSemanticSymbolKind::Function:
+		return TEXT("SyntaxHighlight.CPP.Function");
+	case EClingSemanticSymbolKind::Template:
+		return TEXT("SyntaxHighlight.CPP.Template");
+	case EClingSemanticSymbolKind::Variable:
+		return TEXT("SyntaxHighlight.CPP.Var");
+	case EClingSemanticSymbolKind::Unknown:
+	default:
+		return TEXT("SyntaxHighlight.CPP.Normal");
+	}
+}
+
+static const FTextBlockStyle& GetTextStyleForRunTypeName(const FString& RunTypeName, const FSyntaxTextStyle& SyntaxTextStyle)
+{
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.PreProcessorKeyword"))
+	{
+		return SyntaxTextStyle.PreProcessorKeywordTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.String"))
+	{
+		return SyntaxTextStyle.StringTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Keyword"))
+	{
+		return SyntaxTextStyle.KeywordTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Namespace"))
+	{
+		return SyntaxTextStyle.NamespaceTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Class"))
+	{
+		return SyntaxTextStyle.ClassTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Struct"))
+	{
+		return SyntaxTextStyle.StructTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Enum"))
+	{
+		return SyntaxTextStyle.EnumTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Type"))
+	{
+		return SyntaxTextStyle.TypeTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Function"))
+	{
+		return SyntaxTextStyle.FunctionTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Template"))
+	{
+		return SyntaxTextStyle.TemplateTextStyle;
+	}
+	if (RunTypeName == TEXT("SyntaxHighlight.CPP.Var"))
+	{
+		return SyntaxTextStyle.VarTextStyle;
+	}
+
+	return SyntaxTextStyle.NormalTextStyle;
+}
+
+static bool TryGetSemanticTokenAtLocation(
+	const TArray<FClingSemanticToken>* InTokens,
+	int32 Line,
+	int32 Column,
+	FClingSemanticToken& OutToken)
+{
+	if (!InTokens)
+	{
+		return false;
+	}
+
+	for (const FClingSemanticToken& Token : *InTokens)
+	{
+		if (Token.Contains(Line, Column))
+		{
+			OutToken = Token;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static FString ClassifyTokenRunType(
+	const FString& TokenText,
+	bool bIsWhitespace,
+	int32 LineIndex,
+	int32 TokenIndex,
+	const FTextRange& ModelRange,
+	const TArray<FClingSemanticToken>* DraftSemanticTokens,
+	const FClingSemanticInfoProvider& SemanticInfoProvider,
+	bool bAllowPreciseSemanticTokens,
+	const TFunctionRef<FString(int32, int32)>& GetNeighborTokenText)
+{
+	if (bIsWhitespace)
+	{
+		return TEXT("SyntaxHighlight.CPP.WhiteSpace");
+	}
+
+	if (TokenText == TEXT("#include"))
+	{
+		return TEXT("SyntaxHighlight.CPP.PreProcessorKeyword");
+	}
+
+	if (TokenText == TEXT("\""))
+	{
+		return TEXT("SyntaxHighlight.CPP.String");
+	}
+
+	if (TokenText.IsEmpty() || !TChar<WIDECHAR>::IsAlpha(TokenText[0]))
+	{
+		return TEXT("SyntaxHighlight.CPP.Normal");
+	}
+
+	if (IsCppKeywordToken(TokenText))
+	{
+		return TEXT("SyntaxHighlight.CPP.Keyword");
+	}
+
+	FClingSemanticToken PreciseToken;
+	const int32 OneBasedLine = LineIndex + 1;
+	const int32 OneBasedColumn = ModelRange.BeginIndex + 1;
+	if (TryGetSemanticTokenAtLocation(DraftSemanticTokens, OneBasedLine, OneBasedColumn, PreciseToken)
+		&& PreciseToken.Kind != EClingSemanticSymbolKind::Unknown)
+	{
+		return GetRunTypeNameForSemanticKind(PreciseToken.Kind);
+	}
+
+	if (!SemanticInfoProvider.IsReady())
+	{
+		return TEXT("SyntaxHighlight.CPP.Normal");
+	}
+
+	if (bAllowPreciseSemanticTokens
+		&& SemanticInfoProvider.TryGetSemanticTokenAtLocation(OneBasedLine, OneBasedColumn, PreciseToken)
+		&& PreciseToken.Kind != EClingSemanticSymbolKind::Unknown)
+	{
+		return GetRunTypeNameForSemanticKind(PreciseToken.Kind);
+	}
+
+	const EClingSemanticSymbolKind SymbolKind = SemanticInfoProvider.GetSymbolKind(TokenText);
+	const FString PrevToken = GetNeighborTokenText(TokenIndex - 1, -1);
+	const FString NextToken = GetNeighborTokenText(TokenIndex + 1, +1);
+	const bool bLooksLikeFunctionCall = (NextToken == TEXT("(") || NextToken == TEXT("<"));
+	const bool bLooksLikeNamespace = (NextToken == TEXT("::"));
+	if (SymbolKind == EClingSemanticSymbolKind::Unknown && (bLooksLikeFunctionCall || TChar<WIDECHAR>::IsUpper(TokenText[0])))
+	{
+		UE_LOG(LogTemp, Log, TEXT("ClingHighlight[SymbolUnknown] Token=%s Line=%d Col=%d Prev=%s Next=%s AllowPrecise=%d"),
+			*TokenText,
+			OneBasedLine,
+			OneBasedColumn,
+			*PrevToken,
+			*NextToken,
+			bAllowPreciseSemanticTokens ? 1 : 0);
+	}
+
+	if (SymbolKind == EClingSemanticSymbolKind::Unknown)
+	{
+		if (bLooksLikeFunctionCall)
+		{
+			return TEXT("SyntaxHighlight.CPP.Function");
+		}
+
+		if (TChar<WIDECHAR>::IsUpper(TokenText[0]))
+		{
+			const bool bLikelyTypeUsage = !NextToken.IsEmpty() && TChar<WIDECHAR>::IsAlpha(NextToken[0]);
+			if (bLikelyTypeUsage)
+			{
+				return TEXT("SyntaxHighlight.CPP.Type");
+			}
+		}
+	}
+
+	switch (SymbolKind)
+	{
+	case EClingSemanticSymbolKind::Namespace:
+		return bLooksLikeNamespace ? TEXT("SyntaxHighlight.CPP.Namespace") : TEXT("SyntaxHighlight.CPP.Normal");
+	case EClingSemanticSymbolKind::Class:
+		return TEXT("SyntaxHighlight.CPP.Class");
+	case EClingSemanticSymbolKind::Struct:
+	case EClingSemanticSymbolKind::Union:
+		return TEXT("SyntaxHighlight.CPP.Struct");
+	case EClingSemanticSymbolKind::Enum:
+		return TEXT("SyntaxHighlight.CPP.Enum");
+	case EClingSemanticSymbolKind::TypeAlias:
+		return TEXT("SyntaxHighlight.CPP.Type");
+	case EClingSemanticSymbolKind::Function:
+		return bLooksLikeFunctionCall ? TEXT("SyntaxHighlight.CPP.Function") : TEXT("SyntaxHighlight.CPP.Normal");
+	case EClingSemanticSymbolKind::Template:
+		return (NextToken == TEXT("<")) ? TEXT("SyntaxHighlight.CPP.Template") : TEXT("SyntaxHighlight.CPP.Normal");
+	case EClingSemanticSymbolKind::Variable:
+		return (PrevToken != TEXT("::")) ? TEXT("SyntaxHighlight.CPP.Var") : TEXT("SyntaxHighlight.CPP.Normal");
+	case EClingSemanticSymbolKind::Unknown:
+	default:
+		return TEXT("SyntaxHighlight.CPP.Normal");
+	}
+}
+
+TSharedRef< FCppRichTextSyntaxHighlightMarshaller > FCppRichTextSyntaxHighlightMarshaller::Create(
+	const FSyntaxTextStyle& InSyntaxTextStyle,
+	const FClingSemanticInfoProvider& InProvider,
+	TFunction<const TArray<FClingSemanticToken>*()> InDraftSemanticTokensGetter,
+	TFunction<bool()> InAllowPreciseSemanticTokensGetter,
+	const TArray<FClingSemanticToken>* InDraftSemanticTokens,
+	bool bInAllowPreciseSemanticTokens)
+{
+	TArray<FSyntaxTokenizer::FRule> TokenizerRules;
+	AddDefaultTokenizerRules(TokenizerRules);
+
+	return MakeShareable(new FCppRichTextSyntaxHighlightMarshaller(
+		FSyntaxTokenizer::Create(TokenizerRules),
+		InSyntaxTextStyle,
+		InProvider,
+		MoveTemp(InDraftSemanticTokensGetter),
+		MoveTemp(InAllowPreciseSemanticTokensGetter),
+		InDraftSemanticTokens,
+		bInAllowPreciseSemanticTokens));
+}
+
+void FCppRichTextSyntaxHighlightMarshaller::BuildHighlightSnapshot(
+	const FString& SourceString,
+	const FSyntaxTextStyle& InSyntaxTextStyle,
+	const FClingSemanticInfoProvider& InProvider,
+	TArray<FClingHighlightTokenSnapshot>& OutTokens,
+	const TArray<FClingSemanticToken>* InDraftSemanticTokens,
+	bool bInAllowPreciseSemanticTokens)
+{
+	OutTokens.Reset();
+	(void)InSyntaxTextStyle;
+
+	const FClingSemanticInfoProvider* SemanticInfoProviderToUse = &InProvider;
+	if (!SemanticInfoProviderToUse->IsReady())
+	{
+		SemanticInfoProviderToUse = FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider();
+		if (!SemanticInfoProviderToUse)
+		{
+			return;
+		}
+	}
+
+	TArray<FSyntaxTokenizer::FRule> TokenizerRules;
+	AddDefaultTokenizerRules(TokenizerRules);
+	TSharedPtr<ISyntaxTokenizer> Tokenizer = FSyntaxTokenizer::Create(TokenizerRules);
+	TArray<ISyntaxTokenizer::FTokenizedLine> TokenizedLines;
+	Tokenizer->Process(TokenizedLines, SourceString);
+
+	for (int32 LineIndex = 0; LineIndex < TokenizedLines.Num(); ++LineIndex)
+	{
+		const ISyntaxTokenizer::FTokenizedLine& TokenizedLine = TokenizedLines[LineIndex];
+		TSharedRef<FString> ModelString = MakeShareable(new FString());
+
+		auto GetNeighborTokenText = [&SourceString, &TokenizedLine](int32 StartIndex, int32 Step) -> FString
+		{
+			for (int32 Index = StartIndex; Index >= 0 && Index < TokenizedLine.Tokens.Num(); Index += Step)
+			{
+				const ISyntaxTokenizer::FToken& Candidate = TokenizedLine.Tokens[Index];
+				const FString CandidateText = SourceString.Mid(Candidate.Range.BeginIndex, Candidate.Range.Len());
+				if (!CandidateText.TrimStartAndEnd().IsEmpty())
+				{
+					return CandidateText;
+				}
+			}
+
+			return FString();
+		};
+
+		for (int32 TokenIndex = 0; TokenIndex < TokenizedLine.Tokens.Num(); ++TokenIndex)
+		{
+			const ISyntaxTokenizer::FToken& Token = TokenizedLine.Tokens[TokenIndex];
+			const FString TokenText = SourceString.Mid(Token.Range.BeginIndex, Token.Range.Len());
+			const FTextRange ModelRange(ModelString->Len(), ModelString->Len() + TokenText.Len());
+			ModelString->Append(TokenText);
+
+			const bool bIsWhitespace = FString(TokenText).TrimEnd().IsEmpty();
+			const FString RunTypeName = ClassifyTokenRunType(
+				TokenText,
+				bIsWhitespace,
+				LineIndex,
+				TokenIndex,
+				ModelRange,
+				InDraftSemanticTokens,
+				*SemanticInfoProviderToUse,
+				bInAllowPreciseSemanticTokens,
+				GetNeighborTokenText);
+
+			FClingHighlightTokenSnapshot Snapshot;
+			Snapshot.TokenText = TokenText;
+			Snapshot.RunTypeName = RunTypeName;
+			Snapshot.Line = LineIndex + 1;
+			Snapshot.Column = ModelRange.BeginIndex + 1;
+			Snapshot.Length = TokenText.Len();
+			Snapshot.bIsWhitespace = bIsWhitespace;
+			OutTokens.Add(MoveTemp(Snapshot));
+		}
+	}
+}
+
+FString FCppRichTextSyntaxHighlightMarshaller::SerializeHighlightSnapshot(const TArray<FClingHighlightTokenSnapshot>& InTokens)
+{
+	FString Serialized;
+	for (const FClingHighlightTokenSnapshot& Token : InTokens)
+	{
+		FString EscapedText = Token.TokenText.ReplaceCharWithEscapedChar();
+		Serialized += FString::Printf(
+			TEXT("%d\t%d\t%d\t%s\t%s\n"),
+			Token.Line,
+			Token.Column,
+			Token.Length,
+			*Token.RunTypeName,
+			*EscapedText);
+	}
+
+	return Serialized;
+}
+
+bool FCppRichTextSyntaxHighlightMarshaller::ExportHighlightSnapshotToFile(
+	const TArray<FClingHighlightTokenSnapshot>& InTokens,
+	const FString& OutputPath)
+{
+	return FFileHelper::SaveStringToFile(SerializeHighlightSnapshot(InTokens), *OutputPath, FFileHelper::EEncodingOptions::ForceUTF8);
 }
 
 FCppRichTextSyntaxHighlightMarshaller::~FCppRichTextSyntaxHighlightMarshaller()
@@ -432,24 +777,57 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 {
 	TArray<FTextLayout::FNewLineData> LinesToAdd;
 	LinesToAdd.Reserve(TokenizedLines.Num());
+	const TArray<FClingSemanticToken>* DraftSemanticTokensToUse = DraftSemanticTokensGetter ? DraftSemanticTokensGetter() : DraftSemanticTokens;
+	const bool bAllowPreciseSemanticTokensToUse = AllowPreciseSemanticTokensGetter ? AllowPreciseSemanticTokensGetter() : bAllowPreciseSemanticTokens;
 	
 	const FClingSemanticInfoProvider& SemanticInfoProviderToUse = SemanticInfoProvider.IsReady() 
 		? SemanticInfoProvider:
 		*FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider();
+	const bool bUsingBoundProvider = &SemanticInfoProviderToUse == &SemanticInfoProvider;
+	UE_LOG(LogTemp, Log, TEXT("ClingHighlight[ParseStart] Marshaller=%p SourceLen=%d Lines=%d BoundProvider=%p UsedProvider=%p UsingBound=%d BoundReady=%d UsedReady=%d DraftTokens=%d AllowPrecise=%d"),
+		this,
+		SourceString.Len(),
+		TokenizedLines.Num(),
+		&SemanticInfoProvider,
+		&SemanticInfoProviderToUse,
+		bUsingBoundProvider ? 1 : 0,
+		SemanticInfoProvider.IsReady() ? 1 : 0,
+		SemanticInfoProviderToUse.IsReady() ? 1 : 0,
+		DraftSemanticTokensToUse ? DraftSemanticTokensToUse->Num() : -1,
+		bAllowPreciseSemanticTokensToUse ? 1 : 0);
+	int32 HighlightedRunCount = 0;
+	int32 NormalIdentifierCount = 0;
+	FString FirstHighlightedToken;
 
 	// Two-phase parsing approach:
 	// Phase 1: Collect token information without creating runs
 	// Phase 2: Analyze complete line and create appropriate runs
 	
-	for(const ISyntaxTokenizer::FTokenizedLine& TokenizedLine : TokenizedLines)
+	for (int32 LineIndex = 0; LineIndex < TokenizedLines.Num(); ++LineIndex)
 	{
+		const ISyntaxTokenizer::FTokenizedLine& TokenizedLine = TokenizedLines[LineIndex];
 		// Phase 1: Collect all token data first
 		TSharedRef<FString> ModelString = MakeShareable(new FString());
 		TArray<FTokenRunInfo> TokenRunInfos;  // Store run creation info
 		
-		// Parse all tokens in this line
-		for(const ISyntaxTokenizer::FToken& Token : TokenizedLine.Tokens)
+		auto GetNeighborTokenText = [&SourceString, &TokenizedLine](int32 StartIndex, int32 Step) -> FString
 		{
+			for (int32 Index = StartIndex; Index >= 0 && Index < TokenizedLine.Tokens.Num(); Index += Step)
+			{
+				const ISyntaxTokenizer::FToken& Candidate = TokenizedLine.Tokens[Index];
+				const FString CandidateText = SourceString.Mid(Candidate.Range.BeginIndex, Candidate.Range.Len());
+				if (!CandidateText.TrimStartAndEnd().IsEmpty())
+				{
+					return CandidateText;
+				}
+			}
+			return FString();
+		};
+
+		// Parse all tokens in this line
+		for (int32 TokenIndex = 0; TokenIndex < TokenizedLine.Tokens.Num(); ++TokenIndex)
+		{
+			const ISyntaxTokenizer::FToken& Token = TokenizedLine.Tokens[TokenIndex];
 			const FString TokenText = SourceString.Mid(Token.Range.BeginIndex, Token.Range.Len());
 			const FTextRange ModelRange(ModelString->Len(), ModelString->Len() + TokenText.Len());
 			ModelString->Append(TokenText);
@@ -460,97 +838,29 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 			RunInfo.ModelRange = ModelRange;
 			RunInfo.bIsWhitespace = FString(TokenText).TrimEnd().IsEmpty();
 			RunInfo.TokenType = Token.Type;
-			
-			// Basic syntax classification (will be refined in phase 2)
-			if (!RunInfo.bIsWhitespace)
+
+			RunInfo.RunTypeName = ClassifyTokenRunType(
+				TokenText,
+				RunInfo.bIsWhitespace,
+				LineIndex,
+				TokenIndex,
+				ModelRange,
+				DraftSemanticTokensToUse,
+				SemanticInfoProviderToUse,
+				bAllowPreciseSemanticTokensToUse,
+				GetNeighborTokenText);
+			RunInfo.Style = GetTextStyleForRunTypeName(RunInfo.RunTypeName, SyntaxTextStyle);
+			if (!RunInfo.bIsWhitespace && RunInfo.RunTypeName != TEXT("SyntaxHighlight.CPP.Normal"))
 			{
-				if (TokenText == TEXT("#include"))
+				++HighlightedRunCount;
+				if (FirstHighlightedToken.IsEmpty())
 				{
-					RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.PreProcessorKeyword");
-					RunInfo.Style = SyntaxTextStyle.PreProcessorKeywordTextStyle;
-				}
-				else if (TokenText == TEXT("\""))
-				{
-					RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.String");
-					RunInfo.Style = SyntaxTextStyle.StringTextStyle;
-				}
-				else if (!TokenText.IsEmpty() && TChar<WIDECHAR>::IsAlpha(TokenText[0]))
-				{
-					// Check if this is actually a keyword
-					bool bIsKeyword = false;
-					for (int32 k = 0; k < sizeof(Keywords)/sizeof(Keywords[0]); ++k)
-					{
-						if (TokenText == Keywords[k])
-						{
-							bIsKeyword = true;
-							break;
-						}
-					}
-					
-					if (bIsKeyword)
-					{
-						RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Keyword");
-						RunInfo.Style = SyntaxTextStyle.KeywordTextStyle;
-					}
-					else if (SemanticInfoProviderToUse.IsReady())
-					{
-						if (SemanticInfoProviderToUse.GetNamespaces().Contains(TokenText))
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Namespace");
-							RunInfo.Style = SyntaxTextStyle.NamespaceTextStyle;
-						}
-						else if (SemanticInfoProviderToUse.GetClasses().Contains(TokenText))
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Class");
-							RunInfo.Style = SyntaxTextStyle.ClassTextStyle;
-						}
-						else if (SemanticInfoProviderToUse.GetStructs().Contains(TokenText))
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Struct");
-							RunInfo.Style = SyntaxTextStyle.StructTextStyle;
-						}
-						else if (SemanticInfoProviderToUse.GetEnums().Contains(TokenText))
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Enum");
-							RunInfo.Style = SyntaxTextStyle.EnumTextStyle;
-						}
-						else if (SemanticInfoProviderToUse.GetTypedefs().Contains(TokenText))
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Type");
-							RunInfo.Style = SyntaxTextStyle.TypeTextStyle;
-						}
-						else if (SemanticInfoProviderToUse.GetFunctions().Contains(TokenText)) // Changed from GetFunctions
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Function");
-							RunInfo.Style = SyntaxTextStyle.FunctionTextStyle;
-						}
-						else if (SemanticInfoProviderToUse.GetTemplates().Contains(TokenText))
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Template");
-							RunInfo.Style = SyntaxTextStyle.TemplateTextStyle;
-						}
-						else
-						{
-							RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Normal");
-							RunInfo.Style = SyntaxTextStyle.NormalTextStyle;
-						}
-					}
-					else
-					{
-						RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Normal");
-						RunInfo.Style = SyntaxTextStyle.NormalTextStyle;
-					}
-				}
-				else
-				{
-					RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Normal");
-					RunInfo.Style = SyntaxTextStyle.NormalTextStyle;
+					FirstHighlightedToken = FString::Printf(TEXT("%s@L%d"), *TokenText, LineIndex + 1);
 				}
 			}
-			else
+			else if (!RunInfo.bIsWhitespace && !TokenText.IsEmpty() && TChar<WIDECHAR>::IsAlpha(TokenText[0]))
 			{
-				RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.WhiteSpace");
-				RunInfo.Style = SyntaxTextStyle.NormalTextStyle;
+				++NormalIdentifierCount;
 			}
 			
 			TokenRunInfos.Add(RunInfo);
@@ -688,17 +998,36 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 	}
 
 	TargetTextLayout.AddLines(LinesToAdd);
+	UE_LOG(LogTemp, Log, TEXT("ClingHighlight[ParseDone] Marshaller=%p HighlightedRuns=%d NormalIdentifiers=%d FirstHighlighted=%s"),
+		this,
+		HighlightedRunCount,
+		NormalIdentifierCount,
+		FirstHighlightedToken.IsEmpty() ? TEXT("<none>") : *FirstHighlightedToken);
 }
 
 FCppRichTextSyntaxHighlightMarshaller::FCppRichTextSyntaxHighlightMarshaller(
 	TSharedPtr< ISyntaxTokenizer > InTokenizer, 
 	const FSyntaxTextStyle& InSyntaxTextStyle,
-	const FClingSemanticInfoProvider& InProvider)
+	const FClingSemanticInfoProvider& InProvider,
+	TFunction<const TArray<FClingSemanticToken>*()> InDraftSemanticTokensGetter,
+	TFunction<bool()> InAllowPreciseSemanticTokensGetter,
+	const TArray<FClingSemanticToken>* InDraftSemanticTokens,
+	bool bInAllowPreciseSemanticTokens)
 	: FSyntaxHighlighterTextLayoutMarshaller(MoveTemp(InTokenizer))
 	, SyntaxTextStyle(InSyntaxTextStyle)
 	, SemanticInfoProvider(InProvider)
+	, DraftSemanticTokensGetter(MoveTemp(InDraftSemanticTokensGetter))
+	, AllowPreciseSemanticTokensGetter(MoveTemp(InAllowPreciseSemanticTokensGetter))
+	, DraftSemanticTokens(InDraftSemanticTokens)
+	, bAllowPreciseSemanticTokens(bInAllowPreciseSemanticTokens)
 {
-
+	UE_LOG(LogTemp, Log, TEXT("ClingHighlight[MarshallerCtor] Marshaller=%p Provider=%p Ready=%d InitialAllowPrecise=%d HasDraftGetter=%d HasAllowGetter=%d"),
+		this,
+		&SemanticInfoProvider,
+		SemanticInfoProvider.IsReady() ? 1 : 0,
+		bAllowPreciseSemanticTokens ? 1 : 0,
+		DraftSemanticTokensGetter ? 1 : 0,
+		AllowPreciseSemanticTokensGetter ? 1 : 0);
 }
 
 FString FCppRichTextSyntaxHighlightMarshaller::TryFixIncludes(const FString& InCode)
