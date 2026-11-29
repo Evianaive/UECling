@@ -2,7 +2,7 @@
   "repository": "https://github.com/Evianaive/CppInterOp.git",
   "submodule_path": "Source/ThirdParty/ClingLibrary/LLVM/CppInterOp",
   "branch": "pch-counters",
-  "commit": "2891f49b4cda8970e3d8f72cb769b6a62a03d9dc",
+  "commit": "3fcd30ff799f41495250d71caff34bdd5a71e059",
   "base_commit": "38d2c6a61f3e7dd272116fbcdf938b15f6f4b620",
   "build_id": "20261124-125852-llvm22-cppinterop-pch-counters",
   "configuration": "Win64 RelWithDebInfo",
