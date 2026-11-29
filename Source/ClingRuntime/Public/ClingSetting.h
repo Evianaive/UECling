@@ -199,8 +199,7 @@ public:
 	UFUNCTION(BlueprintCallable,CallInEditor, meta=(DisplayName="Generate PCH Header File (Profile)"))
 	void GeneratePCHHeaderFileForProfile(FName ProfileName, bool bForce = false);
 
-	/** Updates the generated BuildGlobalDefines.h file from engine binaries to the plugin source directory
-	 * if not exist or bForce = true*/
+	/** Checks the plugin's UBT export of BuildGlobalDefines.h, or updates it from the legacy path on older engines. */
 	UFUNCTION(BlueprintCallable, CallInEditor)
 	void UpdateBuildGlobalDefinesFile(bool bForce = false);
 

@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/Evianaive/CppInterOp.git",
+  "submodule_path": "Source/ThirdParty/ClingLibrary/LLVM/CppInterOp",
+  "branch": "semantic-tokens",
+  "commit": "00c73ec5920bc8796e7532c8da8be88738a6d76e",
+  "base_commit": "bd4985dd2017cead03d7b14e36b60c361ee9ff8e",
+  "build_id": "20261124-114345-llvm22-cppinterop-semantic-win64-relwithdebinfo",
+  "configuration": "Win64 RelWithDebInfo",
+  "dll_path": "bin/clangCppInterOp.dll",
+  "dll_sha256": "A78065AF163CD490B885E87EF62D1D2E80EB31AA8D9B7270B7B7E005EBD38100",
+  "source_run_id": "20261124-114134-cppinterop-semantic-stage0",
+  "source_patch_sha256": "ABE2EA798961254BDC5EAEAF139862E57E3A749962C687F472705848A7FB1C95",
+  "llvm": {
+    "base_commit": "bf0a10baa993ec41b2413d6e5ef54f9eb9f22746",
+    "source_run_id": "20261124-095944-llvm-local-stage0-probe-dependency",
+    "source_patch_sha256": "B035CF0EE04CA7889AEB7BD75061F2609194D3A0A5AEF4FAC87400117C9BA0F6"
+  }
+}
