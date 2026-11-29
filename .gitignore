@@ -6,3 +6,11 @@
 /*.bat
 /GeneratedHeaderPaths.txt
 /Source/ClingScript/LambdaScript
+/Source/ThirdParty/ClingLibrary/LLVM/bin/
+/Source/ThirdParty/ClingLibrary/LLVM/lib/
+/Source/ThirdParty/ClingLibrary/LLVM/include/clang/
+/Source/ThirdParty/ClingLibrary/LLVM/include/clang-c/
+/Source/BuildGlobalDefines.h
+/ClingIncludePaths_*.rsp
+/ClingPCH_*.h
+/ClingPCH_*.pch
