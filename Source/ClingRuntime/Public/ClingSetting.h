@@ -156,9 +156,20 @@ public:
 	// Todo Can't be use in clang-repl based
 	UPROPERTY(EditAnywhere,Config,DisplayName="Allow Redefine")
 	bool bAllowRedefine{true};
+
+	UPROPERTY(EditAnywhere, Config, Category="Dynamic Include Paths")
+	bool bEnableDynamicSearchPaths{true};
+
+	UPROPERTY(EditAnywhere, Config, Category="Dynamic Include Paths")
+	bool bFallbackToAllPathsOnError{true};
+
+	UPROPERTY(EditAnywhere, Config, Category="Notebook Semantic Highlight", meta=(ClampMin="-1", ClampMax="3", UIMin="-1", UIMax="3", DisplayName="Precise Semantic Stage Override", ToolTip="-1 = use environment variable, 0 = disable, 1 = conservative, 2 = broad, 3 = experimental"))
+	int32 NotebookPreciseSemanticStageOverride{-1};
 	
 	UPROPERTY(VisibleAnywhere)
 	TMap<FName,FModuleCompileInfo> ModuleBuildInfos;
+	UPROPERTY(VisibleAnywhere)
+	TMap<FString, FName> FilePathToModuleName;
 	UPROPERTY(VisibleAnywhere)
 	TArray<FString> GeneratedHeaderIncludePaths;
 
@@ -186,6 +197,10 @@ public:
 	void RefreshModuleIncludePaths();
 	UFUNCTION(BlueprintCallable,CallInEditor)
 	void RefreshGeneratedHeaderIncludePaths();
+	void BuildFilePathIndex();
+	bool TryGetModuleByFilePath(const FString& AbsoluteFilePath, FName& OutModuleName) const;
+	const FModuleCompileInfo* GetModuleInfo(FName ModuleName) const;
+	void GetModuleSearchPaths(FName ModuleName, TArray<FString>& OutPaths, bool bIncludeDependencies) const;
 
 	/** Generate RSP file for a specific PCH profile */
 	UFUNCTION(BlueprintCallable,CallInEditor)
@@ -199,8 +214,7 @@ public:
 	UFUNCTION(BlueprintCallable,CallInEditor, meta=(DisplayName="Generate PCH Header File (Profile)"))
 	void GeneratePCHHeaderFileForProfile(FName ProfileName, bool bForce = false);
 
-	/** Updates the generated BuildGlobalDefines.h file from engine binaries to the plugin source directory
-	 * if not exist or bForce = true*/
+	/** Checks the plugin-local UBT export, with a legacy copy path before UE 5.9. */
 	UFUNCTION(BlueprintCallable, CallInEditor)
 	void UpdateBuildGlobalDefinesFile(bool bForce = false);
 

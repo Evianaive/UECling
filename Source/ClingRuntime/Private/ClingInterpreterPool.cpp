@@ -7,6 +7,14 @@
 #include "HAL/PlatformProcess.h"
 #include "ClingLog/ClingLog.h"
 
+namespace
+{
+	bool ShouldAbortInterpreterCreation(const std::atomic<bool>& bPoolShuttingDown)
+	{
+		return bPoolShuttingDown.load() || FClingRuntimeModule::IsShuttingDown();
+	}
+}
+
 FClingInterpreterPool::FClingInterpreterPool()
 	: TotalInFlight(0)
 	, bShuttingDown(false)
@@ -21,6 +29,10 @@ FClingInterpreterPool::~FClingInterpreterPool()
 ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireAsync(FName PCHProfile)
 {
 	if (PCHProfile.IsNone()) PCHProfile = TEXT("Default");
+	if (ShouldAbortInterpreterCreation(bShuttingDown))
+	{
+		co_return CppImpl::CppInterpWrapper();
+	}
 
 	// 1. Try immediate
 	CppImpl::CppInterpWrapper Found = TryAcquireImmediate(PCHProfile);
@@ -31,6 +43,10 @@ ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireA
 
 	// 2. Pool miss, need to create. Ensure we are in a background thread for creation.
 	co_await ClingCoro::MoveToBackgroundTask();
+	if (ShouldAbortInterpreterCreation(bShuttingDown))
+	{
+		co_return CppImpl::CppInterpWrapper();
+	}
 
 	double StartTime = FPlatformTime::Seconds();
 	UE_LOG(LogCling, Log, TEXT("[InterpPool] Pool miss for [%s], creating new interpreter..."), *PCHProfile.ToString());
@@ -62,7 +78,10 @@ CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHPr
 		{
 			CppImpl::CppInterpWrapper Interp = Pool->Pop();
 			// Refill asynchronously if we dropped below target
-			AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this]() { Refill(); });
+			if (!ShouldAbortInterpreterCreation(bShuttingDown))
+			{
+				AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this]() { Refill(); });
+			}
 			return Interp;
 		}
 	}
@@ -71,7 +90,7 @@ CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHPr
 
 void FClingInterpreterPool::Refill()
 {
-	if (bShuttingDown.load()) return;
+	if (ShouldAbortInterpreterCreation(bShuttingDown)) return;
 
 	UClingSetting* Settings = GetMutableDefault<UClingSetting>();
 	TArray<const FClingPCHProfile*> AllProfiles;
@@ -83,6 +102,7 @@ void FClingInterpreterPool::Refill()
 
 	for (const FClingPCHProfile* Profile : AllProfiles)
 	{
+		if (ShouldAbortInterpreterCreation(bShuttingDown)) return;
 		if (!Profile->bEnabled || Profile->PoolSize <= 0) continue;
 
 		FName ProfileName = Profile->ProfileName;
@@ -111,6 +131,17 @@ void FClingInterpreterPool::Refill()
 
 		for (int32 i = 0; i < ToCreate; ++i)
 		{
+			if (ShouldAbortInterpreterCreation(bShuttingDown))
+			{
+				FScopeLock Lock(&PoolLock);
+				if (int32* InFlight = PoolInFlightPerProfile.Find(ProfileName))
+				{
+					(*InFlight)--;
+				}
+				TotalInFlight.fetch_sub(1);
+				continue;
+			}
+
 			AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this, ProfileName]()
 			{
 				CreatePoolEntry(ProfileName);
@@ -211,17 +242,27 @@ void FClingInterpreterPool::CleanOrphanedPools()
 
 CppImpl::CppInterpWrapper FClingInterpreterPool::CreateNew(FName PCHProfile)
 {
-	// Forward to module as it has access to the lock and StartInternal
-	return FClingRuntimeModule::Get().StartNewInterp(PCHProfile);
+	// Pool creation runs on background workers during startup and refill. Calling
+	// FClingRuntimeModule::Get() here would re-enter module loading off the game
+	// thread and trip ModuleManager's NotLoadedByGameThread assert.
+	return FClingRuntimeModule::StartInterpreterInternal(PCHProfile);
 }
 
 void FClingInterpreterPool::CreatePoolEntry(FName PCHProfile)
 {
-	if (bShuttingDown.load())
+	auto CompleteInFlight = [this, PCHProfile]()
 	{
 		FScopeLock Lock(&PoolLock);
-		if (int32* InFlight = PoolInFlightPerProfile.Find(PCHProfile)) (*InFlight)--;
+		if (int32* InFlight = PoolInFlightPerProfile.Find(PCHProfile))
+		{
+			(*InFlight)--;
+		}
 		TotalInFlight.fetch_sub(1);
+	};
+
+	if (ShouldAbortInterpreterCreation(bShuttingDown))
+	{
+		CompleteInFlight();
 		return;
 	}
 
@@ -250,7 +291,7 @@ void FClingInterpreterPool::CreatePoolEntry(FName PCHProfile)
 
 	{
 		FScopeLock Lock(&PoolLock);
-		if (!bShuttingDown.load() && bProfileStillValid && NewInterp.IsValid())
+		if (!ShouldAbortInterpreterCreation(bShuttingDown) && bProfileStillValid && NewInterp.IsValid())
 		{
 			PooledInterps.FindOrAdd(PCHProfile).Add(NewInterp);
 		}

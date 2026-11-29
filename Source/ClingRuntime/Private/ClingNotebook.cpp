@@ -1,6 +1,8 @@
 #include "ClingNotebook.h"
 #include "ClingRuntime.h"
 #include "ClingSetting.h"
+#include "ClingIncludeUtils.h"
+#include "ClingNotebookSemanticPolicy.h"
 #include "ClingCoroUtils.h"
 #include "CppInterOp/CppInterOp.h"
 #include "Modules/ModuleManager.h"
@@ -23,6 +25,18 @@
 
 namespace ClingNotebookFile
 {
+	static const TCHAR* kNotebookAstOptInMarker = TEXT("// UECLING_AST_HIGHLIGHT\n");
+
+	FString MakePreciseSemanticCode(const FString& Code)
+	{
+		if (Code.Contains(TEXT("UECLING_AST_HIGHLIGHT")))
+		{
+			return Code;
+		}
+
+		return FString(kNotebookAstOptInMarker) + Code;
+	}
+
 	FString GetPluginDir()
 	{
 		static FString PluginDir = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(UE_PLUGIN_NAME)->GetBaseDir());
@@ -1710,7 +1724,7 @@ namespace ClingNotebookSymbols
 					CppImpl::TCppType_t ArgType = Interp.GetFunctionArgType(Func, (CppImpl::TCppIndex_t)i);
 					FString ArgTypeStr;
 					Interp.GetTypeAsString(ArgType, [&ArgTypeStr](const char* Str) { ArgTypeStr = UTF8_TO_TCHAR(Str); });
-
+					
 					FArgInfo Arg;
 					Arg.TypeStr = ArgTypeStr;
 
@@ -1741,7 +1755,8 @@ namespace ClingNotebookSymbols
 			for (const FArgInfo& Arg : Info.Args)
 			{
 				FClingNotebookTypeDesc ArgTypeDesc;
-				if (BuildTypeDescWithLookup(Arg.TypeStr, ArgTypeDesc, TypeResult) && ArgTypeDesc.bSupported)
+				bool bBuilt = BuildTypeDescWithLookup(Arg.TypeStr, ArgTypeDesc, TypeResult);
+				if (bBuilt && ArgTypeDesc.bSupported)
 				{
 					FClingPropertyBagPropertyDesc Desc(*Arg.NameStr, ArgTypeDesc.ValueType, ArgTypeDesc.ValueTypeObject);
 					Desc.ContainerTypes = ArgTypeDesc.ContainerTypes;
@@ -1942,6 +1957,25 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 	}
 	const FString Code = FString::Printf(TEXT("#undef COMPILE\n#define COMPILE %d\n#include \"%s\"\n"), CellIndex, *IncludePath);
 
+	// -----------------------------------------------------------------------
+	// 动态搜索路径加载（在编译前，game thread 上执行）
+	// -----------------------------------------------------------------------
+	const UClingSetting* Setting = GetDefault<UClingSetting>();
+	const FString CellContent = Cells[CellIndex].Content;
+
+	if (Setting && Setting->bEnableDynamicSearchPaths)
+	{
+		// 使用 cell 源码（而非 #include 包装代码）解析所需模块搜索路径
+		FClingRuntimeModule::Get().AddSearchPathsForCode(Interp, CellContent);
+		UE_LOG(LogTemp, Verbose, TEXT("[CompileCellAsync] Cell %d: dynamic search paths added"), CellIndex);
+	}
+	else if (Setting && !Setting->bEnableDynamicSearchPaths)
+	{
+		// 全量路径模式（兼容旧行为）
+		FClingRuntimeModule::Get().AddAllSearchPaths(Interp);
+	}
+	// -----------------------------------------------------------------------
+
 	bool bRunInGameThread = Cells[CellIndex].bExecuteInGameThread;
 	TWeakObjectPtr<UClingNotebook> WeakThis(this);
 
@@ -1949,6 +1983,19 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 	{
 		// Execute synchronously on game thread
 		FClingCellCompilationResult Result = ExecuteCellCompilation(Interp, Code);
+
+		// Fallback: if compilation failed and dynamic paths enabled, retry with all paths
+		if (!Result.bSuccess && Setting && Setting->bEnableDynamicSearchPaths && Setting->bFallbackToAllPathsOnError)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[CompileCellAsync] Cell %d: dynamic path compile failed, falling back to all paths"), CellIndex);
+			FClingRuntimeModule::Get().AddAllSearchPaths(Interp);
+			Result = ExecuteCellCompilation(Interp, Code);
+			if (Result.bSuccess)
+			{
+				UE_LOG(LogTemp, Log, TEXT("[CompileCellAsync] Cell %d: fallback compilation succeeded"), CellIndex);
+			}
+		}
+
 		OnCellCompilationComplete(CellIndex, Result);
 		co_return Result;
 	}
@@ -1961,6 +2008,21 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 		if (WeakThis.IsValid())
 		{
 			Result = WeakThis->ExecuteCellCompilation(Interp, Code);
+
+			// Fallback: if compilation failed and dynamic paths enabled, retry with all paths
+			if (!Result.bSuccess && Setting && Setting->bEnableDynamicSearchPaths && Setting->bFallbackToAllPathsOnError)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("[CompileCellAsync] Cell %d: dynamic path compile failed, falling back to all paths (background)"), CellIndex);
+				FClingRuntimeModule::Get().AddAllSearchPaths(Interp);
+				if (WeakThis.IsValid())
+				{
+					Result = WeakThis->ExecuteCellCompilation(Interp, Code);
+					if (Result.bSuccess)
+					{
+						UE_LOG(LogTemp, Log, TEXT("[CompileCellAsync] Cell %d: fallback compilation succeeded (background)"), CellIndex);
+					}
+				}
+			}
 		}
 		else
 		{
@@ -2145,7 +2207,15 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 	if (Result.bSuccess)
 	{
 		CellData.CompilationState = EClingCellCompilationState::Completed;
+		InvalidateDraftSemanticState(CellIndex);
 		SemanticInfoProvider.Refresh(GetInterpreter());
+		const FString PreciseSemanticCode = ClingNotebookFile::MakePreciseSemanticCode(CellData.Content);
+		if (ClingNotebookSemanticPolicy::ShouldRunPreciseSemanticTokens(
+			ClingNotebookSemanticPolicy::EPreciseSemanticPhase::CompileComplete,
+			PreciseSemanticCode))
+		{
+			SemanticInfoProvider.RefreshSemanticHighlightKinds(GetInterpreter(), PreciseSemanticCode);
+		}
 #if WITH_EDITOR
 		UpdateCellSignatures(CellIndex);
 #endif
@@ -2157,6 +2227,108 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 
 	CompilingCells.Remove(CellIndex);
 	MarkPackageDirty();
+}
+
+void UClingNotebook::RequestDraftSemanticHighlight(int32 CellIndex)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	ClingNotebookSemanticPolicy::FDraftSemanticRequest Request;
+	if (!ClingNotebookSemanticPolicy::PrepareDraftSemanticRequest(
+		Cells[CellIndex],
+		DraftSemanticParentEpoch,
+		Request))
+	{
+		return;
+	}
+
+	OnDraftSemanticHighlightChanged.Broadcast(CellIndex);
+}
+
+void UClingNotebook::ApplyDraftSemanticHighlightResult(
+	int32 CellIndex,
+	FGuid CellId,
+	int32 Revision,
+	int32 ParentEpoch,
+	TArray<FClingSemanticToken> Tokens)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	if (ClingNotebookSemanticPolicy::TryApplyDraftSemanticResult(
+		Cells[CellIndex],
+		DraftSemanticParentEpoch,
+		CellId,
+		Revision,
+		ParentEpoch,
+		MoveTemp(Tokens)))
+	{
+		OnDraftSemanticHighlightChanged.Broadcast(CellIndex);
+	}
+}
+
+void UClingNotebook::InvalidateDraftSemanticState(int32 CellIndex)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	FClingNotebookCellData& CellData = Cells[CellIndex];
+	CellData.AppliedDraftSemanticRevision = INDEX_NONE;
+	CellData.bDraftSemanticRequestPending = false;
+	CellData.DraftSemanticParentEpoch = DraftSemanticParentEpoch;
+	CellData.DraftSemanticTokens.Reset();
+}
+
+void UClingNotebook::InvalidateAllDraftSemanticState()
+{
+	++DraftSemanticParentEpoch;
+	for (int32 CellIndex = 0; CellIndex < Cells.Num(); ++CellIndex)
+	{
+		InvalidateDraftSemanticState(CellIndex);
+	}
+}
+
+const TArray<FClingSemanticToken>* UClingNotebook::GetCurrentDraftSemanticTokens(int32 CellIndex) const
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return nullptr;
+	}
+
+	const FClingNotebookCellData& CellData = Cells[CellIndex];
+	return ClingNotebookSemanticPolicy::HasCurrentDraftSemanticTokens(CellData, DraftSemanticParentEpoch)
+		? &CellData.DraftSemanticTokens
+		: nullptr;
+}
+
+bool UClingNotebook::HasCurrentDraftSemanticTokens(int32 CellIndex) const
+{
+	return GetCurrentDraftSemanticTokens(CellIndex) != nullptr;
+}
+
+bool UClingNotebook::ShouldAllowPreciseSemanticTokens(int32 CellIndex) const
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return false;
+	}
+
+	const FClingNotebookCellData& CellData = Cells[CellIndex];
+	if (CellData.CompilationState != EClingCellCompilationState::Completed)
+	{
+		return false;
+	}
+
+	return ClingNotebookSemanticPolicy::ShouldRunPreciseSemanticTokens(
+		ClingNotebookSemanticPolicy::EPreciseSemanticPhase::CompileComplete,
+		ClingNotebookFile::MakePreciseSemanticCode(CellData.Content));
 }
 
 void UClingNotebook::RestartInterpreter()
@@ -2174,6 +2346,7 @@ void UClingNotebook::RestartInterpreter()
 		Cell.bHasOutput = false;
 		Cell.Output.Empty();
 	}
+	InvalidateAllDraftSemanticState();
 	MarkPackageDirty();
 }
 
@@ -2192,6 +2365,7 @@ void UClingNotebook::AddNewCell(int32 InIndex)
 		Cells.Insert(NewCellData, InIndex);
 	}
 
+	InvalidateAllDraftSemanticState();
 	MarkPackageDirty();
 }
 
@@ -2211,6 +2385,7 @@ void UClingNotebook::DeleteCell(int32 InIndex)
 			SelectedCellIndex--;
 		}
 
+		InvalidateAllDraftSemanticState();
 		MarkPackageDirty();
 	}
 }
@@ -2299,7 +2474,75 @@ void UClingNotebook::UndoToHere(int32 InIndex)
 #endif
 		}
 
+		InvalidateAllDraftSemanticState();
 		MarkPackageDirty();
+	}
+}
+
+void UClingNotebook::RunCellForTesting(int32 InIndex)
+{
+	RunCell(InIndex);
+}
+
+void UClingNotebook::RunToHereForTesting(int32 InIndex)
+{
+	RunToHere(InIndex);
+}
+
+void UClingNotebook::RequestDraftSemanticHighlightForTesting(int32 CellIndex)
+{
+	RequestDraftSemanticHighlight(CellIndex);
+}
+
+void UClingNotebook::RestartInterpreterForTesting()
+{
+	RestartInterpreter();
+}
+
+void UClingNotebook::SetCellContentForTesting(int32 CellIndex, const FString& NewContent)
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return;
+	}
+
+	Cells[CellIndex].Content = NewContent;
+	InvalidateDraftSemanticState(CellIndex);
+}
+
+int32 UClingNotebook::GetDraftSemanticTokenCountForTesting(int32 CellIndex) const
+{
+	const TArray<FClingSemanticToken>* Tokens = GetCurrentDraftSemanticTokens(CellIndex);
+	return Tokens ? Tokens->Num() : 0;
+}
+
+int32 UClingNotebook::GetCompiledSemanticTokenCountForTesting() const
+{
+	return SemanticInfoProvider.GetSemanticTokens().Num();
+}
+
+bool UClingNotebook::HasPendingDraftSemanticRequestForTesting(int32 CellIndex) const
+{
+	return Cells.IsValidIndex(CellIndex) && Cells[CellIndex].bDraftSemanticRequestPending;
+}
+
+FString UClingNotebook::GetCellCompilationStateNameForTesting(int32 CellIndex) const
+{
+	if (!Cells.IsValidIndex(CellIndex))
+	{
+		return TEXT("Invalid");
+	}
+
+	switch (Cells[CellIndex].CompilationState)
+	{
+	case EClingCellCompilationState::Idle:
+		return TEXT("Idle");
+	case EClingCellCompilationState::Compiling:
+		return TEXT("Compiling");
+	case EClingCellCompilationState::Completed:
+		return TEXT("Completed");
+	default:
+		return TEXT("Unknown");
 	}
 }
 

@@ -1,5 +1,6 @@
 ﻿#include "ClingPropertyBag/ClingPropertyBag.h"
 #include "UObject/UnrealType.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "UObject/EnumProperty.h"
 #include "UObject/TextProperty.h"
 #include "UObject/StrProperty.h"
@@ -130,7 +131,8 @@ static FProperty* CreatePropertyInstance(EClingPropertyBagPropertyType Type, UOb
 		{
 			FObjectProperty* ObjectProp = new FObjectProperty(Outer, Name, RF_Public);
 			ObjectProp->SetPropertyFlags(CPF_HasGetValueTypeHash);
-			ObjectProp->PropertyClass = Cast<UClass>(TypeObject) ? Cast<UClass>(TypeObject) : UObject::StaticClass();
+			UClass* PropertyClass = Cast<UClass>(TypeObject) ? Cast<UClass>(TypeObject) : UObject::StaticClass();
+			ObjectProp->PropertyClass = PropertyClass;
 			NewProperty = ObjectProp;
 		}
 		break;
@@ -185,6 +187,8 @@ static TMap<uint32, TWeakObjectPtr<const UClingPropertyBag>> GClingPropertyBagCa
 
 const UClingPropertyBag* UClingPropertyBag::GetOrCreateFromDescs(const TArray<FClingPropertyBagPropertyDesc>& InPropertyDescs)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(Cling::GetOrCreateFromDescs)
+
 	uint32 Hash = 0;
 	for (const FClingPropertyBagPropertyDesc& Desc : InPropertyDescs)
 	{
@@ -262,7 +266,7 @@ const UClingPropertyBag* UClingPropertyBag::GetOrCreateFromDescs(const TArray<FC
 	NewStruct->PrepareCppStructOps();
 	NewStruct->Bind();
 	NewStruct->StaticLink(true);
-	
+
 	{
 		FScopeLock Lock(&GClingPropertyBagLock);
 		GClingPropertyBagCache.Add(Hash, NewStruct);

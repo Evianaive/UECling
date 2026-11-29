@@ -227,7 +227,15 @@ void SClingNotebookCell::UpdateCellUI()
 				SAssignNew(CodeTextBox, SCppMultiLineEditableTextBox)
 				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
 					FSyntaxTextStyle::GetSyntaxTextStyle(),
-					NotebookAsset->GetUsableSemanticInfoProvider()						
+					NotebookAsset->GetUsableSemanticInfoProvider(),
+					[WeakNotebook = TWeakObjectPtr<UClingNotebook>(NotebookAsset), LocalCellIndex = CellIndex]() -> const TArray<FClingSemanticToken>*
+					{
+						return WeakNotebook.IsValid() ? WeakNotebook->GetCurrentDraftSemanticTokens(LocalCellIndex) : nullptr;
+					},
+					[WeakNotebook = TWeakObjectPtr<UClingNotebook>(NotebookAsset), LocalCellIndex = CellIndex]() -> bool
+					{
+						return WeakNotebook.IsValid() && WeakNotebook->ShouldAllowPreciseSemanticTokens(LocalCellIndex);
+					}
 					))
 				.Text(FText::FromString(CellData->Content))
 				//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
@@ -276,7 +284,8 @@ void SClingNotebookCell::UpdateCellUI()
 				.BorderImage(FAppStyle::Get().GetBrush("ToolPanel.DarkGroupBorder"))
 				.OnMouseButtonDown_Lambda([](const FGeometry&, const FPointerEvent&) { return FReply::Handled(); })
 				.Visibility_Lambda([this]() { 
-					return (CellData->bIsExpanded && CellData->SavedSignatures.Signatures.Num() > 0) ? EVisibility::Visible : EVisibility::Collapsed; 
+					bool bShouldBeVisible = CellData->bIsExpanded && CellData->SavedSignatures.Signatures.Num() > 0;
+					return bShouldBeVisible ? EVisibility::Visible : EVisibility::Collapsed; 
 				})
 				[
 					GetSignaturesWidget()
@@ -468,11 +477,23 @@ void SClingNotebookDetailsPanel::Refresh()
 				+SVerticalBox::Slot()
 				.FillHeight(0.7f)
 				[
-					SAssignNew(DetailCodeTextBox, SCppMultiLineEditableTextBox)
-					.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
-						FSyntaxTextStyle::GetSyntaxTextStyle(),
-						NotebookAsset->GetUsableSemanticInfoProvider()							
-						))
+				SAssignNew(DetailCodeTextBox, SCppMultiLineEditableTextBox)
+				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
+					FSyntaxTextStyle::GetSyntaxTextStyle(),
+					NotebookAsset->GetUsableSemanticInfoProvider(),
+					[WeakNotebook = TWeakObjectPtr<UClingNotebook>(NotebookAsset)]() -> const TArray<FClingSemanticToken>*
+					{
+						if (!WeakNotebook.IsValid())
+						{
+							return nullptr;
+						}
+						return WeakNotebook->GetCurrentDraftSemanticTokens(WeakNotebook->SelectedCellIndex);
+					},
+					[WeakNotebook = TWeakObjectPtr<UClingNotebook>(NotebookAsset)]() -> bool
+					{
+						return WeakNotebook.IsValid() && WeakNotebook->ShouldAllowPreciseSemanticTokens(WeakNotebook->SelectedCellIndex);
+					}
+					))
 					//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
 					.Text(FText::FromString(SelectedData->Content))
 					.OnTextChanged_Lambda([this, SelectedData](const FText& InText) {
