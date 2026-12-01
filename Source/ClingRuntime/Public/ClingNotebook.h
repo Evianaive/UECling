@@ -144,6 +144,10 @@ struct FClingNotebookCellData
 {
 	GENERATED_BODY()
 
+	/** Persistent identity for IDE source, independent of the cell order. */
+	UPROPERTY(VisibleAnywhere, Category = "Cling")
+	FGuid CellId;
+
 	UPROPERTY(EditAnywhere, Category = "Cling")
 	FString Content;
 
@@ -193,6 +197,7 @@ class CLINGRUNTIME_API UClingNotebook : public UObject
 	GENERATED_BODY()
 
 public:
+	virtual void PostLoad() override;
 	virtual void FinishDestroy() override;
 
 	UPROPERTY(EditAnywhere, Category = "Cling")
@@ -229,6 +234,8 @@ public:
 	void RestartInterpreter();
 
 private:
+	void EnsureCellIds();
+
 	// Async operations using Coroutines
 	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
 	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex);
