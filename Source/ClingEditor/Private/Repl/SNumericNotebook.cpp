@@ -1,4 +1,5 @@
 #include "SNumericNotebook.h"
+#include "SClingNotebookStickyHeader.h"
 #include "IStructureDetailsView.h"
 #include "PropertyEditorModule.h"
 #include "Modules/ModuleManager.h"
@@ -18,6 +19,9 @@
 #include "Widgets/Layout/SSeparator.h"
 #include "Widgets/Layout/SUniformGridPanel.h"
 #include "Widgets/Layout/SBorder.h"
+#include "Widgets/SNullWidget.h"
+#include "Widgets/SOverlay.h"
+#include "Styling/StyleDefaults.h"
 #include "Styling/SlateTypes.h"
 #include "Styling/AppStyle.h"
 #include "HAL/PlatformApplicationMisc.h"
@@ -35,6 +39,7 @@ void SClingNotebookCell::Construct(const FArguments& InArgs)
 	OnUndoToHereDelegate = InArgs._OnUndoToHere;
 	OnDeleteCellDelegate = InArgs._OnDeleteCell;
 	OnAddCellBelowDelegate = InArgs._OnAddCellBelow;
+	OnToggleExpandDelegate = InArgs._OnToggleExpand;
 	OnContentChangedDelegate = InArgs._OnContentChanged;
 	OnSelectedDelegate = InArgs._OnSelected;
 	IsSelected = InArgs._IsSelected;
@@ -55,7 +60,7 @@ void SClingNotebookCell::UpdateCellUI()
 		SNew(SBorder)
 		.BorderImage(FAppStyle::Get().GetBrush("ToolPanel.GroupBorder"))
 		.BorderBackgroundColor_Lambda([this]() { return IsSelected.Get() ? FLinearColor::Gray : FLinearColor::White; })
-		.Padding(2.0f)
+		.Padding(ClingNotebookLayout::CellBorderPadding)
 		[
 			SNew(SVerticalBox)
 			
@@ -354,7 +359,14 @@ FReply SClingNotebookCell::OnAddBelowButtonClicked()
 
 FReply SClingNotebookCell::OnToggleExpandClicked()
 {
-	CellData->bIsExpanded = !CellData->bIsExpanded;
+	if (OnToggleExpandDelegate.IsBound())
+	{
+		OnToggleExpandDelegate.Execute();
+	}
+	else if (CellData)
+	{
+		CellData->bIsExpanded = !CellData->bIsExpanded;
+	}
 	return FReply::Handled();
 }
 
@@ -668,13 +680,41 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 			+SVerticalBox::Slot()
 			.FillHeight(1.0f)
 			[
-				SAssignNew(ScrollBox, SScrollBox)
-				.Orientation(Orient_Vertical)
+				SNew(SOverlay)
+				.Clipping(EWidgetClipping::ClipToBounds)
+				+SOverlay::Slot()
+				[
+					SAssignNew(ScrollBox, SScrollBox)
+					.Orientation(Orient_Vertical)
+					.OnUserScrolled(this, &SNumericNotebook::OnNotebookScrolled)
+				]
+				+SOverlay::Slot()
+				.HAlign(HAlign_Fill)
+				.VAlign(VAlign_Top)
+				[
+					SAssignNew(StickyHeaderContainer, SBorder)
+					.BorderImage(FStyleDefaults::GetNoBrush())
+					.Padding(ClingNotebookLayout::StickyContainerInnerPadding)
+					.Visibility(EVisibility::Collapsed)
+				]
 			]
 		]
 	];
+
+	// Initialize the sticky header manager
+	StickyManager.Initialize(ScrollBox, NotebookAsset, StickyHeaderContainer);
+	StickyManager.OnGenerateStickyHeader.BindRaw(this, &SNumericNotebook::GenerateStickyHeader);
 	
 	UpdateDocumentUI();
+}
+
+SNumericNotebook::~SNumericNotebook()
+{
+	if (PendingStickyUpdateHandle.IsValid() && FSlateApplication::IsInitialized())
+	{
+		FSlateApplication::Get().OnPostTick().Remove(PendingStickyUpdateHandle);
+		PendingStickyUpdateHandle = FDelegateHandle();
+	}
 }
 
 void SNumericNotebook::SetSelectedCell(int32 Index)
@@ -691,55 +731,151 @@ void SNumericNotebook::UpdateDocumentUI()
 
 	ScrollBox->ClearChildren();
 
+	TArray<TWeakPtr<SWidget>> CellWidgets;
+
 	for (int32 i = 0; i < NotebookAsset->Cells.Num(); i++)
 	{
 		int32 CurrentIndex = i;
-		
+		TSharedPtr<SClingNotebookCell> NewCell;
+
 		ScrollBox->AddSlot()
-		.Padding(5.0f)
+		.Padding(ClingNotebookLayout::CellSlotPadding)
 		[
-			SNew(SClingNotebookCell)
+			SAssignNew(NewCell, SClingNotebookCell)
 			.CellData(&NotebookAsset->Cells[i])
 			.NotebookAsset(NotebookAsset)
 			.CellIndex(CurrentIndex)
-			.OnRunToHere_Lambda([this, CurrentIndex]() { 
-				if (NotebookAsset) 
+			.OnRunToHere_Lambda([this, CurrentIndex]() {
+				if (NotebookAsset)
 				{
 					NotebookAsset->RunToHere(CurrentIndex);
 					UpdateDocumentUI();
 				}
 			})
-			.OnUndoToHere_Lambda([this, CurrentIndex]() { 
+			.OnUndoToHere_Lambda([this, CurrentIndex]() {
 				if (NotebookAsset)
 				{
 					NotebookAsset->UndoToHere(CurrentIndex);
 					UpdateDocumentUI();
 				}
 			})
-			.OnDeleteCell_Lambda([this, CurrentIndex]() { 
+			.OnDeleteCell_Lambda([this, CurrentIndex]() {
 				if (NotebookAsset)
 				{
 					NotebookAsset->DeleteCell(CurrentIndex);
 					UpdateDocumentUI();
 				}
 			})
-			.OnAddCellBelow_Lambda([this, CurrentIndex]() { 
+			.OnAddCellBelow_Lambda([this, CurrentIndex]() {
 				if (NotebookAsset)
 				{
 					NotebookAsset->AddNewCell(CurrentIndex + 1);
 					UpdateDocumentUI();
 				}
 			})
-			.OnContentChanged_Lambda([this](const FText&) { if (NotebookAsset) NotebookAsset->MarkPackageDirty(); })
-			.IsEnabled_Lambda([this, CurrentIndex]() { 
-				return NotebookAsset ? !NotebookAsset->CompilingCells.Contains(CurrentIndex) : true; 
+			.OnToggleExpand_Lambda([this, CurrentIndex]() { ToggleCellExpanded(CurrentIndex); })
+			.OnContentChanged_Lambda([this](const FText&) { ScheduleStickyHeaderUpdate(); })
+			.IsEnabled_Lambda([this, CurrentIndex]() {
+				return NotebookAsset ? !NotebookAsset->CompilingCells.Contains(CurrentIndex) : true;
 			})
 			.OnSelected_Lambda([this, CurrentIndex]() { SetSelectedCell(CurrentIndex); })
-			.IsSelected_Lambda([this, CurrentIndex]() { 
-				return NotebookAsset ? NotebookAsset->SelectedCellIndex == CurrentIndex : false; 
+			.IsSelected_Lambda([this, CurrentIndex]() {
+				return NotebookAsset ? NotebookAsset->SelectedCellIndex == CurrentIndex : false;
 			})
 		];
+
+		if (NewCell.IsValid())
+		{
+			CellWidgets.Add(NewCell);
+		}
 	}
+
+	// Set cell widgets for sticky header tracking
+	StickyManager.SetCellWidgets(CellWidgets);
+
+	// Clear sticky header when UI is updated (cells may have changed)
+	StickyManager.ClearStickyHeader();
+
+	// Trigger initial sticky header update (will run on next tick when geometry is available)
+	ScheduleStickyHeaderUpdate();
+}
+
+TSharedRef<SWidget> SNumericNotebook::GenerateStickyHeader(int32 CellIndex)
+{
+	if (!NotebookAsset || !NotebookAsset->Cells.IsValidIndex(CellIndex))
+	{
+		return SNullWidget::NullWidget;
+	}
+
+	FClingNotebookCellData* CellData = &NotebookAsset->Cells[CellIndex];
+
+	return SNew(SClingNotebookStickyHeader)
+		.CellData(CellData)
+		.NotebookAsset(NotebookAsset)
+		.CellIndex(CellIndex)
+		.OnRunToHere_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->RunToHere(CellIndex);
+				UpdateDocumentUI();
+			}
+		})
+		.OnUndoToHere_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->UndoToHere(CellIndex);
+				UpdateDocumentUI();
+			}
+		})
+		.OnDeleteCell_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->DeleteCell(CellIndex);
+				UpdateDocumentUI();
+			}
+		})
+		.OnAddCellBelow_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->AddNewCell(CellIndex + 1);
+				UpdateDocumentUI();
+			}
+		})
+		.OnToggleExpand_Lambda([this, CellIndex]() { ToggleCellExpanded(CellIndex); });
+}
+
+void SNumericNotebook::ToggleCellExpanded(int32 CellIndex)
+{
+	if (NotebookAsset && NotebookAsset->Cells.IsValidIndex(CellIndex))
+	{
+		FClingNotebookCellData& Cell = NotebookAsset->Cells[CellIndex];
+		Cell.bIsExpanded = !Cell.bIsExpanded;
+		NotebookAsset->MarkPackageDirty();
+		ScheduleStickyHeaderUpdate();
+	}
+}
+
+void SNumericNotebook::OnNotebookScrolled(float)
+{
+	ScheduleStickyHeaderUpdate();
+}
+
+void SNumericNotebook::ScheduleStickyHeaderUpdate()
+{
+	if (PendingStickyUpdateHandle.IsValid() || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	PendingStickyUpdateHandle = FSlateApplication::Get().OnPostTick().AddLambda([this](float) {
+		if (PendingStickyUpdateHandle.IsValid() && FSlateApplication::IsInitialized())
+		{
+			FSlateApplication::Get().OnPostTick().Remove(PendingStickyUpdateHandle);
+			PendingStickyUpdateHandle = FDelegateHandle();
+		}
+
+		StickyManager.UpdateStickyHeader();
+	});
 }
 
 FReply SNumericNotebook::OnAddNewCellButtonClicked()
@@ -780,7 +916,8 @@ FReply SNumericNotebook::OnFoldAllButtonClicked()
 		{
 			Cell.bIsExpanded = false;
 		}
-		UpdateDocumentUI();
+		NotebookAsset->MarkPackageDirty();
+		ScheduleStickyHeaderUpdate();
 	}
 	return FReply::Handled();
 }
@@ -793,7 +930,8 @@ FReply SNumericNotebook::OnUnfoldAllButtonClicked()
 		{
 			Cell.bIsExpanded = true;
 		}
-		UpdateDocumentUI();
+		NotebookAsset->MarkPackageDirty();
+		ScheduleStickyHeaderUpdate();
 	}
 	return FReply::Handled();
 }
