@@ -31,6 +31,10 @@
 namespace compat {
 class Interpreter;
 }
+namespace clang {
+class Sema;
+class ASTContext;
+}
 #endif
 
 #include "CppCallback.h"
