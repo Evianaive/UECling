@@ -13,9 +13,15 @@ LLD_HAS_DRIVER(coff)
 int main(int Argc, char** Argv)
 {
     llvm::InitLLVM Init(Argc, Argv);
-    if (Argc < 5 || Argc % 2 == 0 || llvm::StringRef(Argv[Argc - 2]) != "--link")
+    if (Argc == 3 && llvm::StringRef(Argv[1]) == "--compile-only" && *Argv[2])
     {
-        llvm::errs() << "Usage: UEClingScriptCompiler --compile <response> [...] --link <response>\n";
+        return CppImpl::CppInterpWrapper::CreatePCH(std::string("@") + Argv[2]);
+    }
+    if (Argc < 3 || Argc % 2 == 0 || llvm::StringRef(Argv[Argc - 2]) != "--link")
+    {
+        llvm::errs() << "Usage: UEClingScriptCompiler --compile <response> [...] --link <response>\n"
+                     << "       UEClingScriptCompiler --compile-only <response>\n"
+                     << "       UEClingScriptCompiler --link <response>\n";
         return 2;
     }
     for (int Index = 1; Index < Argc - 2; Index += 2)
