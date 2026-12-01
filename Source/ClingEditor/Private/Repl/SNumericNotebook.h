@@ -11,6 +11,7 @@
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Layout/SSeparator.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "SClingNotebookStickyHeader.h"
 
 #include "ClingNotebook.h"
 
@@ -30,6 +31,7 @@ public:
 		SLATE_EVENT(FSimpleDelegate, OnUndoToHere)
 		SLATE_EVENT(FSimpleDelegate, OnDeleteCell)
 		SLATE_EVENT(FSimpleDelegate, OnAddCellBelow)
+		SLATE_EVENT(FSimpleDelegate, OnToggleExpand)
 		SLATE_EVENT(FOnTextChanged, OnContentChanged)
 		SLATE_EVENT(FSimpleDelegate, OnSelected)
 		SLATE_ATTRIBUTE(bool, IsSelected)
@@ -54,6 +56,7 @@ private:
 	FSimpleDelegate OnUndoToHereDelegate;
 	FSimpleDelegate OnDeleteCellDelegate;
 	FSimpleDelegate OnAddCellBelowDelegate;
+	FSimpleDelegate OnToggleExpandDelegate;
 	FOnTextChanged OnContentChangedDelegate;
 	FSimpleDelegate OnSelectedDelegate;
 	
@@ -111,6 +114,7 @@ public:
 		SLATE_ARGUMENT(UClingNotebook*, NotebookAsset)
 	SLATE_END_ARGS()
 
+	virtual ~SNumericNotebook() override;
 	void Construct(const FArguments& InArgs);
 
 public:
@@ -120,6 +124,8 @@ public:
 private:
 	// ScrollBox
 	TSharedPtr<SScrollBox> ScrollBox;
+	TSharedPtr<SBorder> StickyHeaderContainer;
+	FClingNotebookStickyHeaderManager StickyManager;
 
 public:
 	void SetSelectedCell(int32 Index);
@@ -137,4 +143,10 @@ private:
 	// PCH Profile selection
 	TSharedRef<SWidget> GeneratePCHProfileMenu();
 	void OnPCHProfileSelected(FName ProfileName);
+	TSharedRef<SWidget> GenerateStickyHeader(int32 CellIndex);
+	void ToggleCellExpanded(int32 CellIndex);
+	void OnNotebookScrolled(float InScrollOffset);
+	void ScheduleStickyHeaderUpdate();
+
+	FDelegateHandle PendingStickyUpdateHandle;
 };

@@ -144,6 +144,10 @@ struct FClingNotebookCellData
 {
 	GENERATED_BODY()
 
+	/** Persistent identity for IDE source, independent of the cell order. */
+	UPROPERTY(VisibleAnywhere, Category = "Cling")
+	FGuid CellId;
+
 	UPROPERTY(EditAnywhere, Category = "Cling")
 	FString Content;
 
@@ -193,6 +197,7 @@ class CLINGRUNTIME_API UClingNotebook : public UObject
 	GENERATED_BODY()
 
 public:
+	virtual void PostLoad() override;
 	virtual void FinishDestroy() override;
 
 	UPROPERTY(EditAnywhere, Category = "Cling")
@@ -229,6 +234,10 @@ public:
 	void RestartInterpreter();
 
 private:
+	void EnsureCellIds();
+	void ResetExecutionStateForReplay(int32 FirstInvalidatedCell);
+	bool DoesCellEditRequireReplay(int32 CellIndex) const;
+
 	// Async operations using Coroutines
 	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
 	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex);
@@ -251,6 +260,7 @@ public:
 	// Cell Management
 	void AddNewCell(int32 InIndex = -1);
 	void DeleteCell(int32 InIndex);
+	void SetCellContent(int32 InIndex, const FString& NewContent);
 
 	// Execution Logic
 	void RunCell(int32 InIndex);
@@ -277,4 +287,7 @@ public:
 
 private:
 	CppImpl::CppInterpWrapper Interpreter;
+	// The prior results before this cell remain visible while their code replays.
+	int32 FirstInvalidatedCell = INDEX_NONE;
+	int32 ReplayCompletedThroughCell = INDEX_NONE;
 };
