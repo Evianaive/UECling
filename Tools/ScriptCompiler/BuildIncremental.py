@@ -179,7 +179,8 @@ class Build:
         user_includes = [self.path(path) for path in node.get("include_dirs", [])]
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
         roots = dict.fromkeys([source.parent, *user_includes, *system_includes])
-        dependencies = [*self.global_inputs, source, *(self.path(path) for path in node.get("inputs", []))]
+        local_inputs = [source, *(self.path(path) for path in node.get("inputs", []))]
+        dependencies = [*self.global_inputs, *local_inputs]
         if parent:
             dependencies.append(parent)
         predefined = self.snapshot(dependencies)
@@ -217,7 +218,7 @@ class Build:
             discovered = read_dependencies(depfile, self.directory)
             if source not in discovered:
                 raise ValueError(f"Clang dependency list omitted {source}")
-            if any(digest(Path(path)) != saved for path, saved in predefined.items()):
+            if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
             return {suffix: output}, discovered.union(dependencies)
 
@@ -225,13 +226,63 @@ class Build:
 
     def pch_layers(self, nodes):
         layers = {}
+        validate_names(nodes, "PCH layer")
         for node in nodes:
-            name = node["id"]
-            if name in layers:
-                raise ValueError(f"Duplicate PCH layer: {name}")
             parent = layers[node["parent"]] if node.get("parent") else None
-            layers[name] = self.compile(node, parent, "pch")
+            layers[node["id"]] = self.compile(node, parent, "pch")
         return layers
+
+    def objects(self, nodes, layers):
+        validate_names(nodes, "object")
+        return {
+            node["id"]: self.compile(node, layers[node["pch"]] if node.get("pch") else None, "obj")
+            for node in nodes
+        }
+
+    def link(self, node, objects):
+        members = [objects[name] for name in node["objects"]]
+        if not members:
+            raise ValueError(f'Link {node["id"]} needs at least one object')
+        libraries = [self.path(path) for path in node.get("libraries", [])]
+        arguments = node.get("arguments", [])
+        managed_options = {"out", "pdb", "libpath", "defaultlib", "implib", "lib"}
+        for argument in arguments:
+            option = argument.lstrip("-/").split(":", 1)[0].lower()
+            if not argument.startswith(("/", "-")) or option in managed_options:
+                raise ValueError(f"Use explicit build plan inputs for linker argument: {argument}")
+        dependencies = [
+            *self.global_inputs, *members, *libraries,
+            *(self.path(path) for path in node.get("inputs", [])),
+        ]
+        key = {
+            "directory": str(self.directory), "arguments": arguments,
+            "members": list(map(str, members)), "libraries": list(map(str, libraries)),
+            "inputs": self.snapshot(dependencies),
+        }
+
+        def link_action(destination):
+            dll = destination / f'{node["id"]}.dll'
+            pdb = dll.with_suffix(".pdb")
+            response = destination / "link.rsp"
+            flags = [
+                "/NOLOGO", "/DLL", "/MACHINE:X64", "/DEBUG:FULL", "/NODEFAULTLIB", "/LLDIGNOREENV",
+                "/INCREMENTAL:NO", "/MANIFEST:NO", "/PDBALTPATH:%_PDB%", *arguments,
+                f"/OUT:{dll.as_posix()}", f"/PDB:{pdb.as_posix()}",
+                *(path.as_posix() for path in [*members, *libraries]),
+            ]
+            response.write_text(subprocess.list2cmdline(flags) + "\n", encoding="utf-8")
+            self.run_worker("--link", response, destination / "worker.log")
+            return {"dll": dll, "pdb": pdb}, dependencies
+
+        return self.action(f'link-{node["id"]}', key, link_action)
+
+
+def validate_names(nodes, label):
+    names = [node["id"] for node in nodes]
+    if any(not NAME_PATTERN.fullmatch(name) for name in names):
+        raise ValueError(f"Invalid {label} id. Use only letters, digits, hyphens and underscores")
+    if len({name.lower() for name in names}) != len(names):
+        raise ValueError(f"Duplicate {label} id")
 
 
 def main():
@@ -241,9 +292,18 @@ def main():
     try:
         plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
         build = Build(plan_path, plan)
+        link_nodes = plan.get("links", [])
+        validate_names(link_nodes, "link")
         with locked_cache(build.cache):
-            layers = build.pch_layers(plan["pch_layers"])
-        print(json.dumps({"pch_layers": {name: str(path) for name, path in layers.items()}}, indent=2))
+            layers = build.pch_layers(plan.get("pch_layers", []))
+            objects = build.objects(plan.get("objects", []), layers)
+            links = {node["id"]: build.link(node, objects) for node in link_nodes}
+        print(json.dumps({
+            "pch_layers": {name: str(path) for name, path in layers.items()},
+            "objects": {name: str(path) for name, path in objects.items()},
+            "links": {name: {kind: str(path) for kind, path in outputs.items()}
+                      for name, outputs in links.items()},
+        }, indent=2))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"{error}\n")
 

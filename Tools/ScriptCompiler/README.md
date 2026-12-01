@@ -34,4 +34,38 @@ Paths are relative to `directory`, which is relative to the plan. The worker exp
 
 Each run hashes the worker, compiler DLL, explicit inputs, the preceding PCH, Clang's actual dependencies and the cached artifact. The driver tracks entries in the declared search directories to detect additions, removals, and renamed headers. Header contents are checked independently of timestamps. Keep mutable project-only inputs out of the engine layer search paths to retain engine reuse.
 
-Builds using the same cache are serialized with a process-held file lock. Stdout contains a JSON map of absolute PCH paths. Logs and the Clang dependency and response files are kept with each artifact. Failed actions leave the preceding cache entry in place. Artifacts are written under generation directories to keep parent paths stable. Clear the cache only when no build or consumer is using it.
+## Compile and link multiple translation units
+
+To use the same plan for COFF generation, add `objects` and `links` entries. Each object uses the same argument and include fields as a PCH layer. Set its optional `pch` field to the layer compatible with that object.
+
+```json
+{
+  "objects": [
+    {
+      "id": "gameplay",
+      "source": "Scripts/Gameplay.cpp",
+      "pch": "project",
+      "arguments": ["-std=c++20", "--target=x86_64-pc-windows-msvc"],
+      "include_dirs": ["Include/Project", "Generated/Project", "Include/Engine"],
+      "system_include_dirs": ["Toolchain/ClangResource/include", "Toolchain/MSVC/include", "Toolchain/SDK/include"]
+    },
+    {
+      "id": "catalog",
+      "source": "Scripts/Catalog.cpp",
+      "arguments": ["-std=c++20", "--target=x86_64-pc-windows-msvc"]
+    }
+  ],
+  "links": [
+    {
+      "id": "Scripts",
+      "objects": ["gameplay", "catalog"],
+      "libraries": ["Libraries/UnrealEditor-Core.lib", "Libraries/libcmt.lib", "Libraries/kernel32.lib"],
+      "arguments": ["/OPT:REF", "/OPT:NOICF"]
+    }
+  ]
+}
+```
+
+The linker uses the given object and library order. Specify every required static or import library, including CRT and Windows SDK libraries, with its concrete path. Use `inputs` to track files referenced by linker options, such as a module definition file. Omitting a required library produces an ordinary linker error. Adding or changing the contents of an input rebuilds its dependent actions. An already cached COFF object can be reused with multiple link targets.
+
+The driver returns paths without publishing the DLL to UE. Builds using the same cache are serialized with a process-held file lock. On success stdout contains JSON with absolute layer, object, DLL and PDB paths. Logs and response files are kept with each artifact. Failed actions leave the preceding cache entry in place. Artifacts are written under generation directories to keep parent paths stable. Clear the cache only when no build or consumer is using it.
