@@ -235,6 +235,8 @@ public:
 
 private:
 	void EnsureCellIds();
+	void ResetExecutionStateForReplay(int32 FirstInvalidatedCell);
+	bool DoesCellEditRequireReplay(int32 CellIndex) const;
 
 	// Async operations using Coroutines
 	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
@@ -258,6 +260,7 @@ public:
 	// Cell Management
 	void AddNewCell(int32 InIndex = -1);
 	void DeleteCell(int32 InIndex);
+	void SetCellContent(int32 InIndex, const FString& NewContent);
 
 	// Execution Logic
 	void RunCell(int32 InIndex);
@@ -284,4 +287,7 @@ public:
 
 private:
 	CppImpl::CppInterpWrapper Interpreter;
+	// The prior results before this cell remain visible while their code replays.
+	int32 FirstInvalidatedCell = INDEX_NONE;
+	int32 ReplayCompletedThroughCell = INDEX_NONE;
 };
