@@ -14,6 +14,11 @@
 	"IsBetaVersion": false,
 	"IsExperimentalVersion": false,
 	"Installed": false,
+	"Plugins": [
+		{ "Name": "CodeEditor", "Enabled": true },
+		{ "Name": "StructUtils", "Enabled": true },
+		{ "Name": "WebBrowserNativeProxy", "Enabled": true }
+	],
 	"Modules": [
 		{
 			"Name": "ClingRuntime",

@@ -1,0 +1,34 @@
+cmake_minimum_required(VERSION 3.24)
+project(UEClingScriptCompiler LANGUAGES C CXX)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "UEClingScriptCompiler requires Win64.")
+endif()
+
+find_package(LLVM 22.1.1 EXACT REQUIRED CONFIG)
+find_package(LLD REQUIRED CONFIG)
+
+set(CPPINTEROP_ARTIFACT_ROOT "" CACHE PATH "Matching Win64 RelWithDebInfo CppInterOp artifact root")
+set(cppinterop_include "${CPPINTEROP_ARTIFACT_ROOT}/include")
+set(cppinterop_lib "${CPPINTEROP_ARTIFACT_ROOT}/lib/RelWithDebInfo/clangCppInterOp.lib")
+set(cppinterop_dll "${CPPINTEROP_ARTIFACT_ROOT}/bin/RelWithDebInfo/clangCppInterOp.dll")
+foreach(required_file IN ITEMS
+    "${cppinterop_include}/CppInterOp/CppInterOp.h"
+    "${cppinterop_lib}"
+    "${cppinterop_dll}")
+  if(NOT EXISTS "${required_file}")
+    message(FATAL_ERROR "Missing matching CppInterOp artifact: ${required_file}")
+  endif()
+endforeach()
+
+add_executable(UEClingScriptCompiler Main.cpp)
+target_compile_features(UEClingScriptCompiler PRIVATE cxx_std_17)
+target_include_directories(UEClingScriptCompiler SYSTEM PRIVATE
+  "${cppinterop_include}" ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_link_libraries(UEClingScriptCompiler PRIVATE
+  "${cppinterop_lib}" lldCOFF lldCommon LLVMSupport)
+
+add_custom_command(TARGET UEClingScriptCompiler POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    "${cppinterop_dll}" "$<TARGET_FILE_DIR:UEClingScriptCompiler>"
+  VERBATIM)

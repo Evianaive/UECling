@@ -9,7 +9,9 @@
 #include "JsonObjectConverter.h"
 #include "ClingLog/ClingLog.h"
 #include "HAL/FileManagerGeneric.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
+#include "PluginDescriptor.h"
 #include "ClingCompileSetting.h"
 
 FString GetPluginDir()
@@ -18,9 +20,54 @@ FString GetPluginDir()
 	return PluginDir;
 }
 
+namespace
+{
+FString GetPCHOutputDirectory()
+{
+	if (IPluginManager::Get().FindPlugin(UE_PLUGIN_NAME)->GetDescriptor().bInstalled)
+	{
+		return FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/PCH"));
+	}
+	return GetPluginDir();
+}
+
+bool ResolveCompilePath(const FString& Path, FString& Resolved)
+{
+	FString Relative = Path;
+	FString Root;
+	if (Relative.RemoveFromStart(TEXT("$(EngineDir)/")))
+	{
+		Root = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	}
+	else if (Relative.RemoveFromStart(TEXT("$(PluginDir)/")))
+	{
+		Root = GetPluginDir();
+	}
+	else
+	{
+		Resolved = Path;
+		return !Resolved.IsEmpty();
+	}
+
+	if (Relative.IsEmpty())
+	{
+		Resolved = Root;
+		return true;
+	}
+	Resolved = Root / Relative;
+	FPaths::NormalizeFilename(Resolved);
+	if (!FPaths::IsRelative(Relative) || !FPaths::CollapseRelativeDirectories(Resolved) || !FPaths::IsUnderDirectory(Resolved, Root))
+	{
+		UE_LOG(LogCling, Error, TEXT("Invalid portable compile path: %s"), *Path);
+		return false;
+	}
+	return true;
+}
+}
+
 FString FClingPCHProfile::GetPCHHeaderPath() const
 {
-	return GetPluginDir() / FString::Printf(TEXT("ClingPCH_%s.h"), *ProfileName.ToString());
+	return GetPCHOutputDirectory() / FString::Printf(TEXT("ClingPCH_%s.h"), *ProfileName.ToString());
 }
 
 FString FClingPCHProfile::GetPCHBinaryPath() const
@@ -30,7 +77,7 @@ FString FClingPCHProfile::GetPCHBinaryPath() const
 
 FString FClingPCHProfile::GetRspFilePath() const
 {
-	return GetPluginDir() / FString::Printf(TEXT("ClingIncludePaths_%s.rsp"), *ProfileName.ToString());
+	return GetPCHOutputDirectory() / FString::Printf(TEXT("ClingIncludePaths_%s.rsp"), *ProfileName.ToString());
 }
 
 UClingSetting::UClingSetting()
@@ -152,6 +199,9 @@ void AppendCompileArgs(T& InOutCompileArgs)
 		"-Wno-tautological-undefined-compare",
 		"-Wno-gnu-string-literal-operator-template",
 		"-Wno-unused-value",
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		"-Wno-missing-template-arg-list-after-template-kw",
+#endif
 		
 		"-fms-compatibility", "-fms-extensions",
 #if !USE_THREADSAFE_STATICS
@@ -278,15 +328,20 @@ void UClingSetting::RefreshModuleIncludePaths()
 	if (FJsonSerializer::Deserialize(JsonReader, JsonObject) && JsonObject.IsValid())
 	{
 		// Access the "Modules" object
-		TSharedPtr<FJsonObject> ModulesObject = JsonObject->GetObjectField(TEXT("Modules"));
-		if (ModulesObject && ModulesObject.IsValid())
+		const TSharedPtr<FJsonObject>* ModulesObject;
+		if (JsonObject->TryGetObjectField(TEXT("Modules"), ModulesObject) && ModulesObject->IsValid())
 		{
-			// Access the "UnrealClingTestPack" object within "Modules"
-			for (auto Value : ModulesObject->Values)
+			TMap<FName, FModuleCompileInfo> FreshModuleBuildInfos;
+			for (const auto& Value : (*ModulesObject)->Values)
 			{
-				auto& Struct = ModuleBuildInfos.Add(FName(Value.Key));
-				FJsonObjectConverter::JsonObjectToUStruct(Value.Value->AsObject().ToSharedRef(),&Struct);
+				const TSharedPtr<FJsonObject> Module = Value.Value->AsObject();
+				if (!Module.IsValid() || !FJsonObjectConverter::JsonObjectToUStruct(Module.ToSharedRef(), &FreshModuleBuildInfos.Add(FName(Value.Key))))
+				{
+					UE_LOG(LogCling, Error, TEXT("Invalid compile settings for module %s"), *Value.Key);
+					return;
+				}
 			}
+			ModuleBuildInfos = MoveTemp(FreshModuleBuildInfos);
 		}
 		else
 		{
@@ -310,7 +365,7 @@ void UClingSetting::RefreshGeneratedHeaderIncludePaths()
 void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FModuleCompileInfo>& ModuleBuildInfos)
 {
 	OutPCHLines.Add(TEXT("#pragma once"));
-	OutPCHLines.Add(TEXT("#include \"") + UClingSetting::GetGlobalBuildDefinsPath() + TEXT("\""));
+	OutPCHLines.Add(TEXT("#include \"") + UClingSetting::GetGlobalBuildDefinsPath().Replace(TEXT("\\"), TEXT("/")) + TEXT("\""));
 
 	for (const auto& ModuleBuildInfo : ModuleBuildInfos)
 	{
@@ -320,8 +375,11 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 			Define.ReplaceCharInline('=',' ');
 			OutPCHLines.Add(TEXT("#define ") + Define);
 		}
-		FString MacroDefine = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper() + TEXT("_API ");
-		OutPCHLines.Add(MacroDefine);
+		const FString MacroPrefix = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper();
+		OutPCHLines.Add(MacroPrefix + TEXT("_API"));
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		OutPCHLines.Add(MacroPrefix + TEXT("_NON_ATTRIBUTED_API"));
+#endif
 	}
 
 	// fix msvc
@@ -340,7 +398,7 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 // Common RSP content generation (shared include paths)
 void GenerateCommonRspContent(TArray<FString>& OutRspLines, const UClingSetting* Settings)
 {
-	OutRspLines.Add(TEXT("D:/clang.exe"));
+	OutRspLines.Add(TEXT("clang"));
 	OutRspLines.Add(TEXT("-x c++-header"));
 
 	// Add include paths
@@ -353,12 +411,14 @@ void GenerateCommonRspContent(TArray<FString>& OutRspLines, const UClingSetting*
 	// Add compile arguments
 	TArray<FString> CompileArgs;
 	const_cast<UClingSetting*>(Settings)->AppendCompileArgs(CompileArgs);
-	OutRspLines.Append(CompileArgs);
+	for (const FString& Arg : CompileArgs)
+	{
+		OutRspLines.Add(Arg.Contains(TEXT(" ")) ? TEXT("\"") + Arg.Replace(TEXT("\\"), TEXT("/")) + TEXT("\"") : Arg);
+	}
 
 	// align with clang-repl
 	OutRspLines.Add(TEXT("-Xclang"));
 	OutRspLines.Add(TEXT("-fincremental-extensions"));
-	OutRspLines.Add(TEXT("-v"));
 }
 
 void UClingSetting::GenerateRspFile()
@@ -366,20 +426,34 @@ void UClingSetting::GenerateRspFile()
 	GenerateRspFileForProfile(TEXT("Default"));
 }
 
-void UClingSetting::GenerateRspFileForProfile(FName ProfileName)
+static bool WriteProfileResponseFile(UClingSetting& Settings, const FClingPCHProfile& Profile)
 {
 	TArray<FString> RspLines;
-	GenerateCommonRspContent(RspLines, this);
+	GenerateCommonRspContent(RspLines, &Settings);
 
-	// Get profile and generate paths
-	const FClingPCHProfile& Profile = GetProfile(ProfileName);
-	FString PCHPath = Profile.GetPCHHeaderPath();
-	FString RspPath = Profile.GetRspFilePath();
+	const FString PCHPath = Profile.GetPCHHeaderPath().Replace(TEXT("\\"), TEXT("/"));
+	const FString RspPath = Profile.GetRspFilePath();
 
-	RspLines.Add(TEXT("-o ") + PCHPath + TEXT(".pch"));
-	RspLines.Add(PCHPath);
+	RspLines.Add(TEXT("-o \"") + PCHPath + TEXT(".pch\""));
+	RspLines.Add(TEXT("\"") + PCHPath + TEXT("\""));
 
-	FFileHelper::SaveStringArrayToFile(RspLines, *RspPath);
+	TArray<FString> Existing;
+	if (FFileHelper::LoadFileToStringArray(Existing, *RspPath) && Existing == RspLines)
+	{
+		return true;
+	}
+	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(RspPath), true) ||
+		!FFileHelper::SaveStringArrayToFile(RspLines, *RspPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		UE_LOG(LogCling, Error, TEXT("Could not write PCH response file: %s"), *RspPath);
+		return false;
+	}
+	return true;
+}
+
+void UClingSetting::GenerateRspFileForProfile(FName ProfileName)
+{
+	WriteProfileResponseFile(*this, GetProfile(ProfileName));
 }
 
 void UClingSetting::GeneratePCHHeaderFile(bool bForce)
@@ -411,6 +485,11 @@ void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bFor
 
 	FString NewPCHContent = FString::Join(PCHLines, TEXT("\n")) + TEXT("\n");
 	FString PCHPath = Profile.GetPCHHeaderPath();
+	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(PCHPath), true))
+	{
+		UE_LOG(LogCling, Error, TEXT("Could not create directory for PCH header: %s"), *PCHPath);
+		return;
+	}
 
 	// Check the current file status
 	FString ExistingContent;
@@ -438,20 +517,18 @@ void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bFor
 
 void UClingSetting::UpdateBuildGlobalDefinesFile(bool bForce)
 {
-	// global defines
-	FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
-	FString FileSource = EngineDir/TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
-
-	FString CopyDest = GetGlobalBuildDefinsPath();
+	const FString CopyDest = GetGlobalBuildDefinsPath();
 	auto& FM = FFileManagerGeneric::Get();
-	if (!FM.FileExists(*FileSource))
+	if (!bForce && FM.FileExists(*CopyDest))
 	{
-		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h source file does not exist at: %s"), *FileSource);
 		return;
 	}
-	if (FM.FileExists(*CopyDest) && !bForce)
+
+	const FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	const FString FileSource = EngineDir / TEXT("Binaries/Win64/UECling/BuildGlobalDefines.h");
+	if (!FM.FileExists(*FileSource))
 	{
-		UE_LOG(LogCling, Verbose, TEXT("BuildGlobalDefines.h already exists at destination: %s, skipping copy"), *CopyDest);
+		UE_LOG(LogCling, Warning, TEXT("BuildGlobalDefines.h legacy source does not exist at: %s"), *FileSource);
 		return;
 	}
 	FM.Copy(*CopyDest,*FileSource,true,true);
@@ -466,11 +543,15 @@ void UClingSetting::GeneratePCH(bool bForce)
 void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 {
 	SCOPED_NAMED_EVENT(GeneratePCH, FColor::Red)
+	const double StartSeconds = FPlatformTime::Seconds();
+	const FClingPCHProfile& Profile = GetProfile(ProfileName);
 	UpdateBuildGlobalDefinesFile(false);
 	GeneratePCHHeaderFileForProfile(ProfileName, false);
-	GenerateRspFileForProfile(ProfileName);
+	if (!WriteProfileResponseFile(*this, Profile))
+	{
+		return;
+	}
 
-	const FClingPCHProfile& Profile = GetProfile(ProfileName);
 	auto& FM = FFileManagerGeneric::Get();
 	FString PCHSourcePath = Profile.GetPCHHeaderPath();
 	FString PCHBinaryPath = Profile.GetPCHBinaryPath();
@@ -478,22 +559,34 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 
 	auto PCHSourceFileTime = FM.GetTimeStamp(*PCHSourcePath);
 	auto BuildGlobalDefinesTime = FM.GetTimeStamp(*GetGlobalBuildDefinsPath());
+	auto ResponseFileTime = FM.GetTimeStamp(*RspPath);
 	auto PCHTime = FM.GetTimeStamp(*PCHBinaryPath);
 
-	if (bForce)
+	if (!FM.FileExists(*PCHSourcePath) || !FM.FileExists(*RspPath) || !FM.FileExists(*GetGlobalBuildDefinsPath()))
 	{
-		UE_LOG(LogCling, Log, TEXT("Force generate PCH [%s], regenerating"), *ProfileName.ToString());
-		CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+		UE_LOG(LogCling, Error, TEXT("PCH [%s] is missing generated compile settings"), *ProfileName.ToString());
+		return;
 	}
-	else if (BuildGlobalDefinesTime > PCHTime || PCHSourceFileTime > PCHTime)
+	if (!bForce && FM.FileExists(*PCHBinaryPath) && BuildGlobalDefinesTime <= PCHTime && PCHSourceFileTime <= PCHTime && ResponseFileTime <= PCHTime)
 	{
-		UE_LOG(LogCling, Log, TEXT("PCH [%s] source files newer than binary, regenerating"), *ProfileName.ToString());
-		CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+		UE_LOG(LogCling, Log, TEXT("PCH [%s] generation skipped in %.3f ms (timestamps up to date): %s"),
+			*ProfileName.ToString(), (FPlatformTime::Seconds() - StartSeconds) * 1000.0, *PCHBinaryPath);
+		return;
 	}
-	else
+
+	const double CompilerStartSeconds = FPlatformTime::Seconds();
+	const int CompilerExitCode = CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+	const double EndSeconds = FPlatformTime::Seconds();
+	const double CompilerMs = (EndSeconds - CompilerStartSeconds) * 1000.0;
+	const double TotalMs = (EndSeconds - StartSeconds) * 1000.0;
+	if (CompilerExitCode != 0 || !FM.FileExists(*PCHBinaryPath))
 	{
-		UE_LOG(LogCling, Log, TEXT("PCH [%s] is up-to-date, skip generation"), *ProfileName.ToString());
+		UE_LOG(LogCling, Error, TEXT("PCH [%s] generation failed (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
+			*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
+		return;
 	}
+	UE_LOG(LogCling, Log, TEXT("PCH [%s] generated (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
+		*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
 }
 
 void UClingSetting::GenerateAllPCHProfiles(bool bForce)
@@ -524,12 +617,20 @@ void UClingSetting::GenerateAllPCHProfiles(bool bForce)
 void UClingSetting::IterThroughIncludePaths(TFunction<void(const FString&)> InFunc)
 {	
 	InFunc(FPaths::ConvertRelativePathToFull(FPaths::EngineSourceDir()));
+	const auto AddCompilePath = [&InFunc](const FString& Path)
+	{
+		FString Resolved;
+		if (ResolveCompilePath(Path, Resolved))
+		{
+			InFunc(Resolved);
+		}
+	};
 	for (auto& ModuleBuildInfo : ModuleBuildInfos)
 	{
 		// Begin IncludePaths
 		for (const auto& PublicIncludePath : ModuleBuildInfo.Value.PublicIncludePaths)
 		{
-			InFunc(PublicIncludePath);
+			AddCompilePath(PublicIncludePath);
 		}
 		// We don't need to add Private Include Path! A module should not add the path to headers
 		// that can be included by other modules in PrivateIncludePaths
@@ -540,13 +641,16 @@ void UClingSetting::IterThroughIncludePaths(TFunction<void(const FString&)> InFu
 		// Begin Public lSystem Include Paths
 		for (const auto& PublicSystemIncludePath : ModuleBuildInfo.Value.PublicSystemIncludePaths)
 		{
-			InFunc(PublicSystemIncludePath);
+			AddCompilePath(PublicSystemIncludePath);
 		}
-		if(!ModuleBuildInfo.Value.Directory.Contains(TEXT("Engine/Source")))
-			InFunc(ModuleBuildInfo.Value.Directory);
+		if (!ModuleBuildInfo.Value.Directory.Contains(TEXT("Engine/Source")) &&
+			!ModuleBuildInfo.Value.Directory.StartsWith(TEXT("$(EngineDir)/Source/")))
+		{
+			AddCompilePath(ModuleBuildInfo.Value.Directory);
+		}
 	}
 	for (const auto& GeneratedHeaderIncludePath : GeneratedHeaderIncludePaths)
 	{
-		InFunc(GeneratedHeaderIncludePath);
+		AddCompilePath(GeneratedHeaderIncludePath);
 	}
 }

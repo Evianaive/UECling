@@ -8,17 +8,215 @@
 
 #include "Asset/ClingNotebookAssetTypeActions.h"
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
+#include "AssetRegistry/IAssetRegistry.h"
 #include "AssetToolsModule.h"
+#include "CoreGlobals.h"
+#include "Editor.h"
+#include "GameMapsSettings.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformTime.h"
 #include "IAssetTools.h"
+#include "Kismet2/ReloadUtilities.h"
 
+#include "Misc/CommandLine.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/CoreDelegates.h"
+#include "Misc/PackageName.h"
+#include "Misc/Parse.h"
 #include "PropertyEditorModule.h"
+#include "Settings/EditorLoadingSavingSettings.h"
+#include "UObject/Class.h"
+#include "UObject/GarbageCollection.h"
+#include "UObject/GarbageCollectionGlobals.h"
+#include "UObject/UObjectGlobals.h"
 
 #define LOCTEXT_NAMESPACE "FClingEditorModule"
+
+namespace
+{
+DEFINE_LOG_CATEGORY_STATIC(LogClingStartupMap, Log, All);
+DEFINE_LOG_CATEGORY_STATIC(LogClingScriptReinstance, Log, All);
+
+FDelegateHandle StartupMapLoadHandle;
+TUniquePtr<FAutoConsoleCommand> ScriptCacheReinstanceCommand;
+const FName CachedScriptPackage(TEXT("/Script/UEClingCachedScripts"));
+
+void ReinstanceScriptCache()
+{
+	if (!IsInGameThread() || !GIsEditor || !GEditor || !GIsRunning || GIsInitialLoad ||
+		IsRunningCommandlet() || IsEngineExitRequested())
+	{
+		UE_LOG(LogClingScriptReinstance, Warning, TEXT("script_cache reinstance_editor=rejected reason=requires_running_editor_game_thread"));
+		return;
+	}
+
+	const TCHAR* BusyReason = nullptr;
+	if (GEditor->IsPlaySessionInProgress() || GEditor->PlayWorld)
+	{
+		BusyReason = TEXT("play_session");
+	}
+	else if (GIsTransacting || GEditor->IsTransactionActive())
+	{
+		BusyReason = TEXT("editor_transaction");
+	}
+	else if (IsGarbageCollecting() || UE::GC::GIsIncrementalReachabilityPending)
+	{
+		BusyReason = TEXT("garbage_collection");
+	}
+	else if (UE::IsSavingPackage())
+	{
+		BusyReason = TEXT("package_save");
+	}
+	else if (IsLoading() || IsAsyncLoading())
+	{
+		BusyReason = TEXT("package_load");
+	}
+	else if (IsReloadActive())
+	{
+		BusyReason = TEXT("reload_in_progress");
+	}
+	if (BusyReason)
+	{
+		UE_LOG(LogClingScriptReinstance, Warning, TEXT("script_cache reinstance_editor=rejected reason=%s"), BusyReason);
+		return;
+	}
+
+	FClingRuntimeModule* Runtime = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime"));
+	if (!Runtime)
+	{
+		UE_LOG(LogClingScriptReinstance, Warning, TEXT("script_cache reinstance_editor=rejected reason=runtime_unavailable"));
+		return;
+	}
+
+	UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_editor=started"));
+	const double StartedAt = FPlatformTime::Seconds();
+	const bool bApplied = Runtime->ReinstanceScriptCache([](const TMap<UClass*, UClass*>& OldToNewClasses)
+	{
+		UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_engine=started classes=%d"), OldToNewClasses.Num());
+		const double EngineStartedAt = FPlatformTime::Seconds();
+		{
+			// Match the engine's Python-generated classes and scope BeginReload/EndReload to replacement.
+			FReload Reload(EActiveReloadType::Reinstancing, TEXT(""), *GLog);
+			for (const TPair<UClass*, UClass*>& Class : OldToNewClasses)
+			{
+				UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_engine=notify old=%s new=%s"),
+					*Class.Key->GetPathName(), *Class.Value->GetPathName());
+				Reload.NotifyChange(Class.Value, Class.Key);
+			}
+			Reload.Reinstance();
+		}
+		UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_engine=complete elapsed_ms=%.3f"),
+			(FPlatformTime::Seconds() - EngineStartedAt) * 1000.0);
+	});
+	UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_editor=%s elapsed_ms=%.3f"),
+		bApplied ? TEXT("applied") : TEXT("rejected"), (FPlatformTime::Seconds() - StartedAt) * 1000.0);
+}
+
+FString GetDefaultStartupMapPackage(ELoadLevelAtStartup::Type StartupMode)
+{
+	// Mirror FEditorFileUtils::LoadDefaultMapAtStartup before the map is loaded.
+	FString StartupMap;
+	if (StartupMode == ELoadLevelAtStartup::LastOpened)
+	{
+		GConfig->GetString(TEXT("EditorStartup"), TEXT("LastLevel"), StartupMap, GEditorPerProjectIni);
+	}
+	if (StartupMap.IsEmpty())
+	{
+		StartupMap = GetDefault<UGameMapsSettings>()->EditorStartupMap.GetLongPackageName();
+	}
+	return StartupMap;
+}
+
+FName FindCachedScriptReferencer(IAssetRegistry& Registry, FName StartupMap)
+{
+	using namespace UE::AssetRegistry;
+
+	TSet<FName> Visited;
+	Visited.Add(StartupMap);
+	TArray<FName> Pending{StartupMap};
+	while (!Pending.IsEmpty())
+	{
+		TArray<FString> Files;
+		TArray<FName> PackagesOnDisk;
+		for (FName Package : Pending)
+		{
+			FString Filename;
+			if (FPackageName::DoesPackageExist(Package.ToString(), &Filename))
+			{
+				Files.Add(MoveTemp(Filename));
+				PackagesOnDisk.Add(Package);
+			}
+		}
+		if (Files.IsEmpty())
+		{
+			break;
+		}
+
+		// The startup map may be requested before the background scan reaches it.
+		Registry.ScanFilesSynchronous(Files, /*bForceRescan=*/true);
+		Pending.Reset();
+		for (FName Package : PackagesOnDisk)
+		{
+			TArray<FName> Dependencies;
+			Registry.GetDependencies(Package, Dependencies, EDependencyCategory::Package, EDependencyQuery::Hard);
+			for (FName Dependency : Dependencies)
+			{
+				if (Dependency == CachedScriptPackage)
+				{
+					return Package;
+				}
+				if (!Dependency.IsNone() && !FPackageName::IsScriptPackage(Dependency.ToString()) &&
+					!Visited.Contains(Dependency))
+				{
+					Visited.Add(Dependency);
+					Pending.Add(Dependency);
+				}
+			}
+		}
+	}
+	return NAME_None;
+}
+
+void GuardDefaultStartupMap(FCanLoadMap& CanLoadMap)
+{
+	const FClingRuntimeModule* Runtime = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime"));
+	const ELoadLevelAtStartup::Type StartupMode = GetDefault<UEditorLoadingSavingSettings>()->LoadLevelAtStartup;
+	if (!CanLoadMap.Get() || StartupMode == ELoadLevelAtStartup::None ||
+		!Runtime || !Runtime->IsConfiguredScriptCacheUnavailable())
+	{
+		return;
+	}
+
+	const FString StartupMap = GetDefaultStartupMapPackage(StartupMode);
+	IAssetRegistry* Registry = IAssetRegistry::Get();
+	if (!Registry || !FPackageName::IsValidLongPackageName(StartupMap, /*bIncludeReadOnlyRoots=*/true))
+	{
+		return;
+	}
+	const FName Referencer = FindCachedScriptReferencer(*Registry, FName(*StartupMap));
+	if (!Referencer.IsNone())
+	{
+		CanLoadMap.SetFalse();
+		UE_LOG(LogClingStartupMap, Warning, TEXT("script_cache startup_map=blocked map=%s dependency=%s importer=%s"),
+			*StartupMap, *CachedScriptPackage.ToString(), *Referencer.ToString());
+	}
+}
+}
 
 void FClingEditorModule::StartupModule()
 {
 	StartupCommandExecutor();
+	// OutputLog observes executor removal and must still be loaded when it fires.
+	FCoreDelegates::OnEnginePreExit.AddRaw(this, &FClingEditorModule::ShutdownCommandExecutor);
 	FModuleManager::LoadModuleChecked<FClingRuntimeModule>(TEXT("ClingRuntime"));
+	if (FParse::Param(FCommandLine::Get(), TEXT("UEClingExperimentalScriptReinstance")))
+	{
+		ScriptCacheReinstanceCommand = MakeUnique<FAutoConsoleCommand>(
+			TEXT("UECling.ScriptCache.Reinstance"),
+			TEXT("Apply the published UECling script class layout through experimental editor reinstancing."),
+			FConsoleCommandDelegate::CreateStatic(&ReinstanceScriptCache));
+	}
+	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
 	FClingCodeEditorStyle::Initialize();
 	
 	FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
@@ -30,6 +228,10 @@ void FClingEditorModule::StartupModule()
 
 void FClingEditorModule::ShutdownModule()
 {
+	ScriptCacheReinstanceCommand.Reset();
+	FEditorDelegates::OnEditorLoadDefaultStartupMap.Remove(StartupMapLoadHandle);
+	StartupMapLoadHandle.Reset();
+	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
 	UnregisterAssetActions();
 	FPropertyEditorModule* PropertyModule = FModuleManager::GetModulePtr<FPropertyEditorModule>("PropertyEditor");
 	if (PropertyModule)
@@ -45,6 +247,10 @@ void FClingEditorModule::StartupCommandExecutor()
 {
 	FClingRuntimeModule& Module = FModuleManager::LoadModuleChecked<FClingRuntimeModule>(TEXT("ClingRuntime"));
 	Executor = new FClingCommandExecutor(Module.BaseInterp);
+	Executor->AcquireInterpreter.BindLambda([&Module]()
+	{
+		return Module.EnsureBaseInterpreter();
+	});
 	Executor->RestartInterpreter.BindLambda([&Module]()
 	{
 		return Module.StartNewRecordInterp();
@@ -54,8 +260,13 @@ void FClingEditorModule::StartupCommandExecutor()
 
 void FClingEditorModule::ShutdownCommandExecutor()
 {
+	if (!Executor)
+	{
+		return;
+	}
 	IModularFeatures::Get().UnregisterModularFeature(IConsoleCommandExecutor::ModularFeatureName(), Executor);
 	delete Executor;
+	Executor = nullptr;
 }
 
 void FClingEditorModule::RegisterAssetActions()

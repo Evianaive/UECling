@@ -32,6 +32,7 @@ class GeneratedCodeModifier
 
 	void Modify()
 	{
+		string PluginRoot = Path.GetFullPath(Path.Combine(Factory.PluginModule!.BaseDirectory, "..", ".."));
 		string UBTPath = Path.Combine(Unreal.EngineDirectory.ToString(), "Binaries", "DotNET", "UnrealBuildTool", "UnrealBuildTool.exe");
 		if (Factory.Session.Manifest != null)
 		{
@@ -40,7 +41,7 @@ class GeneratedCodeModifier
 			// string? Project = Factory.Session.ProjectFile;
 
 			// string JsonFile = Path.Combine(Factory.PluginModule!.IncludeBase,"..","ModuleBuildInfos.json");
-			string BatFile = Path.Combine(Factory.PluginModule!.IncludeBase,"..", "ExportModuleBuildInfos.bat");
+			string BatFile = Path.Combine(PluginRoot, "ExportModuleBuildInfos.bat");
 			
 			string Result = UnrealBuildTool.Utils.RunLocalProcessAndReturnStdOut(
 				UBTPath,
@@ -65,7 +66,7 @@ class GeneratedCodeModifier
 		}
 		
 		// Create file of Generated Header Include Paths
-		string GeneratedHeaderPathsFile = Path.Combine(Factory.PluginModule!.IncludeBase,"..", "GeneratedHeaderPaths.txt");
+		string GeneratedHeaderPathsFile = Path.Combine(PluginRoot, "GeneratedHeaderPaths.txt");
 		List<string> GeneratedHeaderPaths = new List<string>();
 #if UE_5_5_OR_LATER
 		foreach (UhtModule package in Factory.Session.Modules)

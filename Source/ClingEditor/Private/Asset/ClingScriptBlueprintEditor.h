@@ -21,6 +21,7 @@ public:
 	virtual void UnregisterTabSpawners(const TSharedRef<FTabManager>& TabManager) override;
 
 private:
+	virtual void SaveAsset_Execute() override;
 	TSharedRef<SDockTab> SpawnTab_Source(const FSpawnTabArgs& Args);
 	void HandleSourceChanged(const FText& NewText);
 

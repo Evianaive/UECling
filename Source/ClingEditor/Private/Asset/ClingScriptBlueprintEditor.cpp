@@ -1,7 +1,10 @@
 #include "Asset/ClingScriptBlueprintEditor.h"
 
+#include "ClingRuntime.h"
 #include "ClingScriptBlueprint.h"
 #include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "UObject/ObjectSaveContext.h"
+#include "UObject/Package.h"
 #include "Widgets/Docking/SDockTab.h"
 
 const FName ClingScriptBlueprintSourceTabId(TEXT("ClingScriptBlueprint_Source"));
@@ -82,4 +85,20 @@ void FClingScriptBlueprintEditor::HandleSourceChanged(const FText& NewText)
 	BlueprintAsset->Modify();
 	BlueprintAsset->SourceCode = NewText.ToString();
 	BlueprintAsset->MarkPackageDirty();
+}
+
+void FClingScriptBlueprintEditor::SaveAsset_Execute()
+{
+	UPackage* Package = BlueprintAsset ? BlueprintAsset->GetOutermost() : nullptr;
+	const FDelegateHandle Saved = UPackage::PackageSavedWithContextEvent.AddLambda(
+		[this, Package](const FString& Filename, UPackage* SavedPackage, FObjectPostSaveContext Context)
+		{
+			if (IsInGameThread() && Package && SavedPackage == Package && !Context.IsProceduralSave() &&
+				BlueprintAsset && BlueprintAsset->GetOutermost() == Package)
+			{
+				FClingRuntimeModule::Get().SubmitSavedScriptAsset(Package->GetName(), BlueprintAsset->SourceCode, Filename);
+			}
+		});
+	FAssetEditorToolkit::SaveAsset_Execute();
+	UPackage::PackageSavedWithContextEvent.Remove(Saved);
 }
