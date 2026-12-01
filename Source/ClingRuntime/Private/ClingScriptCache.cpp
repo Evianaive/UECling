@@ -423,8 +423,8 @@ bool ResolveIntProperties(const FTypeDescriptorV2& Descriptor, FCachedType& Type
 
 bool ResolveSceneComponents(const FTypeDescriptorV3& Descriptor, FCachedType& Type, FString& Error)
 {
-    constexpr uint32 MaxSceneComponents = 64;
-    if (Descriptor.SceneComponentCount == 0 || Descriptor.SceneComponentCount > MaxSceneComponents || !Descriptor.SceneComponents)
+    if (Descriptor.SceneComponentCount == 0 ||
+        Descriptor.SceneComponentCount > UECling::ScriptCache::MaxSceneComponentCount || !Descriptor.SceneComponents)
     {
         Error = FString::Printf(TEXT("invalid_scene_components type=%s"), *Type.Name.ToString());
         return false;

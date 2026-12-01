@@ -7,6 +7,7 @@ namespace UECling::ScriptCache
 inline constexpr uint32_t CatalogVersion = 1;
 inline constexpr uint32_t CatalogWithIntPropertiesVersion = 2;
 inline constexpr uint32_t CatalogWithActorComponentsVersion = 3;
+inline constexpr uint32_t MaxSceneComponentCount = 64;
 
 enum class EParentKind : int32_t
 {
