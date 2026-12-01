@@ -1,18 +1,19 @@
 {
   "repository": "https://github.com/Evianaive/CppInterOp.git",
   "submodule_path": "Source/ThirdParty/ClingLibrary/LLVM/CppInterOp",
-  "branch": "pch-counters",
-  "commit": "3fcd30ff799f41495250d71caff34bdd5a71e059",
+  "branch": "integration/uecling-cppinterop",
+  "commit": "c8ed73f16e4d14f0aa01ebab1fba1e0bdde908de",
   "base_commit": "38d2c6a61f3e7dd272116fbcdf938b15f6f4b620",
-  "build_id": "20261124-125852-llvm22-cppinterop-pch-counters",
+  "build_id": "20261202-032020-cppinterop-jitpdb-paired",
   "configuration": "Win64 RelWithDebInfo",
   "dll_path": "bin/RelWithDebInfo/clangCppInterOp.dll",
-  "dll_sha256": "7DF8B7EA18B40FB92773817A0C2BDD4A49E16983EB283D58E963BF9D0F47A1FC",
-  "source_run_id": "20261124-125852-pch-reader-counters-build",
-  "source_patch_sha256": "D0753570C4901C3CA9BC3BBE370F4155C8B9E6C11F2E1A3E3AA632DA91F0AF6E",
+  "dll_sha256": "615301EBFBF667CA4A5F928154A3C270704B5AFB854306A4FC4EDB3C68324C09",
+  "source_run_id": "20261124-200004-stage5-jitpdb-runtime-function-build",
+  "source_patch_sha256": "6DA22EF093DD2666120A27D504EAEC43F1344B5854D28E2FCBD54FB33771D56C",
   "llvm": {
     "base_commit": "bf0a10baa993ec41b2413d6e5ef54f9eb9f22746",
     "source_run_id": "20261124-125852-pch-reader-counters-build",
     "source_patch_sha256": "41B50AEA0B080648DB364EB61025975741477D73EB03B892439915171B203753"
-  }
+  },
+  "source_build_id": "20261124-200004-llvm22-cppinterop-jitpdb-runtime-function"
 }
