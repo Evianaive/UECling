@@ -94,15 +94,23 @@ void ReinstanceScriptCache(const TArray<FString>& Arguments)
 		UE_LOG(LogClingScriptReinstance, Warning, TEXT("script_cache reinstance_editor=rejected reason=runtime_unavailable"));
 		return;
 	}
+	// Some installed editor builds do not export this settings class's C++
+	// registration thunk. Its registered class is available through reflection.
+	UClass* BlueprintSettingsClass = FindObject<UClass>(nullptr, TEXT("/Script/BlueprintGraph.BlueprintEditorSettings"));
+	if (!BlueprintSettingsClass)
+	{
+		UE_LOG(LogClingScriptReinstance, Warning, TEXT("script_cache reinstance_editor=rejected reason=blueprint_settings_unavailable"));
+		return;
+	}
+	auto* BlueprintSettings = static_cast<UBlueprintEditorSettings*>(BlueprintSettingsClass->GetDefaultObject());
 
 	UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_editor=started"));
 	const double StartedAt = FPlatformTime::Seconds();
 	const FString StagedGeneration = Arguments.IsEmpty() ? FString() : Arguments[0];
-	const bool bApplied = Runtime->ReinstanceScriptCache(StagedGeneration, [](const TMap<UClass*, UClass*>& OldToNewClasses)
+	const bool bApplied = Runtime->ReinstanceScriptCache(StagedGeneration, [BlueprintSettings](const TMap<UClass*, UClass*>& OldToNewClasses)
 	{
 		UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_engine=started classes=%d"), OldToNewClasses.Num());
 		const double EngineStartedAt = FPlatformTime::Seconds();
-		UBlueprintEditorSettings* BlueprintSettings = GetMutableDefault<UBlueprintEditorSettings>();
 		TGuardValue<TEnumAsByte<ESaveOnCompile>> SaveOnCompile(BlueprintSettings->SaveOnCompile, SoC_Never);
 		FClingScriptBlueprintDependencies Dependencies(OldToNewClasses);
 		{
