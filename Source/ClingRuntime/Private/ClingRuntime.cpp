@@ -85,7 +85,17 @@ bool FClingRuntimeModule::IsConfiguredScriptCacheUnavailable() const
 
 bool FClingRuntimeModule::ReinstanceScriptCache(TFunctionRef<void(const TMap<UClass*, UClass*>&)> ReinstanceClasses)
 {
-	return ClingScriptCache::ReinstanceCurrentGeneration(ReinstanceClasses);
+	return ReinstanceScriptCache(FString(), [&ReinstanceClasses](const TMap<UClass*, UClass*>& Classes)
+	{
+		ReinstanceClasses(Classes);
+		return true;
+	});
+}
+
+bool FClingRuntimeModule::ReinstanceScriptCache(const FString& StagedGeneration,
+	TFunctionRef<bool(const TMap<UClass*, UClass*>&)> ReinstanceClasses)
+{
+	return ClingScriptCache::ReinstanceCurrentGeneration(ReinstanceClasses, StagedGeneration);
 }
 
 void FClingRuntimeModule::SubmitSavedScriptAsset(const FString& PackageName, const FString& Source, const FString& SavedFilename)

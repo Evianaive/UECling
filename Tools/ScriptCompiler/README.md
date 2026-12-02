@@ -2,6 +2,8 @@
 
 The ordinary asset-save path invokes `UEClingScriptCompiler --compile <response> [...] --link <response>`. For builds with explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.12 or newer and a worker built from this directory.
 
+See [the V4 reflection catalog](AuthoringReflectionCatalog.md) to publish a script DLL with reflected UObject classes, typed functions, interfaces and components. See [the V3 Actor catalog](AuthoringActorCatalog.md) for the fixed Actor and component descriptor.
+
 The plan supplies the same Win64 target flags for all layers in a chain. Use separate directories for engine, shared template and project headers so that their include search paths can be scoped independently.
 
 ```json

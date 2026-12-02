@@ -26,7 +26,8 @@ enum class EReflectedPropertyKind : uint32_t
     Enum = 14,
     Array = 15,
     Set = 16,
-    Map = 17
+    Map = 17,
+    Interface = 18
 };
 
 // These bit assignments belong to the catalog ABI. They are independent of
@@ -62,7 +63,8 @@ enum class EReflectedClassFlags : uint32_t
     None = 0,
     BlueprintType = 1u << 0,
     Blueprintable = 1u << 1,
-    Abstract = 1u << 2
+    Abstract = 1u << 2,
+    Interface = 1u << 3
 };
 
 enum class EReflectedComponentFlags : uint32_t
@@ -121,6 +123,8 @@ struct FReflectedFunctionDescriptor
     // both Parameter and Return flags. The call separates it from Arguments.
     uint32_t ParameterCount;
     const FReflectedPropertyDescriptor* Parameters;
+    // Null for an interface declaration. The implementing class supplies
+    // its own handler for the same reflected signature.
     FReflectedInvoke Invoke;
 };
 
@@ -157,7 +161,7 @@ struct FReflectedTypeDescriptor
     uint32_t ComponentCount;
     const FReflectedComponentDescriptor* Components;
     uint32_t InterfaceCount;
-    // Full UE interface class object paths.
+    // Local interface names or full UE interface class object paths.
     const char* const* Interfaces;
     uint32_t MetadataCount = 0;
     const FReflectedMetadata* Metadata = nullptr;

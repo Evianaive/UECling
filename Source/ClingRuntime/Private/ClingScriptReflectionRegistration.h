@@ -3,6 +3,7 @@
 #include "ClingScriptReflectionAbi.h"
 #include "Containers/Array.h"
 #include "Containers/ArrayView.h"
+#include "Containers/Set.h"
 #include "Containers/UnrealString.h"
 #include "UObject/NameTypes.h"
 
@@ -26,4 +27,13 @@ struct FClassRegistrationPlan
 bool PlanClassRegistration(
     TConstArrayView<const UECling::ScriptCache::FReflectedTypeDescriptor*> Descriptors,
     FClassRegistrationPlan& OutPlan, FString& Error);
+
+// Both top-level declarations have passed planning. Function entry addresses
+// are behavior and are deliberately excluded from the layout comparison.
+bool HasSameClassLayout(const UECling::ScriptCache::FReflectedTypeDescriptor& Current,
+    const UECling::ScriptCache::FReflectedTypeDescriptor& Candidate);
+
+// Replacing a class also replaces any class with a linked superclass, field,
+// function signature, subobject or interface that addresses the old UClass.
+void ExpandClassReplacementSet(const FClassRegistrationPlan& Plan, TSet<FName>& Replaced);
 }

@@ -44,7 +44,7 @@ bool IsContainer(EKind Kind)
 bool IsObjectConstraint(EKind Kind)
 {
     return Kind == EKind::Object || Kind == EKind::Class || Kind == EKind::WeakObject
-        || Kind == EKind::SoftObject || Kind == EKind::SoftClass;
+        || Kind == EKind::SoftObject || Kind == EKind::SoftClass || Kind == EKind::Interface;
 }
 
 bool ValidateFlags(const FReflectedPropertyDescriptor& Descriptor, FString& Error)
@@ -86,8 +86,13 @@ bool ResolveConstraint(const FReflectedPropertyType& Type, FResolveType ResolveT
     Resolved.TypeObject = ResolveType(TypePath);
     if (IsObjectConstraint(Type.Kind))
     {
-        if (Cast<UClass>(Resolved.TypeObject) != nullptr)
+        if (const UClass* Class = Cast<UClass>(Resolved.TypeObject);
+            Class && (Type.Kind != EKind::Interface || Class->HasAnyClassFlags(CLASS_Interface)))
         {
+            if (Type.Kind == EKind::Interface)
+            {
+                Resolved.bHashable = false;
+            }
             return true;
         }
         Error = FString::Printf(TEXT("property class was not resolved: %s"), *TypePath);
@@ -143,7 +148,7 @@ bool ResolvePropertyType(const FReflectedPropertyType* Type, FResolveType Resolv
         Error = TEXT("reflected property type is recursive or too deeply nested");
         return false;
     }
-    if (Type->Kind < EKind::Bool || Type->Kind > EKind::Map)
+    if (Type->Kind < EKind::Bool || Type->Kind > EKind::Interface)
     {
         Error = TEXT("unknown reflected property kind");
         return false;
@@ -322,6 +327,13 @@ FProperty* MakeProperty(FFieldVariant Owner, FName Name, const FResolvedType& Ty
     case EKind::Name:
         Property = new FNameProperty(Owner, Name);
         break;
+    case EKind::Interface:
+    {
+        FInterfaceProperty* Interface = new FInterfaceProperty(Owner, Name);
+        Interface->SetInterfaceClass(CastChecked<UClass>(Type.TypeObject));
+        Property = Interface;
+        break;
+    }
     case EKind::Object:
     {
         FObjectProperty* Object = new FObjectProperty(Owner, Name);

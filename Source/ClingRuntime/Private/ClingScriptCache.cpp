@@ -4,17 +4,24 @@
 #if WITH_EDITOR && PLATFORM_WINDOWS && PLATFORM_CPU_X86_FAMILY
 
 #include "ClingScriptCacheAbi.h"
+#include "ClingScriptReflectionClass.h"
+#include "ClingScriptReflectionComponents.h"
+#include "ClingScriptReflectionDependency.h"
+#include "ClingScriptReflectionFunction.h"
+#include "ClingScriptReflectionRegistration.h"
 #include "Components/SceneComponent.h"
 #include "Containers/StringConv.h"
 #include "Containers/Ticker.h"
 #include "CoreGlobals.h"
 #include "Dom/JsonObject.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "Engine/Engine.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "HAL/ThreadSafeCounter.h"
 #include "Logging/LogMacros.h"
 #include "Math/UnrealMathUtility.h"
 #include "Misc/App.h"
@@ -49,13 +56,17 @@ namespace
 using UECling::ScriptCache::CatalogVersion;
 using UECling::ScriptCache::CatalogWithActorComponentsVersion;
 using UECling::ScriptCache::CatalogWithIntPropertiesVersion;
+using UECling::ScriptCache::CatalogWithReflectionVersion;
 using UECling::ScriptCache::EParentKind;
 using UECling::ScriptCache::FCatalog;
 using UECling::ScriptCache::FCatalogV2;
 using UECling::ScriptCache::FCatalogV3;
+using UECling::ScriptCache::FCatalogV4;
 using UECling::ScriptCache::FGetCatalog;
 using UECling::ScriptCache::FIntPropertyDescriptor;
 using UECling::ScriptCache::FSceneComponentDescriptor;
+using UECling::ScriptCache::FReflectedInvoke;
+using UECling::ScriptCache::FReflectedTypeDescriptor;
 using UECling::ScriptCache::FTypeDescriptor;
 using UECling::ScriptCache::FTypeDescriptorV2;
 using UECling::ScriptCache::FTypeDescriptorV3;
@@ -63,8 +74,13 @@ using UECling::ScriptCache::FTypeDescriptorV3;
 constexpr uint32 ManifestVersion = 1;
 static_assert(sizeof(void*) == 8, "The cached script ABI is Win64.");
 constexpr TCHAR TypePackageName[] = TEXT("/Script/UEClingCachedScripts");
+constexpr ERenameFlags ReinstanceRenameFlags = REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty;
 const FName ScriptValueName(TEXT("ScriptValue"));
 const FName EvaluateName(TEXT("EvaluateScriptValue"));
+
+FName MakeDefaultObjectName(FName ClassName);
+bool IsClassPathAvailable(UPackage* Package, FName ClassName);
+bool IsClassAtPath(UPackage* Package, UClass* Class, FName ClassName);
 
 struct FCachedIntProperty
 {
@@ -99,6 +115,7 @@ struct FCachedType
     int32 (*EvaluateActor)(void*, int32);
     TArray<FCachedIntProperty> IntProperties;
     TArray<FCachedSceneComponent> SceneComponents;
+    const FReflectedTypeDescriptor* Reflection = nullptr;
 };
 
 struct FLoadedModule
@@ -111,6 +128,7 @@ struct FPendingGeneration
 {
     TArray<FLoadedModule> OwnedModules;
     TArray<FCachedType> Types;
+    ClingScriptReflection::FClassRegistrationPlan ReflectedPlan;
     int32 DllCount = 0;
     bool bRetireOnIdle = false;
 
@@ -130,6 +148,8 @@ struct FGenerationLifetime
 };
 
 using FGenerationLease = TSharedPtr<FGenerationLifetime, ESPMode::ThreadSafe>;
+using FDependencyStamp = ClingScriptReflection::FExternalTypeStamp;
+using FDependencyStampPtr = TSharedPtr<const FDependencyStamp, ESPMode::ThreadSafe>;
 
 struct FTypeBinding
 {
@@ -140,6 +160,9 @@ struct FTypeBinding
     int32 (*EvaluateActor)(void*, int32);
     TArray<FCachedIntProperty> IntProperties;
     FGenerationLease Lifetime;
+    const FReflectedTypeDescriptor* Reflection = nullptr;
+    TMap<const UFunction*, FReflectedInvoke> Functions;
+    TArray<FDependencyStampPtr> Dependencies;
 };
 
 struct FAdditiveClassChange
@@ -157,7 +180,19 @@ TMap<UClass*, FTypeBinding> Bindings;
 // Holding a shared layout lets constructors release the lock before calling UObject APIs.
 using FSceneComponentLayout = TSharedPtr<const TArray<FCachedSceneComponent>, ESPMode::ThreadSafe>;
 TMap<UClass*, FSceneComponentLayout> SceneComponentLayouts;
+
+struct FReflectedConstruction
+{
+    UClass::ClassConstructorType ParentConstructor = nullptr;
+    TArray<ClingScriptReflection::FDefaultComponent> Components;
+};
+using FConstructionPtr = TSharedPtr<const FReflectedConstruction, ESPMode::ThreadSafe>;
+TMap<TWeakObjectPtr<UClass>, FConstructionPtr> ReflectedConstruction;
 FGenerationLease ActiveLifetime;
+FThreadSafeCounter InFlightCalls;
+// Protected by BindingsLock. The game thread may run engine callbacks during
+// reinstancing, with bindings for both the old and the new UFunctions.
+bool bReplacingClassLayout = false;
 
 // The following state is owned by the game thread. Modules with the original
 // lifetime contract remain pinned even after their bindings are replaced.
@@ -168,6 +203,30 @@ FString InstalledGeneration;
 bool bUpdatingGeneration = false;
 bool bCollectingGenerations = false;
 bool bReinstanceRequiresRestart = false;
+
+class FScopedScriptInvocation
+{
+public:
+    void Acquire(const FGenerationLease& Current)
+    {
+        check(!bAcquired);
+        Lifetime = Current;
+        InFlightCalls.Increment();
+        bAcquired = true;
+    }
+
+    ~FScopedScriptInvocation()
+    {
+        if (bAcquired)
+        {
+            InFlightCalls.Decrement();
+        }
+    }
+
+private:
+    FGenerationLease Lifetime;
+    bool bAcquired = false;
+};
 
 FGenerationLease AcceptGeneration(FPendingGeneration& Pending, const FString& Id)
 {
@@ -193,6 +252,16 @@ void CollectRetiredGenerations()
         return;
     }
     TGuardValue<bool> Collecting(bCollectingGenerations, true);
+    {
+        FWriteScopeLock Lock(BindingsLock);
+        for (auto It = ReflectedConstruction.CreateIterator(); It; ++It)
+        {
+            if (It.Key().IsStale())
+            {
+                It.RemoveCurrent();
+            }
+        }
+    }
     for (int32 Index = RetiredGenerations.Num() - 1; Index >= 0; --Index)
     {
         if (!RetiredGenerations[Index].IsUnique())
@@ -507,6 +576,38 @@ bool ResolveModule(const FJsonObject& Module, const FString& Directory, TSet<FSt
     const FCatalog* Catalog = GetCatalog ? GetCatalog() : nullptr;
     // Each standard-layout catalog begins with its version. Access the rest using the matching type.
     const uint32 Version = Catalog ? *reinterpret_cast<const uint32*>(Catalog) : 0;
+    if (Version == CatalogWithReflectionVersion)
+    {
+        const FCatalogV4& Reflected = *reinterpret_cast<const FCatalogV4*>(Catalog);
+        if (!Reflected.Count || !Reflected.Types
+            || Reflected.Count > static_cast<uint32>(MAX_int32 - Pending.Types.Num()))
+        {
+            Error = FString::Printf(TEXT("invalid_reflected_catalog file=%s"), *File);
+            return false;
+        }
+        for (uint32 Index = 0; Index < Reflected.Count; ++Index)
+        {
+            const FReflectedTypeDescriptor& Descriptor = Reflected.Types[Index];
+            const FString Name = Descriptor.Name ? UTF8_TO_TCHAR(Descriptor.Name) : TEXT("");
+            if (Name.Len() >= NAME_SIZE || !IsIdentifier(Name))
+            {
+                Error = FString::Printf(TEXT("invalid_type_name file=%s index=%u"), *File, Index);
+                return false;
+            }
+            const FName TypeName(*Name);
+            if (TypeName.IsNone() || SeenTypes.Contains(TypeName))
+            {
+                Error = FString::Printf(TEXT("invalid_or_duplicate_type name=%s"), *Name);
+                return false;
+            }
+            FCachedType Definition{};
+            Definition.Name = TypeName;
+            Definition.Reflection = &Descriptor;
+            SeenTypes.Add(TypeName);
+            Pending.Types.Add(MoveTemp(Definition));
+        }
+        return true;
+    }
     if (Version != CatalogVersion && Version != CatalogWithIntPropertiesVersion && Version != CatalogWithActorComponentsVersion)
     {
         Error = FString::Printf(TEXT("invalid_catalog file=%s"), *File);
@@ -612,21 +713,32 @@ bool ResolveGeneration(const FString& Root, const FString& Id, FPendingGeneratio
         }
     }
     Pending.DllCount = Modules->Num();
-    return true;
+    TArray<const FReflectedTypeDescriptor*> Reflected;
+    for (const FCachedType& Type : Pending.Types)
+    {
+        if (Type.Reflection)
+        {
+            Reflected.Add(Type.Reflection);
+        }
+    }
+    return ClingScriptReflection::PlanClassRegistration(Reflected, Pending.ReflectedPlan, Error);
 }
 
 bool CheckRegistrationConflicts(const FPendingGeneration& Pending, FString& Error)
 {
-    if (UPackage* Package = FindPackage(nullptr, TypePackageName))
+    UPackage* Package = FindPackage(nullptr, TypePackageName);
+    TSet<FName> ObjectNames;
+    for (const FCachedType& Type : Pending.Types)
     {
-        for (const FCachedType& Type : Pending.Types)
+        const FName DefaultName = MakeDefaultObjectName(Type.Name);
+        if (ObjectNames.Contains(Type.Name) || ObjectNames.Contains(DefaultName)
+            || (Package && !IsClassPathAvailable(Package, Type.Name)))
         {
-            if (FindObjectFast<UObject>(Package, Type.Name))
-            {
-                Error = FString::Printf(TEXT("package_type_conflict name=%s"), *Type.Name.ToString());
-                return false;
-            }
+            Error = FString::Printf(TEXT("package_type_conflict name=%s"), *Type.Name.ToString());
+            return false;
         }
+        ObjectNames.Add(Type.Name);
+        ObjectNames.Add(DefaultName);
     }
     return true;
 }
@@ -637,17 +749,24 @@ void InvokeScript(UObject* Context, FFrame& Stack, RESULT_DECL)
     int32 (*Evaluate)(int32) = nullptr;
     int32 (*EvaluateActor)(void*, int32) = nullptr;
     int32 Input = 0;
-    FGenerationLease Lease;
+    FScopedScriptInvocation Invocation;
     {
         FReadScopeLock Lock(BindingsLock);
-        for (UClass* Type = Context->GetClass(); Type; Type = Type->GetSuperClass())
+        UClass* Owner = !bReplacingClassLayout || IsInGameThread()
+            ? (Stack.CurrentNativeFunction ? Stack.CurrentNativeFunction->GetOwnerClass() : Context->GetClass())
+            : nullptr;
+        if (Owner && !Context->IsA(Owner))
         {
-            if (const FTypeBinding* Binding = Bindings.Find(Type))
+            Owner = nullptr;
+        }
+        for (UClass* Type = Owner; Type; Type = Type->GetSuperClass())
+        {
+            if (const FTypeBinding* Binding = Bindings.Find(Type); Binding && Binding->Value)
             {
                 Evaluate = Binding->Evaluate;
                 EvaluateActor = Binding->EvaluateActor;
                 Input = Binding->Value->GetPropertyValue_InContainer(Context);
-                Lease = Binding->Lifetime;
+                Invocation.Acquire(Binding->Lifetime);
                 break;
             }
         }
@@ -664,6 +783,51 @@ void InvokeScript(UObject* Context, FFrame& Stack, RESULT_DECL)
         Result = Evaluate(Input);
     }
     *static_cast<int32*>(RESULT_PARAM) = Result;
+}
+
+void InvokeReflectedScript(UObject* Context, FFrame& Stack, RESULT_DECL)
+{
+    UFunction* Function = nullptr;
+    FReflectedInvoke Handler = nullptr;
+    FScopedScriptInvocation Invocation;
+    {
+        FReadScopeLock Lock(BindingsLock);
+        if (bReplacingClassLayout && !IsInGameThread())
+        {
+            // The engine may currently be replacing the UFunction parameter
+            // layout. Do not examine the frame or marshal any argument here.
+            return;
+        }
+        Function = Stack.CurrentNativeFunction;
+        if (!ensureMsgf(Function, TEXT("Missing UFunction identity for UECling script call")))
+        {
+            return;
+        }
+        UClass* Owner = Function->GetOwnerClass();
+        const FTypeBinding* Binding = (Function->HasAnyFunctionFlags(FUNC_Static) || (Context && Context->IsA(Owner)))
+            ? Bindings.Find(Owner) : nullptr;
+        if (Binding)
+        {
+            Handler = Binding->Functions.FindRef(Function);
+        }
+        Invocation.Acquire(Binding ? Binding->Lifetime : FGenerationLease());
+    }
+    ClingScriptReflection::InvokeFunction(Context, *Function, Stack, RESULT_PARAM, Handler);
+}
+
+void ConstructReflectedActor(const FObjectInitializer& Initializer)
+{
+    FConstructionPtr Layout;
+    {
+        FReadScopeLock Lock(BindingsLock);
+        for (UClass* Type = Initializer.GetObj()->GetClass(); Type && !Layout; Type = Type->GetSuperClass())
+        {
+            Layout = ReflectedConstruction.FindRef(Type);
+        }
+    }
+    check(Layout && Layout->ParentConstructor);
+    Layout->ParentConstructor(Initializer);
+    ClingScriptReflection::ConstructDefaultComponents(Initializer, Layout->Components);
 }
 
 void ConstructCachedActor(const FObjectInitializer& Initializer)
@@ -787,6 +951,314 @@ UClass* CreateType(UPackage* Package, FName ObjectName, EObjectFlags ObjectFlags
     return Type;
 }
 
+bool BindReflectedFunctions(UClass& Class, const FReflectedTypeDescriptor& Definition,
+    FTypeBinding& Binding, FString& Error)
+{
+    Binding.Functions.Reset();
+    for (uint32 Index = 0; Index < Definition.FunctionCount; ++Index)
+    {
+        const auto& Descriptor = Definition.Functions[Index];
+        UFunction* Function = Descriptor.Name
+            ? Class.FindFunctionByName(FName(UTF8_TO_TCHAR(Descriptor.Name)), EIncludeSuperFlag::ExcludeSuper)
+            : nullptr;
+        if (!Function || (!Descriptor.Invoke && !Class.HasAnyClassFlags(CLASS_Interface)))
+        {
+            Error = FString::Printf(TEXT("missing_reflected_function class=%s index=%u"), *Class.GetName(), Index);
+            return false;
+        }
+        if (Descriptor.Invoke)
+        {
+            Binding.Functions.Add(Function, Descriptor.Invoke);
+        }
+    }
+    Binding.Reflection = &Definition;
+    return true;
+}
+
+UPackage* GetOrCreateTypePackage()
+{
+    UPackage* Package = CreatePackage(TypePackageName);
+    Package->SetPackageFlags(PKG_CompiledIn | PKG_RuntimeGenerated | PKG_InMemoryOnly);
+    Package->MarkAsFullyLoaded();
+    return Package;
+}
+
+struct FPreparedReflectedClass
+{
+    TStrongObjectPtr<UBlueprintGeneratedClass> Class;
+    FName StagingName;
+    bool bNewClass = true;
+    bool bPublished = false;
+    FTypeBinding Binding{};
+};
+
+struct FPreparedReflectedGeneration
+{
+    TArray<FPreparedReflectedClass> Classes;
+    bool bAccepted = false;
+
+    ~FPreparedReflectedGeneration()
+    {
+        if (bAccepted)
+        {
+            return;
+        }
+        for (int32 Index = Classes.Num() - 1; Index >= 0; --Index)
+        {
+            FPreparedReflectedClass& Entry = Classes[Index];
+            if (!Entry.bNewClass)
+            {
+                continue;
+            }
+            if (Entry.bPublished)
+            {
+                // The candidate did not become active. Its public names must
+                // be free for a prior generation or a retry.
+                UBlueprintGeneratedClass* Class = Entry.Class.Get();
+                if (!Class->Rename(*Entry.StagingName.ToString(), nullptr, ReinstanceRenameFlags)
+                    || !IsClassAtPath(Class->GetOutermost(), Class, Entry.StagingName))
+                {
+                    bReinstanceRequiresRestart = true;
+                    UE_LOG(LogClingScriptCache, Error, TEXT("script_cache rollback=failed class=%s requires_restart=1"),
+                        *Class->GetName());
+                }
+            }
+            FWriteScopeLock Lock(BindingsLock);
+            ReflectedConstruction.Remove(Entry.Class.Get());
+        }
+    }
+};
+
+bool CanRenameClassWithDefault(UClass& Class, FName Name)
+{
+    UObject* DefaultObject = Class.GetDefaultObject(false);
+    const ERenameFlags TestFlags = ReinstanceRenameFlags | REN_Test;
+    return DefaultObject && Class.Rename(*Name.ToString(), nullptr, TestFlags)
+        && DefaultObject->Rename(*MakeDefaultObjectName(Name).ToString(), nullptr, TestFlags);
+}
+
+bool PrepareReflectedGeneration(const FPendingGeneration& Pending,
+    FPreparedReflectedGeneration& Prepared, FString& Error, const TMap<FName, UClass*>* PreservedClasses = nullptr)
+{
+    const ClingScriptReflection::FClassRegistrationPlan& Plan = Pending.ReflectedPlan;
+    if (Plan.Classes.IsEmpty())
+    {
+        return true;
+    }
+
+    UPackage* Package = GetOrCreateTypePackage();
+    Prepared.Classes.Reserve(Plan.Classes.Num());
+    TMap<FName, UClass*> ByName;
+    for (const ClingScriptReflection::FClassDeclaration& Declaration : Plan.Classes)
+    {
+        FPreparedReflectedClass& Entry = Prepared.Classes.Emplace_GetRef();
+        if (UClass* Preserved = PreservedClasses ? PreservedClasses->FindRef(Declaration.Name) : nullptr)
+        {
+            Entry.Class.Reset(CastChecked<UBlueprintGeneratedClass>(Preserved));
+            Entry.bNewClass = false;
+            ByName.Add(Declaration.Name, Preserved);
+            continue;
+        }
+        const FName TemporaryName = MakeUniqueObjectName(
+            Package, UBlueprintGeneratedClass::StaticClass(), TEXT("UEClingPendingClass"));
+        Entry.Class.Reset(NewObject<UBlueprintGeneratedClass>(Package, TemporaryName, RF_Transient));
+        if (Declaration.Descriptor->Flags & static_cast<uint32>(UECling::ScriptCache::EReflectedClassFlags::Interface))
+        {
+            Entry.Class->ClassFlags |= CLASS_Interface | CLASS_Abstract;
+        }
+        Entry.StagingName = TemporaryName;
+        ByName.Add(Declaration.Name, Entry.Class.Get());
+    }
+
+    TMap<FString, TStrongObjectPtr<UObject>> ExternalTypes;
+    TArray<TSet<FString>> ExternalByClass;
+    ExternalByClass.SetNum(Plan.Classes.Num());
+    const auto ResolveType = [&ByName, &ExternalTypes, &ExternalByClass](const FString& Path, int32 Consumer) -> UObject*
+    {
+        FString Name = Path;
+        const FString Prefix = FString(TypePackageName) + TEXT(".");
+        if (Name.RemoveFromStart(Prefix, ESearchCase::IgnoreCase) || !Path.StartsWith(TEXT("/")))
+        {
+            return ByName.FindRef(FName(*Name));
+        }
+        if (const TStrongObjectPtr<UObject>* Found = ExternalTypes.Find(Path))
+        {
+            if (Found->IsValid())
+            {
+                ExternalByClass[Consumer].Add(Path);
+            }
+            return Found->Get();
+        }
+        UObject* Resolved = FindObject<UObject>(nullptr, *Path);
+        if (!Resolved)
+        {
+            Resolved = LoadObject<UObject>(nullptr, *Path, nullptr, LOAD_NoWarn | LOAD_Quiet);
+        }
+        ExternalTypes.Emplace(Path, Resolved);
+        if (Resolved)
+        {
+            ExternalByClass[Consumer].Add(Path);
+        }
+        return Resolved;
+    };
+
+    for (int32 Index : Plan.LinkOrder)
+    {
+        const ClingScriptReflection::FClassDeclaration& Declaration = Plan.Classes[Index];
+        FPreparedReflectedClass& Entry = Prepared.Classes[Index];
+        if (!Entry.bNewClass)
+        {
+            continue;
+        }
+        const auto ResolveForClass = [&ResolveType, Index](const FString& Path) { return ResolveType(Path, Index); };
+        UClass* Parent = Declaration.ParentIndex != INDEX_NONE
+            ? Prepared.Classes[Declaration.ParentIndex].Class.Get()
+            : Cast<UClass>(ResolveForClass(Declaration.ExternalParentPath));
+        const FReflectedTypeDescriptor& Definition = *Declaration.Descriptor;
+        if (!Parent || !ClingScriptReflection::LinkClass(
+                *Entry.Class, *Parent, Definition, &InvokeReflectedScript, ResolveForClass, Error)
+            || !BindReflectedFunctions(*Entry.Class, Definition, Entry.Binding, Error))
+        {
+            Error = FString::Printf(TEXT("link_reflected_class class=%s reason=%s"),
+                *Declaration.Name.ToString(), Parent ? *Error : TEXT("unresolved_parent"));
+            return false;
+        }
+    }
+
+    // Resolve component class constraints after every shell has a superclass.
+    // Layouts are flattened so a derived script class creates its base's
+    // subobjects exactly once, even through a Blueprint generated class.
+    for (int32 Index : Plan.LinkOrder)
+    {
+        const ClingScriptReflection::FClassDeclaration& Declaration = Plan.Classes[Index];
+        const FPreparedReflectedClass& Entry = Prepared.Classes[Index];
+        if (!Entry.bNewClass)
+        {
+            continue;
+        }
+        UClass* Class = Entry.Class.Get();
+        FConstructionPtr Inherited;
+        UClass::ClassConstructorType ParentConstructor = nullptr;
+        {
+            FReadScopeLock Lock(BindingsLock);
+            for (UClass* Base = Class->GetSuperClass(); Base; Base = Base->GetSuperClass())
+            {
+                if (!Inherited)
+                {
+                    Inherited = ReflectedConstruction.FindRef(Base);
+                }
+                if (!ParentConstructor && Base->ClassConstructor != &ConstructReflectedActor)
+                {
+                    ParentConstructor = Base->ClassConstructor;
+                }
+            }
+        }
+        TArray<ClingScriptReflection::FDefaultComponent> Components;
+        const TConstArrayView<ClingScriptReflection::FDefaultComponent> InheritedComponents = Inherited
+            ? MakeArrayView(Inherited->Components) : TConstArrayView<ClingScriptReflection::FDefaultComponent>();
+        const auto ResolveForClass = [&ResolveType, Index](const FString& Path) { return ResolveType(Path, Index); };
+        if (!ClingScriptReflection::PlanDefaultComponents(
+                *Class, *Declaration.Descriptor, InheritedComponents, ResolveForClass, Components, Error))
+        {
+            Error = FString::Printf(TEXT("plan_components class=%s reason=%s"), *Declaration.Name.ToString(), *Error);
+            return false;
+        }
+        if (!Components.IsEmpty())
+        {
+            if (!ParentConstructor)
+            {
+                Error = FString::Printf(TEXT("missing_parent_constructor class=%s"), *Declaration.Name.ToString());
+                return false;
+            }
+            auto Construction = MakeShared<FReflectedConstruction, ESPMode::ThreadSafe>();
+            Construction->ParentConstructor = ParentConstructor;
+            Construction->Components = MoveTemp(Components);
+            FWriteScopeLock Lock(BindingsLock);
+            ReflectedConstruction.Add(Class, MoveTemp(Construction));
+            Class->ClassConstructor = &ConstructReflectedActor;
+        }
+    }
+
+    // Default component classes are not Actors. Complete their CDOs before
+    // an Actor constructor can request one as a default subobject archetype.
+    for (bool bActors : {false, true})
+    {
+        for (int32 Index : Plan.LinkOrder)
+        {
+            const FPreparedReflectedClass& Entry = Prepared.Classes[Index];
+            if (!Entry.bNewClass)
+            {
+                continue;
+            }
+            UBlueprintGeneratedClass& Class = *Entry.Class;
+            if (Class.IsChildOf(AActor::StaticClass()) != bActors)
+            {
+                continue;
+            }
+            const ClingScriptReflection::FClassDeclaration& Declaration = Plan.Classes[Index];
+            if (!Class.GetDefaultObject()
+                || !ClingScriptReflection::ApplyClassDefaults(Class, *Declaration.Descriptor, Error))
+            {
+                Error = FString::Printf(TEXT("reflected_class_defaults class=%s reason=%s"),
+                    *Declaration.Name.ToString(), *Error);
+                return false;
+            }
+        }
+    }
+
+    TMap<FString, FDependencyStampPtr> DependencyStamps;
+    for (int32 Index : Plan.LinkOrder)
+    {
+        FPreparedReflectedClass& Entry = Prepared.Classes[Index];
+        if (!Entry.bNewClass)
+        {
+            continue;
+        }
+        for (const FString& Dependency : ExternalByClass[Index])
+        {
+            FDependencyStampPtr& Stamp = DependencyStamps.FindOrAdd(Dependency);
+            if (!Stamp)
+            {
+                UObject& Resolved = *ExternalTypes.FindChecked(Dependency);
+                Stamp = MakeShared<FDependencyStamp, ESPMode::ThreadSafe>(
+                    FDependencyStamp::Capture(Resolved.GetPathName(), Resolved));
+            }
+            Entry.Binding.Dependencies.Add(Stamp);
+        }
+    }
+
+    return true;
+}
+
+bool PublishReflectedNames(const ClingScriptReflection::FClassRegistrationPlan& Plan,
+    FPreparedReflectedGeneration& Prepared, FString& Error)
+{
+    if (Plan.Classes.IsEmpty())
+    {
+        return true;
+    }
+    UPackage* Package = GetOrCreateTypePackage();
+    for (int32 Index : Plan.LinkOrder)
+    {
+        const FName Name = Plan.Classes[Index].Name;
+        FPreparedReflectedClass& Entry = Prepared.Classes[Index];
+        UBlueprintGeneratedClass* Class = Entry.Class.Get();
+        if (!IsClassPathAvailable(Package, Name) || !CanRenameClassWithDefault(*Class, Name))
+        {
+            Error = FString::Printf(TEXT("publish_reflected_class name=%s"), *Name.ToString());
+            return false;
+        }
+        const bool bRenamed = Class->Rename(*Name.ToString(), nullptr, ReinstanceRenameFlags);
+        Entry.bPublished = !IsClassAtPath(Package, Class, Entry.StagingName);
+        if (!bRenamed || !IsClassAtPath(Package, Class, Name))
+        {
+            Error = FString::Printf(TEXT("reflected_class_path_mismatch name=%s"), *Name.ToString());
+            return false;
+        }
+    }
+    return true;
+}
+
 void RecordKnownGood(const FString& Root, const FString& Id)
 {
     const FString Receipt = Root / TEXT("last-good.json");
@@ -810,21 +1282,39 @@ void RecordKnownGood(const FString& Root, const FString& Id)
 }
 
 void InstallResolvedGeneration(const FString& Root, const FString& Id, FPendingGeneration& Pending,
-    bool bFallback, double StartedAt)
+    FPreparedReflectedGeneration& Prepared, bool bFallback, double StartedAt)
 {
-    UPackage* Package = CreatePackage(TypePackageName);
-    Package->SetPackageFlags(PKG_CompiledIn | PKG_RuntimeGenerated | PKG_InMemoryOnly);
-    Package->MarkAsFullyLoaded();
+    UPackage* Package = GetOrCreateTypePackage();
     FGenerationLease Lifetime = AcceptGeneration(Pending, Id);
+    TMap<UClass*, FTypeBinding> Installed;
     for (const FCachedType& Type : Pending.Types)
     {
+        if (Type.Reflection)
+        {
+            continue;
+        }
         FTypeBinding Binding;
         UClass* Registered = CreateType(Package, Type.Name, RF_Public | RF_Standalone, Type, Binding);
-        Binding.Lifetime = Lifetime;
-        FWriteScopeLock Lock(BindingsLock);
-        Bindings.Add(Registered, MoveTemp(Binding));
+        Installed.Add(Registered, MoveTemp(Binding));
     }
-    ActiveLifetime = MoveTemp(Lifetime);
+    for (FPreparedReflectedClass& Entry : Prepared.Classes)
+    {
+        UBlueprintGeneratedClass* Class = Entry.Class.Get();
+        Class->ClearFlags(RF_Transient);
+        Class->SetFlags(RF_Public | RF_Standalone);
+        Class->AddToRoot();
+        Installed.Add(Class, MoveTemp(Entry.Binding));
+    }
+    for (TPair<UClass*, FTypeBinding>& Entry : Installed)
+    {
+        Entry.Value.Lifetime = Lifetime;
+    }
+    {
+        FWriteScopeLock Lock(BindingsLock);
+        Swap(Bindings, Installed);
+        ActiveLifetime = MoveTemp(Lifetime);
+    }
+    Prepared.bAccepted = true;
     InstalledGeneration = Id;
     RecordKnownGood(Root, Id);
     UE_LOG(LogClingScriptCache, Display,
@@ -836,14 +1326,17 @@ void InstallResolvedGeneration(const FString& Root, const FString& Id, FPendingG
 bool TryInstallGeneration(const FString& Root, const FString& Id, bool bFallback, double StartedAt)
 {
     FPendingGeneration Pending;
+    FPreparedReflectedGeneration Prepared;
     FString Error;
-    if (!ResolveGeneration(Root, Id, Pending, Error) || !CheckRegistrationConflicts(Pending, Error))
+    if (!ResolveGeneration(Root, Id, Pending, Error) || !CheckRegistrationConflicts(Pending, Error)
+        || !PrepareReflectedGeneration(Pending, Prepared, Error)
+        || !PublishReflectedNames(Pending.ReflectedPlan, Prepared, Error))
     {
         UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache status=rejected generation=%s reason=%s"),
             IsLeafName(Id) ? *Id : TEXT("<invalid>"), *Error);
         return false;
     }
-    InstallResolvedGeneration(Root, Id, Pending, bFallback, StartedAt);
+    InstallResolvedGeneration(Root, Id, Pending, Prepared, bFallback, StartedAt);
     return true;
 }
 
@@ -858,6 +1351,9 @@ bool BuildReplacementBindings(const FPendingGeneration& Pending, TMap<UClass*, F
     }
 
     TMap<FName, const FCachedType*> ByName;
+    TSet<FName> ReflectedChanges;
+    TMap<FName, UClass*> InstalledClasses;
+    TMap<const FDependencyStamp*, bool> CheckedDependencies;
     ByName.Reserve(Pending.Types.Num());
     for (const FCachedType& Type : Pending.Types)
     {
@@ -867,11 +1363,51 @@ bool BuildReplacementBindings(const FPendingGeneration& Pending, TMap<UClass*, F
     for (const TPair<UClass*, FTypeBinding>& Entry : Bindings)
     {
         const FName TypeName = Entry.Key->GetFName();
+        InstalledClasses.Add(TypeName, Entry.Key);
         const FCachedType* Type = ByName.FindRef(TypeName);
         if (!Type || !Type->Name.IsEqual(TypeName, ENameCase::CaseSensitive))
         {
             Error = FString::Printf(TEXT("type_set_mismatch name=%s"), *TypeName.ToString());
             return false;
+        }
+        if (Type->Reflection || Entry.Value.Reflection)
+        {
+            if (!Type->Reflection || !Entry.Value.Reflection)
+            {
+                Error = FString::Printf(TEXT("reflected_class_abi_mismatch name=%s"), *TypeName.ToString());
+                return false;
+            }
+            bool bDependenciesCurrent = true;
+            for (const FDependencyStampPtr& Dependency : Entry.Value.Dependencies)
+            {
+                const bool* Cached = CheckedDependencies.Find(Dependency.Get());
+                const bool bCurrent = Cached ? *Cached : CheckedDependencies.Add(Dependency.Get(), Dependency->IsCurrent());
+                if (!bCurrent)
+                {
+                    bDependenciesCurrent = false;
+                    break;
+                }
+            }
+            if (!bDependenciesCurrent || !ClingScriptReflection::HasSameClassLayout(*Entry.Value.Reflection, *Type->Reflection))
+            {
+                if (Changes)
+                {
+                    ReflectedChanges.Add(TypeName);
+                    continue;
+                }
+                Error = FString::Printf(TEXT("%s name=%s"),
+                    bDependenciesCurrent ? TEXT("reflected_class_layout_mismatch") : TEXT("reflected_external_type_changed"),
+                    *TypeName.ToString());
+                return false;
+            }
+            FTypeBinding Binding = Entry.Value;
+            Binding.Lifetime.Reset();
+            if (!BindReflectedFunctions(*Entry.Key, *Type->Reflection, Binding, Error))
+            {
+                return false;
+            }
+            Replacement.Add(Entry.Key, MoveTemp(Binding));
+            continue;
         }
         if (Type->ParentKind != Entry.Value.ParentKind || Type->DefaultValue != Entry.Value.OriginalDefaultValue)
         {
@@ -908,6 +1444,44 @@ bool BuildReplacementBindings(const FPendingGeneration& Pending, TMap<UClass*, F
         Binding.EvaluateActor = Type->EvaluateActor;
         Binding.Lifetime.Reset();
         Replacement.Add(Entry.Key, MoveTemp(Binding));
+    }
+    if (!ReflectedChanges.IsEmpty())
+    {
+        ClingScriptReflection::ExpandClassReplacementSet(Pending.ReflectedPlan, ReflectedChanges);
+        // A Blueprint between two runtime script classes is rebuilt by the
+        // editor, after our candidate classes have already been linked. Its
+        // descendants cannot bind to the future Blueprint layout in this pass.
+        for (const TPair<FName, UClass*>& InstalledClass : InstalledClasses)
+        {
+            if (!ByName.FindChecked(InstalledClass.Key)->Reflection)
+            {
+                continue;
+            }
+            bool bCrossedExternalClass = false;
+            for (UClass* Parent = InstalledClass.Value->GetSuperClass(); Parent; Parent = Parent->GetSuperClass())
+            {
+                if (InstalledClasses.FindRef(Parent->GetFName()) != Parent)
+                {
+                    bCrossedExternalClass = true;
+                }
+                else if (bCrossedExternalClass && ReflectedChanges.Contains(Parent->GetFName()))
+                {
+                    Error = FString::Printf(TEXT("reflected_reinstance_blueprint_between_scripts name=%s ancestor=%s"),
+                        *InstalledClass.Key.ToString(), *Parent->GetPathName());
+                    return false;
+                }
+            }
+        }
+        for (int32 Index : Pending.ReflectedPlan.LinkOrder)
+        {
+            const FName Name = Pending.ReflectedPlan.Classes[Index].Name;
+            if (ReflectedChanges.Contains(Name))
+            {
+                UClass* Class = InstalledClasses.FindChecked(Name);
+                Replacement.Remove(Class);
+                Changes->Add({Class, ByName.FindChecked(Name), NAME_None, NAME_None});
+            }
+        }
     }
     return true;
 }
@@ -1008,9 +1582,11 @@ bool AdoptLockedGeneration(const FString& Root, const FString& Id, FString& Erro
 
     const bool bFirst = InstalledGeneration.IsEmpty();
     FPendingGeneration Pending;
+    FPreparedReflectedGeneration Prepared;
     TMap<UClass*, FTypeBinding> Replacement;
     if (!ResolveGeneration(Root, Id, Pending, Error) ||
-        !(bFirst ? CheckRegistrationConflicts(Pending, Error) : BuildReplacementBindings(Pending, Replacement, Error)))
+        !(bFirst ? CheckRegistrationConflicts(Pending, Error) && PrepareReflectedGeneration(Pending, Prepared, Error)
+            : BuildReplacementBindings(Pending, Replacement, Error)))
     {
         return false;
     }
@@ -1033,6 +1609,10 @@ bool AdoptLockedGeneration(const FString& Root, const FString& Id, FString& Erro
         Error = TEXT("saved_package_changed");
         return false;
     }
+    if (bFirst && !PublishReflectedNames(Pending.ReflectedPlan, Prepared, Error))
+    {
+        return false;
+    }
     if (!WriteAdoptedIndex(Root, Id, Previous))
     {
         Error = TEXT("active_index_write_failed");
@@ -1040,7 +1620,7 @@ bool AdoptLockedGeneration(const FString& Root, const FString& Id, FString& Erro
     }
     if (bFirst)
     {
-        InstallResolvedGeneration(Root, Id, Pending, false, StartedAt);
+        InstallResolvedGeneration(Root, Id, Pending, Prepared, false, StartedAt);
     }
     else
     {
@@ -1137,8 +1717,6 @@ FAutoConsoleCommand CollectCommand(
     TEXT("Release retired UECling script DLLs whose manifest permits retirement and whose calls have ended."),
     FConsoleCommandDelegate::CreateStatic(&CollectRetiredGenerations));
 
-constexpr ERenameFlags ReinstanceRenameFlags = REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty;
-
 FName MakeDefaultObjectName(FName ClassName)
 {
     FNameBuilder Name;
@@ -1168,7 +1746,7 @@ bool PlanClassRenames(UPackage* Package, TArray<FAdditiveClassChange>& Changes, 
         Change.StagingName = MakeUniqueObjectName(Package, UClass::StaticClass(), TEXT("UEClingReinstanceNew"));
         if (!IsClassAtPath(Package, Change.OldClass, Change.Definition->Name) ||
             !IsClassPathAvailable(Package, Change.RetiredName) || !IsClassPathAvailable(Package, Change.StagingName) ||
-            !Change.OldClass->Rename(*Change.RetiredName.ToString(), nullptr, ReinstanceRenameFlags | REN_Test))
+            !CanRenameClassWithDefault(*Change.OldClass, Change.RetiredName))
         {
             Error = FString::Printf(TEXT("class_or_default_object_name_conflict name=%s"), *Change.Definition->Name.ToString());
             return false;
@@ -1196,7 +1774,8 @@ bool PublishReplacementClass(UPackage* Package, const FAdditiveClassChange& Chan
 }
 }
 
-bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&)> ReinstanceClasses)
+bool ReinstanceCurrentGeneration(TFunctionRef<bool(const TMap<UClass*, UClass*>&)> ReinstanceClasses,
+    const FString& StagedGeneration)
 {
     if (!IsInGameThread() || IsGarbageCollecting())
     {
@@ -1213,14 +1792,28 @@ bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&
     TGuardValue<bool> Updating(bUpdatingGeneration, true);
     const double StartedAt = FPlatformTime::Seconds();
     const FString Root = GetCacheDirectory();
+    HANDLE LockFile = OpenPublishLock(Root);
+    if (LockFile == INVALID_HANDLE_VALUE)
+    {
+        UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected reason=publish_lock_unavailable"));
+        return false;
+    }
+    ON_SCOPE_EXIT { ::CloseHandle(LockFile); };
+
     const TSharedPtr<FJsonObject> Index = ReadVersionedJson(Root / TEXT("active.json"));
-    FString Current;
-    if (!Index || !Index->TryGetStringField(TEXT("current"), Current) || !IsLeafName(Current))
+    FString Indexed;
+    if (!Index || !Index->TryGetStringField(TEXT("current"), Indexed) || !IsLeafName(Indexed))
     {
         UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=<invalid> reason=missing_or_invalid_index"));
         return false;
     }
-    if (Current.Equals(InstalledGeneration, ESearchCase::CaseSensitive))
+    const FString& Current = StagedGeneration.IsEmpty() ? Indexed : StagedGeneration;
+    if (!IsLeafName(Current) || (!StagedGeneration.IsEmpty() && !Indexed.Equals(InstalledGeneration, ESearchCase::CaseSensitive)))
+    {
+        UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected reason=invalid_staged_generation_or_active_index"));
+        return false;
+    }
+    if (Current.Equals(InstalledGeneration, ESearchCase::CaseSensitive) && StagedGeneration.IsEmpty())
     {
         UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=%s reason=already_installed"), *Current);
         return false;
@@ -1237,8 +1830,18 @@ bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&
     }
     if (Changes.IsEmpty())
     {
-        UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=%s reason=no_additive_layout_change"), *Current);
+        UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=%s reason=no_layout_change"), *Current);
         return false;
+    }
+    for (const FAdditiveClassChange& Change : Changes)
+    {
+        if (Change.OldClass->IsChildOf<UEngine>())
+        {
+            UE_LOG(LogClingScriptCache, Warning,
+                TEXT("script_cache reinstance=rejected generation=%s reason=engine_class_reinstance name=%s"),
+                *Current, *Change.Definition->Name.ToString());
+            return false;
+        }
     }
 
     UPackage* Package = FindPackage(nullptr, TypePackageName);
@@ -1249,6 +1852,91 @@ bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&
         return false;
     }
 
+    {
+        FWriteScopeLock Lock(BindingsLock);
+        if (InFlightCalls.GetValue() != 0)
+        {
+            UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=%s reason=script_call_in_progress"), *Current);
+            return false;
+        }
+        bReplacingClassLayout = true;
+    }
+    ON_SCOPE_EXIT
+    {
+        FWriteScopeLock Lock(BindingsLock);
+        bReplacingClassLayout = false;
+    };
+
+    FPreparedReflectedGeneration Reflected;
+    TMap<FName, UClass*> PreservedClasses;
+    for (const TPair<UClass*, FTypeBinding>& Entry : Replacement)
+    {
+        if (Entry.Value.Reflection)
+        {
+            PreservedClasses.Add(Entry.Key->GetFName(), Entry.Key);
+        }
+    }
+    if (!PrepareReflectedGeneration(Pending, Reflected, Error, &PreservedClasses))
+    {
+        UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=%s reason=%s"), *Current, *Error);
+        return false;
+    }
+    TMap<FName, FPreparedReflectedClass*> NewClasses;
+    for (int32 IndexInPlan = 0; IndexInPlan < Reflected.Classes.Num(); ++IndexInPlan)
+    {
+        FPreparedReflectedClass& Entry = Reflected.Classes[IndexInPlan];
+        if (Entry.bNewClass)
+        {
+            NewClasses.Add(Pending.ReflectedPlan.Classes[IndexInPlan].Name, &Entry);
+        }
+    }
+    const auto FindNativeBase = [](const UClass* Type)
+    {
+        while (Type && !Type->HasAnyClassFlags(CLASS_Native))
+        {
+            Type = Type->GetSuperClass();
+        }
+        return Type;
+    };
+    for (const FAdditiveClassChange& Change : Changes)
+    {
+        if (!Change.Definition->Reflection)
+        {
+            continue;
+        }
+        const UClass* Candidate = NewClasses.FindChecked(Change.Definition->Name)->Class.Get();
+        const UClass* OldClass = Change.OldClass;
+        if (FindNativeBase(OldClass) != FindNativeBase(Candidate) ||
+            Candidate->IsChildOf<UEngine>() ||
+            OldClass->ClassWithin != Candidate->ClassWithin ||
+            OldClass->HasAnyClassFlags(CLASS_Interface) != Candidate->HasAnyClassFlags(CLASS_Interface))
+        {
+            UE_LOG(LogClingScriptCache, Warning,
+                TEXT("script_cache reinstance=rejected generation=%s reason=incompatible_reflected_class_base name=%s"),
+                *Current, *Change.Definition->Name.ToString());
+            return false;
+        }
+    }
+    const bool bWriteIndex = (!StagedGeneration.IsEmpty() || !NewClasses.IsEmpty())
+        && !Current.Equals(InstalledGeneration, ESearchCase::CaseSensitive);
+    if (bWriteIndex && !Indexed.Equals(InstalledGeneration, ESearchCase::CaseSensitive))
+    {
+        // Older callers may publish the candidate before invoking the editor
+        // command. Preserve the live generation as the startup receipt until
+        // the structural mutation has completed.
+        FString Previous;
+        Index->TryGetStringField(TEXT("previous"), Previous);
+        if (!IsLeafName(Previous) || Previous == InstalledGeneration)
+        {
+            Previous.Reset();
+        }
+        if (!WriteAdoptedIndex(Root, InstalledGeneration, Previous))
+        {
+            UE_LOG(LogClingScriptCache, Warning, TEXT("script_cache reinstance=rejected generation=%s reason=active_index_write_failed"), *Current);
+            return false;
+        }
+    }
+
     TMap<UClass*, UClass*> ClassReplacements;
     ClassReplacements.Reserve(Changes.Num());
     // The editor reinstancer removes the old class's root. Retain it until
@@ -1257,8 +1945,18 @@ bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&
     OldClasses.Reserve(Changes.Num());
     for (FAdditiveClassChange& Change : Changes)
     {
-        FTypeBinding Binding;
-        Change.NewClass = CreateType(Package, Change.StagingName, RF_Transient, *Change.Definition, Binding);
+        FTypeBinding Binding{};
+        if (Change.Definition->Reflection)
+        {
+            FPreparedReflectedClass& Entry = *NewClasses.FindChecked(Change.Definition->Name);
+            Change.NewClass = Entry.Class.Get();
+            Change.NewClass->AddToRoot();
+            Binding = MoveTemp(Entry.Binding);
+        }
+        else
+        {
+            Change.NewClass = CreateType(Package, Change.StagingName, RF_Transient, *Change.Definition, Binding);
+        }
         Replacement.Add(Change.NewClass, MoveTemp(Binding));
         ClassReplacements.Add(Change.OldClass, Change.NewClass);
         OldClasses.Emplace(Change.OldClass);
@@ -1279,6 +1977,7 @@ bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&
 
     // After renaming begins, both sets of bindings must survive a partial
     // failure. Keep the previous receipt and reject subsequent updates.
+    Reflected.bAccepted = true;
     bReinstanceRequiresRestart = true;
     for (const FAdditiveClassChange& Change : Changes)
     {
@@ -1291,23 +1990,40 @@ bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&
         }
     }
 
-    ReinstanceClasses(ClassReplacements);
+    const auto RetainOldClasses = [&OldClasses]
+    {
+        for (const TStrongObjectPtr<UClass>& OldClass : OldClasses)
+        {
+            if (!OldClass->IsRooted())
+            {
+                OldClass->AddToRoot();
+            }
+        }
+    };
+    if (!ReinstanceClasses(ClassReplacements))
+    {
+        RetainOldClasses();
+        UE_LOG(LogClingScriptCache, Error,
+            TEXT("script_cache reinstance=failed generation=%s reason=editor_migration_failed requires_restart=1"), *Current);
+        return false;
+    }
     for (const FAdditiveClassChange& Change : Changes)
     {
         if (!IsClassAtPath(Package, Change.NewClass, Change.Definition->Name))
         {
-            for (const TStrongObjectPtr<UClass>& OldClass : OldClasses)
-            {
-                if (!OldClass->IsRooted())
-                {
-                    OldClass->AddToRoot();
-                }
-            }
+            RetainOldClasses();
             UE_LOG(LogClingScriptCache, Error,
                 TEXT("script_cache reinstance=failed generation=%s reason=class_path_changed_during_reinstance name=%s requires_restart=1"),
                 *Current, *Change.Definition->Name.ToString());
             return false;
         }
+    }
+    if (bWriteIndex && !WriteAdoptedIndex(Root, Current, InstalledGeneration))
+    {
+        RetainOldClasses();
+        UE_LOG(LogClingScriptCache, Error,
+            TEXT("script_cache reinstance=failed generation=%s reason=active_index_write_failed requires_restart=1"), *Current);
+        return false;
     }
 
     FGenerationLease PreviousLifetime;
@@ -1475,7 +2191,7 @@ bool StageAndAdopt(const FString&, const FString&, const FString&, const FString
     Error = TEXT("unsupported_platform");
     return false;
 }
-bool ReinstanceCurrentGeneration(TFunctionRef<void(const TMap<UClass*, UClass*>&)>) { return false; }
+bool ReinstanceCurrentGeneration(TFunctionRef<bool(const TMap<UClass*, UClass*>&)>, const FString&) { return false; }
 }
 
 #endif

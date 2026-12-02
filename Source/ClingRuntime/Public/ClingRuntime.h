@@ -29,6 +29,8 @@ public:
 
 	bool IsConfiguredScriptCacheUnavailable() const;
 	bool ReinstanceScriptCache(TFunctionRef<void(const TMap<UClass*, UClass*>&)> ReinstanceClasses);
+	bool ReinstanceScriptCache(const FString& StagedGeneration,
+		TFunctionRef<bool(const TMap<UClass*, UClass*>&)> ReinstanceClasses);
 	void SubmitSavedScriptAsset(const FString& PackageName, const FString& Source, const FString& SavedFilename);
 
 	CppImpl::CppInterpWrapper BaseInterp;

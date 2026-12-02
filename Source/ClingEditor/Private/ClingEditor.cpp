@@ -1,4 +1,5 @@
 #include "ClingEditor.h"
+#include "ClingScriptBlueprintDependencies.h"
 
 #include "ClingRuntime.h"
 #include "CppHighLight/CodeEditorStyle.h"
@@ -10,6 +11,7 @@
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "AssetToolsModule.h"
+#include "BlueprintEditorSettings.h"
 #include "CoreGlobals.h"
 #include "Editor.h"
 #include "GameMapsSettings.h"
@@ -41,8 +43,13 @@ FDelegateHandle StartupMapLoadHandle;
 TUniquePtr<FAutoConsoleCommand> ScriptCacheReinstanceCommand;
 const FName CachedScriptPackage(TEXT("/Script/UEClingCachedScripts"));
 
-void ReinstanceScriptCache()
+void ReinstanceScriptCache(const TArray<FString>& Arguments)
 {
+	if (Arguments.Num() > 1)
+	{
+		UE_LOG(LogClingScriptReinstance, Warning, TEXT("script_cache reinstance_editor=rejected reason=invalid_arguments"));
+		return;
+	}
 	if (!IsInGameThread() || !GIsEditor || !GEditor || !GIsRunning || GIsInitialLoad ||
 		IsRunningCommandlet() || IsEngineExitRequested())
 	{
@@ -90,10 +97,14 @@ void ReinstanceScriptCache()
 
 	UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_editor=started"));
 	const double StartedAt = FPlatformTime::Seconds();
-	const bool bApplied = Runtime->ReinstanceScriptCache([](const TMap<UClass*, UClass*>& OldToNewClasses)
+	const FString StagedGeneration = Arguments.IsEmpty() ? FString() : Arguments[0];
+	const bool bApplied = Runtime->ReinstanceScriptCache(StagedGeneration, [](const TMap<UClass*, UClass*>& OldToNewClasses)
 	{
 		UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_engine=started classes=%d"), OldToNewClasses.Num());
 		const double EngineStartedAt = FPlatformTime::Seconds();
+		UBlueprintEditorSettings* BlueprintSettings = GetMutableDefault<UBlueprintEditorSettings>();
+		TGuardValue<TEnumAsByte<ESaveOnCompile>> SaveOnCompile(BlueprintSettings->SaveOnCompile, SoC_Never);
+		FClingScriptBlueprintDependencies Dependencies(OldToNewClasses);
 		{
 			// Match the engine's Python-generated classes and scope BeginReload/EndReload to replacement.
 			FReload Reload(EActiveReloadType::Reinstancing, TEXT(""), *GLog);
@@ -104,9 +115,20 @@ void ReinstanceScriptCache()
 				Reload.NotifyChange(Class.Value, Class.Key);
 			}
 			Reload.Reinstance();
+			const TMap<UClass*, UClass*>& Reinstanced = Reload.GetReinstancedClasses();
+			for (const TPair<UClass*, UClass*>& Class : OldToNewClasses)
+			{
+				if (Reinstanced.FindRef(Class.Key) != Class.Value)
+				{
+					UE_LOG(LogClingScriptReinstance, Error, TEXT("script_cache reinstance_engine=failed reason=missing_replacement class=%s"),
+						*Class.Value->GetPathName());
+					return false;
+				}
+			}
 		}
 		UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_engine=complete elapsed_ms=%.3f"),
 			(FPlatformTime::Seconds() - EngineStartedAt) * 1000.0);
+		return Dependencies.Recompile();
 	});
 	UE_LOG(LogClingScriptReinstance, Display, TEXT("script_cache reinstance_editor=%s elapsed_ms=%.3f"),
 		bApplied ? TEXT("applied") : TEXT("rejected"), (FPlatformTime::Seconds() - StartedAt) * 1000.0);
@@ -213,8 +235,8 @@ void FClingEditorModule::StartupModule()
 	{
 		ScriptCacheReinstanceCommand = MakeUnique<FAutoConsoleCommand>(
 			TEXT("UECling.ScriptCache.Reinstance"),
-			TEXT("Apply the published UECling script class layout through experimental editor reinstancing."),
-			FConsoleCommandDelegate::CreateStatic(&ReinstanceScriptCache));
+			TEXT("Apply a staged UECling script class layout by generation ID. Without an ID, use the published index."),
+			FConsoleCommandWithArgsDelegate::CreateStatic(&ReinstanceScriptCache));
 	}
 	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
 	FClingCodeEditorStyle::Initialize();

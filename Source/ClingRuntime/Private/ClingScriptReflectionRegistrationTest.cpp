@@ -54,6 +54,28 @@ bool FClingScriptClassRegistrationPlanTest::RunTest(const FString& Parameters)
     InvalidBase = Base;
     InvalidBase.FunctionCount = 1;
     TestFalse(TEXT("Missing function table is rejected"), PlanClassRegistration(Types, Plan, Error));
+
+    using namespace UECling::ScriptCache;
+    const FReflectedPropertyType ObjectType{EReflectedPropertyKind::Object, "ProbeBase", nullptr, nullptr};
+    const FReflectedPropertyType ArrayType{EReflectedPropertyKind::Array, nullptr, &ObjectType, nullptr};
+    const FReflectedPropertyDescriptor References[]{{"Targets", &ArrayType, 0, nullptr}};
+    FReflectedTypeDescriptor Holder = Base;
+    Holder.Name = "ProbeHolder";
+    Holder.PropertyCount = 1;
+    Holder.Properties = References;
+    FReflectedTypeDescriptor Independent = Base;
+    Independent.Name = "Independent";
+    const FReflectedTypeDescriptor* DependencyTypes[]{&Child, &Holder, &Independent, &Base};
+    if (TestTrue(TEXT("Plan type dependencies"), PlanClassRegistration(DependencyTypes, Plan, Error)))
+    {
+        TSet<FName> Replacement;
+        Replacement.Add(FName(TEXT("ProbeBase")));
+        ExpandClassReplacementSet(Plan, Replacement);
+        TestEqual(TEXT("Only affected classes are replaced"), Replacement.Num(), 3);
+        TestTrue(TEXT("Include script subclass"), Replacement.Contains(FName(TEXT("ProbeChild"))));
+        TestTrue(TEXT("Include nested reference constraint"), Replacement.Contains(FName(TEXT("ProbeHolder"))));
+        TestFalse(TEXT("Preserve unrelated class"), Replacement.Contains(FName(TEXT("Independent"))));
+    }
     return true;
 }
 #endif
