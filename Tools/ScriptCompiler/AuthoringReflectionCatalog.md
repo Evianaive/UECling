@@ -4,6 +4,12 @@ A Win64 script DLL can export a V4 class catalog from `ClingScriptReflectionAbi.
 
 The Editor registers script classes under `/Script/UEClingCachedScripts`. A class named `BudgetTracker` has the UE object path `/Script/UEClingCachedScripts.BudgetTracker`. A parent, field constraint, or implemented interface can name another class in the generation, including a class declared later in the catalog. An external class uses its full UE object path. A Blueprint parent path points to its generated class export ending in `_C`.
 
+## C++ type identity
+
+`BudgetTracker` is a name in the runtime reflection registry. V4 creates its `UBlueprintGeneratedClass` and links its instance fields as `FProperty` objects. From C++, resolve its `UClass*` and pass it to `NewObject<UObject>(Outer, Class)`, or to `SpawnActor<AActor>()` for an Actor-derived class. A caller can also use a known native base as the template parameter.
+
+`NewObject<UBudgetTracker>(Outer)`, `UBudgetTracker::StaticClass()`, and direct C++ member access require a complete C++ class declaration and matching UE registration. This catalog supplies runtime reflection only. For a typed C++ implementation, the C++ compiler's object layout, the UE constructor, and the reflected field offsets must all describe the same object.
+
 ## A class and a reflected function
 
 ```cpp
