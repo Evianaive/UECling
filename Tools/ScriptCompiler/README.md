@@ -4,6 +4,8 @@ The ordinary asset-save path invokes `UEClingScriptCompiler --compile <response>
 
 See [the V4 reflection catalog](AuthoringReflectionCatalog.md) to publish a script DLL with reflected UObject classes, typed functions, interfaces and components. See [the V3 Actor catalog](AuthoringActorCatalog.md) for the fixed Actor and component descriptor.
 
+See [typed C++ script classes](AuthoringTypedScript.md) for the UE 5.9 prototype that compiles the original class and generates native UE registration through the Worker.
+
 The plan supplies the same Win64 target flags for all layers in a chain. Use separate directories for engine, shared template and project headers so that their include search paths can be scoped independently.
 
 ```json
