@@ -190,6 +190,7 @@ void ConstructDefaultComponents(const FObjectInitializer& Initializer, TConstArr
 {
     AActor* Actor = CastChecked<AActor>(Initializer.GetObj());
     TArray<TPair<FObjectProperty*, UObject*>, TInlineAllocator<8>> PropertyValues;
+    TArray<TPair<USceneComponent*, FName>, TInlineAllocator<8>> Attachments;
     USceneComponent* ScriptRoot = nullptr;
     for (const FDefaultComponent& Component : Components)
     {
@@ -212,6 +213,7 @@ void ConstructDefaultComponents(const FObjectInitializer& Initializer, TConstArr
             }
             else if (!Component.AttachParent.IsNone())
             {
+                Attachments.Emplace(Scene, Component.AttachParent);
                 if (USceneComponent* Attach = Cast<USceneComponent>(Actor->GetDefaultSubobjectByName(Component.AttachParent)))
                 {
                     Scene->SetupAttachment(Attach);
@@ -220,13 +222,37 @@ void ConstructDefaultComponents(const FObjectInitializer& Initializer, TConstArr
             Scene->SetRelativeLocation(Component.RelativeLocation);
         }
     }
-    if (ScriptRoot || !PropertyValues.IsEmpty())
+    if (ScriptRoot || !PropertyValues.IsEmpty() || !Attachments.IsEmpty())
     {
-        FObjectInitializer::Get().AddPropertyPostInitCallback([Actor, ScriptRoot, Values = MoveTemp(PropertyValues)]
+        FObjectInitializer::Get().AddPropertyPostInitCallback(
+            [Actor, ScriptRoot, Values = MoveTemp(PropertyValues), Links = MoveTemp(Attachments)]
         {
-            if (ScriptRoot && !Actor->GetRootComponent())
+            // Generated script classes can receive the archetype's direct
+            // component pointers after construction. Repair those links while
+            // preserving an instance-owned root or attachment from the archetype.
+            USceneComponent* Root = Actor->GetRootComponent();
+            if (ScriptRoot && (!Root || Root->GetOwner() != Actor))
             {
-                Actor->SetRootComponent(ScriptRoot);
+                USceneComponent* InstanceRoot = Root
+                    ? Cast<USceneComponent>(Actor->GetDefaultSubobjectByName(Root->GetFName())) : nullptr;
+                Actor->SetRootComponent(InstanceRoot ? InstanceRoot : ScriptRoot);
+            }
+            for (const TPair<USceneComponent*, FName>& Link : Links)
+            {
+                USceneComponent* Parent = Link.Key->GetAttachParent();
+                if (!Parent || Parent->GetOwner() != Actor)
+                {
+                    USceneComponent* InstanceParent = Parent
+                        ? Cast<USceneComponent>(Actor->GetDefaultSubobjectByName(Parent->GetFName())) : nullptr;
+                    if (!InstanceParent)
+                    {
+                        InstanceParent = Cast<USceneComponent>(Actor->GetDefaultSubobjectByName(Link.Value));
+                    }
+                    if (InstanceParent)
+                    {
+                        Link.Key->SetupAttachment(InstanceParent, Link.Key->GetAttachSocketName());
+                    }
+                }
             }
             for (const TPair<FObjectProperty*, UObject*>& Entry : Values)
             {
