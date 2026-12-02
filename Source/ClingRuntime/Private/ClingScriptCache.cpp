@@ -9,6 +9,7 @@
 #include "Containers/Ticker.h"
 #include "CoreGlobals.h"
 #include "Dom/JsonObject.h"
+#include "Engine/BlueprintGeneratedClass.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
@@ -731,7 +732,11 @@ UClass* CreateType(UPackage* Package, FName ObjectName, EObjectFlags ObjectFlags
     const FCachedType& Definition, FTypeBinding& Binding)
 {
     UClass* Parent = GetNativeParent(Definition.ParentKind);
-    UClass* Type = NewObject<UClass>(Package, ObjectName, ObjectFlags);
+    // UE's persistent event-frame collector treats every non-native class in
+    // a Blueprint's ancestry as a UBlueprintGeneratedClass. Script classes
+    // bring their own reflected layout and have no source Blueprint asset.
+    UBlueprintGeneratedClass* Type = NewObject<UBlueprintGeneratedClass>(Package, ObjectName, ObjectFlags);
+    Type->bCooked = true;
     Type->SetSuperStruct(Parent);
     Type->ClassWithin = Parent->ClassWithin;
     Type->ClassConfigName = Parent->ClassConfigName;
@@ -775,6 +780,7 @@ UClass* CreateType(UPackage* Package, FName ObjectName, EObjectFlags ObjectFlags
     {
         IntProperties[Index]->SetPropertyValue_InContainer(DefaultObject, Definition.IntProperties[Index].DefaultValue);
     }
+    Type->UpdateCustomPropertyListForPostConstruction();
     Type->AddToRoot();
     Binding = {Value, Definition.ParentKind, Definition.DefaultValue, Definition.Evaluate,
         Definition.EvaluateActor, Definition.IntProperties, {}};
