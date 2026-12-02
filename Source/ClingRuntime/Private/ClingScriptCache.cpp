@@ -44,6 +44,7 @@
 #include "UObject/Stack.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
+#include "UObject/UObjectArray.h"
 #include "UObject/UObjectGlobals.h"
 #include "Windows/WindowsHWrapper.h"
 
@@ -1010,21 +1011,32 @@ struct FPreparedReflectedGeneration
             {
                 continue;
             }
+            UBlueprintGeneratedClass* Class = Entry.Class.Get();
             if (Entry.bPublished)
             {
                 // The candidate did not become active. Its public names must
                 // be free for a prior generation or a retry.
-                UBlueprintGeneratedClass* Class = Entry.Class.Get();
                 if (!Class->Rename(*Entry.StagingName.ToString(), nullptr, ReinstanceRenameFlags)
                     || !IsClassAtPath(Class->GetOutermost(), Class, Entry.StagingName))
                 {
                     bReinstanceRequiresRestart = true;
                     UE_LOG(LogClingScriptCache, Error, TEXT("script_cache rollback=failed class=%s requires_restart=1"),
                         *Class->GetName());
+                    continue;
                 }
             }
-            FWriteScopeLock Lock(BindingsLock);
-            ReflectedConstruction.Remove(Entry.Class.Get());
+            // The object array can still expose a rejected class until GC.
+            // Keep its weak-keyed constructor plan valid for that lifetime.
+            Class->ClassFlags |= CLASS_Hidden | CLASS_Deprecated | CLASS_NotPlaceable;
+            if (!Class->IsRooted() && !GUObjectArray.IsDisregardForGC(Class))
+            {
+                if (UObject* Default = Class->GetDefaultObject(false);
+                    Default && !Default->IsRooted() && !GUObjectArray.IsDisregardForGC(Default))
+                {
+                    Default->MarkAsGarbage();
+                }
+                Class->MarkAsGarbage();
+            }
         }
     }
 };
