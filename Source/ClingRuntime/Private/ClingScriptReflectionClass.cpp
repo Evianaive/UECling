@@ -87,7 +87,7 @@ bool AllowsBlueprintImplementation(const UClass& Interface)
         return Interface.GetBoolMetaDataHierarchical(IsBlueprintBase);
     }
 #endif
-    if (Interface.IsA<UBlueprintGeneratedClass>())
+    if (Cast<UBlueprintGeneratedClass>(&Interface))
     {
         return true;
     }
@@ -220,7 +220,7 @@ bool HasSupportedParent(const UClass& Type, const UClass& Parent, bool bInterfac
         {
             return true;
         }
-        if (!Ancestor->IsA<UBlueprintGeneratedClass>())
+        if (!Cast<UBlueprintGeneratedClass>(Ancestor))
         {
             return false;
         }
