@@ -43,6 +43,7 @@ public:
 	static FClingRuntimeModule& Get();
 
 	FClingInterpreterPool& GetPool() { return InterpreterPool; }
+	void InvalidatePCHProfile(FName PCHProfile);
 
 	FClingSemanticInfoProvider* GetSemanticInfoProvider(CppImpl::CppInterpWrapper& InInterp);
 	FClingSemanticInfoProvider* GetDefaultSemanticInfoProvider();
@@ -53,7 +54,7 @@ public:
 	static CppImpl::CppInterpWrapper StartInterpreterInternal(FName PCHProfile = TEXT("Default"));
 
 private:
-	bool PrepareDeferredCompiler(FName PCHProfile);
+	bool PrepareCompilerProfile(FName PCHProfile);
 	void LogStartupReady();
 
 	FCriticalSection CppInterOpLock;

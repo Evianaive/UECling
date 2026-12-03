@@ -114,44 +114,24 @@ void UClingSetting::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
 
-	if (PropertyChangedEvent.Property)
+	if (!FModuleManager::Get().IsModuleLoaded(TEXT("ClingRuntime")))
 	{
-		FName PropertyName = PropertyChangedEvent.Property->GetFName();
-		if (PropertyName == GET_MEMBER_NAME_CHECKED(UClingSetting, DefaultPCHProfile))
-		{
-			if (FModuleManager::Get().IsModuleLoaded(TEXT("ClingRuntime")))
-			{
-				FClingRuntimeModule::Get().GetPool().Invalidate(TEXT("Default"), true);
-			}
-		}
-		else if (PropertyName == GET_MEMBER_NAME_CHECKED(UClingSetting, PCHProfiles))
-		{
-			if (FModuleManager::Get().IsModuleLoaded(TEXT("ClingRuntime")))
-			{
-				const int32 ArrayIndex = PropertyChangedEvent.GetArrayIndex(PropertyName.ToString());
-				if (ArrayIndex != INDEX_NONE && PCHProfiles.IsValidIndex(ArrayIndex))
-				{
-					FClingRuntimeModule::Get().GetPool().Invalidate(PCHProfiles[ArrayIndex].ProfileName, true);
-				}
-				else
-				{
-					if (PropertyChangedEvent.ChangeType == EPropertyChangeType::ArrayAdd)
-					{
-						FClingRuntimeModule::Get().GetPool().Refill();
-					}
-					else if (PropertyChangedEvent.ChangeType == EPropertyChangeType::ArrayRemove || 
-							 PropertyChangedEvent.ChangeType == EPropertyChangeType::ArrayClear)
-					{
-						FClingRuntimeModule::Get().GetPool().Refill();
-					}
-					else
-					{
-						FClingRuntimeModule::Get().GetPool().Shutdown();
-						FClingRuntimeModule::Get().GetPool().Refill();
-					}
-				}
-			}
-		}
+		return;
+	}
+
+	const FName MemberName = PropertyChangedEvent.GetMemberPropertyName();
+	if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, DefaultPCHProfile))
+	{
+		const bool bRenamed = PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(FClingPCHProfile, ProfileName);
+		FClingRuntimeModule::Get().InvalidatePCHProfile(bRenamed ? NAME_None : DefaultPCHProfile.ProfileName);
+	}
+	else if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, PCHProfiles))
+	{
+		const int32 Index = PropertyChangedEvent.GetArrayIndex(MemberName.ToString());
+		const FName PropertyName = PropertyChangedEvent.GetPropertyName();
+		const bool bProfileEdited = PCHProfiles.IsValidIndex(Index) && PropertyName != MemberName
+			&& PropertyName != GET_MEMBER_NAME_CHECKED(FClingPCHProfile, ProfileName);
+		FClingRuntimeModule::Get().InvalidatePCHProfile(bProfileEdited ? PCHProfiles[Index].ProfileName : NAME_None);
 	}
 }
 #endif
@@ -430,6 +410,10 @@ static bool WriteProfileResponseFile(UClingSetting& Settings, const FClingPCHPro
 {
 	TArray<FString> RspLines;
 	GenerateCommonRspContent(RspLines, &Settings);
+	if (Profile.bInstantiateTemplates)
+	{
+		RspLines.Add(TEXT("-fpch-instantiate-templates"));
+	}
 
 	const FString PCHPath = Profile.GetPCHHeaderPath().Replace(TEXT("\\"), TEXT("/"));
 	const FString RspPath = Profile.GetRspFilePath();
@@ -542,6 +526,11 @@ void UClingSetting::GeneratePCH(bool bForce)
 
 void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 {
+	TryGeneratePCHForProfile(ProfileName, bForce);
+}
+
+bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce)
+{
 	SCOPED_NAMED_EVENT(GeneratePCH, FColor::Red)
 	const double StartSeconds = FPlatformTime::Seconds();
 	const FClingPCHProfile& Profile = GetProfile(ProfileName);
@@ -549,7 +538,7 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 	GeneratePCHHeaderFileForProfile(ProfileName, false);
 	if (!WriteProfileResponseFile(*this, Profile))
 	{
-		return;
+		return false;
 	}
 
 	auto& FM = FFileManagerGeneric::Get();
@@ -565,13 +554,13 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 	if (!FM.FileExists(*PCHSourcePath) || !FM.FileExists(*RspPath) || !FM.FileExists(*GetGlobalBuildDefinsPath()))
 	{
 		UE_LOG(LogCling, Error, TEXT("PCH [%s] is missing generated compile settings"), *ProfileName.ToString());
-		return;
+		return false;
 	}
 	if (!bForce && FM.FileExists(*PCHBinaryPath) && BuildGlobalDefinesTime <= PCHTime && PCHSourceFileTime <= PCHTime && ResponseFileTime <= PCHTime)
 	{
 		UE_LOG(LogCling, Log, TEXT("PCH [%s] generation skipped in %.3f ms (timestamps up to date): %s"),
 			*ProfileName.ToString(), (FPlatformTime::Seconds() - StartSeconds) * 1000.0, *PCHBinaryPath);
-		return;
+		return true;
 	}
 
 	const double CompilerStartSeconds = FPlatformTime::Seconds();
@@ -583,10 +572,11 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 	{
 		UE_LOG(LogCling, Error, TEXT("PCH [%s] generation failed (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
 			*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
-		return;
+		return false;
 	}
 	UE_LOG(LogCling, Log, TEXT("PCH [%s] generated (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
 		*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
+	return true;
 }
 
 void UClingSetting::GenerateAllPCHProfiles(bool bForce)

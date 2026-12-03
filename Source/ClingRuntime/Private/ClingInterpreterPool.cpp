@@ -204,6 +204,19 @@ void FClingInterpreterPool::Invalidate(FName PCHProfile, bool bRefill)
 	}
 }
 
+void FClingInterpreterPool::InvalidateAll()
+{
+	TMap<FName, FProfilePool> Discarded;
+	{
+		FScopeLock Lock(&PoolLock);
+		Discarded = MoveTemp(Pools);
+	}
+	for (auto& Pair : Discarded)
+	{
+		DeleteInterpreters(Pair.Value.Available);
+	}
+}
+
 void FClingInterpreterPool::Shutdown()
 {
 	{
@@ -215,16 +228,7 @@ void FClingInterpreterPool::Shutdown()
 	{
 		FPlatformProcess::Sleep(0.01f);
 	}
-
-	TMap<FName, FProfilePool> Discarded;
-	{
-		FScopeLock Lock(&PoolLock);
-		Discarded = MoveTemp(Pools);
-	}
-	for (auto& Pair : Discarded)
-	{
-		DeleteInterpreters(Pair.Value.Available);
-	}
+	InvalidateAll();
 }
 
 void FClingInterpreterPool::CleanOrphanedPools()

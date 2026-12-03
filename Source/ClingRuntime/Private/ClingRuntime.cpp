@@ -49,9 +49,16 @@ void FClingRuntimeModule::StartupModule()
 	StartupReadyHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FClingRuntimeModule::LogStartupReady);
 	if (!bDeferCompilerStartup)
 	{
-		Setting->RefreshIncludePaths();
-		Setting->GenerateAllPCHProfiles();
-		BaseInterp = StartInterpreterInternal();
+		const FName DefaultProfileName = Setting->DefaultPCHProfile.ProfileName;
+		const bool bDefaultReady = PrepareCompilerProfile(DefaultProfileName);
+		for (const FClingPCHProfile& Profile : Setting->PCHProfiles)
+		{
+			PrepareCompilerProfile(Profile.ProfileName);
+		}
+		if (bDefaultReady)
+		{
+			BaseInterp = StartInterpreterInternal(DefaultProfileName);
+		}
 		InterpreterPool.Refill();
 	}
 	CppImpl::CppInterpWrapper::EnableDebugOutput();
@@ -123,7 +130,36 @@ CppImpl::CppInterpWrapper& FClingRuntimeModule::EnsureBaseInterpreter()
 	return BaseInterp;
 }
 
-bool FClingRuntimeModule::PrepareDeferredCompiler(FName PCHProfile)
+void FClingRuntimeModule::InvalidatePCHProfile(FName PCHProfile)
+{
+	{
+		FScopeLock Lock(&CompilerPreparationLock);
+		if (PCHProfile.IsNone())
+		{
+			PreparedPCHProfiles.Reset();
+			InterpreterPool.InvalidateAll();
+		}
+		else
+		{
+			PreparedPCHProfiles.Remove(PCHProfile);
+			InterpreterPool.Invalidate(PCHProfile);
+		}
+	}
+
+	if (!bDeferCompilerStartup)
+	{
+		if (PCHProfile.IsNone())
+		{
+			InterpreterPool.Refill();
+		}
+		else
+		{
+			InterpreterPool.Prewarm(PCHProfile);
+		}
+	}
+}
+
+bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile)
 {
 	FScopeLock Lock(&CompilerPreparationLock);
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
@@ -140,8 +176,7 @@ bool FClingRuntimeModule::PrepareDeferredCompiler(FName PCHProfile)
 	}
 	if (!PreparedPCHProfiles.Contains(Profile.ProfileName) || !FPaths::FileExists(Profile.GetPCHBinaryPath()))
 	{
-		Setting->GeneratePCHForProfile(Profile.ProfileName);
-		if (!FPaths::FileExists(Profile.GetPCHBinaryPath()))
+		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName))
 		{
 			return false;
 		}
@@ -152,7 +187,7 @@ bool FClingRuntimeModule::PrepareDeferredCompiler(FName PCHProfile)
 
 CppImpl::CppInterpWrapper FClingRuntimeModule::StartNewInterp(FName PCHProfile)
 {
-	if (bDeferCompilerStartup && !PrepareDeferredCompiler(PCHProfile))
+	if (!PrepareCompilerProfile(PCHProfile))
 	{
 		return {};
 	}

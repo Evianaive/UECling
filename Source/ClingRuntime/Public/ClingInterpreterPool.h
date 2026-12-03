@@ -38,6 +38,7 @@ public:
 
 	/** Invalidate pool for a specific profile and optionally refill */
 	void Invalidate(FName PCHProfile, bool bRefill = false);
+	void InvalidateAll();
 
 	/** Remove pools that are no longer defined in settings */
 	void CleanOrphanedPools();

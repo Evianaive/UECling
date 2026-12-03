@@ -24,6 +24,10 @@ struct FClingPCHProfile
 	UPROPERTY(EditAnywhere, Config, Category = "PCH")
 	TArray<FString> AdditionalIncludeFiles;
 
+	/** Perform pending template instantiations while building this profile's PCH. */
+	UPROPERTY(EditAnywhere, Config, Category = "PCH")
+	bool bInstantiateTemplates = false;
+
 	/** Custom runtime arguments for interpreters using this PCH */
 	UPROPERTY(EditAnywhere, Config, Category = "PCH")
 	TArray<FString> RuntimeArgs;
@@ -209,6 +213,7 @@ public:
 	void GeneratePCH(bool bForce = false);
 	UFUNCTION(BlueprintCallable, CallInEditor, meta=(DisplayName="Generate PCH (Profile)"))
 	void GeneratePCHForProfile(FName ProfileName, bool bForce = false);
+	bool TryGeneratePCHForProfile(FName ProfileName, bool bForce = false);
 
 	/** Generate all enabled PCH profiles */
 	UFUNCTION(BlueprintCallable)
