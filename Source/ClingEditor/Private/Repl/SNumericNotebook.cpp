@@ -147,6 +147,7 @@ void SClingNotebookCell::UpdateCellUI()
 				.Padding(10, 0)
 				[
 					SNew(SCheckBox)
+					.Visibility_Lambda([this]() { return CellData->bStandaloneWorker ? EVisibility::Collapsed : EVisibility::Visible; })
 					.IsChecked_Lambda([this]() { return CellData->bExecuteInGameThread ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
 					.OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) { CellData->bExecuteInGameThread = (NewState == ECheckBoxState::Checked); })
 					.IsEnabled_Lambda([this]() {
@@ -158,6 +159,25 @@ void SClingNotebookCell::UpdateCellUI()
 						.ToolTipText(INVTEXT("Execute this cell in GameThread. Necessary if code creates UI."))
 					]
 				]
+
+#if PLATFORM_WINDOWS
+				+SHorizontalBox::Slot()
+				.AutoWidth()
+				.VAlign(VAlign_Center)
+				.Padding(10, 0)
+				[
+					SNew(SCheckBox)
+					.IsEnabled_Lambda([this]() { return NotebookAsset && !NotebookAsset->IsCellReadOnly(CellIndex); })
+					.IsChecked_Lambda([this]() { return CellData->bStandaloneWorker ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState State) {
+						NotebookAsset->SetCellStandaloneWorker(CellIndex, State == ECheckBoxState::Checked);
+					})
+					.ToolTipText(INVTEXT("Build this standalone C++ translation unit with the configured Worker and run its exported entry point."))
+					[
+						SNew(STextBlock).Text(INVTEXT("Standalone Worker"))
+					]
+				]
+#endif
 
 				// 空间填充
 				+SHorizontalBox::Slot()
@@ -181,8 +201,9 @@ void SClingNotebookCell::UpdateCellUI()
 				.Padding(2.0f)
 				[
 					SNew(SButton)
-					.Text(INVTEXT("Run To Here"))
-					.ToolTipText(INVTEXT("Execute from start to this cell"))
+					.Text_Lambda([this]() { return CellData->bStandaloneWorker ? INVTEXT("Build and Run") : INVTEXT("Run To Here"); })
+					.ToolTipText_Lambda([this]() { return CellData->bStandaloneWorker
+						? INVTEXT("Build and execute this standalone cell") : INVTEXT("Execute the Notebook session up to this cell"); })
 					.OnClicked(this, &SClingNotebookCell::OnRunToHereButtonClicked)
 					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
 					.IsEnabled_Lambda([this]() {
@@ -196,6 +217,7 @@ void SClingNotebookCell::UpdateCellUI()
 				[
 					SNew(SButton)
 					.Text(INVTEXT("Undo To Here"))
+					.Visibility_Lambda([this]() { return CellData->bStandaloneWorker ? EVisibility::Collapsed : EVisibility::Visible; })
 					.ToolTipText(INVTEXT("Undo this cell and all subsequent cells"))
 					.OnClicked(this, &SClingNotebookCell::OnUndoToHereButtonClicked)
 					.ButtonStyle(FAppStyle::Get(), "SimpleButton")

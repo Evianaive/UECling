@@ -163,6 +163,10 @@ struct FClingNotebookCellData
 	UPROPERTY(EditAnywhere, Category = "Cling")
 	bool bExecuteInGameThread = false;
 
+	/** Compile this independent translation unit with the configured Win64 Worker. */
+	UPROPERTY(EditAnywhere, Category = "Cling")
+	bool bStandaloneWorker = false;
+
 	UPROPERTY(Transient)
 	EClingCellCompilationState CompilationState = EClingCellCompilationState::Idle;
 
@@ -247,6 +251,7 @@ private:
 	// Parameters are copied into the coroutine frame (unlike lambda captures which
 	// store a pointer to the stack-allocated closure object).
 	static ClingCoro::TClingTask<void> ProcessCellCoro(TWeakObjectPtr<UClingNotebook> WeakThis, int32 CellIndex);
+	static ClingCoro::TClingTask<void> RunStandaloneCellCoro(TWeakObjectPtr<UClingNotebook> WeakThis, int32 CellIndex);
 
 #if WITH_EDITOR
 	void UpdateCellSignatures(int32 CellIndex);
@@ -261,6 +266,7 @@ public:
 	void AddNewCell(int32 InIndex = -1);
 	void DeleteCell(int32 InIndex);
 	void SetCellContent(int32 InIndex, const FString& NewContent);
+	void SetCellStandaloneWorker(int32 InIndex, bool bStandalone);
 
 	// Execution Logic
 	void RunCell(int32 InIndex);
@@ -287,6 +293,7 @@ public:
 
 private:
 	CppImpl::CppInterpWrapper Interpreter;
+	bool bIsRunningStandaloneWorker = false;
 	// The prior results before this cell remain visible while their code replays.
 	int32 FirstInvalidatedCell = INDEX_NONE;
 	int32 ReplayCompletedThroughCell = INDEX_NONE;

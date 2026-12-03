@@ -69,3 +69,48 @@ To use the same plan for COFF generation, add `objects` and `links` entries. Eac
 The linker uses the given object and library order. Specify every required static or import library, including CRT and Windows SDK libraries, with its concrete path. Use `inputs` to track files referenced by linker options, such as a module definition file. Omitting a required library produces an ordinary linker error. Adding or changing the contents of an input rebuilds its dependent actions. An already cached COFF object can be reused with multiple link targets.
 
 The driver returns paths without publishing the DLL to UE. Builds using the same cache are serialized with a process-held file lock. On success stdout contains JSON with absolute layer, object, DLL and PDB paths. Logs and response files are kept with each artifact. Failed actions leave the preceding cache entry in place. Artifacts are written under generation directories to keep parent paths stable. Clear the cache only when no build or consumer is using it.
+
+## Standalone Notebook cells
+
+On a Win64 Editor project, enable **Standalone Worker** on a Notebook cell and select **Build and Run**. The cell is a complete C++ translation unit. Its DLL must export a synchronous `extern "C" int UEClingNotebookRun()` entry point. The Notebook calls it on the game thread and shows the return value and the build log. The DLL is unloaded when the call returns, so the entry point must release its objects and callbacks before returning.
+
+Create `Config/UEClingNotebookWorker.json`. Set `engine_changelist` to the current UE build, `python` to the absolute path of Python 3.12 or newer, and `plan` to the project-relative or absolute build plan path.
+
+```json
+{
+  "version": 1,
+  "engine_changelist": 60738873,
+  "python": "C:/Python312/python.exe",
+  "plan": "Config/NotebookWorkerPlan.json"
+}
+```
+
+A minimal `Config/NotebookWorkerPlan.json` for a plugin installed in the project's `Plugins/UECling` directory is:
+
+```json
+{
+  "version": 1,
+  "directory": "..",
+  "worker": "Plugins/UECling/Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe",
+  "objects": [
+    {
+      "id": "notebook_cell",
+      "arguments": ["--target=x86_64-pc-windows-msvc", "-std=c++17", "-g", "-gcodeview"]
+    }
+  ],
+  "links": [
+    { "id": "notebook", "objects": ["notebook_cell"], "arguments": ["/NOENTRY"] }
+  ]
+}
+```
+
+```cpp
+extern "C" __declspec(dllexport) int UEClingNotebookRun()
+{
+    return 42;
+}
+```
+
+The Notebook supplies an immutable source snapshot for `notebook_cell` and gives each cell its own object and link entries under `Saved/UECling/NotebookWorker/Cache`. Add the plan's engine and project PCH layers, explicit import libraries, and optional shared objects for cells which use them. The shared layers and objects are reused across cells. Re-running a cell reuses valid outputs and still invokes the entry point. A failed build leaves the previous DLL on disk and shows the error without invoking that DLL.
+
+Standalone cells run individually. Ordinary **Run To Here** skips them and continues to use the Notebook's live interpreter for the remaining cells.

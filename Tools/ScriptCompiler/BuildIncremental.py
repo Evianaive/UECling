@@ -285,12 +285,43 @@ def validate_names(nodes, label):
         raise ValueError(f"Duplicate {label} id")
 
 
+def bind_notebook_cell(plan, key, source, cache):
+    if not NAME_PATTERN.fullmatch(key) or len(key) > 96:
+        raise ValueError("Invalid Notebook cell cache key")
+    source = Path(source).resolve(strict=True)
+    cache = Path(cache).resolve()
+    if not source.is_file() or source.suffix.lower() != ".cpp":
+        raise ValueError("The Notebook snapshot must be a C++ source file")
+
+    objects = plan.get("objects", [])
+    validate_names(objects, "object")
+    cell = next((node for node in objects if node["id"] == "notebook_cell"), None)
+    links = [node for node in plan.get("links", []) if node["id"] == "notebook"]
+    if cell is None or len(links) != 1 or links[0]["objects"].count("notebook_cell") != 1:
+        raise ValueError("The plan must have a notebook_cell object in the notebook link target")
+
+    link = links[0]
+    object_id = f"notebook-cell-{key}"
+    link_id = f"notebook-{key}"
+    cell["id"] = object_id
+    cell["source"] = str(source)
+    link["id"] = link_id
+    link["objects"] = [object_id if name == "notebook_cell" else name for name in link["objects"]]
+    plan["links"] = [link]
+    plan["cache"] = str(cache)
+    return link_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
-    plan_path = parser.parse_args().plan.resolve()
+    parser.add_argument("--notebook-cell", nargs=3, metavar=("KEY", "SOURCE", "CACHE"),
+                        help="Build an independent Notebook cell with the plan's notebook target")
+    options = parser.parse_args()
+    plan_path = options.plan.resolve()
     try:
         plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+        notebook_link = bind_notebook_cell(plan, *options.notebook_cell) if options.notebook_cell else None
         build = Build(plan_path, plan)
         link_nodes = plan.get("links", [])
         validate_names(link_nodes, "link")
@@ -298,12 +329,15 @@ def main():
             layers = build.pch_layers(plan.get("pch_layers", []))
             objects = build.objects(plan.get("objects", []), layers)
             links = {node["id"]: build.link(node, objects) for node in link_nodes}
-        print(json.dumps({
+        result = {
             "pch_layers": {name: str(path) for name, path in layers.items()},
             "objects": {name: str(path) for name, path in objects.items()},
             "links": {name: {kind: str(path) for kind, path in outputs.items()}
                       for name, outputs in links.items()},
-        }, indent=2))
+        }
+        if notebook_link:
+            result["notebook_dll"] = str(links[notebook_link]["dll"])
+        print(json.dumps(result, indent=2))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"{error}\n")
 

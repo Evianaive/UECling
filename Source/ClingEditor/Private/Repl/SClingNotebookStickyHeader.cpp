@@ -116,6 +116,7 @@ void SClingNotebookStickyHeader::UpdateHeader()
 			.Padding(10, 0)
 			[
 				SNew(SCheckBox)
+				.Visibility_Lambda([this]() { return CellData->bStandaloneWorker ? EVisibility::Collapsed : EVisibility::Visible; })
 				.IsChecked_Lambda([this]() {
 					return CellData->bExecuteInGameThread ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 				})
@@ -149,7 +150,7 @@ void SClingNotebookStickyHeader::UpdateHeader()
 			.Padding(2.0f)
 			[
 				SNew(SButton)
-				.Text(INVTEXT("Run To Here"))
+				.Text_Lambda([this]() { return CellData->bStandaloneWorker ? INVTEXT("Build and Run") : INVTEXT("Run To Here"); })
 				.OnClicked(this, &SClingNotebookStickyHeader::OnRunToHereButtonClicked)
 				.ButtonStyle(FAppStyle::Get(), "SimpleButton")
 				.IsEnabled_Lambda([this]() {
@@ -163,6 +164,7 @@ void SClingNotebookStickyHeader::UpdateHeader()
 			[
 				SNew(SButton)
 				.Text(INVTEXT("Undo To Here"))
+				.Visibility_Lambda([this]() { return CellData->bStandaloneWorker ? EVisibility::Collapsed : EVisibility::Visible; })
 				.OnClicked(this, &SClingNotebookStickyHeader::OnUndoToHereButtonClicked)
 				.ButtonStyle(FAppStyle::Get(), "SimpleButton")
 				.IsEnabled_Lambda([this]() {

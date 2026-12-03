@@ -1,4 +1,5 @@
 #include "ClingNotebook.h"
+#include "ClingNotebookWorker.h"
 #include "ClingRuntime.h"
 #include "ClingSetting.h"
 #include "ClingCoroUtils.h"
@@ -1870,6 +1871,10 @@ void UClingNotebook::ResetExecutionStateForReplay(int32 InFirstInvalidatedCell)
 	for (int32 Index = InFirstInvalidatedCell; Index < Cells.Num(); ++Index)
 	{
 		FClingNotebookCellData& Cell = Cells[Index];
+		if (Cell.bStandaloneWorker)
+		{
+			continue;
+		}
 		Cell.CompilationState = EClingCellCompilationState::Idle;
 		Cell.LastCompilationResult = FClingCellCompilationResult();
 		Cell.bHasOutput = false;
@@ -2302,8 +2307,16 @@ void UClingNotebook::SetCellContent(int32 InIndex, const FString& NewContent)
 		return;
 	}
 
-	const bool bNeedsReplay = DoesCellEditRequireReplay(InIndex);
+	const bool bStandalone = Cells[InIndex].bStandaloneWorker;
+	const bool bNeedsReplay = !bStandalone && DoesCellEditRequireReplay(InIndex);
 	Cells[InIndex].Content = NewContent;
+	if (bStandalone)
+	{
+		Cells[InIndex].CompilationState = EClingCellCompilationState::Idle;
+		Cells[InIndex].LastCompilationResult = {};
+		Cells[InIndex].bHasOutput = false;
+		Cells[InIndex].Output.Reset();
+	}
 	if (bNeedsReplay)
 	{
 		ResetExecutionStateForReplay(InIndex);
@@ -2314,15 +2327,60 @@ void UClingNotebook::SetCellContent(int32 InIndex, const FString& NewContent)
 	}
 }
 
+void UClingNotebook::SetCellStandaloneWorker(int32 InIndex, bool bStandalone)
+{
+	if (bIsCompiling || !Cells.IsValidIndex(InIndex) || Cells[InIndex].bStandaloneWorker == bStandalone)
+	{
+		return;
+	}
+	if (DoesCellEditRequireReplay(InIndex))
+	{
+		ResetExecutionStateForReplay(InIndex);
+	}
+	FClingNotebookCellData& Cell = Cells[InIndex];
+	Cell.bStandaloneWorker = bStandalone;
+	Cell.CompilationState = EClingCellCompilationState::Idle;
+	Cell.LastCompilationResult = {};
+	Cell.bHasOutput = false;
+	Cell.Output.Reset();
+#if WITH_EDITORONLY_DATA
+	Cell.SavedSignatures.Signatures.Reset();
+#endif
+	MarkPackageDirty();
+}
+
 void UClingNotebook::RunCell(int32 InIndex)
 {
-	RunToHere(InIndex);
+	if (!Cells.IsValidIndex(InIndex))
+	{
+		return;
+	}
+	if (!Cells[InIndex].bStandaloneWorker)
+	{
+		RunToHere(InIndex);
+		return;
+	}
+	if (bIsCompiling)
+	{
+		return;
+	}
+	EnsureCellIds();
+	bIsCompiling = true;
+	bIsRunningStandaloneWorker = true;
+	Cells[InIndex].CompilationState = EClingCellCompilationState::Compiling;
+	CompilingCells.Add(InIndex);
+	RunStandaloneCellCoro(this, InIndex).Launch(TEXT("NotebookStandaloneWorker"));
 }
 
 void UClingNotebook::RunToHere(int32 InIndex)
 {
-	if (!Cells.IsValidIndex(InIndex))
+	if (!Cells.IsValidIndex(InIndex) || bIsRunningStandaloneWorker)
 	{
+		return;
+	}
+	if (Cells[InIndex].bStandaloneWorker)
+	{
+		RunCell(InIndex);
 		return;
 	}
 
@@ -2330,7 +2388,7 @@ void UClingNotebook::RunToHere(int32 InIndex)
 	const int32 FirstCell = bReplaying ? ReplayCompletedThroughCell + 1 : 0;
 	for (int32 Index = FirstCell; Index <= InIndex; ++Index)
 	{
-		if (!CompilingCells.Contains(Index)
+		if (!Cells[Index].bStandaloneWorker && !CompilingCells.Contains(Index)
 			&& (bReplaying || Cells[Index].CompilationState != EClingCellCompilationState::Completed))
 		{
 			ExecutionQueue.Add(Index);
@@ -2346,10 +2404,58 @@ void UClingNotebook::RunToHere(int32 InIndex)
 	}
 }
 
+ClingCoro::TClingTask<void> UClingNotebook::RunStandaloneCellCoro(
+	TWeakObjectPtr<UClingNotebook> WeakThis, int32 CellIndex)
+{
+	UClingNotebook* Notebook = WeakThis.Get();
+	if (!Notebook)
+	{
+		co_return;
+	}
+	if (!Notebook->Cells.IsValidIndex(CellIndex))
+	{
+		Notebook->CompilingCells.Remove(CellIndex);
+		Notebook->bIsRunningStandaloneWorker = false;
+		Notebook->bIsCompiling = false;
+		co_return;
+	}
+	const FGuid CellId = Notebook->Cells[CellIndex].CellId;
+	const FString Source = Notebook->Cells[CellIndex].Content;
+	FClingCellCompilationResult Output = co_await ClingNotebookWorker::Run(
+		WeakThis, Notebook->GetPathName(), CellId, Source);
+	Notebook = WeakThis.Get();
+	if (!Notebook)
+	{
+		co_return;
+	}
+	Notebook->CompilingCells.Remove(CellIndex);
+	Notebook->bIsRunningStandaloneWorker = false;
+	Notebook->bIsCompiling = false;
+	if (FClingNotebookCellData* Cell = Notebook->Cells.FindByPredicate([&](const FClingNotebookCellData& Candidate)
+	{
+		return Candidate.CellId == CellId && Candidate.bStandaloneWorker;
+	}))
+	{
+		Cell->CompilationState = EClingCellCompilationState::Idle;
+		if (Cell->Content != Source)
+		{
+			co_return;
+		}
+		Cell->Output = Output.ErrorOutput;
+		Cell->bHasOutput = true;
+		if (Output.bSuccess)
+		{
+			Cell->CompilationState = EClingCellCompilationState::Completed;
+		}
+		Cell->LastCompilationResult = MoveTemp(Output);
+		Notebook->MarkPackageDirty();
+	}
+}
+
 void UClingNotebook::UndoToHere(int32 InIndex)
 {
 	if (!Cells.IsValidIndex(InIndex)) return;
-	if (bIsCompiling) return;
+	if (bIsCompiling || Cells[InIndex].bStandaloneWorker) return;
 
 	// A cell can create more than one partial translation unit (for example
 	// callable wrappers), so counting Undo() operations is not reliable. Start
@@ -2466,6 +2572,7 @@ FClingNotebookCellData* UClingNotebook::GetSelectedCellData()
 bool UClingNotebook::IsCellReadOnly(int32 Index) const
 {
 	if (!Cells.IsValidIndex(Index)) return false;
+	if (Cells[Index].bStandaloneWorker) return bIsCompiling;
 	if (bIsCompiling || Index < FirstInvalidatedCell) return true;
 
 	for (int32 i = Index; i < Cells.Num(); ++i)
