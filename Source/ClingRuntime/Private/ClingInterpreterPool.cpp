@@ -1,4 +1,4 @@
-﻿// Copyright Epic Games, Inc. All Rights Reserved.
+// Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "ClingInterpreterPool.h"
 #include "ClingRuntime.h"
@@ -7,47 +7,103 @@
 #include "HAL/PlatformProcess.h"
 #include "ClingLog/ClingLog.h"
 
-FClingInterpreterPool::FClingInterpreterPool()
-	: TotalInFlight(0)
-	, bShuttingDown(false)
+namespace
 {
+void DeleteInterpreters(TArray<CppImpl::CppInterpWrapper>& Interpreters)
+{
+	for (CppImpl::CppInterpWrapper& Interpreter : Interpreters)
+	{
+		if (Interpreter.IsValid())
+		{
+			Interpreter.DeleteInterpreter();
+		}
+	}
 }
+}
+
+FClingInterpreterPool::FClingInterpreterPool() = default;
 
 FClingInterpreterPool::~FClingInterpreterPool()
 {
 	Shutdown();
 }
 
-ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireAsync(FName PCHProfile)
+FClingInterpreterPool::FProfilePool& FClingInterpreterPool::FindOrAddPool(FName PCHProfile)
 {
-	if (PCHProfile.IsNone()) PCHProfile = TEXT("Default");
+	FProfilePool& Pool = Pools.FindOrAdd(PCHProfile);
+	if (Pool.Generation == 0)
+	{
+		Pool.Generation = ++LastGeneration;
+	}
+	return Pool;
+}
 
-	// 1. Try immediate
-	CppImpl::CppInterpWrapper Found = TryAcquireImmediate(PCHProfile);
+ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireAsync(FName PCHProfile, bool bRefillOnHit)
+{
+	if (PCHProfile.IsNone())
+	{
+		PCHProfile = TEXT("Default");
+	}
+
+	CppImpl::CppInterpWrapper Found = TryAcquireImmediate(PCHProfile, bRefillOnHit);
 	if (Found.IsValid())
 	{
 		co_return Found;
 	}
 
-	// 2. Pool miss, need to create. Ensure we are in a background thread for creation.
 	co_await ClingCoro::MoveToBackgroundTask();
 
-	double StartTime = FPlatformTime::Seconds();
-	UE_LOG(LogCling, Log, TEXT("[InterpPool] Pool miss for [%s], creating new interpreter..."), *PCHProfile.ToString());
+	// A warm interpreter may have become available while the caller was moving to this thread.
+	Found = TryAcquireImmediate(PCHProfile, bRefillOnHit);
+	if (Found.IsValid())
+	{
+		co_return Found;
+	}
 
-	// Use the central creation logic in RuntimeModule
+	uint64 Generation;
+	{
+		FScopeLock Lock(&PoolLock);
+		if (bShuttingDown.load())
+		{
+			co_return CppImpl::CppInterpWrapper();
+		}
+		FProfilePool& Pool = FindOrAddPool(PCHProfile);
+		Generation = Pool.Generation;
+		++Pool.InFlight;
+		TotalInFlight.fetch_add(1);
+	}
+
+	const double StartTime = FPlatformTime::Seconds();
+	UE_LOG(LogCling, Log, TEXT("[InterpPool] Pool miss for [%s], creating new interpreter..."), *PCHProfile.ToString());
 	CppImpl::CppInterpWrapper NewInterp = CreateNew(PCHProfile);
-	
-	double Duration = FPlatformTime::Seconds() - StartTime;
+
+	bool bCurrent;
+	{
+		FScopeLock Lock(&PoolLock);
+		FProfilePool* Pool = Pools.Find(PCHProfile);
+		const bool bSameGeneration = Pool && Pool->Generation == Generation;
+		bCurrent = bSameGeneration && !bShuttingDown.load();
+		if (bSameGeneration)
+		{
+			--Pool->InFlight;
+		}
+	}
+	if (!bCurrent && NewInterp.IsValid())
+	{
+		NewInterp.DeleteInterpreter();
+		NewInterp = {};
+	}
+
+	const double Duration = FPlatformTime::Seconds() - StartTime;
 	if (NewInterp.IsValid())
 	{
 		UE_LOG(LogCling, Log, TEXT("[InterpPool] Created new interpreter for [%s] in %.2f seconds."), *PCHProfile.ToString(), Duration);
 	}
 	else
 	{
-		UE_LOG(LogCling, Error, TEXT("[InterpPool] Failed to create interpreter for [%s]."), *PCHProfile.ToString());
+		UE_LOG(LogCling, Warning, TEXT("[InterpPool] No interpreter available for [%s]."), *PCHProfile.ToString());
 	}
-
+	TotalInFlight.fetch_sub(1);
 	co_return NewInterp;
 }
 
@@ -58,131 +114,128 @@ CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHPr
 
 CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHProfile, bool bRefillOnHit)
 {
-	if (PCHProfile.IsNone()) PCHProfile = TEXT("Default");
-
-	FScopeLock Lock(&PoolLock);
-	if (TArray<CppImpl::CppInterpWrapper>* Pool = PooledInterps.Find(PCHProfile))
+	if (PCHProfile.IsNone())
 	{
-		if (Pool->Num() > 0)
+		PCHProfile = TEXT("Default");
+	}
+
+	CppImpl::CppInterpWrapper Interpreter;
+	{
+		FScopeLock Lock(&PoolLock);
+		FProfilePool* Pool = Pools.Find(PCHProfile);
+		if (!bShuttingDown.load() && Pool && !Pool->Available.IsEmpty())
 		{
-			CppImpl::CppInterpWrapper Interp = Pool->Pop();
-			if (bRefillOnHit)
-			{
-				AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this]() { Refill(); });
-			}
-			return Interp;
+			Interpreter = Pool->Available.Pop();
 		}
 	}
-	return CppImpl::CppInterpWrapper();
+
+	if (bRefillOnHit && Interpreter.IsValid())
+	{
+		Prewarm(PCHProfile);
+	}
+	return Interpreter;
 }
 
 void FClingInterpreterPool::Refill()
 {
-	if (bShuttingDown.load()) return;
-
-	UClingSetting* Settings = GetMutableDefault<UClingSetting>();
-	TArray<const FClingPCHProfile*> AllProfiles;
-	AllProfiles.Add(&Settings->DefaultPCHProfile);
-	for (const auto& Profile : Settings->PCHProfiles)
+	const UClingSetting* Settings = GetDefault<UClingSetting>();
+	Prewarm(Settings->DefaultPCHProfile.ProfileName);
+	for (const FClingPCHProfile& Profile : Settings->PCHProfiles)
 	{
-		AllProfiles.Add(&Profile);
-	}
-
-	for (const FClingPCHProfile* Profile : AllProfiles)
-	{
-		if (!Profile->bEnabled || Profile->PoolSize <= 0) continue;
-
-		FName ProfileName = Profile->ProfileName;
-		int32 TargetSize = Profile->PoolSize;
-		
-		int32 ToCreate = 0;
-		{
-			FScopeLock Lock(&PoolLock);
-			int32 Current = 0;
-			if (TArray<CppImpl::CppInterpWrapper>* Pool = PooledInterps.Find(ProfileName))
-			{
-				Current += Pool->Num();
-			}
-			if (int32* InFlight = PoolInFlightPerProfile.Find(ProfileName))
-			{
-				Current += *InFlight;
-			}
-			
-			ToCreate = FMath::Max(0, TargetSize - Current);
-			if (ToCreate > 0)
-			{
-				PoolInFlightPerProfile.FindOrAdd(ProfileName) += ToCreate;
-				TotalInFlight.fetch_add(ToCreate);
-			}
-		}
-
-		for (int32 i = 0; i < ToCreate; ++i)
-		{
-			AsyncTask(ENamedThreads::AnyBackgroundHiPriTask, [this, ProfileName]()
-			{
-				CreatePoolEntry(ProfileName);
-			});
-		}
+		Prewarm(Profile.ProfileName);
 	}
 }
 
-void FClingInterpreterPool::Invalidate(FName PCHProfile, bool bRefill /*= false*/)
+void FClingInterpreterPool::Prewarm(FName PCHProfile)
 {
-	if (PCHProfile.IsNone()) PCHProfile = TEXT("Default");
+	const FClingPCHProfile& Profile = GetDefault<UClingSetting>()->GetProfile(PCHProfile);
+	if (!Profile.bEnabled || Profile.PoolSize <= 0)
+	{
+		return;
+	}
+
+	PCHProfile = Profile.ProfileName;
+	uint64 Generation;
+	int32 ToCreate;
 	{
 		FScopeLock Lock(&PoolLock);
-		if (TArray<CppImpl::CppInterpWrapper>* Pool = PooledInterps.Find(PCHProfile))
+		if (bShuttingDown.load())
 		{
-			for (CppImpl::CppInterpWrapper& Interp : *Pool)
-			{
-				if (Interp.IsValid())
-				{
-					Interp.DeleteInterpreter();
-				}
-			}
-			Pool->Empty();
+			return;
+		}
+
+		FProfilePool& Pool = FindOrAddPool(PCHProfile);
+		Generation = Pool.Generation;
+		ToCreate = FMath::Max(0, Profile.PoolSize - Pool.Available.Num() - Pool.InFlight);
+		Pool.InFlight += ToCreate;
+		TotalInFlight.fetch_add(ToCreate);
+	}
+
+	for (int32 Index = 0; Index < ToCreate; ++Index)
+	{
+		AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [this, PCHProfile, Generation]()
+		{
+			CreatePoolEntry(PCHProfile, Generation);
+		});
+	}
+}
+
+void FClingInterpreterPool::Invalidate(FName PCHProfile, bool bRefill)
+{
+	if (PCHProfile.IsNone())
+	{
+		PCHProfile = TEXT("Default");
+	}
+
+	TArray<CppImpl::CppInterpWrapper> Discarded;
+	{
+		FScopeLock Lock(&PoolLock);
+		if (FProfilePool* Pool = Pools.Find(PCHProfile))
+		{
+			Discarded = MoveTemp(Pool->Available);
+			Pools.Remove(PCHProfile);
 		}
 	}
+	DeleteInterpreters(Discarded);
+
 	if (bRefill)
 	{
-		Refill();
+		Prewarm(PCHProfile);
 	}
 }
 
 void FClingInterpreterPool::Shutdown()
 {
-	bShuttingDown.store(true);
+	{
+		FScopeLock Lock(&PoolLock);
+		bShuttingDown.store(true);
+	}
 
-	// Wait for in-flight creations
 	while (TotalInFlight.load() > 0)
 	{
 		FPlatformProcess::Sleep(0.01f);
 	}
 
-	FScopeLock Lock(&PoolLock);
-	for (auto& Pair : PooledInterps)
+	TMap<FName, FProfilePool> Discarded;
 	{
-		for (CppImpl::CppInterpWrapper& Interp : Pair.Value)
-		{
-			if (Interp.IsValid())
-			{
-				Interp.DeleteInterpreter();
-			}
-		}
-		Pair.Value.Empty();
+		FScopeLock Lock(&PoolLock);
+		Discarded = MoveTemp(Pools);
 	}
-	PooledInterps.Empty();
+	for (auto& Pair : Discarded)
+	{
+		DeleteInterpreters(Pair.Value.Available);
+	}
 }
 
 void FClingInterpreterPool::CleanOrphanedPools()
 {
-	UClingSetting* Settings = GetMutableDefault<UClingSetting>();
+	const UClingSetting* Settings = GetDefault<UClingSetting>();
 	TSet<FName> ValidProfiles;
 	if (Settings->DefaultPCHProfile.bEnabled && Settings->DefaultPCHProfile.PoolSize > 0)
 	{
-		ValidProfiles.Add(TEXT("Default"));
+		ValidProfiles.Add(Settings->DefaultPCHProfile.ProfileName);
 	}
-	for (const auto& Profile : Settings->PCHProfiles)
+	for (const FClingPCHProfile& Profile : Settings->PCHProfiles)
 	{
 		if (Profile.bEnabled && Profile.PoolSize > 0)
 		{
@@ -190,83 +243,55 @@ void FClingInterpreterPool::CleanOrphanedPools()
 		}
 	}
 
-	TArray<FName> ToRemove;
+	TArray<CppImpl::CppInterpWrapper> Discarded;
 	{
 		FScopeLock Lock(&PoolLock);
-		for (auto& Pair : PooledInterps)
+		for (auto It = Pools.CreateIterator(); It; ++It)
 		{
-			if (!ValidProfiles.Contains(Pair.Key))
+			if (!ValidProfiles.Contains(It.Key()))
 			{
-				for (CppImpl::CppInterpWrapper& Interp : Pair.Value)
-				{
-					if (Interp.IsValid())
-					{
-						Interp.DeleteInterpreter();
-					}
-				}
-				Pair.Value.Empty();
-				ToRemove.Add(Pair.Key);
+				Discarded.Append(MoveTemp(It.Value().Available));
+				It.RemoveCurrent();
 			}
 		}
-		for (const FName& Key : ToRemove)
-		{
-			PooledInterps.Remove(Key);
-			PoolInFlightPerProfile.Remove(Key);
-		}
 	}
+	DeleteInterpreters(Discarded);
 }
 
 CppImpl::CppInterpWrapper FClingInterpreterPool::CreateNew(FName PCHProfile)
 {
-	// Forward to module as it has access to the lock and StartInternal
 	return FClingRuntimeModule::Get().StartNewInterp(PCHProfile);
 }
 
-void FClingInterpreterPool::CreatePoolEntry(FName PCHProfile)
+void FClingInterpreterPool::CreatePoolEntry(FName PCHProfile, uint64 Generation)
 {
-	if (bShuttingDown.load())
 	{
 		FScopeLock Lock(&PoolLock);
-		if (int32* InFlight = PoolInFlightPerProfile.Find(PCHProfile)) (*InFlight)--;
-		TotalInFlight.fetch_sub(1);
-		return;
+		const FProfilePool* Pool = Pools.Find(PCHProfile);
+		if (bShuttingDown.load() || !Pool || Pool->Generation != Generation)
+		{
+			TotalInFlight.fetch_sub(1);
+			return;
+		}
 	}
 
 	CppImpl::CppInterpWrapper NewInterp = CreateNew(PCHProfile);
-
-	// Validate that profile is still enabled/desired
-	bool bProfileStillValid = false;
 	{
-		UClingSetting* Settings = GetMutableDefault<UClingSetting>();
-		if (PCHProfile == TEXT("Default"))
+		FScopeLock Lock(&PoolLock);
+		if (FProfilePool* Pool = Pools.Find(PCHProfile); Pool && Pool->Generation == Generation)
 		{
-			bProfileStillValid = Settings->DefaultPCHProfile.bEnabled && Settings->DefaultPCHProfile.PoolSize > 0;
-		}
-		else
-		{
-			for (const auto& Profile : Settings->PCHProfiles)
+			--Pool->InFlight;
+			if (!bShuttingDown.load() && NewInterp.IsValid())
 			{
-				if (Profile.ProfileName == PCHProfile)
-				{
-					bProfileStillValid = Profile.bEnabled && Profile.PoolSize > 0;
-					break;
-				}
+				Pool->Available.Add(NewInterp);
+				NewInterp = {};
 			}
 		}
 	}
 
+	if (NewInterp.IsValid())
 	{
-		FScopeLock Lock(&PoolLock);
-		if (!bShuttingDown.load() && bProfileStillValid && NewInterp.IsValid())
-		{
-			PooledInterps.FindOrAdd(PCHProfile).Add(NewInterp);
-		}
-		else if (NewInterp.IsValid())
-		{
-			NewInterp.DeleteInterpreter();
-		}
-
-		if (int32* InFlight = PoolInFlightPerProfile.Find(PCHProfile)) (*InFlight)--;
-		TotalInFlight.fetch_sub(1);
+		NewInterp.DeleteInterpreter();
 	}
+	TotalInFlight.fetch_sub(1);
 }
