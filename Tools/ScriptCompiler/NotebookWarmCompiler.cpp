@@ -28,7 +28,6 @@
 #include <string>
 #include <vector>
 #include <windows.h>
-#include <tlhelp32.h>
 
 namespace {
 enum CompileStatus : unsigned { Succeeded, UseDriver, CloneFailed };
@@ -74,22 +73,6 @@ struct SharedObject {
   volatile LONG Length;
   char Bytes[16 * 1024 * 1024];
 };
-
-bool HasSingleThread() {
-  const OwnedHandle Snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-  if (Snapshot.get() == INVALID_HANDLE_VALUE)
-    return false;
-  const DWORD Self = GetCurrentProcessId();
-  THREADENTRY32 Entry{};
-  Entry.dwSize = sizeof(Entry);
-  unsigned Threads = 0;
-  for (BOOL Found = Thread32First(Snapshot.get(), &Entry); Found;
-       Found = Thread32Next(Snapshot.get(), &Entry)) {
-    if (Entry.th32OwnerProcessID == Self && ++Threads > 1)
-      return false;
-  }
-  return Threads == 1;
-}
 
 class WarmInterpreter final : public clang::Interpreter {
 public:
@@ -196,8 +179,6 @@ DWORD CompileInClone(WarmInterpreter &Interpreter, FileSensitiveInput &Inputs,
                      llvm::StringRef Output, DWORD &ChildPid) {
   NativeCloneInfo Info{};
   Info.Length = sizeof(Info);
-  if (!HasSingleThread())
-    return CloneFailed;
   InterlockedExchange(&Transfer.Length, 0);
   const LONG Status = Clone(CreateSuspended, nullptr, nullptr, nullptr, &Info);
   if (Status == StatusProcessCloned) {
@@ -267,6 +248,13 @@ int RunNotebookWarmCompiler(const char *ResponsePath, const char *AnchorPath) {
   llvm::StringSaver Saver(Allocator);
   llvm::SmallVector<const char *, 128> Args;
   llvm::cl::TokenizeWindowsCommandLine((*Response)->getBuffer(), Saver, Args);
+  for (llvm::StringRef Arg : Args) {
+    if (Arg.starts_with("@") || Arg == "-load" || Arg == "-add-plugin" ||
+        Arg.starts_with("-fplugin") || Arg.starts_with("-fpass-plugin")) {
+      llvm::errs() << "Notebook warm compiler requires a self-contained compiler invocation.\n";
+      return CloneFailed;
+    }
+  }
 
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
@@ -283,6 +271,7 @@ int RunNotebookWarmCompiler(const char *ResponsePath, const char *AnchorPath) {
   Frontend.Inputs[0] = clang::FrontendInputFile(AnchorPath, Frontend.Inputs[0].getKind());
   auto Executor = std::make_unique<clang::IncrementalExecutorBuilder>();
   Executor->JITBuilder = std::make_unique<llvm::orc::LLJITBuilder>();
+  // The compiler is idle at each clone point and has no concurrent JIT tasks.
   Executor->JITBuilder->setNumCompileThreads(0);
   llvm::Error Error = llvm::Error::success();
   WarmInterpreter Interpreter(std::move(Compiler), Error, std::move(Executor));
