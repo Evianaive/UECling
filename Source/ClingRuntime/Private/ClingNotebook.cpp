@@ -1856,7 +1856,7 @@ bool UClingNotebook::DoesCellEditRequireReplay(int32 CellIndex) const
 
 	for (int32 Index = CellIndex; Index < Cells.Num(); ++Index)
 	{
-		if (Cells[Index].CompilationState == EClingCellCompilationState::Completed)
+		if (!Cells[Index].bStandaloneWorker && Cells[Index].CompilationState == EClingCellCompilationState::Completed)
 		{
 			return true;
 		}
