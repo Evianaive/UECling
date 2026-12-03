@@ -16,6 +16,7 @@
 #include "Engine/Engine.h"
 #include "CppInterOp/CppInterOp.h"
 #include "ClingSetting.h"
+#include "ClingNotebookWorker.h"
 #include "ClingSavedScriptCompiler.h"
 #include "ClingScriptCache.h"
 #include "ClingLog/ClingLog.h"
@@ -70,6 +71,7 @@ void FClingRuntimeModule::StartupModule()
 
 void FClingRuntimeModule::ShutdownModule()
 {
+	ClingNotebookWorker::Shutdown();
 	ClingSavedScriptCompiler::Shutdown();
 	FCoreDelegates::GetOnPostEngineInit().Remove(StartupReadyHandle);
 	InterpreterPool.Shutdown();

@@ -4,6 +4,7 @@
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -12,6 +13,8 @@
 #include "Misc/SecureHash.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "Templates/Atomic.h"
 #endif
 
 namespace ClingNotebookWorker
@@ -32,6 +35,155 @@ struct FBuildResult
 	FString Dll;
 	FString Output;
 };
+
+class FNotebookBuildSession
+{
+public:
+	~FNotebookBuildSession() { Close(); }
+
+	FBuildResult Request(const FString& Python, const FString& Driver, const FString& Directory,
+		const FString& Plan, const FString& CellKey, const FString& Input, const FString& Cache)
+	{
+		FScopeLock Lock(&Mutex);
+		if (bStopping.Load())
+		{
+			return {{}, TEXT("The Notebook Worker session is shutting down.")};
+		}
+		if (!Open(Python, Driver, Directory))
+		{
+			return {{}, TEXT("Could not start the Notebook Worker build driver.")};
+		}
+
+		const TSharedRef<FJsonObject> Command = MakeShared<FJsonObject>();
+		Command->SetStringField(TEXT("plan"), Plan);
+		Command->SetStringField(TEXT("key"), CellKey);
+		Command->SetStringField(TEXT("source"), Input);
+		Command->SetStringField(TEXT("cache"), Cache);
+		FString Message;
+		auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Message);
+		FJsonSerializer::Serialize(Command, Writer);
+		if (!FPlatformProcess::WritePipe(CommandPipe, Message))
+		{
+			Close();
+			return {{}, TEXT("The Notebook Worker build driver closed its request pipe.")};
+		}
+
+		const double Deadline = FPlatformTime::Seconds() + 300.0;
+		FString Reply;
+		while (!bStopping.Load() && FPlatformTime::Seconds() < Deadline)
+		{
+			Reply += FPlatformProcess::ReadPipe(ResultPipe);
+			int32 EndOfReply = INDEX_NONE;
+			if (Reply.FindChar(TEXT('\n'), EndOfReply))
+			{
+				TSharedPtr<FJsonObject> Response;
+				bool bSuccess = false;
+				FBuildResult Result;
+				if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Reply.Left(EndOfReply)), Response)
+					&& Response && Response->TryGetBoolField(TEXT("success"), bSuccess)
+					&& Response->TryGetStringField(TEXT("log"), Result.Output))
+				{
+					if (!bSuccess)
+					{
+						Result.Output = TEXT("Notebook Worker build failed.\n") + Result.Output;
+						return Result;
+					}
+					if (Response->TryGetStringField(TEXT("notebook_dll"), Result.Dll))
+					{
+						return Result;
+					}
+				}
+				Close();
+				return {{}, TEXT("Invalid reply from the Notebook Worker build driver.\n") + Reply.Left(2048)};
+			}
+			if (Reply.Len() > 4 * 1024 * 1024 || !FPlatformProcess::IsProcRunning(Process))
+			{
+				break;
+			}
+			FPlatformProcess::SleepNoStats(0.005f);
+		}
+		Close();
+		return {{}, TEXT("The Notebook Worker build driver stopped responding.\n") + Reply.Left(2048)};
+	}
+
+	void Shutdown()
+	{
+		bStopping.Store(true);
+		FScopeLock Lock(&Mutex);
+		Close();
+	}
+
+private:
+	bool Open(const FString& Python, const FString& Driver, const FString& Directory)
+	{
+		const FString Args = FString::Printf(TEXT("-X utf8 \"%s\" --notebook-server"), *Driver);
+		if (Process.IsValid() && Python == RunningPython && Args == RunningArguments && Directory == RunningDirectory
+			&& FPlatformProcess::IsProcRunning(Process))
+		{
+			return true;
+		}
+		Close();
+		void* ChildResultPipe = nullptr;
+		void* ChildCommandPipe = nullptr;
+		ON_SCOPE_EXIT { FPlatformProcess::ClosePipe(ChildCommandPipe, ChildResultPipe); };
+		if (!FPlatformProcess::CreatePipe(ResultPipe, ChildResultPipe) ||
+			!FPlatformProcess::CreatePipe(ChildCommandPipe, CommandPipe, true))
+		{
+			Close();
+			return false;
+		}
+		Process = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0,
+			*Directory, ChildResultPipe, ChildCommandPipe);
+		if (!Process.IsValid())
+		{
+			Close();
+			return false;
+		}
+		RunningPython = Python;
+		RunningArguments = Args;
+		RunningDirectory = Directory;
+		return true;
+	}
+
+	void Close()
+	{
+		// EOF lets the driver release its warm compiler before the pipe handles close.
+		FPlatformProcess::ClosePipe(nullptr, CommandPipe);
+		CommandPipe = nullptr;
+		if (Process.IsValid())
+		{
+			const double Deadline = FPlatformTime::Seconds() + 3.0;
+			while (FPlatformProcess::IsProcRunning(Process) && FPlatformTime::Seconds() < Deadline)
+			{
+				FPlatformProcess::ReadPipe(ResultPipe);
+				FPlatformProcess::SleepNoStats(0.01f);
+			}
+			if (FPlatformProcess::IsProcRunning(Process))
+			{
+				FPlatformProcess::TerminateProc(Process, true);
+			}
+			FPlatformProcess::CloseProc(Process);
+			Process.Reset();
+		}
+		FPlatformProcess::ClosePipe(ResultPipe, nullptr);
+		ResultPipe = nullptr;
+	}
+
+	FCriticalSection Mutex;
+	TAtomic<bool> bStopping{false};
+	FProcHandle Process;
+	void* CommandPipe = nullptr;
+	void* ResultPipe = nullptr;
+	FString RunningPython;
+	FString RunningArguments;
+	FString RunningDirectory;
+};
+
+FNotebookBuildSession& GetBuildSession()
+{
+	static FNotebookBuildSession Instance;
+	return Instance;
+}
 
 FString HashText(const FString& Text)
 {
@@ -96,36 +248,19 @@ FBuildResult Build(const FString& Driver, const FString& AssetPath, FGuid CellId
 		return {{}, FString::Printf(TEXT("Could not write the Notebook source snapshot: %s"), *Input)};
 	}
 
-	static FCriticalSection BuildLock;
-	FScopeLock Lock(&BuildLock);
-	const FString Args = FString::Printf(TEXT("-X utf8 \"%s\" \"%s\" --notebook-cell %s \"%s\" \"%s\""),
-		*Driver, *Plan, *CellKey, *Input, *Cache);
-	FString StdOut, StdErr;
-	int32 ExitCode = INDEX_NONE;
-	if (!FPlatformProcess::ExecProcess(*Python, *Args, &ExitCode, &StdOut, &StdErr, *Directory, true))
+	FBuildResult Built = GetBuildSession().Request(Python, Driver, Directory, Plan, CellKey, Input, Cache);
+	if (Built.Dll.IsEmpty())
 	{
-		return {{}, TEXT("Could not start the Notebook Worker build driver.")};
+		return Built;
 	}
-	if (ExitCode != 0)
-	{
-		return {{}, FString::Printf(TEXT("Notebook Worker build failed (%d).\n%s"), ExitCode, *StdErr)};
-	}
-
-	TSharedPtr<FJsonObject> Output;
-	FString Dll;
-	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(StdOut), Output) || !Output.IsValid() ||
-		!Output->TryGetStringField(TEXT("notebook_dll"), Dll) || FPaths::IsRelative(Dll))
-	{
-		return {{}, TEXT("The Notebook Worker build did not return a DLL.")};
-	}
-	FPaths::NormalizeFilename(Dll);
-	if (!FPaths::CollapseRelativeDirectories(Dll) || !FPaths::IsUnderDirectory(Dll, Cache) ||
-		!Dll.EndsWith(TEXT(".dll"), ESearchCase::IgnoreCase) || !FPaths::FileExists(Dll))
+	FPaths::NormalizeFilename(Built.Dll);
+	if (FPaths::IsRelative(Built.Dll) || !FPaths::CollapseRelativeDirectories(Built.Dll) ||
+		!FPaths::IsUnderDirectory(Built.Dll, Cache) || !Built.Dll.EndsWith(TEXT(".dll"), ESearchCase::IgnoreCase) ||
+		!FPaths::FileExists(Built.Dll))
 	{
 		return {{}, TEXT("The Notebook Worker returned an invalid cache artifact.")};
 	}
-	StdErr.TrimStartAndEndInline();
-	return {MoveTemp(Dll), MoveTemp(StdErr)};
+	return Built;
 }
 #endif
 }
@@ -177,6 +312,13 @@ ClingCoro::TClingTask<FClingCellCompilationResult> Run(
 	co_return Result(MoveTemp(Output), true);
 #else
 	co_return Result(TEXT("Standalone Notebook Worker cells require a Win64 Editor."));
+#endif
+}
+
+void Shutdown()
+{
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	GetBuildSession().Shutdown();
 #endif
 }
 }

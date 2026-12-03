@@ -2,6 +2,8 @@
 
 The ordinary asset-save path invokes `UEClingScriptCompiler --compile <response> [...] --link <response>`. For builds with explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.12 or newer and a worker built from this directory.
 
+Build the worker with matching Win64 LLVM, Clang and LLD CMake packages and the paired `CPPINTEROP_ARTIFACT_ROOT`. Copy the resulting `UEClingScriptCompiler.exe` and its paired `clangCppInterOp.dll` together.
+
 The plan supplies the same Win64 target flags for all layers in a chain. Use separate directories for engine, shared template and project headers so that their include search paths can be scoped independently.
 
 ```json
@@ -116,3 +118,11 @@ extern "C" __declspec(dllexport) int UEClingNotebookRun()
 The Notebook supplies an immutable source snapshot for `notebook_cell` and gives each cell its own object and link entries under `Saved/UECling/NotebookWorker/Cache`. Add the plan's engine and project PCH layers, explicit import libraries, and optional shared objects for cells which use them. The shared layers and objects are reused across cells. Re-running a cell reuses valid outputs and still invokes the entry point. A failed build leaves the previous DLL on disk and shows the error without invoking that DLL.
 
 Standalone cells run individually. Ordinary **Run To Here** skips them and continues to use the Notebook's live interpreter for the remaining cells.
+
+### Warm Worker and on-disk checkpoints
+
+To use the warm path, set `"notebook_warm": true` in the standalone build plan and set the `notebook_cell` object's `pch` field to its final PCH layer. For the engine/project example above, use `"pch": "project"` and keep that layer's compiler flags compatible with the cell's flags.
+
+The build driver keeps one compatible Win64 compiler parent ready per Editor. It prepares the parent from the cached incremental PCH chain. Each eligible edited cell compiles in a separate clone, and the regular linker combines that object's COFF with the plan's cached objects. Notebook output identifies when a parent is prepared and when a clone produced an object. Consecutive edits reuse the parent until a toolchain, compiler option or PCH change requires a new generation.
+
+After reopening the Editor, the next edit prepares a new parent from the same verified PCH files and reuses the cached common COFF objects. Cells that read additional files, need global initialization, or encounter a clone error use the full translation-unit compiler. The same fallback supports machines where self-cloning is unavailable. Ordinary Notebook cells continue to hold their native state in the live Editor session.
