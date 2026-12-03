@@ -136,12 +136,20 @@ class Build:
 
     def run_worker(self, mode, response, log):
         with log.open("w", encoding="utf-8") as output:
-            result = subprocess.run(
-                [str(self.worker), mode, str(response)], cwd=self.directory,
-                env=self.environment, stdout=output, stderr=subprocess.STDOUT, check=False,
-            )
+            try:
+                result = subprocess.run(
+                    [str(self.worker), mode, str(response)], cwd=self.directory,
+                    env=self.environment, stdin=subprocess.DEVNULL, stdout=output,
+                    stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+                )
+            except OSError as error:
+                raise ValueError(f"Could not start Worker {self.worker} {mode}: {error}") from error
         if result.returncode:
-            raise ValueError(f"Worker exited {result.returncode}. See {log}")
+            with log.open("rb") as output:
+                size = output.seek(0, os.SEEK_END)
+                output.seek(max(0, size - 8192))
+                diagnostics = output.read().decode("utf-8", errors="replace").strip()
+            raise ValueError(f"Worker exited {result.returncode}. See {log}\n{diagnostics}")
 
     def action(self, name, key, build_outputs):
         if not NAME_PATTERN.fullmatch(name):

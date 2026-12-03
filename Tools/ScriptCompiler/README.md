@@ -91,7 +91,7 @@ A minimal `Config/NotebookWorkerPlan.json` for a plugin installed in the project
 {
   "version": 1,
   "directory": "..",
-  "worker": "Plugins/UECling/Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe",
+  "worker": "Plugins/UECling/Source/ThirdParty/ClingLibrary/LLVM/bin/UEClingScriptCompiler.exe",
   "objects": [
     {
       "id": "notebook_cell",
@@ -103,6 +103,8 @@ A minimal `Config/NotebookWorkerPlan.json` for a plugin installed in the project
   ]
 }
 ```
+
+Use the path to the installed Worker executable. An in-tree build can put it under `bin/RelWithDebInfo` instead of `bin`.
 
 ```cpp
 extern "C" __declspec(dllexport) int UEClingNotebookRun()
