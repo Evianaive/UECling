@@ -233,7 +233,8 @@ FBuildResult Build(const FString& Driver, const FString& AssetPath, FGuid CellId
 	{
 		return {{}, TEXT("Configure Python and the build plan for this engine in Config/UEClingNotebookWorker.json.")};
 	}
-	Plan = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Plan);
+	const FString ProjectDirectory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	Plan = FPaths::ConvertRelativePathToFull(ProjectDirectory, Plan);
 	if (!FPaths::FileExists(Python) || !FPaths::FileExists(Plan) || !FPaths::FileExists(Driver))
 	{
 		return {{}, TEXT("Notebook Worker could not find the configured Python, build plan, or BuildIncremental.py.")};
