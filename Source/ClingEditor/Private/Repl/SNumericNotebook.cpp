@@ -948,7 +948,6 @@ FReply SNumericNotebook::OnRefreshHighlightingButtonClicked()
 {
 	if (NotebookAsset && !NotebookAsset->bIsCompiling)
 	{
-		NotebookAsset->GetInterpreter();
 		NotebookAsset->RefreshSemanticInfo();
 	}
 	return FReply::Handled();

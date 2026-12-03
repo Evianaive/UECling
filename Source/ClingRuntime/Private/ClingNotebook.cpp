@@ -1776,6 +1776,22 @@ namespace ClingNotebookSymbols
 }
 #endif
 
+namespace
+{
+void ReleaseNotebookInterpreter(CppImpl::CppInterpWrapper& Interpreter)
+{
+	if (Interpreter.IsValid())
+	{
+		if (FClingRuntimeModule* Runtime = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime")))
+		{
+			FScopeLock Lock(&Runtime->GetCppInterOpLock());
+			Interpreter.DeleteInterpreter();
+		}
+		Interpreter = {};
+	}
+}
+}
+
 void UClingNotebook::PostLoad()
 {
 	Super::PostLoad();
@@ -1784,14 +1800,7 @@ void UClingNotebook::PostLoad()
 
 void UClingNotebook::FinishDestroy()
 {
-	if (Interpreter.GetInterpreter())
-	{
-		int32 Index = FClingRuntimeModule::Get().FindInterpIndex(Interpreter);
-		if (Index >= 0)
-		{
-			FClingRuntimeModule::Get().DeleteInterp(Index);
-		}
-	}
+	ReleaseNotebookInterpreter(Interpreter);
 	Super::FinishDestroy();
 }
 
@@ -1885,12 +1894,7 @@ void UClingNotebook::ResetExecutionStateForReplay(int32 InFirstInvalidatedCell)
 	bIsProcessingQueue = false;
 	bIsInitializingInterpreter = false;
 
-	if (Interpreter.IsValid())
-	{
-		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-		Interpreter.DeleteInterpreter();
-	}
-	Interpreter = CppImpl::CppInterpWrapper();
+	ReleaseNotebookInterpreter(Interpreter);
 	if (!ExecutionBatchProfile.IsNone() && SemanticInfoProvider.IsReady())
 	{
 		bExecutionBatchSemanticRefreshPending = true;
@@ -1965,10 +1969,7 @@ ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterA
 
 	if (!WeakThis.IsValid())
 	{
-		if (NewInterpreter.IsValid())
-		{
-			NewInterpreter.DeleteInterpreter();
-		}
+		ReleaseNotebookInterpreter(NewInterpreter);
 		co_return FClingInterpreterResult(CppImpl::CppInterpWrapper(), TEXT("Notebook destroyed during initialization"));
 	}
 
