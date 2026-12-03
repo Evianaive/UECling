@@ -56,7 +56,7 @@ namespace ClingNotebookFile
 		return GetNotebookDir() / (Notebook->GetName() + TEXT(".h"));
 	}
 
-	bool BuildNotebookFileContent(const UClingNotebook* Notebook, FNotebookProjection& OutProjection)
+	void BuildNotebookFileContent(const UClingNotebook* Notebook, FName PCHProfile, FNotebookProjection& OutProjection)
 	{
 		int32 CurrentLine = 1;
 		OutProjection.Content.Reset();
@@ -79,7 +79,7 @@ namespace ClingNotebookFile
 		FString PCHIncludePath;
 		{
 			const UClingSetting* Setting = GetDefault<UClingSetting>();
-			const FClingPCHProfile& DefaultProfile = Setting->GetProfile(Notebook->PCHProfile);
+			const FClingPCHProfile& DefaultProfile = Setting->GetProfile(PCHProfile);
 			PCHIncludePath = NormalizeIncludePath(DefaultProfile.GetPCHHeaderPath());
 		}
 		if (!PCHIncludePath.IsEmpty())
@@ -102,12 +102,11 @@ namespace ClingNotebookFile
 			AppendWithLineCount(CellContent);
 			AppendWithLineCount(FString::Printf(TEXT("\n%s\n\n"), CellEndMarker));
 		}
-
-		return true;
 	}
 
-	bool WriteNotebookFile(UClingNotebook* Notebook, FString& OutFilePath, int32* OutSelectedLine = nullptr, TArray<int32>* OutCellStartLines = nullptr)
+	bool WriteNotebookFile(const UClingNotebook* Notebook, FName PCHProfile, FString& OutFilePath, int32* OutSelectedLine = nullptr, TArray<int32>* OutCellStartLines = nullptr)
 	{
+		SCOPED_NAMED_EVENT(ClingNotebookWriteProjection, FColor::Blue);
 		const FString NotebookDir = GetNotebookDir();
 		if (!IFileManager::Get().MakeDirectory(*NotebookDir, true))
 		{
@@ -117,14 +116,14 @@ namespace ClingNotebookFile
 		OutFilePath = GetNotebookFilePath(Notebook);
 
 		FNotebookProjection Projection;
-		BuildNotebookFileContent(Notebook, Projection);
+		BuildNotebookFileContent(Notebook, PCHProfile, Projection);
 		if (OutSelectedLine)
 		{
 			*OutSelectedLine = Projection.SelectedCellStartLine;
 		}
 		if (OutCellStartLines)
 		{
-			*OutCellStartLines = Projection.CellStartLines;
+			*OutCellStartLines = MoveTemp(Projection.CellStartLines);
 		}
 		if (FPaths::FileExists(OutFilePath))
 		{
@@ -598,33 +597,39 @@ namespace ClingNotebookSymbols
 
 	static void ResolveAllTypes(const FTypeLookupRequest& Request, FTypeLookupResult& Result)
 	{
-		for (TObjectIterator<UStruct> It; It; ++It)
+		if (!Request.ClassNames.IsEmpty() || !Request.StructNames.IsEmpty())
 		{
-			FName StructFName = It->GetFName();
-
-			if (Request.ClassNames.Contains(StructFName))
+			for (TObjectIterator<UStruct> It; It; ++It)
 			{
-				if (UClass* Class = Cast<UClass>(*It))
+				FName StructFName = It->GetFName();
+
+				if (Request.ClassNames.Contains(StructFName))
 				{
-					Result.Classes.Add(StructFName, Class);
+					if (UClass* Class = Cast<UClass>(*It))
+					{
+						Result.Classes.Add(StructFName, Class);
+					}
 				}
-			}
 
-			if (Request.StructNames.Contains(StructFName))
-			{
-				if (UScriptStruct* Struct = Cast<UScriptStruct>(*It))
+				if (Request.StructNames.Contains(StructFName))
 				{
-					Result.Structs.Add(StructFName, Struct);
+					if (UScriptStruct* Struct = Cast<UScriptStruct>(*It))
+					{
+						Result.Structs.Add(StructFName, Struct);
+					}
 				}
 			}
 		}
 
-		for (TObjectIterator<UEnum> It; It; ++It)
+		if (!Request.EnumNames.IsEmpty())
 		{
-			FName EnumFName = It->GetFName();
-			if (Request.EnumNames.Contains(EnumFName))
+			for (TObjectIterator<UEnum> It; It; ++It)
 			{
-				Result.Enums.Add(EnumFName, *It);
+				FName EnumFName = It->GetFName();
+				if (Request.EnumNames.Contains(EnumFName))
+				{
+					Result.Enums.Add(EnumFName, *It);
+				}
 			}
 		}
 	}
@@ -1629,8 +1634,6 @@ namespace ClingNotebookSymbols
 	{
 		if (!Interp.IsValid()) return false;
 
-		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-
 		FString Clean = StripComments(InContent);
 		FRegexPattern Pattern(TEXT("(?m)^\\s*(?:[\\w:<>&\\*\\s]+?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\("));
 		FRegexMatcher Matcher(Pattern, Clean);
@@ -1643,6 +1646,12 @@ namespace ClingNotebookSymbols
 			UE_LOG(LogTemp, Log, TEXT("ClingNotebook: Regex found potential function: %s"), *FoundName);
 		}
 
+		if (FoundNames.IsEmpty())
+		{
+			return false;
+		}
+
+		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
 		struct FArgInfo
 		{
 			FString TypeStr;
@@ -1793,6 +1802,22 @@ const FClingSemanticInfoProvider& UClingNotebook::GetUsableSemanticInfoProvider(
 	return *FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider();
 }
 
+void UClingNotebook::RefreshSemanticInfo()
+{
+	if (bIsCompiling)
+	{
+		return;
+	}
+
+	if (Interpreter.IsValid())
+	{
+		SCOPED_NAMED_EVENT(ClingNotebookRefreshSemanticInfo, FColor::Blue);
+		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
+		SemanticInfoProvider.Refresh(Interpreter);
+	}
+	OnSemanticInfoChanged.Broadcast();
+}
+
 void UClingNotebook::SetSelectedCell(int32 Index)
 {
 	if (SelectedCellIndex != Index)
@@ -1866,6 +1891,10 @@ void UClingNotebook::ResetExecutionStateForReplay(int32 InFirstInvalidatedCell)
 		Interpreter.DeleteInterpreter();
 	}
 	Interpreter = CppImpl::CppInterpWrapper();
+	if (!ExecutionBatchProfile.IsNone() && SemanticInfoProvider.IsReady())
+	{
+		bExecutionBatchSemanticRefreshPending = true;
+	}
 	SemanticInfoProvider = FClingSemanticInfoProvider();
 
 	for (int32 Index = InFirstInvalidatedCell; Index < Cells.Num(); ++Index)
@@ -1923,10 +1952,11 @@ ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterA
 	bIsInitializingInterpreter = true;
 
 	TWeakObjectPtr<UClingNotebook> WeakThis(this);
-	FName ProfileName = PCHProfile;
+	const bool bForExecutionBatch = !ExecutionBatchProfile.IsNone();
+	const FName ProfileName = bForExecutionBatch ? ExecutionBatchProfile : PCHProfile;
 
-	// Acquire interpreter from pool (async)
-	CppImpl::CppInterpWrapper NewInterpreter = co_await FClingRuntimeModule::Get().GetPool().AcquireAsync(ProfileName);
+	// Defer replenishing the pool until this notebook finishes the current batch.
+	CppImpl::CppInterpWrapper NewInterpreter = co_await FClingRuntimeModule::Get().GetPool().AcquireAsync(ProfileName, !bForExecutionBatch);
 
 	// Return to game thread to update notebook state
 	co_await ClingCoro::MoveToGameThread();
@@ -1947,8 +1977,14 @@ ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterA
 	Notebook->bIsInitializingInterpreter = false;
 	if (NewInterpreter.IsValid())
 	{
-		Notebook->SemanticInfoProvider.Refresh(NewInterpreter);
-		UE_LOG(LogTemp, Log, TEXT("[Notebook] Interpreter ready, semantic info refreshed."));
+		if (bForExecutionBatch)
+		{
+			Notebook->bExecutionBatchPrewarmPending = true;
+		}
+		else
+		{
+			Notebook->RefreshSemanticInfo();
+		}
 	}
 
 	UE_LOG(LogTemp, Log, TEXT("[StartInterpreterAsync] About to co_return, Interpreter=%p"), NewInterpreter.GetInterpreter());
@@ -1978,6 +2014,51 @@ FClingCellCompilationResult UClingNotebook::ExecuteCellCompilation(CppImpl::CppI
 	return CompilationResult;
 }
 
+bool UClingNotebook::EnsureExecutionBatchProjection()
+{
+	if (!ExecutionBatchProjectionFile.IsEmpty())
+	{
+		return true;
+	}
+
+	EnsureCellIds();
+	FString ProjectionFile;
+	if (!ClingNotebookFile::WriteNotebookFile(this, ExecutionBatchProfile, ProjectionFile,
+		nullptr, &ExecutionBatchCellStartLines))
+	{
+		return false;
+	}
+
+	ExecutionBatchProjectionFile = MoveTemp(ProjectionFile);
+	return true;
+}
+
+void UClingNotebook::FinishExecutionBatch()
+{
+	if (ExecutionBatchProfile.IsNone())
+	{
+		return;
+	}
+
+	const FName FinishedProfile = ExecutionBatchProfile;
+	const bool bRefreshSemanticInfo = bExecutionBatchSemanticRefreshPending;
+	const bool bPrewarm = bExecutionBatchPrewarmPending;
+	ExecutionBatchProfile = NAME_None;
+	ExecutionBatchProjectionFile.Reset();
+	ExecutionBatchCellStartLines.Reset();
+	bExecutionBatchSemanticRefreshPending = false;
+	bExecutionBatchPrewarmPending = false;
+
+	if (bRefreshSemanticInfo)
+	{
+		RefreshSemanticInfo();
+	}
+	if (bPrewarm)
+	{
+		FClingRuntimeModule::Get().GetPool().Prewarm(FinishedProfile);
+	}
+}
+
 ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex)
 {
 	UE_LOG(LogTemp, Log, TEXT("[CompileCellAsync] Cell %d: entry, Interp=%p, GameThread=%d"), CellIndex, Interp.GetInterpreter(), (int32)IsInGameThread());
@@ -1990,11 +2071,7 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 	}
 
 	// Compile from the asset and map diagnostics to the IDE projection.
-	EnsureCellIds();
-	FString NotebookFilePath;
-	TArray<int32> CellStartLines;
-	if (!ClingNotebookFile::WriteNotebookFile(this, NotebookFilePath, nullptr, &CellStartLines)
-		|| !CellStartLines.IsValidIndex(CellIndex))
+	if (!EnsureExecutionBatchProjection() || !ExecutionBatchCellStartLines.IsValidIndex(CellIndex))
 	{
 		FClingCellCompilationResult ErrorResult;
 		ErrorResult.ErrorOutput = TEXT("Failed to write notebook source projection");
@@ -2002,11 +2079,11 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 		co_return ErrorResult;
 	}
 
-	FString DebugFilePath = ClingNotebookFile::NormalizeIncludePath(NotebookFilePath);
+	FString DebugFilePath = ClingNotebookFile::NormalizeIncludePath(ExecutionBatchProjectionFile);
 	DebugFilePath.ReplaceInline(TEXT("\""), TEXT("\\\""));
 	FString CellCode = Cells[CellIndex].Content;
 	CellCode.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
-	const FString Code = FString::Printf(TEXT("#line %d \"%s\"\n%s\n"), CellStartLines[CellIndex], *DebugFilePath, *CellCode);
+	const FString Code = FString::Printf(TEXT("#line %d \"%s\"\n%s\n"), ExecutionBatchCellStartLines[CellIndex], *DebugFilePath, *CellCode);
 
 	bool bRunInGameThread = Cells[CellIndex].bExecuteInGameThread;
 	TWeakObjectPtr<UClingNotebook> WeakThis(this);
@@ -2224,7 +2301,7 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 				ReplayCompletedThroughCell = INDEX_NONE;
 			}
 		}
-		SemanticInfoProvider.Refresh(GetInterpreter());
+		bExecutionBatchSemanticRefreshPending = true;
 #if WITH_EDITOR
 		UpdateCellSignatures(CellIndex);
 #endif
@@ -2529,12 +2606,9 @@ void UClingNotebook::ProcessNextInQueue()
 		{
 			bIsCompiling = (CompilingCells.Num() > 0);
 
-			// Notebook is idle: queue empty and no active compilation.
-			// Safe to refill the interpreter pool now �?pool workers hold CppInterOpLock
-			// for ~30s, so we must never trigger this while cells are compiling.
 			if (!bIsCompiling)
 			{
-				FClingRuntimeModule::Get().GetPool().Refill();
+				FinishExecutionBatch();
 			}
 		}
 		return;
@@ -2549,6 +2623,11 @@ void UClingNotebook::ProcessNextInQueue()
 		bIsProcessingQueue = false;
 		ProcessNextInQueue();
 		return;
+	}
+
+	if (ExecutionBatchProfile.IsNone())
+	{
+		ExecutionBatchProfile = PCHProfile.IsNone() ? FName(TEXT("Default")) : PCHProfile;
 	}
 
 	TWeakObjectPtr<UClingNotebook> WeakThis(this);
@@ -2598,9 +2677,23 @@ bool UClingNotebook::IsCellAddableBelow(int32 Index) const
 #if WITH_EDITOR
 void UClingNotebook::OpenInIDE()
 {
-	EnsureCellIds();
 	FClingSourceFileOpener FileOpener;
-	ClingNotebookFile::WriteNotebookFile(this, FileOpener.FilePath, &FileOpener.LineNumber);
+	if (!ExecutionBatchProfile.IsNone())
+	{
+		if (EnsureExecutionBatchProjection())
+		{
+			FileOpener.FilePath = ExecutionBatchProjectionFile;
+			FileOpener.LineNumber = ExecutionBatchCellStartLines.IsValidIndex(SelectedCellIndex)
+				? ExecutionBatchCellStartLines[SelectedCellIndex] : 1;
+		}
+		return;
+	}
+
+	EnsureCellIds();
+	if (!ClingNotebookFile::WriteNotebookFile(this, PCHProfile, FileOpener.FilePath, &FileOpener.LineNumber))
+	{
+		FileOpener.FilePath.Reset();
+	}
 }
 
 void UClingNotebook::BackFromIDE()

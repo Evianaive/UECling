@@ -44,6 +44,10 @@ void SClingNotebookCell::Construct(const FArguments& InArgs)
 	OnSelectedDelegate = InArgs._OnSelected;
 	IsSelected = InArgs._IsSelected;
 
+	if (NotebookAsset)
+	{
+		NotebookAsset->OnSemanticInfoChanged.AddSP(this, &SClingNotebookCell::InvalidateHighlighting);
+	}
 	UpdateCellUI();
 }
 
@@ -54,6 +58,10 @@ void SClingNotebookCell::UpdateCellUI()
 		AsyncTask(ENamedThreads::GameThread, [this]() { UpdateCellUI(); });
 		return;
 	}
+
+	CodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(
+		FSyntaxTextStyle::GetSyntaxTextStyle(), NotebookAsset ? NotebookAsset->SemanticInfoProvider :
+		*FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider());
 
 	ChildSlot
 	[
@@ -252,10 +260,7 @@ void SClingNotebookCell::UpdateCellUI()
 			.Padding(0, 2)
 			[
 				SAssignNew(CodeTextBox, SCppMultiLineEditableTextBox)
-				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
-					FSyntaxTextStyle::GetSyntaxTextStyle(),
-					NotebookAsset->GetUsableSemanticInfoProvider()						
-					))
+				.Marshaller(CodeMarshaller)
 				.Text(FText::FromString(CellData->Content))
 				//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
 				.OnTextChanged(this, &SClingNotebookCell::OnCodeTextChanged)
@@ -311,6 +316,14 @@ void SClingNotebookCell::UpdateCellUI()
 			]
 		]
 	];
+}
+
+void SClingNotebookCell::InvalidateHighlighting()
+{
+	if (CodeMarshaller.IsValid())
+	{
+		CodeMarshaller->MakeDirty();
+	}
 }
 
 TSharedRef<SWidget> SClingNotebookCell::GetSignaturesWidget()
@@ -418,6 +431,7 @@ void SClingNotebookDetailsPanel::Construct(const FArguments& InArgs)
 	if (NotebookAsset)
 	{
 		NotebookAsset->OnCellSelectionChanged.AddSP(this, &SClingNotebookDetailsPanel::OnSelectionChanged);
+		NotebookAsset->OnSemanticInfoChanged.AddSP(this, &SClingNotebookDetailsPanel::InvalidateHighlighting);
 	}
 
 	Refresh();
@@ -428,8 +442,17 @@ void SClingNotebookDetailsPanel::OnSelectionChanged(int32 NewIndex)
 	Refresh();
 }
 
+void SClingNotebookDetailsPanel::InvalidateHighlighting()
+{
+	if (DetailCodeMarshaller.IsValid())
+	{
+		DetailCodeMarshaller->MakeDirty();
+	}
+}
+
 void SClingNotebookDetailsPanel::Refresh()
 {
+	DetailCodeMarshaller.Reset();
 	FClingNotebookCellData* SelectedData = NotebookAsset ? NotebookAsset->GetSelectedCellData() : nullptr;
 
 	if (!SelectedData)
@@ -447,6 +470,9 @@ void SClingNotebookDetailsPanel::Refresh()
 		];
 		return;
 	}
+
+	DetailCodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(
+		FSyntaxTextStyle::GetSyntaxTextStyle(), NotebookAsset->SemanticInfoProvider);
 
 	ChildSlot
 	[
@@ -510,10 +536,7 @@ void SClingNotebookDetailsPanel::Refresh()
 				.FillHeight(0.7f)
 				[
 					SAssignNew(DetailCodeTextBox, SCppMultiLineEditableTextBox)
-					.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
-						FSyntaxTextStyle::GetSyntaxTextStyle(),
-						NotebookAsset->GetUsableSemanticInfoProvider()							
-						))
+					.Marshaller(DetailCodeMarshaller)
 					//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
 					.Text(FText::FromString(SelectedData->Content))
 					.OnTextChanged_Lambda([this, SelectedData](const FText& InText) {
@@ -649,6 +672,7 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 					.AutoWidth()
 					[
 						SNew(SComboButton)
+						.IsEnabled_Lambda([this]() { return NotebookAsset && !NotebookAsset->bIsCompiling; })
 						.OnGetMenuContent(this, &SNumericNotebook::GeneratePCHProfileMenu)
 						.ButtonContent()
 						[
@@ -922,10 +946,10 @@ FReply SNumericNotebook::OnRestartInterpButtonClicked()
 
 FReply SNumericNotebook::OnRefreshHighlightingButtonClicked()
 {
-	if (NotebookAsset)
+	if (NotebookAsset && !NotebookAsset->bIsCompiling)
 	{
-		NotebookAsset->SemanticInfoProvider.Refresh(NotebookAsset->GetInterpreter());
-		UpdateDocumentUI();
+		NotebookAsset->GetInterpreter();
+		NotebookAsset->RefreshSemanticInfo();
 	}
 	return FReply::Handled();
 }
@@ -1003,7 +1027,7 @@ TSharedRef<SWidget> SNumericNotebook::GeneratePCHProfileMenu()
 
 void SNumericNotebook::OnPCHProfileSelected(FName ProfileName)
 {
-	if (NotebookAsset)
+	if (NotebookAsset && !NotebookAsset->bIsCompiling)
 	{
 		NotebookAsset->PCHProfile = ProfileName;
 		NotebookAsset->MarkPackageDirty();

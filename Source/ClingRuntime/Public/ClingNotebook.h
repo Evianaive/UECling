@@ -212,6 +212,10 @@ public:
 
 	FClingSemanticInfoProvider SemanticInfoProvider;
 	const FClingSemanticInfoProvider& GetUsableSemanticInfoProvider() const;
+	void RefreshSemanticInfo();
+
+	DECLARE_MULTICAST_DELEGATE(FOnSemanticInfoChanged);
+	FOnSemanticInfoChanged OnSemanticInfoChanged;
 
 	UPROPERTY(Transient)
 	int32 SelectedCellIndex = -1;
@@ -239,6 +243,8 @@ public:
 
 private:
 	void EnsureCellIds();
+	bool EnsureExecutionBatchProjection();
+	void FinishExecutionBatch();
 	void ResetExecutionStateForReplay(int32 FirstInvalidatedCell);
 	bool DoesCellEditRequireReplay(int32 CellIndex) const;
 
@@ -297,4 +303,11 @@ private:
 	// The prior results before this cell remain visible while their code replays.
 	int32 FirstInvalidatedCell = INDEX_NONE;
 	int32 ReplayCompletedThroughCell = INDEX_NONE;
+
+	// Mutating cell entry points are locked while this batch owns a source projection.
+	FName ExecutionBatchProfile = NAME_None;
+	FString ExecutionBatchProjectionFile;
+	TArray<int32> ExecutionBatchCellStartLines;
+	bool bExecutionBatchSemanticRefreshPending = false;
+	bool bExecutionBatchPrewarmPending = false;
 };

@@ -15,6 +15,7 @@
 
 #include "ClingNotebook.h"
 
+class FCppRichTextSyntaxHighlightMarshaller;
 class SNumericNotebook;
 
 /**
@@ -49,6 +50,7 @@ private:
 
 	// Cell UI
 	TSharedPtr<SMultiLineEditableTextBox> CodeTextBox;
+	TSharedPtr<FCppRichTextSyntaxHighlightMarshaller> CodeMarshaller;
 	TSharedPtr<class IStructureDetailsView> SignaturesDetailsView;
 
 	// Delegate
@@ -61,6 +63,7 @@ private:
 	FSimpleDelegate OnSelectedDelegate;
 	
 	void UpdateCellUI();
+	void InvalidateHighlighting();
 	TSharedRef<SWidget> GetSignaturesWidget();
 
 	// Button press event
@@ -90,9 +93,11 @@ private:
 	UClingNotebook* NotebookAsset = nullptr;
 	
 	void OnSelectionChanged(int32 NewIndex);
+	void InvalidateHighlighting();
 	void Refresh();
 
 	TSharedPtr<SMultiLineEditableTextBox> DetailCodeTextBox;
+	TSharedPtr<FCppRichTextSyntaxHighlightMarshaller> DetailCodeMarshaller;
 
 	// Search
 	TSharedPtr<class SSearchBox> DetailSearchBox;
