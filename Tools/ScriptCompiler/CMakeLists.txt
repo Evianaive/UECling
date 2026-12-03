@@ -7,6 +7,7 @@ endif()
 
 find_package(LLVM 22.1.1 EXACT REQUIRED CONFIG)
 find_package(LLD REQUIRED CONFIG)
+find_package(Clang REQUIRED CONFIG)
 
 set(CPPINTEROP_ARTIFACT_ROOT "" CACHE PATH "Matching Win64 RelWithDebInfo CppInterOp artifact root")
 set(cppinterop_include "${CPPINTEROP_ARTIFACT_ROOT}/include")
@@ -21,12 +22,14 @@ foreach(required_file IN ITEMS
   endif()
 endforeach()
 
-add_executable(UEClingScriptCompiler Main.cpp)
+add_executable(UEClingScriptCompiler Main.cpp NotebookWarmCompiler.cpp)
 target_compile_features(UEClingScriptCompiler PRIVATE cxx_std_17)
+target_compile_definitions(UEClingScriptCompiler PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(UEClingScriptCompiler SYSTEM PRIVATE
-  "${cppinterop_include}" ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+  "${cppinterop_include}" ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 target_link_libraries(UEClingScriptCompiler PRIVATE
-  "${cppinterop_lib}" lldCOFF lldCommon LLVMSupport)
+  "${cppinterop_lib}" lldCOFF lldCommon clangInterpreter clangSerialization
+  clangCodeGen clangFrontend LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser LLVMSupport)
 
 add_custom_command(TARGET UEClingScriptCompiler POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different

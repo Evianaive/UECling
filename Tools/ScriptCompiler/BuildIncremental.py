@@ -7,9 +7,11 @@ import json
 import msvcrt
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import subprocess
 import sys
+from threading import Thread
 import uuid
 
 
@@ -36,6 +38,10 @@ def write_json(path, value):
 
 def clang_argument(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_response(path, arguments):
+    path.write_text("\n".join(map(clang_argument, arguments)) + "\n", encoding="utf-8")
 
 
 def read_dependencies(path, directory):
@@ -69,8 +75,113 @@ def locked_cache(cache):
             msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+class WarmCompiler:
+    """One prepared Clang parent for the current Notebook toolchain and PCH generation."""
+
+    def __init__(self):
+        self.process = None
+        self.reader = None
+        self.key = None
+        self.unavailable = None
+
+    def close(self):
+        if self.process is None:
+            return
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.reader.join(timeout=2)
+        self.process.stdout.close()
+        self.process = self.reader = self.key = None
+
+    def receive(self):
+        try:
+            line = self.lines.get(timeout=70)
+        except Empty as error:
+            raise ValueError("warm compiler did not respond within 70 seconds") from error
+        if line is None:
+            raise ValueError("warm compiler exited")
+        return line.strip().split("\t")
+
+    def start(self, build, identity, arguments, pch):
+        directory = build.cache / "warm" / identity
+        directory.mkdir(parents=True, exist_ok=True)
+        anchor = directory / "Anchor.cpp"
+        if not anchor.exists():
+            anchor.write_bytes(b"")
+        rsp = directory / "warm.rsp"
+        write_response(rsp, arguments)
+        logfile = directory / f"parent-{uuid.uuid4().hex}.log"
+        with logfile.open("wb") as log:
+            self.process = subprocess.Popen(
+                [str(build.worker), "--notebook-warm-worker", str(rsp), str(anchor)],
+                cwd=build.directory, env=build.environment, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW,
+                encoding="utf-8",
+            )
+        self.lines = Queue()
+        self.reader = Thread(target=self.read_lines, args=(self.process.stdout, self.lines), daemon=True)
+        self.reader.start()
+        try:
+            ready, pid, elapsed = self.receive()
+            if ready != "READY" or int(pid) != self.process.pid:
+                raise ValueError("unexpected warm compiler startup response")
+        except ValueError as error:
+            raise ValueError(f"{error}. See {logfile}") from error
+        self.key = identity
+        build.report(f"warm parent ready pid={pid} startup_ms={elapsed} checkpoint={pch}")
+
+    @staticmethod
+    def read_lines(stream, lines):
+        try:
+            for line in stream:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    def compile(self, build, args, pch, source, output, inputs):
+        identity = hashlib.sha256(canonical_json({
+            "arguments": args, "directory": str(build.directory), "inputs": inputs,
+        }).encode("utf-8")).hexdigest()[:32]
+        if identity == self.unavailable:
+            return False
+        if self.key != identity or self.process.poll() is not None:
+            self.close()
+            try:
+                self.start(build, identity, args, pch)
+            except (OSError, ValueError) as error:
+                build.report(f"warm parent unavailable: {error}")
+                self.close()
+                self.unavailable = identity
+                return False
+        try:
+            self.process.stdin.write(f"{source.as_posix()}\t{output.as_posix()}\n")
+            self.process.stdin.flush()
+            done, code, parent, child = self.receive()
+            if done != "DONE" or int(parent) != self.process.pid:
+                raise ValueError("unexpected warm compiler response")
+            if code == "0" and int(child) > 0 and child != parent and output.is_file():
+                build.report(f"warm clone parent={parent} child={child}")
+                return True
+            if code == "1":
+                build.report(f"warm clone parent={parent} child={child} using full translation unit")
+                return False
+            raise ValueError(f"cloned compiler failed ({code})")
+        except (OSError, ValueError) as error:
+            build.report(f"warm clone unavailable: {error}")
+            self.close()
+            output.unlink(missing_ok=True)
+            return False
+
+
 class Build:
-    def __init__(self, plan_path, plan):
+    def __init__(self, plan_path, plan, warm, report):
         if plan["version"] != 1:
             raise ValueError("Expected build plan version 1")
         self.directory = (plan_path.parent / plan.get("directory", ".")).resolve(strict=True)
@@ -82,6 +193,9 @@ class Build:
         self.global_inputs.extend(self.path(path) for path in plan.get("inputs", []))
         self.hashes = {}
         self.inventories = {}
+        self.warm = warm
+        self.checkpoint = None
+        self.report = report
         self.environment = os.environ.copy()
         for variable in (
             "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
@@ -140,10 +254,13 @@ class Build:
                 result = subprocess.run(
                     [str(self.worker), mode, str(response)], cwd=self.directory,
                     env=self.environment, stdin=subprocess.DEVNULL, stdout=output,
-                    stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+                    stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+                    check=False, timeout=180,
                 )
             except OSError as error:
                 raise ValueError(f"Could not start Worker {self.worker} {mode}: {error}") from error
+            except subprocess.TimeoutExpired as error:
+                raise ValueError(f"Worker {mode} timed out. See {log}") from error
         if result.returncode:
             with log.open("rb") as output:
                 size = output.seek(0, os.SEEK_END)
@@ -167,7 +284,7 @@ class Build:
                 and all(isinstance(previous.get(field), dict) and previous[field]
                         for field in ("inputs", "outputs", "paths"))
                 and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])):
-            print(f"reused {name}", file=sys.stderr)
+            self.report(f"reused {name}")
             return {kind: Path(path) for kind, path in previous["paths"].items()}
 
         destination = action / uuid.uuid4().hex
@@ -179,10 +296,10 @@ class Build:
             "paths": {kind: str(path) for kind, path in outputs.items()},
         }
         write_json(index, record)
-        print(f"built {name}", file=sys.stderr)
+        self.report(f"built {name}")
         return outputs
 
-    def compile(self, node, parent, suffix):
+    def compile(self, node, parent, suffix, action_kind=None):
         source = self.path(node["source"])
         user_includes = [self.path(path) for path in node.get("include_dirs", [])]
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
@@ -191,6 +308,9 @@ class Build:
         dependencies = [*self.global_inputs, *local_inputs]
         if parent:
             dependencies.append(parent)
+        checkpoint = self.checkpoint if suffix == "obj" and node.get("_notebook_warm") else None
+        if checkpoint:
+            dependencies.append(checkpoint)
         predefined = self.snapshot(dependencies)
         key = {
             "directory": str(self.directory), "arguments": node.get("arguments", []),
@@ -199,6 +319,8 @@ class Build:
             "inventory": {str(root): self.inventory(root) for root in roots},
             "inputs": predefined,
         }
+        if checkpoint:
+            key["notebook_checkpoint"] = str(checkpoint)
 
         def compile_action(destination):
             output = destination / f'{node["id"]}.{suffix}'
@@ -213,24 +335,30 @@ class Build:
                 arguments.extend(["-I", include.as_posix()])
             for include in system_includes:
                 arguments.extend(["-isystem", include.as_posix()])
-            if parent:
-                arguments.extend(["-include-pch", parent.as_posix()])
-            if suffix == "obj":
-                arguments.append("-c")
-            arguments.extend([
-                "-x", language, "-MD", "-MV", "-fmodule-file-deps", "-MT", DEP_TARGET[:-1],
-                "-MF", depfile.as_posix(), "-o", output.as_posix(), source.as_posix(),
-            ])
-            response.write_text("\n".join(map(clang_argument, arguments)) + "\n", encoding="utf-8")
-            self.run_worker("--compile-only", response, destination / "worker.log")
-            discovered = read_dependencies(depfile, self.directory)
-            if source not in discovered:
-                raise ValueError(f"Clang dependency list omitted {source}")
+            warm_inputs = {path: value for path, value in predefined.items() if path != str(source)}
+            if checkpoint and self.warm.compile(self, [*arguments[1:], "-include-pch", checkpoint.as_posix()],
+                                                checkpoint, source, output, warm_inputs):
+                # The native path only emits code if the child read no new files.
+                discovered = {source}
+            else:
+                if parent:
+                    arguments.extend(["-include-pch", parent.as_posix()])
+                if suffix == "obj":
+                    arguments.append("-c")
+                arguments.extend([
+                    "-x", language, "-MD", "-MV", "-fmodule-file-deps", "-MT", DEP_TARGET[:-1],
+                    "-MF", depfile.as_posix(), "-o", output.as_posix(), source.as_posix(),
+                ])
+                write_response(response, arguments)
+                self.run_worker("--compile-only", response, destination / "worker.log")
+                discovered = read_dependencies(depfile, self.directory)
+                if source not in discovered:
+                    raise ValueError(f"Clang dependency list omitted {source}")
             if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
             return {suffix: output}, discovered.union(dependencies)
 
-        return self.action(f'{suffix}-{node["id"]}', key, compile_action)[suffix]
+        return self.action(f'{action_kind or suffix}-{node["id"]}', key, compile_action)[suffix]
 
     def pch_layers(self, nodes):
         layers = {}
@@ -239,6 +367,21 @@ class Build:
             parent = layers[node["parent"]] if node.get("parent") else None
             layers[node["id"]] = self.compile(node, parent, "pch")
         return layers
+
+    def prepare_checkpoint(self, nodes, leaf):
+        # An incremental frontend needs PCHs built with the same language mode.
+        # The full-TU backend keeps using the ordinary chain and driver flags.
+        by_id = {node["id"]: node for node in nodes}
+        chain = []
+        while leaf:
+            node = by_id[leaf]
+            chain.append(node)
+            leaf = node.get("parent")
+        parent = None
+        for node in reversed(chain):
+            layer = {**node, "arguments": [*node.get("arguments", []), "-Xclang", "-fincremental-extensions"]}
+            parent = self.compile(layer, parent, "pch", action_kind="checkpoint-pch")
+        self.checkpoint = parent
 
     def objects(self, nodes, layers):
         validate_names(nodes, "object")
@@ -313,6 +456,10 @@ def bind_notebook_cell(plan, key, source, cache):
     link_id = f"notebook-{key}"
     cell["id"] = object_id
     cell["source"] = str(source)
+    if plan.get("notebook_warm", False):
+        if not cell.get("pch"):
+            raise ValueError("A warm Notebook cell needs an existing PCH layer in its build plan")
+        cell["_notebook_warm"] = True
     link["id"] = link_id
     link["objects"] = [object_id if name == "notebook_cell" else name for name in link["objects"]]
     plan["links"] = [link]
@@ -320,34 +467,73 @@ def bind_notebook_cell(plan, key, source, cache):
     return link_id
 
 
+def build_plan(plan_path, notebook, warm, report):
+    plan_path = Path(plan_path).resolve()
+    plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    notebook_link = bind_notebook_cell(plan, *notebook) if notebook else None
+    build = Build(plan_path, plan, warm, report)
+    link_nodes = plan.get("links", [])
+    validate_names(link_nodes, "link")
+    with locked_cache(build.cache):
+        pch_nodes = plan.get("pch_layers", [])
+        layers = build.pch_layers(pch_nodes)
+        if notebook_link and plan.get("notebook_warm"):
+            cell = next(node for node in plan["objects"] if node.get("_notebook_warm"))
+            try:
+                build.prepare_checkpoint(pch_nodes, cell["pch"])
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                build.report(f"warm checkpoint unavailable: {error}")
+        objects = build.objects(plan.get("objects", []), layers)
+        links = {node["id"]: build.link(node, objects) for node in link_nodes}
+    result = {
+        "pch_layers": {name: str(path) for name, path in layers.items()},
+        "objects": {name: str(path) for name, path in objects.items()},
+        "links": {name: {kind: str(path) for kind, path in outputs.items()}
+                  for name, outputs in links.items()},
+    }
+    if notebook_link:
+        result["notebook_dll"] = str(links[notebook_link]["dll"])
+        if build.checkpoint:
+            result["notebook_checkpoint"] = str(build.checkpoint)
+    return result
+
+
+def notebook_server(warm):
+    for line in sys.stdin:
+        messages = []
+        try:
+            request = json.loads(line)
+            result = build_plan(request["plan"], (request["key"], request["source"], request["cache"]),
+                                warm, messages.append)
+            result["success"] = True
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            messages.append(str(error))
+            result = {"success": False}
+        result["log"] = "\n".join(messages)
+        print(json.dumps(result), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("plan", type=Path)
-    parser.add_argument("--notebook-cell", nargs=3, metavar=("KEY", "SOURCE", "CACHE"),
-                        help="Build an independent Notebook cell with the plan's notebook target")
+    parser.add_argument("plan", type=Path, nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--notebook-cell", nargs=3, metavar=("KEY", "SOURCE", "CACHE"),
+                      help="Build an independent Notebook cell with the plan's notebook target")
+    mode.add_argument("--notebook-server", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
-    plan_path = options.plan.resolve()
+    if options.notebook_server == bool(options.plan):
+        parser.error("Specify a build plan or --notebook-server")
+    warm = WarmCompiler()
     try:
-        plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
-        notebook_link = bind_notebook_cell(plan, *options.notebook_cell) if options.notebook_cell else None
-        build = Build(plan_path, plan)
-        link_nodes = plan.get("links", [])
-        validate_names(link_nodes, "link")
-        with locked_cache(build.cache):
-            layers = build.pch_layers(plan.get("pch_layers", []))
-            objects = build.objects(plan.get("objects", []), layers)
-            links = {node["id"]: build.link(node, objects) for node in link_nodes}
-        result = {
-            "pch_layers": {name: str(path) for name, path in layers.items()},
-            "objects": {name: str(path) for name, path in objects.items()},
-            "links": {name: {kind: str(path) for kind, path in outputs.items()}
-                      for name, outputs in links.items()},
-        }
-        if notebook_link:
-            result["notebook_dll"] = str(links[notebook_link]["dll"])
-        print(json.dumps(result, indent=2))
+        if options.notebook_server:
+            notebook_server(warm)
+        else:
+            result = build_plan(options.plan, options.notebook_cell, warm, lambda line: print(line, file=sys.stderr))
+            print(json.dumps(result, indent=2))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"{error}\n")
+    finally:
+        warm.close()
 
 
 if __name__ == "__main__":

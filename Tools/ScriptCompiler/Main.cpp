@@ -10,9 +10,15 @@
 
 LLD_HAS_DRIVER(coff)
 
+int RunNotebookWarmCompiler(const char* ResponsePath, const char* AnchorPath);
+
 int main(int Argc, char** Argv)
 {
     llvm::InitLLVM Init(Argc, Argv);
+    if (Argc == 4 && llvm::StringRef(Argv[1]) == "--notebook-warm-worker")
+    {
+        return RunNotebookWarmCompiler(Argv[2], Argv[3]);
+    }
     if (Argc == 3 && llvm::StringRef(Argv[1]) == "--compile-only" && *Argv[2])
     {
         return CppImpl::CppInterpWrapper::CreatePCH(std::string("@") + Argv[2]);
