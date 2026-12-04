@@ -36,7 +36,37 @@ int32 ReadScoreWithBonus(UObject* Outer)
 }
 ```
 
-## Compile a typed script DLL
+## Save a typed script from an external IDE
+
+Create `Config/UEClingTypedScripts.json` once for the project. Start with the [incremental build plan](README.md) and set `directory` to `..`. List each authored `.cpp` in `objects`, then add one `typed_headers` entry. Its `id` names the generated registration object. Put both the authored objects and the registration object in a single `links` entry.
+
+```json
+{
+  "directory": "..",
+  "source_roots": ["Scripts"],
+  "python": "D:/Tools/Python313/python.exe",
+  "typed_headers": [
+    {
+      "id": "score_registration",
+      "header": "Scripts/ScoreCounter.h",
+      "module": "UEClingScore",
+      "objects": ["score"]
+    }
+  ]
+}
+```
+
+This fragment adds to the build plan. The plan provides the Worker, Clang flags, include roots and link libraries for the project's UE build. The Python field can use a project-relative path or an absolute executable path. Set it to Python 3.12 or newer if the first Python on `PATH` is older. Keep the authored and cache directories separate.
+
+Open **Tools → UECling → Open Script Workspace**. With clangd installed, VS Code reads the compilation database emitted by the first successful build. Accepting an include completion writes a normal `#include`. The project configures the directories to watch with `source_roots`. You can set `watch` to `false` and use **Build Scripts** to build on demand.
+
+After the class is active, find it in the Content Browser under the project's **C++ Classes → Script Classes** folder or search for its name. Double-click the class to open the authored header at its declaration in the selected source editor. Enable **Show C++ Classes** if the class tree is hidden.
+
+**Script Build Status** shows the active class, active and candidate generations, rebuilt actions and loaded Blueprint assets that use the active class. A failed compile leaves the active generation in use. **Open First Script Diagnostic** opens the reported file and line, and **Open Script Build Log** opens the complete output.
+
+For live iteration, define reflected methods out of line in `.cpp`. A compatible function-body edit updates reflected calls on existing objects, including Blueprint instances. For a reflected `int32` initialized by a signed decimal literal, you can also change the literal in the header. New objects and loaded values that still match their inherited defaults receive the new value. Existing values that differ from their archetype keep their overrides. Already compiled direct C++ calls keep their original machine code. Other changes to declarations or build inputs require restarting the Editor. Script DLLs must avoid running UObject creation or other persistent work from C++ static initializers. The current managed profile supports one direct `UObject` subclass and one DLL.
+
+## Compile a typed script DLL manually
 
 Run `GenerateTypedReflection.py` with `--worker`, `--arguments`, `--header`, `--module` and `--output`. `--arguments` points to a JSON array of individual Clang driver flags for the target profile. Include the UE header search paths and defines needed by the original header. Use a separate output directory and keep the `.generated.h` include last in the original header.
 

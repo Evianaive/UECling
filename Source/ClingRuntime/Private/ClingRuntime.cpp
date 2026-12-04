@@ -16,6 +16,7 @@
 #include "Engine/Engine.h"
 #include "CppInterOp/CppInterOp.h"
 #include "ClingSetting.h"
+#include "ClingFileScriptCompiler.h"
 #include "ClingSavedScriptCompiler.h"
 #include "ClingScriptCache.h"
 #include "ClingLog/ClingLog.h"
@@ -63,6 +64,7 @@ void FClingRuntimeModule::StartupModule()
 
 void FClingRuntimeModule::ShutdownModule()
 {
+	ClingFileScripts::StopWatching();
 	ClingSavedScriptCompiler::Shutdown();
 	FCoreDelegates::GetOnPostEngineInit().Remove(StartupReadyHandle);
 	InterpreterPool.Shutdown();
@@ -75,7 +77,7 @@ void FClingRuntimeModule::ShutdownModule()
 
 bool FClingRuntimeModule::SupportsDynamicReloading()
 {
-	return !ClingScriptCache::HasInstalledTypes();
+	return !ClingScriptCache::HasInstalledTypes() && !ClingFileScripts::HasInstalledClass();
 }
 
 bool FClingRuntimeModule::IsConfiguredScriptCacheUnavailable() const
@@ -106,6 +108,7 @@ void FClingRuntimeModule::SubmitSavedScriptAsset(const FString& PackageName, con
 void FClingRuntimeModule::LogStartupReady()
 {
 	ClingScriptCache::Install();
+	ClingFileScripts::StartWatching();
 	UE_LOG(LogCling, Display, TEXT("startup_editor_ready mode=%s elapsed_ms=%.3f"),
 		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"), (FPlatformTime::Seconds() - GStartTime) * 1000.0);
 }

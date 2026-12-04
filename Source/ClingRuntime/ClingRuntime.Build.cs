@@ -71,7 +71,8 @@ public class ClingRuntime : ModuleRules
 			PrivateDependencyModuleNames.AddRange(
 				new string[]
 				{
-					"ClingSourceAccess"
+					"ClingSourceAccess",
+					"DirectoryWatcher"
 				}
 			);
 		}

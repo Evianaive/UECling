@@ -1,6 +1,7 @@
 """Build a plan with the Win64 UEClingScriptCompiler and a private local cache."""
 
 import argparse
+from collections import defaultdict, deque
 from contextlib import contextmanager
 import hashlib
 import json
@@ -15,6 +16,7 @@ import uuid
 
 DEP_TARGET = "UEClingDependencies:"
 CACHE_FORMAT = 1
+GRAPH_FORMAT = 1
 NAME_PATTERN = re.compile(r"[a-zA-Z0-9_-]+")
 DEP_TOKEN = re.compile(r'\s*(?:"([^"\n]+)"|([^\s"]+))(?=\s|$)')
 
@@ -77,11 +79,14 @@ class Build:
         self.cache = self.path(plan["cache"])
         if self.directory.is_relative_to(self.cache):
             raise ValueError("The cache cannot contain the build directory")
+        plan_id = hashlib.sha256(os.path.normcase(str(plan_path)).encode("utf-8")).hexdigest()
+        self.graph_path = self.cache / "graphs" / f"{plan_id}.json"
         self.worker = self.path(plan["worker"])
         self.global_inputs = [self.worker, self.worker.with_name("clangCppInterOp.dll")]
         self.global_inputs.extend(self.path(path) for path in plan.get("inputs", []))
         self.hashes = {}
         self.inventories = {}
+        self.actions = {}
         self.environment = os.environ.copy()
         for variable in (
             "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
@@ -143,7 +148,7 @@ class Build:
         if result.returncode:
             raise ValueError(f"Worker exited {result.returncode}. See {log}")
 
-    def action(self, name, key, build_outputs):
+    def action(self, name, key, build_outputs, source=None):
         if not NAME_PATTERN.fullmatch(name):
             raise ValueError(f"Invalid build action name: {name}")
         action = self.cache / name
@@ -159,20 +164,26 @@ class Build:
                 and all(isinstance(previous.get(field), dict) and previous[field]
                         for field in ("inputs", "outputs", "paths"))
                 and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])):
+            record = previous
             print(f"reused {name}", file=sys.stderr)
-            return {kind: Path(path) for kind, path in previous["paths"].items()}
+        else:
+            destination = action / uuid.uuid4().hex
+            destination.mkdir()
+            outputs, dependencies = build_outputs(destination)
+            record = {
+                "format": CACHE_FORMAT, "key": key_digest, "inputs": self.snapshot(dependencies),
+                "outputs": self.snapshot(outputs.values()),
+                "paths": {kind: str(path) for kind, path in outputs.items()},
+            }
+            write_json(index, record)
+            print(f"built {name}", file=sys.stderr)
 
-        destination = action / uuid.uuid4().hex
-        destination.mkdir()
-        outputs, dependencies = build_outputs(destination)
-        record = {
-            "format": CACHE_FORMAT, "key": key_digest, "inputs": self.snapshot(dependencies),
-            "outputs": self.snapshot(outputs.values()),
-            "paths": {kind: str(path) for kind, path in outputs.items()},
+        self.actions[name] = {
+            "source": str(source) if source is not None else None,
+            "inputs": list(record["inputs"]),
+            "outputs": record["paths"],
         }
-        write_json(index, record)
-        print(f"built {name}", file=sys.stderr)
-        return outputs
+        return {kind: Path(path) for kind, path in record["paths"].items()}
 
     def compile(self, node, parent, suffix):
         source = self.path(node["source"])
@@ -222,7 +233,7 @@ class Build:
                 raise ValueError(f"A compiler input changed while building {source}")
             return {suffix: output}, discovered.union(dependencies)
 
-        return self.action(f'{suffix}-{node["id"]}', key, compile_action)[suffix]
+        return self.action(f'{suffix}-{node["id"]}', key, compile_action, source=source)[suffix]
 
     def pch_layers(self, nodes):
         layers = {}
@@ -276,6 +287,59 @@ class Build:
 
         return self.action(f'link-{node["id"]}', key, link_action)
 
+    def save_graph(self):
+        dependents = defaultdict(list)
+        for name, action in self.actions.items():
+            for path in action["inputs"]:
+                dependents[path].append(name)
+        graph = {
+            "version": GRAPH_FORMAT,
+            "directory": str(self.directory),
+            "actions": self.actions,
+            "dependents": dependents,
+        }
+        self.graph_path.parent.mkdir(exist_ok=True)
+        # Keep the graph of the preceding successful plan until all new actions finish.
+        write_json(self.graph_path, graph)
+
+    def load_graph(self):
+        try:
+            graph = json.loads(self.graph_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            raise ValueError("This plan has no successful build to query") from error
+        if graph["version"] != GRAPH_FORMAT:
+            raise ValueError("Unsupported dependency graph version. Run the build plan again")
+        return graph
+
+
+def affected_actions(graph, changed):
+    directory = Path(graph["directory"])
+    files = list(dict.fromkeys((directory / path).resolve() for path in changed))
+    pending = deque(files)
+    dependents = defaultdict(list)
+    for path, names in graph["dependents"].items():
+        dependents[Path(path)].extend(names)
+    seen = set(files)
+    causes = {}
+    while pending:
+        path = pending.popleft()
+        for name in dependents.get(path, ()):
+            if name in causes:
+                continue
+            causes[name] = str(path)
+            for output in graph["actions"][name]["outputs"].values():
+                output_path = Path(output)
+                if output_path not in seen:
+                    seen.add(output_path)
+                    pending.append(output_path)
+    return {
+        "changed": list(map(str, files)),
+        "actions": {
+            name: {"via": causes[name], "source": action["source"]}
+            for name, action in graph["actions"].items() if name in causes
+        },
+    }
+
 
 def validate_names(nodes, label):
     names = [node["id"] for node in nodes]
@@ -288,16 +352,26 @@ def validate_names(nodes, label):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
-    plan_path = parser.parse_args().plan.resolve()
+    queries = parser.add_mutually_exclusive_group()
+    queries.add_argument("--dependencies", action="store_true", help="show the last successful plan's graph")
+    queries.add_argument("--affected", type=Path, action="append", metavar="PATH",
+                         help="show actions that depend on a changed path (repeat for more paths)")
+    args = parser.parse_args()
+    plan_path = args.plan.resolve()
     try:
         plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
         build = Build(plan_path, plan)
+        if args.dependencies or args.affected:
+            graph = build.load_graph()
+            print(json.dumps(affected_actions(graph, args.affected) if args.affected else graph, indent=2))
+            return
         link_nodes = plan.get("links", [])
         validate_names(link_nodes, "link")
         with locked_cache(build.cache):
             layers = build.pch_layers(plan.get("pch_layers", []))
             objects = build.objects(plan.get("objects", []), layers)
             links = {node["id"]: build.link(node, objects) for node in link_nodes}
+            build.save_graph()
         print(json.dumps({
             "pch_layers": {name: str(path) for name, path in layers.items()},
             "objects": {name: str(path) for name, path in objects.items()},

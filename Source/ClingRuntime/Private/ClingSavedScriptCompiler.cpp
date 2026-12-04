@@ -3,6 +3,7 @@
 #if WITH_EDITOR && PLATFORM_WINDOWS
 
 #include "ClingLog/ClingLog.h"
+#include "ClingFileScriptCompiler.h"
 #include "ClingScriptCache.h"
 #include "ClingSetting.h"
 #include "Containers/Ticker.h"
@@ -277,6 +278,10 @@ bool Tick(float)
 
 	if (Pending.IsSet())
 	{
+		if (ClingFileScripts::HasBuildWork())
+		{
+			return true;
+		}
 		FRequest Request = MoveTemp(Pending.GetValue());
 		Pending.Reset();
 		TSharedPtr<FJsonObject> Profile;
@@ -328,9 +333,15 @@ void ClingSavedScriptCompiler::Shutdown()
 	Running.Reset();
 }
 
+bool ClingSavedScriptCompiler::HasBuildWork()
+{
+	return Pending.IsSet() || Running.IsSet();
+}
+
 #else
 
 void ClingSavedScriptCompiler::Submit(const FString&, const FString&, const FString&) {}
 void ClingSavedScriptCompiler::Shutdown() {}
+bool ClingSavedScriptCompiler::HasBuildWork() { return false; }
 
 #endif

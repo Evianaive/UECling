@@ -3,6 +3,7 @@
 #include "Containers/Array.h"
 #include "Containers/Map.h"
 #include "Containers/Set.h"
+#include "Containers/UnrealString.h"
 #include "Delegates/IDelegateInstance.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -23,6 +24,8 @@ public:
 	// Run after FReload leaves scope. Preserve in-memory edits and verify that
 	// consumers compile against the replacement types before committing.
 	bool Recompile();
+
+	static TArray<FString> ListLoadedAssetPaths(const UClass& ScriptClass);
 
 private:
 	struct FEntry

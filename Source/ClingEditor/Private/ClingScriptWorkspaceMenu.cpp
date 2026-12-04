@@ -1,0 +1,150 @@
+#include "ClingScriptWorkspaceMenu.h"
+
+#include "ClingFileScriptWorkspace.h"
+#include "ClingScriptBlueprintDependencies.h"
+#include "ClingSourceAccess.h"
+#include "Framework/Commands/UIAction.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/MessageDialog.h"
+#include "Misc/Paths.h"
+#include "ToolMenu.h"
+#include "ToolMenuSection.h"
+#include "ToolMenus.h"
+#include "UObject/Class.h"
+#include "UObject/UObjectGlobals.h"
+
+#define LOCTEXT_NAMESPACE "ClingScriptWorkspaceMenu"
+
+namespace ClingScriptWorkspaceMenu
+{
+namespace
+{
+const FName MenuOwner(TEXT("UECling.ScriptWorkspace"));
+FDelegateHandle MenuStartupHandle;
+
+void OpenWorkspace()
+{
+	FString Path;
+	FString Error;
+	const FText Title = LOCTEXT("WorkspaceTitle", "UECling Script Workspace");
+	if (!ClingFileScripts::PrepareWorkspace(Path, Error) || Path.IsEmpty())
+	{
+		FMessageDialog::Open(EAppMsgType::Ok,
+			Error.IsEmpty() ? LOCTEXT("WorkspaceUnavailable", "The script workspace is unavailable.") : FText::FromString(Error),
+			Title);
+		return;
+	}
+
+	if (FPaths::DirectoryExists(Path))
+	{
+		FPlatformProcess::ExploreFolder(*Path);
+		return;
+	}
+	if (FPaths::FileExists(Path))
+	{
+		if (!FPlatformProcess::LaunchFileInDefaultExternalApplication(*Path, nullptr, ELaunchVerb::Open, false))
+		{
+			FPlatformProcess::ExploreFolder(*FPaths::GetPath(Path));
+		}
+		return;
+	}
+
+	FMessageDialog::Open(EAppMsgType::Ok,
+		FText::Format(LOCTEXT("WorkspaceMissing", "The workspace could not be found at {0}."), FText::FromString(Path)),
+		Title);
+}
+
+void ShowBuildStatus()
+{
+	const ClingFileScripts::FStatus Status = ClingFileScripts::GetStatus();
+	const auto DisplayValue = [](const FString& Value)
+	{
+		return Value.IsEmpty() ? LOCTEXT("NoValue", "None") : FText::FromString(Value);
+	};
+	FText BlueprintAssets = LOCTEXT("NoLoadedScriptClass", "No active script class.");
+	const UClass* ScriptClass = Status.ClassPath.IsEmpty() ? nullptr : FindObjectSafe<UClass>(nullptr, *Status.ClassPath);
+	if (ScriptClass)
+	{
+		TArray<FString> Paths = FClingScriptBlueprintDependencies::ListLoadedAssetPaths(*ScriptClass);
+		const int32 Total = Paths.Num();
+		constexpr int32 MaxVisiblePaths = 10;
+		if (Total > MaxVisiblePaths)
+		{
+			Paths.SetNum(MaxVisiblePaths, EAllowShrinking::No);
+			BlueprintAssets = FText::Format(LOCTEXT("MoreBlueprintAssets", "{0}\nShowing {1} of {2} loaded assets."),
+				FText::FromString(FString::Join(Paths, TEXT("\n"))), FText::AsNumber(MaxVisiblePaths), FText::AsNumber(Total));
+		}
+		else
+		{
+			BlueprintAssets = DisplayValue(FString::Join(Paths, TEXT("\n")));
+		}
+	}
+	const FText Summary = FText::Format(LOCTEXT("StatusSummary",
+		"Build state\n{0}\n\nLoaded generation\n{1}\n\nCandidate generation\n{2}\n\nLoaded script class\n{3}"
+		"\n\nRebuilt actions\n{4}\n\nBuild log\n{5}\n\nLoaded Blueprint assets using this class\n{6}"),
+		DisplayValue(Status.Phase), DisplayValue(Status.ActiveGeneration), DisplayValue(Status.CandidateGeneration),
+		DisplayValue(Status.ClassPath), DisplayValue(Status.Affected), DisplayValue(Status.LogPath), BlueprintAssets);
+	const FText Message = Status.Message.IsEmpty() ? Summary
+		: FText::Format(LOCTEXT("StatusWithMessage", "{0}\n\n{1}"), FText::FromString(Status.Message), Summary);
+	FMessageDialog::Open(EAppMsgType::Ok, Message, LOCTEXT("StatusTitle", "UECling Script Build Status"));
+}
+
+void OpenBuildLog()
+{
+	const FString BuildLogFile = ClingFileScripts::GetStatus().LogPath;
+	FClingSourceAccessModule::EnsureFileOpenInIDE(BuildLogFile);
+}
+
+void OpenFirstDiagnostic()
+{
+	const ClingFileScripts::FStatus Status = ClingFileScripts::GetStatus();
+	FClingSourceAccessModule::EnsureFileOpenInIDE(Status.DiagnosticFile, FMath::Max(1, Status.DiagnosticLine));
+}
+
+void RegisterMenu()
+{
+	FToolMenuOwnerScoped Owner(MenuOwner);
+	UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
+	FToolMenuSection& Section = Menu->FindOrAddSection("UEClingScriptWorkspace", LOCTEXT("Section", "UECling"));
+	Section.AddMenuEntry("UEClingOpenScriptWorkspace",
+		LOCTEXT("OpenWorkspace", "Open Script Workspace"),
+		LOCTEXT("OpenWorkspaceTip", "Set up and open this project's C++ script workspace."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&OpenWorkspace)));
+	Section.AddMenuEntry("UEClingBuildScripts",
+		LOCTEXT("BuildScripts", "Build Scripts"),
+		LOCTEXT("BuildScriptsTip", "Build the project's saved C++ script files."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&ClingFileScripts::RequestBuild)));
+	Section.AddMenuEntry("UEClingScriptBuildStatus",
+		LOCTEXT("BuildStatus", "Script Build Status"),
+		LOCTEXT("BuildStatusTip", "See the current script build and the generation loaded in this Editor."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&ShowBuildStatus)));
+	Section.AddMenuEntry("UEClingOpenScriptBuildLog",
+		LOCTEXT("OpenBuildLog", "Open Script Build Log"),
+		LOCTEXT("OpenBuildLogTip", "Open the latest script build log in your source editor."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&OpenBuildLog),
+			FCanExecuteAction::CreateLambda([] { return FPaths::FileExists(ClingFileScripts::GetStatus().LogPath); })));
+	Section.AddMenuEntry("UEClingOpenScriptDiagnostic",
+		LOCTEXT("OpenDiagnostic", "Open First Script Diagnostic"),
+		LOCTEXT("OpenDiagnosticTip", "Go to the first source location reported by the latest script build."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&OpenFirstDiagnostic),
+			FCanExecuteAction::CreateLambda([] { return FPaths::FileExists(ClingFileScripts::GetStatus().DiagnosticFile); })));
+}
+}
+
+void Startup()
+{
+	MenuStartupHandle = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateStatic(&RegisterMenu));
+}
+
+void Shutdown()
+{
+	if (MenuStartupHandle.IsValid())
+	{
+		UToolMenus::UnRegisterStartupCallback(MenuStartupHandle);
+		MenuStartupHandle.Reset();
+	}
+	UToolMenus::UnregisterOwner(MenuOwner);
+}
+}
+
+#undef LOCTEXT_NAMESPACE

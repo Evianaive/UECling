@@ -73,3 +73,14 @@ To use the same plan for COFF generation, add `objects` and `links` entries. Eac
 The linker uses the given object and library order. Specify every required static or import library, including CRT and Windows SDK libraries, with its concrete path. Use `inputs` to track files referenced by linker options, such as a module definition file. Omitting a required library produces an ordinary linker error. Adding or changing the contents of an input rebuilds its dependent actions. An already cached COFF object can be reused with multiple link targets.
 
 The driver returns paths without publishing the DLL to UE. Builds using the same cache are serialized with a process-held file lock. On success stdout contains JSON with absolute layer, object, DLL and PDB paths. Logs and response files are kept with each artifact. Failed actions leave the preceding cache entry in place. Artifacts are written under generation directories to keep parent paths stable. Clear the cache only when no build or consumer is using it.
+
+## Query build dependencies
+
+After a successful build, the driver saves that plan's dependency graph in its cache. The graph records each compilation and link action's inputs and outputs, and indexes which actions consume each file. Compilation inputs include the files Clang reported through direct and transitive includes, plus PCH and explicit build inputs. Reused actions contribute their cached inputs. A failed build leaves the plan's preceding graph available.
+
+```powershell
+python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json --dependencies
+python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json --affected Include/Project/Base.h
+```
+
+Both queries read the saved graph without launching the compiler. `--affected` accepts absolute paths or paths relative to the build directory and can be repeated. It lists affected actions and one input path leading to each action, following generated PCH and object files through linking. The query describes the last successful build's relationships. Run the build plan to discover new dependencies and check include search changes, such as adding a shadowing header. Symbol references and Blueprint assets are outside this graph.

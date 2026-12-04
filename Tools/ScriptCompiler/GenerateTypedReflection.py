@@ -67,6 +67,15 @@ UClass* {factory}(ETypeConstructPhase Phase);
 '''
 
 
+def function_flags(method):
+    flags = 'FUNC_Native | FUNC_Public | FUNC_BlueprintCallable'
+    if 'BlueprintPure' in method['flags']:
+        flags += ' | FUNC_BlueprintPure'
+    if method['is_const']:
+        flags += ' | FUNC_Const'
+    return flags
+
+
 def generate_function(name, method):
     key = method['name']
     frame = f'F{key}Parameters'
@@ -85,11 +94,7 @@ def generate_function(name, method):
 
     category = [('Category', method['category'])] if method['category'] is not None else []
     meta, params = metadata(f'{key}Metadata', category)
-    flags = 'FUNC_Native | FUNC_Public | FUNC_BlueprintCallable'
-    if 'BlueprintPure' in method['flags']:
-        flags += ' | FUNC_BlueprintPure'
-    if method['is_const']:
-        flags += ' | FUNC_Const'
+    flags = function_flags(method)
     declarations = '\n'.join(properties)
     rows = '\n'.join(property_rows)
     registration = f'''struct {frame}
@@ -129,11 +134,303 @@ static const FPropertyParamsBase* const {key}Properties[] = {{
     return registration, thunk
 
 
-def generate_cpp(scan, module):
+def literal_defaults(scan):
+    return {field['name']: field['literal_initializer'] for field in scan['properties']
+            if field.get('literal_initializer') is not None}
+
+
+def generate_default_update(name, defaults):
+    if not defaults:
+        return '', '    if (NumChangedFields != 0)\n    {\n        return false;\n    }\n', ''
+    factory = f'Z_Construct_UClass_{name}'
+    rows = '\n'.join(f'            {{&{factory}_Statics::{field}, {value}}},' for field, value in defaults.items())
+    helper = '''struct FManagedDefaultValue
+{
+    const FIntPropertyParams* Definition;
+    int32 Value;
+};
+
+struct FManagedDefaultUpdate
+{
+    const FIntProperty* Property;
+    int32 Value;
+    TArray<UObject*> Targets;
+};
+
+bool IsReadyForDefaultUpdate(const UObject* Object)
+{
+    return IsValid(Object) && !Object->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects
+        | RF_BeginDestroyed | RF_FinishDestroyed);
+}
+
+bool PlanDefaultUpdates(UClass& Owner, TConstArrayView<FName> Fields, TConstArrayView<FManagedDefaultValue> Defaults,
+    TArray<FManagedDefaultUpdate>& Updates, TArray<UClass*>& Constructors)
+{
+    if (Fields.Num() > Defaults.Num() || GIsTransacting || UE::IsSavingPackage() || IsLoading() || IsAsyncLoading())
+    {
+        return false;
+    }
+    UObject* CDO = Owner.GetDefaultObject(false);
+    if (!IsReadyForDefaultUpdate(CDO) || !Owner.ClassConstructor)
+    {
+        return false;
+    }
+
+    TArray<UClass*> DerivedClasses;
+    GetDerivedClasses(&Owner, DerivedClasses);
+    for (UClass* Derived : DerivedClasses)
+    {
+        if (Derived->HasAnyClassFlags(CLASS_NewerVersionExists))
+        {
+            continue;
+        }
+        // A compiled native descendant may have captured the previous base constructor directly.
+        if (!IsReadyForDefaultUpdate(Derived) || Derived->HasAnyClassFlags(CLASS_Native)
+            || (Derived->ClassConstructor && Derived->ClassConstructor != Owner.ClassConstructor))
+        {
+            return false;
+        }
+        if (Derived->ClassConstructor)
+        {
+            Constructors.Add(Derived);
+        }
+    }
+    Constructors.Add(&Owner);
+
+    for (const FName Field : Fields)
+    {
+        const FManagedDefaultValue* Default = Defaults.FindByPredicate([Field](const FManagedDefaultValue& Entry)
+        {
+            return FName(UTF8_TO_TCHAR(Entry.Definition->NameUTF8)) == Field;
+        });
+        if (!Default)
+        {
+            return false;
+        }
+        const FIntProperty* Property = FindFProperty<FIntProperty>(&Owner, Field, EFieldIterationFlags::None);
+        if (!Property || Updates.ContainsByPredicate([Property](const FManagedDefaultUpdate& Update)
+        {
+            return Update.Property == Property;
+        }))
+        {
+            return false;
+        }
+
+        FManagedDefaultUpdate& Update = Updates.AddDefaulted_GetRef();
+        Update.Property = Property;
+        Update.Value = Default->Value;
+        if (Property->GetPropertyValue_InContainer(CDO) == Default->Value)
+        {
+            continue;
+        }
+        // Use the old values along the entire archetype chain before changing any target.
+        if (!PropertyAccessUtil::GetArchetypeInstancesInheritingPropertyValue(Property, CDO, Update.Targets))
+        {
+            return false;
+        }
+        Update.Targets.RemoveAll([](const UObject* Target)
+        {
+            return Target->GetClass()->HasAnyClassFlags(CLASS_NewerVersionExists);
+        });
+        for (const UObject* Target : Update.Targets)
+        {
+            if (!IsReadyForDefaultUpdate(Target))
+            {
+                return false;
+            }
+        }
+        Update.Targets.Add(CDO);
+    }
+    return true;
+}
+'''
+    prepare = f'''    TArray<FManagedDefaultUpdate> DefaultUpdates;
+    TArray<UClass*> Constructors;
+    if (NumChangedFields != 0)
+    {{
+        static const FManagedDefaultValue Defaults[] = {{
+{rows}
+        }};
+        if (!PlanDefaultUpdates(*Existing, MakeArrayView(ChangedFields, NumChangedFields), MakeConstArrayView(Defaults),
+            DefaultUpdates, Constructors))
+        {{
+            return false;
+        }}
+    }}
+'''
+    publish = f'''    for (const FManagedDefaultUpdate& Update : DefaultUpdates)
+    {{
+        for (UObject* Target : Update.Targets)
+        {{
+            Update.Property->SetPropertyValue_InContainer(Target, Update.Value);
+        }}
+    }}
+    for (UClass* Class : Constructors)
+    {{
+        Class->ClassConstructor = &InternalConstructor<{name}>;
+    }}
+'''
+    return helper, prepare, publish
+
+
+def generate_managed_entry_points(scan, module, registration, normalize_default_values):
+    name = scan['class_name']
+    factory = f'Z_Construct_UClass_{name}'
+    path = f'/Script/{module}.{name[1:]}'
+    field_checks = '\n'.join(f'''    if (!MatchesIntProperty(*Existing, {factory}_Statics::{field['name']}, FieldFlags))
+    {{
+        return false;
+    }}''' for field in scan['properties'])
+    method_checks, apply_updates = [], []
+    for method in scan['functions']:
+        key = method['name']
+        params = [f'&{key}_{param["name"]}' for param in method['parameters']]
+        params.append(f'&{key}_ReturnValue')
+        method_checks.append(f'''    const FIntPropertyParams* const Expected{key}[] = {{{', '.join(params)}}};
+    FManagedFunctionUpdate Update{key};
+    if (!FindFunctionUpdate(*Existing, FName(TEXT("{key}")), {function_flags(method)},
+        sizeof(F{key}Parameters), MakeConstArrayView(Expected{key}), &{name}::exec{key}, Update{key}))
+    {{
+        return false;
+    }}''')
+        apply_updates.append(f'''    Update{key}.Lookup->Pointer = Update{key}.Replacement;
+    Update{key}.Function->SetNativeFunc(Update{key}.Replacement);''')
+
+    property_helper = '''bool MatchesIntProperty(const UStruct& Owner, const FIntPropertyParams& Expected, EPropertyFlags Mask)
+{
+    const FIntProperty* Property = FindFProperty<FIntProperty>(&Owner, FName(UTF8_TO_TCHAR(Expected.NameUTF8)));
+    return Property && Property->GetOwnerStruct() == &Owner && Property->ArrayDim == Expected.ArrayDim
+        && Property->GetOffset_ForInternal() == Expected.Offset
+        && (Property->GetPropertyFlags() & Mask) == Expected.PropertyFlags;
+}
+''' if scan['properties'] or scan['functions'] else ''
+    function_helper = '''struct FManagedFunctionUpdate
+{
+    UFunction* Function;
+    FNativeFunctionLookup* Lookup;
+    FNativeFuncPtr Replacement;
+};
+
+bool FindFunctionUpdate(UClass& Owner, FName Name, EFunctionFlags Flags, uint16 FrameSize,
+    TConstArrayView<const FIntPropertyParams*> Parameters, FNativeFuncPtr Replacement, FManagedFunctionUpdate& Update)
+{
+    UFunction* Function = Owner.FindFunctionByName(Name, EIncludeSuperFlag::ExcludeSuper);
+    if (!Function || Function->GetOuterUClass() != &Owner || Function->FunctionFlags != Flags
+        || Function->NumParms != Parameters.Num() || Function->ParmsSize != FrameSize)
+    {
+        return false;
+    }
+    for (const FIntPropertyParams* Parameter : Parameters)
+    {
+        if (!MatchesIntProperty(*Function, *Parameter, CPF_ParmFlags))
+        {
+            return false;
+        }
+    }
+    FNativeFunctionLookup* Lookup = Owner.NativeFunctionLookupTable.FindByPredicate(
+        [Name](const FNativeFunctionLookup& Entry) { return Entry.Name == Name; });
+    if (!Lookup || !Lookup->Pointer || Lookup->Pointer != Function->GetNativeFunc())
+    {
+        return false;
+    }
+    Update = {Function, Lookup, Replacement};
+    return true;
+}
+''' if method_checks else ''
+    field_flags = '''    constexpr EPropertyFlags FieldFlags = CPF_NativeAccessSpecifiers | CPF_Edit
+        | CPF_BlueprintVisible | CPF_BlueprintReadOnly;
+''' if field_checks else ''
+    defaults = literal_defaults(scan)
+    if normalize_default_values:
+        defaults = dict.fromkeys(defaults, 0)
+    default_helper, plan_defaults, publish_defaults = generate_default_update(name, defaults)
+    return f'''namespace
+{{
+{property_helper}
+{function_helper}
+{default_helper}
+}}
+
+extern "C" __declspec(dllexport) UClass* UEClingInstallTypedScript()
+{{
+    if (!IsInGameThread() || IsGarbageCollecting() || bAllowClassConstruction)
+    {{
+        return nullptr;
+    }}
+    if (ClassRegistration.OuterSingleton)
+    {{
+        return ClassRegistration.OuterSingleton;
+    }}
+    if (FindPackage(nullptr, TEXT("/Script/{module}")))
+    {{
+        return nullptr;
+    }}
+
+    // The DLL may be loaded only to validate a replacement. Register only on cold install.
+    bAllowClassConstruction = true;
+{registration}
+    ProcessNewlyLoadedUObjects(FName(TEXT("{module}")));
+    bAllowClassConstruction = false;
+    return ClassRegistration.OuterSingleton;
+}}
+
+static bool ApplyTypedScript(UClass* Existing, const FName* ChangedFields, int32 NumChangedFields)
+{{
+    if (!IsInGameThread() || IsGarbageCollecting() || bAllowClassConstruction || !Existing
+        || NumChangedFields < 0 || (NumChangedFields != 0 && !ChangedFields)
+        || (ClassRegistration.InnerSingleton && ClassRegistration.InnerSingleton != Existing)
+        || (ClassRegistration.OuterSingleton && ClassRegistration.OuterSingleton != Existing)
+        || Existing->GetPathName() != TEXT("{path}")
+        || Existing->GetSuperClass() != UObject::StaticClass()
+        || !Existing->HasAllClassFlags(CLASS_Native | CLASS_Constructed)
+        || Existing->GetPropertiesSize() != static_cast<int32>(DataSizeOf<{name}>())
+        || Existing->GetStructureSize() != static_cast<int32>(sizeof({name}))
+        || Existing->GetMinAlignment() != static_cast<int32>(alignof({name})))
+    {{
+        return false;
+    }}
+
+    int32 NumFields = 0;
+    for (TFieldIterator<FProperty> Field(Existing, EFieldIterationFlags::None); Field; ++Field)
+    {{
+        ++NumFields;
+    }}
+    if (NumFields != {len(scan['properties'])} || Existing->NativeFunctionLookupTable.Num() != {len(scan['functions'])})
+    {{
+        return false;
+    }}
+{field_flags}{field_checks}
+{chr(10).join(method_checks)}
+{plan_defaults}
+
+    // The installed class, reflected functions, default object and existing vtables keep their identities.
+    PackageRegistration.OuterSingleton = Existing->GetOutermost();
+    ClassRegistration.InnerSingleton = Existing;
+    ClassRegistration.OuterSingleton = Existing;
+{chr(10).join(apply_updates)}
+{publish_defaults}    return true;
+}}
+
+extern "C" __declspec(dllexport) bool UEClingApplyTypedScript(UClass* Existing)
+{{
+    return ApplyTypedScript(Existing, nullptr, 0);
+}}
+
+extern "C" __declspec(dllexport) bool UEClingApplyTypedScriptWithDefaults(UClass* Existing,
+    const FName* ChangedFields, int32 NumChangedFields)
+{{
+    return NumChangedFields > 0 && ApplyTypedScript(Existing, ChangedFields, NumChangedFields);
+}}
+'''
+
+
+def generate_cpp(scan, module, managed_load=False, normalize_default_values=False):
     name, path = scan['class_name'], scan['path']
     factory = f'Z_Construct_UClass_{name}'
     package = f'/Script/{module}'
     class_crc = checksum(path.read_text(encoding='utf-8-sig'))
+    if managed_load:
+        class_crc = f'0x{scan["compatibility_header_sha256"][:8]}u'
     package_crc = checksum(package)
     class_metadata = [(flag if flag != 'Blueprintable' else 'IsBlueprintBase', 'true') for flag in scan['flags']]
     class_meta, class_params = metadata('ClassMetadata', class_metadata)
@@ -186,8 +483,25 @@ def generate_cpp(scan, module):
         properties = ''
         property_pointer, property_count = 'nullptr', '0'
 
+    registration = f'''static FRegisterCompiledInInfo RegisterPackage(ConstructScriptPackage, {name}::StaticPackage(),
+    PackageRegistration, CONSTRUCT_RELOAD_VERSION_INFO(FPackageReloadVersionInfo, {package_crc}, {class_crc}));
+static FRegisterCompiledInInfo RegisterClass({factory}, {name}::StaticPackage(), TEXT("{name}"), ClassRegistration,
+    CONSTRUCT_RELOAD_VERSION_INFO(FClassReloadVersionInfo, sizeof({name}), {class_crc}));'''
+    managed_include = '#include "UObject/GarbageCollection.h"\n' if managed_load else ''
+    if managed_load and literal_defaults(scan):
+        managed_include += '#include "CoreGlobals.h"\n#include "UObject/PropertyAccessUtil.h"\n#include "UObject/UObjectHash.h"\n'
+    managed_state = 'bool bAllowClassConstruction = false;\n' if managed_load else ''
+    managed_guard = '''    if (!bAllowClassConstruction)
+    {
+        return Phase == ETypeConstructPhase::Inner ? ClassRegistration.InnerSingleton : ClassRegistration.OuterSingleton;
+    }
+''' if managed_load else ''
+    if managed_load:
+        local_registration = '\n'.join('    ' + line for line in registration.splitlines())
+        registration = generate_managed_entry_points(scan, module, local_registration, normalize_default_values).rstrip()
+
     return f'''#include "UObject/GeneratedCppIncludes.h"
-#include {quoted(path.name)}
+{managed_include}#include {quoted(path.name)}
 
 PRAGMA_DISABLE_DEPRECATION_WARNINGS
 
@@ -201,7 +515,7 @@ namespace
 {{
 FPackageRegistrationInfo PackageRegistration;
 FClassRegistrationInfo ClassRegistration;
-
+{managed_state}
 UPackage* ConstructScriptPackage(ETypeConstructPhase)
 {{
     if (!PackageRegistration.OuterSingleton)
@@ -231,7 +545,7 @@ struct {factory}_Statics
 
 UClass* {factory}(ETypeConstructPhase Phase)
 {{
-    using TClass = {name};
+{managed_guard}    using TClass = {name};
     if (Phase == ETypeConstructPhase::Inner)
     {{
         if (!ClassRegistration.InnerSingleton)
@@ -267,10 +581,7 @@ UClass* {factory}(ETypeConstructPhase Phase)
 DEFINE_VTABLE_PTR_HELPER_CTOR_NS(, {name});
 {name}::~{name}() = default;
 
-static FRegisterCompiledInInfo RegisterPackage(ConstructScriptPackage, {name}::StaticPackage(),
-    PackageRegistration, CONSTRUCT_RELOAD_VERSION_INFO(FPackageReloadVersionInfo, {package_crc}, {class_crc}));
-static FRegisterCompiledInInfo RegisterClass({factory}, {name}::StaticPackage(), TEXT("{name}"), ClassRegistration,
-    CONSTRUCT_RELOAD_VERSION_INFO(FClassReloadVersionInfo, sizeof({name}), {class_crc}));
+{registration}
 
 PRAGMA_ENABLE_DEPRECATION_WARNINGS
 '''
@@ -301,6 +612,8 @@ def main():
     cli.add_argument('--module', required=True)
     cli.add_argument('--output', type=Path, required=True)
     cli.add_argument('--ast-output', type=Path, help='Save the actual Clang AST JSON for diagnostics')
+    cli.add_argument('--managed-load', action='store_true', help='Generate explicit cold-install and body-update DLL exports')
+    cli.add_argument('--metadata-output', type=Path, help='Write typed declaration and compatibility metadata as JSON')
     args = cli.parse_args()
 
     if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', args.module):
@@ -342,7 +655,17 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=True)
     replace_if_changed(args.output / generated, generated_header(declarations, args.module))
-    replace_if_changed(args.output / (header.stem + '.generated.cpp'), generate_cpp(declarations, args.module))
+    replace_if_changed(args.output / (header.stem + '.generated.cpp'), generate_cpp(declarations, args.module, args.managed_load))
+    if args.metadata_output:
+        normalized_glue = generate_cpp(declarations, args.module, args.managed_load, normalize_default_values=True)
+        result = {
+            'source': {'path': str(header), 'line': declarations['class_line']},
+            'defaults': literal_defaults(declarations),
+            'compatibility_header_sha256': declarations['compatibility_header_sha256'],
+            'glue_abi_sha256': hashlib.sha256(normalized_glue.encode('utf-8')).hexdigest(),
+        }
+        args.metadata_output.parent.mkdir(parents=True, exist_ok=True)
+        replace_if_changed(args.metadata_output, json.dumps(result, ensure_ascii=False, indent=2) + '\n')
 
 
 if __name__ == '__main__':

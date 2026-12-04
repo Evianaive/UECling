@@ -35,7 +35,9 @@ public class ClingEditor : ModuleRules
                 "ClingSourceAccess",
                 "StructUtils", 
                 "StructUtilsEditor", 
-                "OutputLog"
+                "OutputLog",
+                "ToolMenus",
+                "ContentBrowserData"
             }
         );
     }

@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ _TOKEN = re.compile(
 _INCLUDE = re.compile(r"^\s*#\s*include\b(.*)$", re.DOTALL)
 _INCLUDE_TARGET = re.compile(r'^("[^"\r\n]+"|<[^>\r\n]+>)\s*(?://[^\r\n]*|/\*.*?\*/\s*)?$')
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+_DECIMAL = re.compile(rb"0|[1-9][0-9]{0,9}")
 _MACROS = {"UCLASS", "GENERATED_BODY", "UPROPERTY", "UFUNCTION"}
 _UNSUPPORTED_MARKERS = {"GENERATED_BODY_LEGACY", "GENERATED_UCLASS_BODY", "USTRUCT", "UINTERFACE", "UENUM", "UDELEGATE"}
 _FLAGS = {
@@ -182,6 +184,7 @@ def scan_header(path):
     return {
         "path": path,
         "class_name": declaration[1].text,
+        "class_line": declaration[1].line,
         "base_name": declaration[4].text,
         "uclass_line": class_marker["line"],
         "body_line": body_line,
@@ -190,6 +193,7 @@ def scan_header(path):
         "properties": properties,
         "functions": functions,
         "_class_offset": declaration[1].offset,
+        "_source": source.encode("utf-8"),
     }
 
 
@@ -250,11 +254,86 @@ def _member_rows(scan, record, marker_name, expected_kind):
         yield {"line": marker["line"], "flags": marker["flags"], "category": marker["category"], "name": name}, node
 
 
-def _properties(scan, record):
+def _direct_span(node, path, includer, source_size):
+    locations = node.get("range", {})
+    start = locations.get("begin", {})
+    stop = locations.get("end", {})
+    # Direct AST locations omit spelling/expansion records for ordinary tokens.
+    if any("spellingLoc" in location or "expansionLoc" in location
+           or not _same_path(location.get("file"), path)
+           or location.get("includedFrom", {}).get("file") != includer for location in (start, stop)):
+        return None
+    begin = start.get("offset")
+    end = stop.get("offset")
+    token_length = stop.get("tokLen")
+    if (not all(isinstance(value, int) for value in (begin, end, token_length))
+            or not 0 <= begin <= end < source_size or not 0 < token_length <= source_size - end):
+        return None
+    return begin, end + token_length
+
+
+def _literal_initializer(scan, field, includer):
+    if not field.get("hasInClassInitializer") or len(field.get("inner", ())) != 1:
+        return None
+    expression, = field["inner"]
+    source = scan["_source"]
+    size = len(source)
+    path = scan["path"]
+    span = _direct_span(expression, path, includer, size)
+    field_span = _direct_span(field, path, includer, size)
+    if span is None or field_span is None or field_span[0] >= span[0] or field_span[1] != span[1]:
+        return None
+
+    # -2147483648 has a long long literal but evaluates to an int32 after the
+    # compiler-inserted integral conversion. No other converted forms qualify.
+    min_int_cast = expression.get("kind") == "ImplicitCastExpr"
+    if min_int_cast:
+        if (expression.get("castKind") != "IntegralCast" or expression.get("type", {}).get("qualType") != "int"
+                or len(expression.get("inner", ())) != 1):
+            return None
+        expression, = expression["inner"]
+        if _direct_span(expression, path, includer, size) != span:
+            return None
+    negative = expression.get("kind") == "UnaryOperator"
+    if negative:
+        if expression.get("opcode") != "-" or len(expression.get("inner", ())) != 1:
+            return None
+        literal, = expression["inner"]
+    else:
+        literal = expression
+    if literal.get("kind") != "IntegerLiteral":
+        return None
+    literal_span = _direct_span(literal, path, includer, size)
+    if literal_span is None or literal_span[0] < span[0] or literal_span[1] != span[1]:
+        return None
+    spelling = source[literal_span[0]:literal_span[1]]
+    prefix = source[span[0]:literal_span[0]]
+    if not _DECIMAL.fullmatch(spelling) or (negative and not re.fullmatch(rb"-[ \t]*", prefix)) or (not negative and prefix):
+        return None
+    magnitude = int(spelling)
+    if literal.get("value") != str(magnitude):
+        return None
+    if min_int_cast:
+        if not negative or magnitude != 2147483648:
+            return None
+    elif magnitude > 2147483647 or literal.get("type", {}).get("qualType") != "int":
+        return None
+    # Remove only the admitted sign and digits. Other source bytes, including
+    # whitespace between the unary minus and digits, remain in the fingerprint.
+    return (-magnitude if negative else magnitude), span, prefix[1:] + b"0"
+
+
+def _properties(scan, record, normalizations):
+    includer = record["loc"].get("includedFrom", {}).get("file")
     for row, node in _member_rows(scan, record, "properties", "FieldDecl"):
         if not _int32(node) or node.get("isBitfield"):
             raise _error(scan["path"], row["line"], "only ordinary instance fields of type int32 are supported")
-        yield {**row, "type": "int32"}
+        initializer = _literal_initializer(scan, node, includer)
+        value = None
+        if initializer is not None:
+            value, span, spelling = initializer
+            normalizations.append((*span, spelling))
+        yield {**row, "type": "int32", "literal_initializer": value}
 
 
 def _functions(scan, record):
@@ -298,8 +377,22 @@ def read_ast(scan, stdout):
             or base_type.get("desugaredQualType", scan["base_name"]) != scan["base_name"]):
         raise _error(path, scan["uclass_line"], "the Clang record must have the declared single public, non-virtual base")
 
+    normalizations = []
+    properties = list(_properties(scan, record, normalizations))
+    source = scan["_source"]
+    cursor = 0
+    normalized = hashlib.sha256()
+    for start, stop, replacement in sorted(normalizations):
+        if start < cursor:
+            raise _error(path, scan["uclass_line"], "overlapping Clang initializer locations")
+        normalized.update(source[cursor:start])
+        normalized.update(replacement)
+        cursor = stop
+    normalized.update(source[cursor:])
+
     return {
         **{key: value for key, value in scan.items() if not key.startswith("_")},
-        "properties": list(_properties(scan, record)),
+        "properties": properties,
         "functions": list(_functions(scan, record)),
+        "compatibility_header_sha256": normalized.hexdigest(),
     }

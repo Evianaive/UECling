@@ -1,5 +1,7 @@
 #include "ClingEditor.h"
 #include "ClingScriptBlueprintDependencies.h"
+#include "ClingScriptClassBrowser.h"
+#include "ClingScriptWorkspaceMenu.h"
 
 #include "ClingRuntime.h"
 #include "CppHighLight/CodeEditorStyle.h"
@@ -254,10 +256,14 @@ void FClingEditorModule::StartupModule()
 	PropertyModule.RegisterCustomPropertyTypeLayout("ClingFunctionSignature", FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FClingFunctionSignatureCustomization::MakeInstance));
 
 	RegisterAssetActions();
+	ClingScriptWorkspaceMenu::Startup();
+	ClingScriptClassBrowser::Startup();
 }
 
 void FClingEditorModule::ShutdownModule()
 {
+	ClingScriptClassBrowser::Shutdown();
+	ClingScriptWorkspaceMenu::Shutdown();
 	ScriptCacheReinstanceCommand.Reset();
 	FEditorDelegates::OnEditorLoadDefaultStartupMap.Remove(StartupMapLoadHandle);
 	StartupMapLoadHandle.Reset();

@@ -255,6 +255,29 @@ bool HasCurrentClass(const UBlueprint& Blueprint)
 	return IsLoadedBlueprint(Blueprint)
 		&& Blueprint.GeneratedClass->GetSuperClass() == Blueprint.ParentClass.Get();
 }
+
+bool IsLoadedDependentBlueprint(const UBlueprint& Blueprint, const TSet<const UClass*>& Classes)
+{
+	FDependencySearch Search{Classes, {}};
+	return IsLoadedBlueprint(Blueprint) && Search.MatchesBlueprint(Blueprint);
+}
+}
+
+TArray<FString> FClingScriptBlueprintDependencies::ListLoadedAssetPaths(const UClass& ScriptClass)
+{
+	check(IsInGameThread());
+	TSet<const UClass*> Classes;
+	Classes.Add(&ScriptClass);
+	TArray<FString> Paths;
+	for (TObjectIterator<UBlueprint> It; It; ++It)
+	{
+		if (IsLoadedDependentBlueprint(**It, Classes))
+		{
+			Paths.Add(It->GetPathName());
+		}
+	}
+	Paths.Sort();
+	return Paths;
 }
 
 FClingScriptBlueprintDependencies::FClingScriptBlueprintDependencies(const TMap<UClass*, UClass*>& OldToNewClasses)
@@ -277,8 +300,7 @@ FClingScriptBlueprintDependencies::FClingScriptBlueprintDependencies(const TMap<
 	for (TObjectIterator<UBlueprint> It; It; ++It)
 	{
 		UBlueprint* Blueprint = *It;
-		FDependencySearch Search{AffectedClasses, {}};
-		if (!IsLoadedBlueprint(*Blueprint) || !Search.MatchesBlueprint(*Blueprint))
+		if (!IsLoadedDependentBlueprint(*Blueprint, AffectedClasses))
 		{
 			continue;
 		}
