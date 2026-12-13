@@ -397,6 +397,8 @@ struct FClingTypedEditorProbe
 
 struct FClingStarterProbe : FClingTypedEditorProbe
 {
+	bool bSawModulePreparation = false;
+
 	bool PollStarter(FAutomationTestBase& Test)
 	{
 		const auto Status = ClingFileScripts::GetStatus();
@@ -421,6 +423,14 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		}
 		else if (Status.JobId == LastJob || Status.Phase != TEXT("active"))
 		{
+			if (!bSawModulePreparation && Status.Phase == TEXT("building") && Status.BuildStage == TEXT("pcm"))
+			{
+				if (auto* Editor = static_cast<FClingTypedScriptEditor*>(Editors->FindEditorForAsset(Asset.Get(), false)))
+				{
+					Test.AddInfo(Editor->BuildStatusText().ToString());
+					bSawModulePreparation = true;
+				}
+			}
 			return false;
 		}
 		auto* Editor = static_cast<FClingTypedScriptEditor*>(Editors->FindEditorForAsset(Asset.Get(), false));
@@ -449,6 +459,12 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		}
 		else if (Step == 1)
 		{
+			Test.AddInfo(Editor->BuildStatusText().ToString());
+			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestColdModules")))
+			{
+				Test.TestTrue(TEXT("Show the initial UE module build"), bSawModulePreparation && Status.NewPcms > 0);
+				Test.TestEqual(TEXT("No prior PCMs in a new workspace"), Status.CachedPcms, 0);
+			}
 			const FString Name = TEXT("/Script/") + FString(FApp::GetProjectName()) + TEXT("Scripts.ScriptStarterSample");
 			UClass* Class = FindObjectSafe<UClass>(nullptr, *Name);
 			if (!Test.TestNotNull(TEXT("Starter UObject"), Class))
@@ -470,6 +486,8 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		}
 		else
 		{
+			Test.AddInfo(Editor->BuildStatusText().ToString());
+			Test.TestTrue(TEXT("Body edit reuses UE modules"), Status.NewPcms == 0 && Status.CachedPcms > 0);
 			if (Compute(Test, 42))
 			{
 				Test.AddInfo(TEXT("New draft created the first reflected class. Same receiver returned 12 and 42."));

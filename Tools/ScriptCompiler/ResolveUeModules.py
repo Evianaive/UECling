@@ -292,14 +292,30 @@ def resolve_modules(build, plan, write_response, dependency_names):
     return summary, index
 
 
-def prepare_header_modules(build, plan, index, summary, write_response, read_dependencies):
+def native_probe_headers(record, owner=None):
+    # An implementation can start referring to its script class after its
+    # first build. Use the declaration TU's UObject prelude for consumers
+    # already using CoreUObject, so this edit doesn't reshuffle an otherwise
+    # identical native map. Never sort arbitrary UE headers, add a dependency
+    # to a plain TU or change the order of the actual script's includes.
+    headers = []
+    if owner and "CoreUObject" in record["modules"]:
+        base = {"UObject/Object.h", "UObject/UObjectGlobals.h",
+                "UObject/ObjectMacros.h", "UObject/ScriptMacros.h"}
+        headers.extend(Path(item["header"]) for item in owner["matches"]
+                       if item["module"] == "CoreUObject" and item["include"] in base)
+    headers.extend(Path(item["header"]) for item in record["matches"])
+    return list(dict.fromkeys(headers))
+
+
+def prepare_header_modules(build, plan, index, summary, write_response, read_dependencies, *, reflection_owner=None):
     """Cache a native-only probe independently of script bodies and paths."""
     config = plan["win64_ue_modules"]
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
     inputs = [*build.global_inputs, *tools, build.path(config["ubt"]), build.path(config["uht"])]
     for node in plan["objects"]:
         record = summary[node["id"]]
-        headers = [Path(item["header"]) for item in record["matches"]]
+        headers = native_probe_headers(record, summary.get(reflection_owner))
         if not headers:
             continue
         args = scan_args(node, build.path)

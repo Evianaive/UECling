@@ -49,6 +49,9 @@ struct FStatus
 	int32 SourceLine = 0;
 	TArray<FSourceClass> Classes;
 	FString Affected;
+	int32 NewPcms = 0;
+	int32 CachedPcms = 0;
+	bool bUpToDate = false;
 };
 
 CLINGRUNTIME_API bool PrepareWorkspace(FString& OutPath, FString& OutError);

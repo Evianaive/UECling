@@ -1,6 +1,6 @@
 """Serialized Editor-side build queue. This process owns the disposable TU parent."""
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from ctypes import wintypes
 import json
@@ -55,6 +55,8 @@ class EditorBuild(TypedBuild):
         self.times = []
         self.progress_count = 0
         self.events = []
+        self.new_pcms = set()
+        self.cached_pcms = set()
         super().__init__(path, profile)
         self.report = self.note
         self.linker = None
@@ -73,8 +75,12 @@ class EditorBuild(TypedBuild):
     @stage.setter
     def stage(self, value):
         self.current_stage = value
+        self.publish_progress(value, timed=True)
+
+    def publish_progress(self, value, *, timed=False):
         item = {"stage": value, "ms": round((time.perf_counter() - self.start) * 1000, 3)}
-        self.times.append(item)
+        if timed:
+            self.times.append(item)
         # Never overwrite a file the Editor might be reading. A progress
         # update is advisory. Only result.json can authorize adoption.
         try:
@@ -83,6 +89,20 @@ class EditorBuild(TypedBuild):
             self.note(f"Progress unavailable for {value}: {error}")
         else:
             self.progress_count += 1
+
+    @contextmanager
+    def header_modules(self, module_map, key, arguments):
+        # The same PCM can serve discovery, an implementation and registration.
+        # Count files once per job. An OBJ-only hit never opens this context.
+        with super().header_modules(module_map, key, arguments) as inputs:
+            previous = {p for p in inputs if p.endswith(".pcm")}
+            self.cached_pcms.update(previous - self.new_pcms)
+            if not previous:
+                self.publish_progress("pcm")
+            yield inputs
+        self.new_pcms.update(p for p in inputs if p.endswith(".pcm") and p not in previous)
+        if not previous:
+            self.publish_progress(self.stage)
 
     def note(self, message):
         self.events.append(message)
@@ -128,6 +148,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                            f"owner_hits={search.owners} checked_paths={search.resolutions}")
             collect_diagnostics(build, result)
             result["built_actions"] = build.built_actions
+            result["pcm_cache"] = {"created": sorted(build.new_pcms), "cached": sorted(build.cached_pcms)}
             result["logs"] = [{"stage": stage, "path": str(path)} for stage, path in build.logs]
             result["events"] = build.events
             result["timings"] = build.times

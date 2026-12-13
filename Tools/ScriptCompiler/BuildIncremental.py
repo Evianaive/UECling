@@ -822,7 +822,7 @@ def initialize_caches(build, plan):
         build.binary_paths.update([build.worker, build.worker.with_name("clangCppInterOp.dll")])
 
 
-def prepare_file_inputs(build, plan, notebook_link=None):
+def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=None):
     link_nodes = plan.get("links", [])
     module_report = None
     if "win64_ue_modules" in plan:
@@ -857,7 +857,8 @@ def prepare_file_inputs(build, plan, notebook_link=None):
                                   for lib in node.get("libraries", []) if Path(lib).suffix.lower() == ".lib")
     if plan.get("win64_ue_modules", {}).get("header_modules"):
         from ResolveUeModules import prepare_header_modules
-        prepare_header_modules(build, plan, module_index, module_report, write_response, read_dependencies)
+        prepare_header_modules(build, plan, module_index, module_report, write_response, read_dependencies,
+                               reflection_owner=reflection_owner)
     return module_report
 
 

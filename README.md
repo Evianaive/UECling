@@ -13,6 +13,17 @@
 
 脚本使用普通 C++ 头文件、实现文件和模板。引入 `#include "Blueprint/UserWidget.h"` 等原生头时，插件根据工程目标导出和实际包含关系查找可见模块、头文件与导入库。自动发现模式下无需单独编写脚本 Build.cs、模块列表或逐函数绑定。已有 `Config/UEClingTypedScripts.json` 的项目优先使用手写配置。
 
+## 怎样判断模块缓存是否正常
+
+第一次使用一组 UE 头文件和编译选项时，状态栏可能显示 **Preparing UE header modules**。插件把适合模块化的原生头编译成 PCM，保存在该工程的 `Saved/UECling/TypedActions-*/pcm` 下。日常编辑保留这个目录，重启 Editor 后仍可使用。普通脚本头按文本编译。同目录脚本头使用 `#include "Helper.h"`，子目录用相对路径。
+
+- **PCM … cached, … new** 统计本次编译实际检查的缓存中已有和新建的文件数。多个编译步骤用到同一份 PCM 只计一次。缓存中的模块未必都被脚本引用。
+- **Up to date** 表示已有产物可直接使用，本次没有生成、编译或链接动作。
+- 只改方法体、加普通辅助文件，通常无需重建原有的 UE 模块。第一次引入 UMG 等额外依赖时，编译器可能需要另一套模块。同名模块在不同宏、头文件搜索顺序或模块映射下可以有多个版本。
+- 修改目标、工具链、原生头、编译宏或调试模式后，允许重新准备模块。若多次只改同一方法体仍看到新建 PCM，请保留相邻任务的 **Build Log** 和 `Saved/UECling/FileScripts/<任务 ID>/result.json`。其中的 `pcm_cache` 可用于核对具体路径。
+
+评估保存速度时，分别记录首次准备、重启后使用现有缓存和连续修改到原对象执行新版的耗时。
+
 ## 从源码准备编译工具
 
 - 准备 Visual Studio 2022 C++ 工具链、Windows SDK、CMake 3.24 以上、Python 3.12 以上和匹配的 LLVM、Clang、LLD 22.1.1。测试使用了引擎自带的 Python 3.13。初始化 [CppInterOp 子模块](.gitmodules)，对照[版本记录](Source/ThirdParty/ClingLibrary/CppInterOp.lock.json)准备同一代 Win64 RelWithDebInfo SDK。

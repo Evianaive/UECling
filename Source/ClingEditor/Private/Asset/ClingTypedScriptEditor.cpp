@@ -272,6 +272,10 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 				.ToolTipText_Lambda([]
 				{
 					const auto Status = ClingFileScripts::GetStatus();
+					if (Status.Phase == TEXT("building") && Status.BuildStage == TEXT("pcm"))
+					{
+						return LOCTEXT("PrepareModulesHint", "The first build for these UE headers and settings can take a while. Later edits can reuse the compiled modules, even after restarting the editor.");
+					}
 					return FText::FromString(Status.Message + TEXT("\n") + Status.Affected + TEXT("\n") + Status.LogPath);
 				})
 				.AutoWrapText(true)
@@ -735,11 +739,26 @@ FText FClingTypedScriptEditor::BuildStatusText() const
 	}
 	if (Status.Phase == TEXT("active"))
 	{
-		return FText::Format(LOCTEXT("BuildActive", "Active {0}   ·   {1}   ·   {2} ms"),
+		const FText Active = FText::Format(LOCTEXT("BuildActive", "Active {0}   ·   {1}   ·   {2} ms"),
 			FText::FromString(Status.ActiveGeneration.Left(8)), FText::FromString(Status.DebugInfo), FMath::RoundToInt(Status.ElapsedMs));
+		if (Status.bUpToDate)
+		{
+			return FText::Format(LOCTEXT("BuildUpToDate", "{0}   ·   Up to date"), Active);
+		}
+		if (Status.NewPcms || Status.CachedPcms)
+		{
+			return FText::Format(LOCTEXT("BuildModuleCounts", "{0}   ·   PCM   {1} cached, {2} new"),
+				Active, Status.CachedPcms, Status.NewPcms);
+		}
+		return Active;
 	}
 	if (Status.Phase == TEXT("building"))
 	{
+		if (Status.BuildStage == TEXT("pcm"))
+		{
+			return FText::Format(LOCTEXT("BuildPreparingModules", "Preparing UE header modules   ·   {0} ms"),
+				FMath::RoundToInt(Status.ElapsedMs));
+		}
 		return FText::Format(LOCTEXT("BuildRunning", "Building   ·   {0}   ·   {1} ms"),
 			FText::FromString(Status.BuildStage), FMath::RoundToInt(Status.ElapsedMs));
 	}

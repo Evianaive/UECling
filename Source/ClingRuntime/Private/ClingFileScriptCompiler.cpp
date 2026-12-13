@@ -368,6 +368,9 @@ bool LaunchBuild()
 	Status.DiagnosticColumn = 0;
 	Status.Diagnostics.Reset();
 	Status.Affected.Reset();
+	Status.NewPcms = 0;
+	Status.CachedPcms = 0;
+	Status.bUpToDate = false;
 	Status.BuildStage = TEXT("profile");
 	Status.ElapsedMs = 0;
 	FProfile Profile;
@@ -432,6 +435,20 @@ void RecordDiagnostics(const FJsonObject& Result)
 			}
 		}
 		Status.Affected = FString::Join(Actions, TEXT(", "));
+		Status.bUpToDate = Built->IsEmpty();
+	}
+	const TSharedPtr<FJsonObject>* PcmCache = nullptr;
+	if (Result.TryGetObjectField(TEXT("pcm_cache"), PcmCache) && PcmCache->IsValid())
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Files = nullptr;
+		if ((*PcmCache)->TryGetArrayField(TEXT("created"), Files))
+		{
+			Status.NewPcms = Files->Num();
+		}
+		if ((*PcmCache)->TryGetArrayField(TEXT("cached"), Files))
+		{
+			Status.CachedPcms = Files->Num();
+		}
 	}
 	const TArray<TSharedPtr<FJsonValue>>* Diagnostics = nullptr;
 	if (!Result.TryGetArrayField(TEXT("diagnostics"), Diagnostics))

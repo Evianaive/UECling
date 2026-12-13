@@ -7,8 +7,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildIncremental import affected_actions, locked_cache
-from BuildTypedScripts import TypedBuild, build_candidate, build_compatibility, database_flags
+from BuildTypedScripts import TypedBuild, build_candidate, build_compatibility, database_flags, script_includes
 from CreateTypedProfile import discover_sources, sdk_paths, shared_defines
+from GenerateTypedReflection import cpp_prelude
 
 
 class TypedModulesTests(unittest.TestCase):
@@ -33,6 +34,22 @@ class TypedModulesTests(unittest.TestCase):
         (self.root / "Other.h").write_text('# include "Other.generated.h"\n')
         with self.assertRaisesRegex(ValueError, "found 2"):
             discover_sources(self.root)
+
+    def test_managed_local_includes_stay_out_of_native_search(self):
+        build = TypedBuild(self.plan, self.data)
+        build.generated_include = self.root / "generated"
+        generated = str(build.generated_include)
+        owner = self.data["objects"][0]
+        self.assertEqual(script_includes(build, owner, self.header, managed_profile=True), [generated])
+        conventional = [generated, str(self.root)]
+        self.assertEqual(script_includes(build, owner, self.header, managed_profile=False), conventional)
+        for node in (dict(source="sub/Helper.cpp"), dict(source="Types.cpp", include_dirs=[str(self.root)])):
+            self.assertEqual(script_includes(build, node, self.header, managed_profile=True), conventional)
+
+    def test_managed_registration_includes_the_declaring_file_directly(self):
+        path = self.root / "script files" / "Types.h"
+        self.assertIn(f'#include "{path.as_posix()}"', cpp_prelude(path, True, False, False))
+        self.assertIn('#include "Types.h"', cpp_prelude(path, False, False, False))
 
     def test_ubt_settings_avoid_inventing_module_imports(self):
         header = self.root / "Shared.h"

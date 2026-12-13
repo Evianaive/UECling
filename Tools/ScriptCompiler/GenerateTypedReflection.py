@@ -578,7 +578,7 @@ def cpp_prelude(path, managed_load, include_defaults, include_object_dependency)
         managed_include += '#include "CoreGlobals.h"\n#include "UObject/PropertyAccessUtil.h"\n#include "UObject/UObjectHash.h"\n'
     object_dependency = 'COREUOBJECT_API UClass* Z_Construct_UClass_UObject(ETypeConstructPhase Phase);' if include_object_dependency else ''
     return f'''#include "UObject/GeneratedCppIncludes.h"
-{managed_include}#include {quoted(path.name)}
+{managed_include}#include {quoted(path.as_posix() if managed_load else path.name)}
 
 PRAGMA_DISABLE_DEPRECATION_WARNINGS
 

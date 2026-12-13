@@ -1,4 +1,5 @@
 """Regression checks for interprocess results, IDE flags and batched reflection."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,50 @@ class EditorWorkflow(unittest.TestCase):
             for name in ("Counter", "Limiter")), encoding="utf-8")
         self.source = self.root / "Types.cpp"
         self.source.write_text('#include "Types.h"\n')
+
+    def test_module_progress_counts_files_once_and_preserves_failure_stage(self):
+        plan = dict(version=1, cache="cache", worker="w.exe")
+        build = EditorBuild(self.root / "plan.json", plan, self.root)
+        inputs = {}
+        with patch.object(TypedBuild, "header_modules", side_effect=lambda *args: nullcontext(inputs)):
+            build.stage = "generate"
+            with build.header_modules(None, {}, []):
+                self.assertEqual(build.stage, "generate")
+                inputs.update({"Core.pcm": "digest", "Core.h": "header"})
+            build.stage = "compile"
+            inputs["Other.pcm"] = "digest"
+            for _ in range(2):
+                with build.header_modules(None, {}, []):
+                    pass
+            self.assertEqual(build.new_pcms, {"Core.pcm"})
+            self.assertEqual(build.cached_pcms, {"Other.pcm"})
+            self.assertEqual([t["stage"] for t in build.times], ["profile", "generate", "compile"])
+            self.assertEqual([json.loads(p.read_text())["stage"] for p in sorted(self.root.glob("stage-*.json"))],
+                             ["profile", "generate", "pcm", "generate", "compile"])
+            inputs.clear()
+            with self.assertRaisesRegex(ValueError, "bad header"), build.header_modules(None, {}, []):
+                raise ValueError("bad header")
+            self.assertEqual(build.stage, "compile")
+
+    def test_moving_reflection_lines_changes_contents_not_native_search(self):
+        plan = dict(version=1, cache="cache", worker="w.exe")
+        declaration = dict(module="Scripts")
+
+        def preview():
+            build = TypedBuild(self.root / "plan.json", plan)
+            path = build.preview(declaration, self.header)
+            return build, path, build.inventory(path.parent)
+
+        first, include, names = preview()
+        snapshot = first.snapshot([include])
+        self.header.write_text("\n" + self.header.read_text(encoding="utf-8"), encoding="utf-8")
+        second, moved, after = preview()
+        self.assertEqual((include, names), (moved, after))
+        self.assertFalse(second.unchanged(snapshot))
+        self.assertEqual(moved.read_text(encoding="utf-8"), generated_header(header_preview(self.header), "Scripts"))
+        (moved.parent / "Shadow.h").touch()
+        with self.assertRaisesRegex(ValueError, "Unexpected file"):
+            preview()
 
     def test_win32_transient_reader_retry_is_bounded(self):
         for publish in (write_json, replace_json):

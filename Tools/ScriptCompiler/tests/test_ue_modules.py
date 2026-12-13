@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildIncremental import build_plan
 from GenerateHeaderModules import generate
-from ResolveUeModules import ModuleIndex, plain_prefix, scan_args
+from ResolveUeModules import ModuleIndex, native_probe_headers, plain_prefix, scan_args
 
 
 class ModuleTests(unittest.TestCase):
@@ -67,6 +67,25 @@ class ModuleTests(unittest.TestCase):
         self.assertIn("-DBETA_API=DLLIMPORT", obj["arguments"])
         self.assertNotIn("-DONLYHEADERS_API=DLLIMPORT", obj["arguments"])
         self.assertNotIn("-DEXISTING=1", obj["arguments"])
+
+    def test_reflection_probe_keeps_shared_uobject_entry_order(self):
+        def match(module, include):
+            return dict(module=module, include=include, header=str(self.root / module / include))
+
+        obj = match("CoreUObject", "UObject/Object.h")
+        macros = match("CoreUObject", "UObject/ObjectMacros.h")
+        package = match("CoreUObject", "UObject/Package.h")
+        widget = match("UMG", "Blueprint/UserWidget.h")
+        owner = dict(matches=[obj, macros, match("CoreUObject", "UObject/Other.h"), widget])
+        plain = dict(modules=["CoreUObject", "UMG"], matches=[package, widget])
+        cross = dict(plain, matches=[obj, macros, *plain["matches"]])
+        expected = [Path(m["header"]) for m in cross["matches"]]
+        self.assertEqual(native_probe_headers(plain, owner), expected)
+        self.assertEqual(native_probe_headers(cross, owner), expected)
+        self.assertEqual(native_probe_headers(plain), expected[2:])
+        ui = dict(modules=["UMG"], matches=[widget])
+        self.assertEqual(native_probe_headers(ui, owner), [Path(widget["header"])])
+        self.assertEqual(plain["matches"], [package, widget])
 
     def test_binary_and_target_checks(self):
         self.module("Alpha")
@@ -181,10 +200,24 @@ class ModuleTests(unittest.TestCase):
             self.assertTrue(any(line.startswith("reused native-map-") for line in log))
             self.assertIn("built obj-Lookup", log)
 
+        def module_files():
+            return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in (self.root / "cache/pcm").rglob("*.pcm")}
+
+        initial = module_files()
+        self.assertTrue(initial)
+        (scripts / "NewHelper.h").write_text("#pragma once\nconstexpr int Extra = 3;\n")
+        src.write_text(prefix + '#include "NewHelper.h"\nint f(){return N+Extra;}\n')
+        _, log = run()
+        self.assertIn("built include-scan-Lookup", log)
+        self.assertIn("built obj-Lookup", log)
+        self.assertTrue(any(line.startswith("reused native-map-") for line in log))
+        self.assertEqual(module_files(), initial)
+
         before = leaf.stat()
         leaf.write_text("#pragma once\nconstexpr int N=2;\n")
         os.utime(leaf, ns=(before.st_atime_ns, before.st_mtime_ns))
         _, log = run()
+        self.assertNotEqual(module_files(), initial)
         self.assertIn("built include-scan-Lookup", log)
         self.assertTrue(any(line.startswith("built native-map-") for line in log))
         self.assertIn("built obj-Lookup", log)

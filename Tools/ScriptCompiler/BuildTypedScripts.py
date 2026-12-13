@@ -82,7 +82,7 @@ class TypedBuild(Build):
     def inventory(self, root):
         if root not in (self.generated_include, self.registration_directory):
             return super().inventory(root)
-        # Only the driver-owned, generation-specific directory may be an include root in the cache.
+        # Only the driver-owned include and registration directories belong here.
         return fingerprint(sorted(path.name for path in root.iterdir()))
 
     def record_log(self, path):
@@ -113,7 +113,11 @@ class TypedBuild(Build):
         if not scans:
             return None
         text = generated_header(scans, declaration["module"])
-        folder = self.cache / "typed-includes" / fingerprint([header.name, text])
+        # This single search root is updated atomically under locked_cache.
+        # Moving GENERATED_BODY changes the file, not its search path. Scans
+        # and objects that read it still check its digest. Each generator
+        # action also retains its own copy alongside the emitted registration.
+        folder = self.cache / "typed-current" / fingerprint([str(header), declaration["module"]])
         folder.mkdir(parents=True, exist_ok=True)
         include = folder / (header.stem + ".generated.h")
         replace_if_changed(include, text)
@@ -489,6 +493,17 @@ def notebook_context(build, authored, link):
                 identity=fingerprint([args, libraries, build.snapshot(map(Path, ctx["pcm"]))]))
 
 
+def script_includes(build, node, header, *, managed_profile):
+    # Quoted includes already search the file's own directory, even when
+    # the clone includes the TU by absolute path. Exposing that directory
+    # via -I would also put every new sibling into the native PCM key.
+    # Keep explicit search paths and the legacy cross-directory lookup.
+    roots = [str(build.generated_include)]
+    if not managed_profile or build.path(node["source"]).parent != header.parent:
+        roots.append(str(header.parent))
+    return list(dict.fromkeys([*roots, *node.get("include_dirs", [])]))
+
+
 def build_candidate(build, profile, profile_path, result, compile_commands=None, file_parent=None,
                     *, managed_profile=False):
     # Keep transient paths and discovered options out of the profile fingerprint.
@@ -524,9 +539,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if not preview:
             generated = build.generate(declaration, implementation, parent, modules)
             build.generated_include = generated["header"].parent
-        include = str(build.generated_include)
         authored_nodes = [
-            {**node, "include_dirs": list(dict.fromkeys([include, str(header.parent), *node.get("include_dirs", [])]))}
+            {**node, "include_dirs": script_includes(build, node, header, managed_profile=managed_profile)}
             if managed_profile or node["id"] in authored_ids else node
             for node in authored
         ]
@@ -536,7 +550,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         link_inputs = [name for name in link["objects"] if name != declaration["id"]]
         resolved_link = {**link, "objects": link_inputs, "libraries": list(link.get("libraries", []))}
         plan = {**profile, "objects": authored_nodes, "links": [resolved_link]}
-        resolved = prepare_file_inputs(build, plan)
+        resolved = prepare_file_inputs(build, plan, reflection_owner=implementation["id"] if managed_profile else None)
         if resolved is not None:
             result["ue_modules"] = resolved
         consumer = next(node for node in authored_nodes if node["id"] == implementation["id"])
