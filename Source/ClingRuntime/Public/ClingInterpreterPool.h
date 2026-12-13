@@ -23,6 +23,7 @@ public:
 	 * Returns an invalid wrapper if creation fails or its profile is invalidated.
 	 */
 	ClingCoro::TClingTask<CppImpl::CppInterpWrapper> AcquireAsync(FName PCHProfile, bool bRefillOnHit = true);
+	CppImpl::CppInterpWrapper Acquire(FName PCHProfile, bool bRefillOnHit);
 
 	/** Non-blocking attempt to get from pool. Returns invalid wrapper if empty. */
 	CppImpl::CppInterpWrapper TryAcquireImmediate(FName PCHProfile);

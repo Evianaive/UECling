@@ -159,8 +159,8 @@ int32 FLineNumberTextLayout::OnPaint(
     FSlateDrawElement::MakeBox(
         OutDrawElements, TextLayer + 1,
         AllottedGeometry.ToPaintGeometry(
-            FVector2f(LineNumberAreaWidth - 5.0f, 0.0f),
-            FVector2f(1, LineNumberAreaHeight)
+            FVector2f(1, LineNumberAreaHeight),
+            FSlateLayoutTransform(FVector2f(LineNumberAreaWidth - 5.0f, 0.0f))
         ),
         FCoreStyle::Get().GetBrush("BlackBrush"),
         DrawEffects,
@@ -170,8 +170,8 @@ int32 FLineNumberTextLayout::OnPaint(
     FSlateDrawElement::MakeBox(
         OutDrawElements, TextLayer + 1,
         AllottedGeometry.ToPaintGeometry(
-            FVector2f(0, 0.0f),
-            FVector2f(LineNumberAreaWidth - 5.0f, LineNumberAreaHeight)
+            FVector2f(LineNumberAreaWidth - 5.0f, LineNumberAreaHeight),
+            FSlateLayoutTransform()
         ),
         FCoreStyle::Get().GetBrush("WhiteBrush"),
         DrawEffects,
@@ -200,9 +200,7 @@ int32 FLineNumberTextLayout::OnPaint(
         const FString LineNumberText = FString::FromInt(LineNumber);
         const FVector2D TextSize = FontMeasure->Measure(LineNumberText, LineNumberStyle.Font);
 
-        // Calculate line number position
-        // Y: Use LineView.Offset.Y (already includes Margin.Top)
-        float LineNumberY = LineView.Offset.Y;
+        float LineNumberY = LineView.OffsetY;
         // Vertical centering
         LineNumberY += (LineView.Size.Y - TextSize.Y) * 0.5f;
         

@@ -52,12 +52,20 @@ ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireA
 	}
 
 	co_await ClingCoro::MoveToBackgroundTask();
+	co_return Acquire(PCHProfile, bRefillOnHit);
+}
 
-	// A warm interpreter may have become available while the caller was moving to this thread.
-	Found = TryAcquireImmediate(PCHProfile, bRefillOnHit);
+CppImpl::CppInterpWrapper FClingInterpreterPool::Acquire(FName PCHProfile, bool bRefillOnHit)
+{
+	if (PCHProfile.IsNone())
+	{
+		PCHProfile = TEXT("Default");
+	}
+
+	CppImpl::CppInterpWrapper Found = TryAcquireImmediate(PCHProfile, bRefillOnHit);
 	if (Found.IsValid())
 	{
-		co_return Found;
+		return Found;
 	}
 
 	uint64 Generation;
@@ -65,7 +73,7 @@ ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireA
 		FScopeLock Lock(&PoolLock);
 		if (bShuttingDown.load())
 		{
-			co_return CppImpl::CppInterpWrapper();
+			return {};
 		}
 		FProfilePool& Pool = FindOrAddPool(PCHProfile);
 		Generation = Pool.Generation;
@@ -104,7 +112,7 @@ ClingCoro::TClingTask<CppImpl::CppInterpWrapper> FClingInterpreterPool::AcquireA
 		UE_LOG(LogCling, Warning, TEXT("[InterpPool] No interpreter available for [%s]."), *PCHProfile.ToString());
 	}
 	TotalInFlight.fetch_sub(1);
-	co_return NewInterp;
+	return NewInterp;
 }
 
 CppImpl::CppInterpWrapper FClingInterpreterPool::TryAcquireImmediate(FName PCHProfile)

@@ -1,0 +1,24 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "HAL/PlatformProcess.h"
+
+#if WITH_EDITOR && PLATFORM_WINDOWS
+
+/** One serialized Python queue per Editor. No compiler or AST lives on the game thread. */
+class FClingTypedBuildService
+{
+public:
+	bool Submit(const FString& Python, const FString& Driver, const FString& Root,
+		const FString& JobId, bool bFast, FString& Error);
+	bool IsRunning();
+	void Stop();
+	const FString& GetDirectory() const { return Directory; }
+private:
+	FProcHandle Handle;
+	void* Lifetime = nullptr;
+	FString Directory;
+	FString Identity;
+};
+
+#endif

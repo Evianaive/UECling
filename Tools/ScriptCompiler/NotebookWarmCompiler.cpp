@@ -28,31 +28,15 @@
 #include <string>
 #include <vector>
 #include <windows.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include "NotebookProcessClone.h"
+#endif
 
 namespace {
 enum CompileStatus : unsigned { Succeeded, UseDriver, CloneFailed };
 
 #if defined(_M_X64) || defined(__x86_64__)
-// Win64 layout used by the single-threaded Worker self-clone probe.
-struct NativeCloneInfo {
-  ULONG Length;
-  HANDLE Process;
-  HANDLE Thread;
-  HANDLE ProcessId;
-  HANDLE ThreadId;
-  alignas(void *) unsigned char ImageInformation[64];
-};
-
-static_assert(sizeof(NativeCloneInfo) == 0x68);
-static_assert(offsetof(NativeCloneInfo, Process) == 0x8);
-static_assert(offsetof(NativeCloneInfo, ImageInformation) == 0x28);
-
-using CloneUserProcess = LONG(NTAPI *)(ULONG, PSECURITY_DESCRIPTOR,
-                                     PSECURITY_DESCRIPTOR, HANDLE,
-                                     NativeCloneInfo *);
-using TerminateSelf = LONG(NTAPI *)(HANDLE, LONG);
-constexpr ULONG CreateSuspended = 1;
-constexpr LONG StatusProcessCloned = 0x129;
+using namespace UEClingClone;
 constexpr DWORD ChildTimeoutMs = 30000;
 
 class OwnedHandle {

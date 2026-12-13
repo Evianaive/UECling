@@ -232,8 +232,17 @@ namespace ClingNotebookIDE
 #endif
 
 #if WITH_EDITOR
+struct FClingNotebookNativeCall
+{
+	explicit FClingNotebookNativeCall(const CppImpl::JitCall& InCall) : Call(InCall) {}
+
+	const CppImpl::JitCall Call;
+};
+
 namespace ClingNotebookSymbols
 {
+	void ExecuteFunctionInProcess(CppImpl::CppInterpWrapper& Interp, const FClingFunctionSignature& Signature);
+
 	static bool SplitTemplateArgs(const FString& InText, TArray<FString>& OutParts)
 	{
 		int32 NestLevel = 0;
@@ -1764,9 +1773,9 @@ namespace ClingNotebookSymbols
 
 			for (int32 i = 0; i < OutSignatures.Num(); ++i)
 			{
-				if (LocalJitCalls.IsValidIndex(i))
+				if (LocalJitCalls.IsValidIndex(i) && LocalJitCalls[i].isValid())
 				{
-					OutSignatures[i].CachedCall = LocalJitCalls[i];
+					OutSignatures[i].CachedCall = MakeShared<FClingNotebookNativeCall>(LocalJitCalls[i]);
 				}
 			}
 		}
@@ -1776,22 +1785,6 @@ namespace ClingNotebookSymbols
 }
 #endif
 
-namespace
-{
-void ReleaseNotebookInterpreter(CppImpl::CppInterpWrapper& Interpreter)
-{
-	if (Interpreter.IsValid())
-	{
-		if (FClingRuntimeModule* Runtime = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime")))
-		{
-			FScopeLock Lock(&Runtime->GetCppInterOpLock());
-			Interpreter.DeleteInterpreter();
-		}
-		Interpreter = {};
-	}
-}
-}
-
 void UClingNotebook::PostLoad()
 {
 	Super::PostLoad();
@@ -1800,7 +1793,7 @@ void UClingNotebook::PostLoad()
 
 void UClingNotebook::FinishDestroy()
 {
-	ReleaseNotebookInterpreter(Interpreter);
+	Interpreter = {};
 	Super::FinishDestroy();
 }
 
@@ -1821,8 +1814,7 @@ void UClingNotebook::RefreshSemanticInfo()
 	if (Interpreter.IsValid())
 	{
 		SCOPED_NAMED_EVENT(ClingNotebookRefreshSemanticInfo, FColor::Blue);
-		FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-		SemanticInfoProvider.Refresh(Interpreter);
+		Interpreter.RefreshSemanticInfo(SemanticInfoProvider);
 	}
 	OnSemanticInfoChanged.Broadcast();
 }
@@ -1894,7 +1886,7 @@ void UClingNotebook::ResetExecutionStateForReplay(int32 InFirstInvalidatedCell)
 	bIsProcessingQueue = false;
 	bIsInitializingInterpreter = false;
 
-	ReleaseNotebookInterpreter(Interpreter);
+	Interpreter = {};
 	if (!ExecutionBatchProfile.IsNone() && SemanticInfoProvider.IsReady())
 	{
 		bExecutionBatchSemanticRefreshPending = true;
@@ -1922,61 +1914,39 @@ void UClingNotebook::ResetExecutionStateForReplay(int32 InFirstInvalidatedCell)
 	MarkPackageDirty();
 }
 
-CppImpl::CppInterpWrapper& UClingNotebook::GetInterpreter()
-{
-	if (!Interpreter.IsValid())
-	{
-		Interpreter = FClingRuntimeModule::Get().StartNewInterp(PCHProfile);
-	}
-	return Interpreter;
-}
-
 ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::GetInterpreterAsync()
 {
-	UE_LOG(LogTemp, Log, TEXT("[GetInterpreterAsync] Entry, Interpreter=%p, GameThread=%d"), Interpreter.GetInterpreter(), (int32)IsInGameThread());
-	// If interpreter already exists, return completed task immediately
 	if (Interpreter.IsValid())
 	{
-		UE_LOG(LogTemp, Log, TEXT("[GetInterpreterAsync] Returning existing interpreter immediately"));
-		co_return FClingInterpreterResult(Interpreter);
+		co_return FClingInterpreterResult{Interpreter, {}};
 	}
-
-	// Start async initialization
-	UE_LOG(LogTemp, Log, TEXT("[GetInterpreterAsync] Launching StartInterpreterAsync"));
-	auto Task = StartInterpreterAsync();
-	Task.Launch(TEXT("GetInterpreterAsync"));
-	UE_LOG(LogTemp, Log, TEXT("[GetInterpreterAsync] Waiting for StartInterpreterAsync..."));
-	auto Result = co_await Task;
-	UE_LOG(LogTemp, Log, TEXT("[GetInterpreterAsync] StartInterpreterAsync completed, bSuccess=%d"), (int32)Result.bSuccess);
-	co_return Result;
+	co_return co_await StartInterpreterAsync();
 }
 
 ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterAsync()
 {
+	check(IsInGameThread());
 	bIsInitializingInterpreter = true;
 
-	TWeakObjectPtr<UClingNotebook> WeakThis(this);
+	const TWeakObjectPtr<UClingNotebook> WeakThis(this);
 	const bool bForExecutionBatch = !ExecutionBatchProfile.IsNone();
 	const FName ProfileName = bForExecutionBatch ? ExecutionBatchProfile : PCHProfile;
+	const EClingInterpreterBackend Backend = InterpreterBackend;
 
-	// Defer replenishing the pool until this notebook finishes the current batch.
-	CppImpl::CppInterpWrapper NewInterpreter = co_await FClingRuntimeModule::Get().GetPool().AcquireAsync(ProfileName, !bForExecutionBatch);
+	co_await ClingCoro::MoveToBackgroundTask();
+	FClingInterpreterResult Result;
+	Result.Interpreter = FClingInterpreterSession::Create(Backend, ProfileName, Result.ErrorMessage, !bForExecutionBatch);
 
-	// Return to game thread to update notebook state
 	co_await ClingCoro::MoveToGameThread();
-
-	FClingInterpreterResult Result(NewInterpreter);
-
-	if (!WeakThis.IsValid())
+	UClingNotebook* Notebook = WeakThis.Get();
+	if (!Notebook)
 	{
-		ReleaseNotebookInterpreter(NewInterpreter);
-		co_return FClingInterpreterResult(CppImpl::CppInterpWrapper(), TEXT("Notebook destroyed during initialization"));
+		co_return FClingInterpreterResult{{}, TEXT("Notebook destroyed during initialization")};
 	}
 
-	UClingNotebook* Notebook = WeakThis.Get();
-	Notebook->Interpreter = NewInterpreter;
+	Notebook->Interpreter = Result.Interpreter;
 	Notebook->bIsInitializingInterpreter = false;
-	if (NewInterpreter.IsValid())
+	if (Result.Interpreter.IsValid())
 	{
 		if (bForExecutionBatch)
 		{
@@ -1987,32 +1957,7 @@ ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterA
 			Notebook->RefreshSemanticInfo();
 		}
 	}
-
-	UE_LOG(LogTemp, Log, TEXT("[StartInterpreterAsync] About to co_return, Interpreter=%p"), NewInterpreter.GetInterpreter());
 	co_return Result;
-}
-
-FClingCellCompilationResult UClingNotebook::ExecuteCellCompilation(CppImpl::CppInterpWrapper& Interp, const FString& Code)
-{
-	FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-
-	static FString StaticErrors;
-	StaticErrors.Reset();
-
-	Interp.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
-	UE_LOG(LogTemp, Log, TEXT("ClingNotebook: Before Process, PTU count: %d"), Interp.GetPTUCounts());
-	int32 ResultCode = Interp.Process(TCHAR_TO_UTF8(*Code));
-	UE_LOG(LogTemp, Log, TEXT("ClingNotebook: After Process, PTU count: %d"), Interp.GetPTUCounts());
-	Interp.EndStdStreamCapture([](const char* Result)
-	{
-		StaticErrors = UTF8_TO_TCHAR(Result);
-	});
-
-	FClingCellCompilationResult CompilationResult;
-	CompilationResult.ErrorOutput = StaticErrors;
-	CompilationResult.bSuccess = (ResultCode == 0);
-
-	return CompilationResult;
 }
 
 bool UClingNotebook::EnsureExecutionBatchProjection()
@@ -2041,7 +1986,6 @@ void UClingNotebook::FinishExecutionBatch()
 		return;
 	}
 
-	const FName FinishedProfile = ExecutionBatchProfile;
 	const bool bRefreshSemanticInfo = bExecutionBatchSemanticRefreshPending;
 	const bool bPrewarm = bExecutionBatchPrewarmPending;
 	ExecutionBatchProfile = NAME_None;
@@ -2056,14 +2000,13 @@ void UClingNotebook::FinishExecutionBatch()
 	}
 	if (bPrewarm)
 	{
-		FClingRuntimeModule::Get().GetPool().Prewarm(FinishedProfile);
+		Interpreter.Refill();
 	}
 }
 
-ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex)
+ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAsync(FClingInterpreterSession Session, int32 CellIndex)
 {
-	UE_LOG(LogTemp, Log, TEXT("[CompileCellAsync] Cell %d: entry, Interp=%p, GameThread=%d"), CellIndex, Interp.GetInterpreter(), (int32)IsInGameThread());
-	if (!Cells.IsValidIndex(CellIndex) || !Interp.IsValid())
+	if (!Cells.IsValidIndex(CellIndex) || !Session.IsValid())
 	{
 		FClingCellCompilationResult ErrorResult;
 		ErrorResult.ErrorOutput = TEXT("Invalid cell index or interpreter");
@@ -2086,36 +2029,28 @@ ClingCoro::TClingTask<FClingCellCompilationResult> UClingNotebook::CompileCellAs
 	CellCode.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
 	const FString Code = FString::Printf(TEXT("#line %d \"%s\"\n%s\n"), ExecutionBatchCellStartLines[CellIndex], *DebugFilePath, *CellCode);
 
-	bool bRunInGameThread = Cells[CellIndex].bExecuteInGameThread;
-	TWeakObjectPtr<UClingNotebook> WeakThis(this);
-
-	if (bRunInGameThread)
+	const bool bRunInGameThread = Cells[CellIndex].bExecuteInGameThread;
+	const TWeakObjectPtr<UClingNotebook> WeakThis(this);
+	if (!bRunInGameThread)
 	{
-		// Execute synchronously on game thread
-		FClingCellCompilationResult Result = ExecuteCellCompilation(Interp, Code);
-		co_return Result;
+		co_await ClingCoro::MoveToBackgroundTask();
+	}
+
+	FClingCellCompilationResult Result;
+	if (WeakThis.IsValid(false, true))
+	{
+		FClingInterpreterExecutionResult Execution = Session.Process(Code);
+		Result.bSuccess = Execution.bSuccess;
+		Result.StdOutput = MoveTemp(Execution.Output);
+		Result.ErrorOutput = MoveTemp(Execution.Diagnostics);
 	}
 	else
 	{
-		// Execute on background thread using Coroutine
-		co_await ClingCoro::MoveToBackgroundTask();
-
-		FClingCellCompilationResult Result;
-		if (WeakThis.IsValid())
-		{
-			Result = WeakThis->ExecuteCellCompilation(Interp, Code);
-		}
-		else
-		{
-			Result.ErrorOutput = TEXT("Notebook destroyed during compilation");
-			Result.bSuccess = false;
-		}
-
-		// Jump back to game thread
-		co_await ClingCoro::MoveToGameThread();
-
-		co_return Result;
+		Result.ErrorOutput = TEXT("Notebook destroyed during compilation");
 	}
+
+	co_await ClingCoro::MoveToGameThread();
+	co_return Result;
 }
 
 #if WITH_EDITOR
@@ -2125,7 +2060,7 @@ void UClingNotebook::UpdateCellSignatures(int32 CellIndex)
 	FClingNotebookCellData& CellData = Cells[CellIndex];
 
 	TArray<FClingFunctionSignature> NewSignatures;
-	if (ClingNotebookSymbols::ExtractFunctionSignatures(GetInterpreter(), CellData.Content, NewSignatures))
+	if (Interpreter.ExtractFunctionSignatures(CellData.Content, NewSignatures))
 	{
 		for (FClingFunctionSignature& NewSig : NewSignatures)
 		{
@@ -2149,8 +2084,7 @@ void UClingNotebook::UpdateCellSignatures(int32 CellIndex)
 
 void UClingNotebook::ExecuteFunction(const FClingFunctionSignature& Signature)
 {
-	CppImpl::CppInterpWrapper& Interp = Interpreter;
-	if (bIsCompiling || !Interp.IsValid())
+	if (bIsCompiling || !Interpreter.IsValid())
 	{
 		UE_LOG(LogTemp, Error, TEXT("ClingNotebook: Cannot execute function while the interpreter is busy or unavailable"));
 		return;
@@ -2182,12 +2116,17 @@ void UClingNotebook::ExecuteFunction(const FClingFunctionSignature& Signature)
 		return;
 	}
 
+	Interpreter.ExecuteEditorFunction(Signature);
+}
+
+void ClingNotebookSymbols::ExecuteFunctionInProcess(CppImpl::CppInterpWrapper& Interp, const FClingFunctionSignature& Signature)
+{
 	FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
 
 	FString NameStr = Signature.Name.ToString();
 	UE_LOG(LogTemp, Log, TEXT("ClingNotebook: Executing function %s"), *NameStr);
 
-	if (Signature.CachedCall.isValid())
+	if (Signature.CachedCall)
 	{
 		UE_LOG(LogTemp, Log, TEXT("ClingNotebook: Using cached JitCall for %s"), *NameStr);
 		TArray<void*> ArgPointers;
@@ -2203,7 +2142,7 @@ void UClingNotebook::ExecuteFunction(const FClingFunctionSignature& Signature)
 		}
 
 		CppImpl::JitCall::ArgList Args(ArgPointers.GetData(), ArgPointers.Num());
-		Signature.CachedCall.Invoke(Args);
+		Signature.CachedCall->Call.Invoke(Args);
 		return;
 	}
 
@@ -2286,7 +2225,15 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 
 	FClingNotebookCellData& CellData = Cells[CellIndex];
 	CellData.LastCompilationResult = Result;
-	CellData.Output = Result.ErrorOutput;
+	CellData.Output = Result.StdOutput;
+	if (!Result.ErrorOutput.IsEmpty())
+	{
+		if (!CellData.Output.IsEmpty() && !CellData.Output.EndsWith(TEXT("\n")))
+		{
+			CellData.Output += TEXT("\n");
+		}
+		CellData.Output += Result.ErrorOutput;
+	}
 	CellData.bHasOutput = true;
 	CellData.CompilationState = EClingCellCompilationState::Idle;
 
@@ -2314,6 +2261,15 @@ void UClingNotebook::OnCellCompilationComplete(int32 CellIndex, const FClingCell
 
 	CompilingCells.Remove(CellIndex);
 	MarkPackageDirty();
+}
+
+void UClingNotebook::SetInterpreterBackend(EClingInterpreterBackend Backend)
+{
+	if (InterpreterBackend != Backend && !bIsCompiling && !bIsProcessingQueue && !bIsInitializingInterpreter)
+	{
+		InterpreterBackend = Backend;
+		RestartInterpreter();
+	}
 }
 
 void UClingNotebook::RestartInterpreter()
@@ -2550,25 +2506,20 @@ ClingCoro::TClingTask<void> UClingNotebook::ProcessCellCoro(
 	TWeakObjectPtr<UClingNotebook> WeakThis,
 	int32 CellIndex)
 {
-	UE_LOG(LogTemp, Log, TEXT("[ProcessCoro] Cell %d: started on GameThread=%d"), CellIndex, (int32)IsInGameThread());
-	FClingInterpreterResult InterpResult = co_await WeakThis->GetInterpreterAsync();
-	UE_LOG(LogTemp, Log, TEXT("[ProcessCoro] Cell %d: GetInterpreterAsync returned, bSuccess=%d, GameThread=%d"), CellIndex, (int32)InterpResult.bSuccess, (int32)IsInGameThread());
-
-	// Always continue on GameThread: CompileCellAsync accesses UClingNotebook members
-	// (Cells, GetName, etc.). When the interpreter was already set, GetInterpreterAsync
-	// completes synchronously inside the symmetric-transfer chain on a background thread,
-	// so we must explicitly move to GameThread here.
 	co_await ClingCoro::MoveToGameThread();
-	UE_LOG(LogTemp, Log, TEXT("[ProcessCoro] Cell %d: now on GameThread=%d"), CellIndex, (int32)IsInGameThread());
-
 	if (!WeakThis.IsValid())
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[ProcessCoro] Cell %d: WeakThis INVALID, notebook was GC'd �?aborting."), CellIndex);
 		co_return;
 	}
 
+	const FClingInterpreterResult InterpResult = co_await WeakThis->GetInterpreterAsync();
 	UClingNotebook* Notebook = WeakThis.Get();
-	if (!InterpResult.bSuccess || !InterpResult.Interpreter.IsValid())
+	if (!Notebook)
+	{
+		co_return;
+	}
+
+	if (!InterpResult.Interpreter.IsValid())
 	{
 		UE_LOG(LogTemp, Warning, TEXT("[Notebook] Cell %d: failed to get interpreter: %s"), CellIndex, *InterpResult.ErrorMessage);
 		if (Notebook->Cells.IsValidIndex(CellIndex))

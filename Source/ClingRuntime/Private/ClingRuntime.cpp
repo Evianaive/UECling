@@ -16,6 +16,8 @@
 #include "Engine/Engine.h"
 #include "CppInterOp/CppInterOp.h"
 #include "ClingSetting.h"
+#include "ClingFileScriptCompiler.h"
+#include "ClingInterpreterWorker.h"
 #include "ClingNotebookWorker.h"
 #include "ClingSavedScriptCompiler.h"
 #include "ClingScriptCache.h"
@@ -43,7 +45,7 @@ void FClingRuntimeModule::StartupModule()
 	FLogRedirector::RedirectToUELog();
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
 	bScriptCacheConfigured = ClingScriptCache::HasActiveIndex();
-	bDeferCompilerStartup = bScriptCacheConfigured ||
+	bDeferCompilerStartup = bScriptCacheConfigured || !FParse::Param(FCommandLine::Get(), TEXT("UEClingEagerEmbeddedCompiler")) ||
 		FParse::Param(FCommandLine::Get(), TEXT("UEClingDeferStartup"));
 	UE_LOG(LogCling, Display, TEXT("startup_compiler mode=%s"),
 		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"));
@@ -62,15 +64,15 @@ void FClingRuntimeModule::StartupModule()
 		}
 		InterpreterPool.Refill();
 	}
-	CppImpl::CppInterpWrapper::EnableDebugOutput();
-	FString TempDllPDBPath = GetLLVMDir()/TEXT("Temp");
-	// CppImpl::CppInterpWrapper* NullWrapper{nullptr};
-	// NullWrapper->SetJITDebugOutputDir(StringCast<ANSICHAR>(*TempDllPDBPath).Get());
-	CppImpl::CppInterpWrapper::SetJITDebugOutputDir(StringCast<ANSICHAR>(*TempDllPDBPath).Get());
 }
 
 void FClingRuntimeModule::ShutdownModule()
 {
+	ClingFileScripts::StopWatching();
+	ConsoleInterpreter = {};
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	FClingInterpreterWorker::InvalidateTemplates();
+#endif
 	ClingNotebookWorker::Shutdown();
 	ClingSavedScriptCompiler::Shutdown();
 	FCoreDelegates::GetOnPostEngineInit().Remove(StartupReadyHandle);
@@ -84,7 +86,7 @@ void FClingRuntimeModule::ShutdownModule()
 
 bool FClingRuntimeModule::SupportsDynamicReloading()
 {
-	return !ClingScriptCache::HasInstalledTypes();
+	return !ClingScriptCache::HasInstalledTypes() && !ClingFileScripts::HasInstalledClass();
 }
 
 bool FClingRuntimeModule::IsConfiguredScriptCacheUnavailable() const
@@ -94,7 +96,17 @@ bool FClingRuntimeModule::IsConfiguredScriptCacheUnavailable() const
 
 bool FClingRuntimeModule::ReinstanceScriptCache(TFunctionRef<void(const TMap<UClass*, UClass*>&)> ReinstanceClasses)
 {
-	return ClingScriptCache::ReinstanceCurrentGeneration(ReinstanceClasses);
+	return ReinstanceScriptCache(FString(), [&ReinstanceClasses](const TMap<UClass*, UClass*>& Classes)
+	{
+		ReinstanceClasses(Classes);
+		return true;
+	});
+}
+
+bool FClingRuntimeModule::ReinstanceScriptCache(const FString& StagedGeneration,
+	TFunctionRef<bool(const TMap<UClass*, UClass*>&)> ReinstanceClasses)
+{
+	return ClingScriptCache::ReinstanceCurrentGeneration(ReinstanceClasses, StagedGeneration);
 }
 
 void FClingRuntimeModule::SubmitSavedScriptAsset(const FString& PackageName, const FString& Source, const FString& SavedFilename)
@@ -102,9 +114,49 @@ void FClingRuntimeModule::SubmitSavedScriptAsset(const FString& PackageName, con
 	ClingSavedScriptCompiler::Submit(PackageName, Source, SavedFilename);
 }
 
+FClingInterpreterExecutionResult FClingRuntimeModule::ProcessConsoleInput(const FString& Source)
+{
+	if (!ConsoleInterpreter.IsValid())
+	{
+		FString Error;
+		ConsoleInterpreter = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error);
+		if (!ConsoleInterpreter.IsValid())
+		{
+			return {false, {}, MoveTemp(Error)};
+		}
+	}
+	return ConsoleInterpreter.Process(Source);
+}
+
+void FClingRuntimeModule::RestartConsoleInterpreter()
+{
+	ConsoleInterpreter = {};
+}
+
+FString FClingRuntimeModule::DiagnoseCppSource(const FString& Source)
+{
+	FString Error;
+	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error);
+	return Session.IsValid() ? Session.CheckSource(Source).Diagnostics : Error;
+}
+
+int64 FClingRuntimeModule::CompileCppNode(const FString& Source, const FString& LambdaName, FString& OutError)
+{
+	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), OutError);
+	if (!Session.IsValid())
+	{
+		return 0;
+	}
+	const FString Code = Source + FString::Printf(TEXT("\nextern \"C\" __declspec(dllexport) void UEClingNodeRun(long long* Args) { %s(Args); }\n"), *LambdaName);
+	auto Result = Session.Process(Code);
+	OutError = MoveTemp(Result.Diagnostics);
+	return Result.bSuccess ? reinterpret_cast<int64>(Session.GetArtifactExport(TEXT("UEClingNodeRun"))) : 0;
+}
+
 void FClingRuntimeModule::LogStartupReady()
 {
 	ClingScriptCache::Install();
+	ClingFileScripts::StartWatching();
 	UE_LOG(LogCling, Display, TEXT("startup_editor_ready mode=%s elapsed_ms=%.3f"),
 		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"), (FPlatformTime::Seconds() - GStartTime) * 1000.0);
 }
@@ -134,16 +186,21 @@ CppImpl::CppInterpWrapper& FClingRuntimeModule::EnsureBaseInterpreter()
 
 void FClingRuntimeModule::InvalidatePCHProfile(FName PCHProfile)
 {
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	FClingInterpreterWorker::InvalidateTemplates(PCHProfile);
+#endif
 	{
 		FScopeLock Lock(&CompilerPreparationLock);
 		if (PCHProfile.IsNone())
 		{
 			PreparedPCHProfiles.Reset();
+			PreparedArtifactPCHProfiles.Reset();
 			InterpreterPool.InvalidateAll();
 		}
 		else
 		{
 			PreparedPCHProfiles.Remove(PCHProfile);
+			PreparedArtifactPCHProfiles.Remove(PCHProfile);
 			InterpreterPool.Invalidate(PCHProfile);
 		}
 	}
@@ -161,7 +218,7 @@ void FClingRuntimeModule::InvalidatePCHProfile(FName PCHProfile)
 	}
 }
 
-bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile)
+bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact)
 {
 	FScopeLock Lock(&CompilerPreparationLock);
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
@@ -176,13 +233,14 @@ bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile)
 	{
 		return true;
 	}
-	if (!PreparedPCHProfiles.Contains(Profile.ProfileName) || !FPaths::FileExists(Profile.GetPCHBinaryPath()))
+	TSet<FName>& Prepared = bForNativeArtifact ? PreparedArtifactPCHProfiles : PreparedPCHProfiles;
+	if (!Prepared.Contains(Profile.ProfileName) || !FPaths::FileExists(Profile.GetPCHBinaryPath(bForNativeArtifact)))
 	{
-		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName))
+		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName, false, bForNativeArtifact))
 		{
 			return false;
 		}
-		PreparedPCHProfiles.Add(Profile.ProfileName);
+		Prepared.Add(Profile.ProfileName);
 	}
 	return true;
 }
@@ -252,40 +310,46 @@ struct FClingSemanticInfoProvider* FClingRuntimeModule::GetSemanticInfoProvider(
 	return &NewProvider;
 }
 
+void FClingRuntimeModule::BuildInterpreterArguments(FName PCHProfile, TArray<FString>& Args, bool bForNativeArtifact)
+{
+	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
+	Setting->AppendCompileArgs(Args);
+	Setting->IterThroughIncludePaths([&Args](const FString& Path)
+	{
+		Args.Add(TEXT("-I"));
+		Args.Add(Path.Replace(TEXT("\\"), TEXT("/")));
+	});
+	Args.Add(TEXT("-include"));
+	Args.Add(Setting->GetProfile(PCHProfile).GetPCHHeaderPath(bForNativeArtifact));
+}
+
 CppImpl::CppInterpWrapper FClingRuntimeModule::StartInterpreterInternal(FName PCHProfile)
 {
 	SCOPED_NAMED_EVENT(StartInterpreterInternal, FColor::Red);
-	// FString LLVMDir = GetLLVMDir();
-	// FString LLVMInclude = GetLLVMInclude();
-	// FString UE_Exec = FPlatformProcess::ExecutablePath();
-	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
-	// Start ClingInterpreter
-
-	TArray<const char*> Argv;
-
-	// Argv.PRIVATE_ADD("-I");
-	// Argv.PRIVATE_ADD(StringCast<ANSICHAR>(*LLVMInclude).Get());
-	Setting->AppendCompileArgs(Argv);
-	// add all include paths even if we use PCH
-	TArray<FAnsiString> Paths;
-	auto AddIncludePath = [&Paths,&Argv](const FString& Path)
+#if PLATFORM_WINDOWS
+	const FString EmbeddedLibrary = GetLLVMDir() / TEXT("bin/RelWithDebInfo/clangCppInterOp.dll");
+	static void* EmbeddedLibraryHandle = FPlatformProcess::GetDllHandle(*EmbeddedLibrary);
+	if (!EmbeddedLibraryHandle)
 	{
-		Paths.Add(StringCast<ANSICHAR>(*Path.Replace(TEXT("\\"),TEXT("/"))).Get());
-		// Cpp::AddIncludePath(StringCast<ANSICHAR>(*Path.Replace(TEXT("\\"),TEXT("/"))).Get());
-		Argv.Add("-I");
-		Argv.Add(*Paths.Last());
-	}; 
-	Setting->IterThroughIncludePaths(AddIncludePath);
-	
-	// include PCH source file to use PCH automatically
-	const FClingPCHProfile& Profile = Setting->GetProfile(PCHProfile);
-	FAnsiString PCHHeaderFilePath{StringCast<ANSICHAR>(*Profile.GetPCHHeaderPath()).Get()};
-	Argv.Add("-include");
-	Argv.Add(*PCHHeaderFilePath);
+		UE_LOG(LogCling, Error, TEXT("Could not load the embedded compiler library: %s"), *EmbeddedLibrary);
+		return {};
+	}
+#endif
+	CppImpl::CppInterpWrapper::EnableDebugOutput();
+	const FString TempDllPDBPath = GetLLVMDir() / TEXT("Temp");
+	CppImpl::CppInterpWrapper::SetJITDebugOutputDir(StringCast<ANSICHAR>(*TempDllPDBPath).Get());
+	const FClingPCHProfile& Profile = GetDefault<UClingSetting>()->GetProfile(PCHProfile);
+	TArray<FString> Arguments;
+	BuildInterpreterArguments(PCHProfile, Arguments);
+	TArray<FAnsiString> Utf8Arguments;
+	TArray<const char*> Argv;
+	Utf8Arguments.Reserve(Arguments.Num());
+	Argv.Reserve(Arguments.Num());
+	for (const FString& Argument : Arguments)
+	{
+		Argv.Add(*Utf8Arguments.Emplace_GetRef(TCHAR_TO_UTF8(*Argument)));
+	}
 
-	// Todo use if is debug build
-// #if USING_CPPINTEROP_DEBUG
-	// the abi of debug build of std::vector is different between unreal and clang! use raw input
 	CppImpl::CppInterpWrapper Interp;
 	{
 		SCOPED_NAMED_EVENT(TrueStart, FColor::Red);

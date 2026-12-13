@@ -4,6 +4,7 @@
 #include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/raw_ostream.h"
+#include <windows.h>
 
 #include <cstdlib>
 #include <string>
@@ -11,13 +12,38 @@
 LLD_HAS_DRIVER(coff)
 
 int RunNotebookWarmCompiler(const char* ResponsePath, const char* AnchorPath);
+int RunNotebookInterpreter();
+int RunSharedNotebookInterpreter(const char* ChannelName, bool IsTemplate);
+int RunSharedNotebookLinker(const char* ChannelName);
+int RunTypedAst(const char* ResponsePath, int Count, char** Values);
 
 int main(int Argc, char** Argv)
 {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     llvm::InitLLVM Init(Argc, Argv);
+    if (Argc == 2 && llvm::StringRef(Argv[1]) == "--notebook-interpreter")
+    {
+        return RunNotebookInterpreter();
+    }
+    if (Argc == 3 && llvm::StringRef(Argv[1]) == "--notebook-shared-interpreter")
+    {
+        return RunSharedNotebookInterpreter(Argv[2], false);
+    }
+    if (Argc == 3 && llvm::StringRef(Argv[1]) == "--notebook-interpreter-template")
+    {
+        return RunSharedNotebookInterpreter(Argv[2], true);
+    }
+    if (Argc == 3 && llvm::StringRef(Argv[1]) == "--notebook-artifact-linker")
+    {
+        return RunSharedNotebookLinker(Argv[2]);
+    }
     if (Argc == 4 && llvm::StringRef(Argv[1]) == "--notebook-warm-worker")
     {
         return RunNotebookWarmCompiler(Argv[2], Argv[3]);
+    }
+    if (Argc >= 4 && llvm::StringRef(Argv[1]) == "--typed-ast" && *Argv[2])
+    {
+        return RunTypedAst(Argv[2], Argc - 3, Argv + 3);
     }
     if (Argc == 3 && llvm::StringRef(Argv[1]) == "--compile-only" && *Argv[2])
     {
@@ -27,6 +53,7 @@ int main(int Argc, char** Argv)
     {
         llvm::errs() << "Usage: UEClingScriptCompiler --compile <response> [...] --link <response>\n"
                      << "       UEClingScriptCompiler --compile-only <response>\n"
+                     << "       UEClingScriptCompiler --typed-ast <response> <class> [...]\n"
                      << "       UEClingScriptCompiler --link <response>\n";
         return 2;
     }

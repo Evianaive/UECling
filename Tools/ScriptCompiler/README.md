@@ -1,8 +1,12 @@
 # UECling Win64 script compiler
 
-The ordinary asset-save path invokes `UEClingScriptCompiler --compile <response> [...] --link <response>`. For builds with explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.12 or newer and a worker built from this directory.
+For C++ script assets start with [the Editor workflow](TypedProfile.md) and [an example](AuthoringTypedScript.md). The Win64 Editor discovers the sources and native dependencies, owns a serialized build service and adopts compatible script DLLs. A project with a built target needs no handwritten script build manifest.
 
-Build the worker with matching Win64 LLVM, Clang and LLD CMake packages and the paired `CPPINTEROP_ARTIFACT_ROOT`. Copy the resulting `UEClingScriptCompiler.exe` and its paired `clangCppInterOp.dll` together.
+Build the tools with matching Win64 LLVM, Clang and LLD 22.1.1 packages and the paired `CPPINTEROP_ARTIFACT_ROOT`. For the 22.1.1 interpreter, [apply the failed-input cleanup fix](patches/llvm22-using-directive-cleanup.patch) before rebuilding clangInterpreter and these tools. Keep the import library, headers, Clang resource directory and adjacent CppInterOp DLL from the matching SDK. The script compiler, clone worker and optional in-memory linker belong to one build.
+
+## Standalone build plans
+
+The lower-level API also supports `UEClingScriptCompiler --compile <response> [...] --link <response>`. To test explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.12 or newer and a worker built from this directory.
 
 The plan supplies the same Win64 target flags for all layers in a chain. Use separate directories for engine, shared template and project headers so that their include search paths can be scoped independently.
 
@@ -72,6 +76,84 @@ The linker uses the given object and library order. Specify every required stati
 
 The driver returns paths without publishing the DLL to UE. Builds using the same cache are serialized with a process-held file lock. On success stdout contains JSON with absolute layer, object, DLL and PDB paths. Logs and response files are kept with each artifact. Failed actions leave the preceding cache entry in place. Artifacts are written under generation directories to keep parent paths stable. Clear the cache only when no build or consumer is using it.
 
+## Optional Win64 release CRT and Clang header modules
+
+The following settings are independent and opt-in. Existing version 1 plans keep their prior behavior.
+
+To use the dynamic release CRT throughout a plan, set the top-level `win64_dynamic_crt` field and remove explicit CRT libraries and flags from the individual build actions. The directories must match the active toolchain.
+
+```json
+{
+  "win64_dynamic_crt": {
+    "vc_lib_dir": "D:/Toolchain/VC/lib/x64",
+    "ucrt_lib_dir": "D:/Toolchain/SDK/Lib/10.0.22621.0/ucrt/x64"
+  }
+}
+```
+
+This adds `-fms-runtime-lib=dll` to all PCH and object compilations and adds `msvcprt.lib`, `msvcrt.lib`, `vcruntime.lib` and `ucrt.lib` to each link. Keep Windows and UE import libraries in the plan. Check the OBJ runtime directives and final DLL imports when switching profiles. Keep STL allocations and their destructors in the same DLL unless the boundary has been verified separately.
+
+To derive a candidate module map, start with the target's UBT JsonExport file. Collect Clang `-H -fshow-skipped-includes` output from successful textual compilations of representative translation units with absolute include directories, the intended runtime and no PCH or modules. Use separate traces for different include orders and individual module consumers.
+
+```powershell
+python Tools/ScriptCompiler/GenerateHeaderModules.py --ubt ModuleBuildInfos.json --modules Core CoreUObject SlateCore --traces ab.log ba.log object.log --output Generated/module.modulemap
+```
+
+Selecting `CoreUObject` automatically adds the engine's `UObject/GeneratedCppIncludes.h` entry. Regenerate old maps to pick up this default. It covers the `UStruct` declaration in `TextProperty.h` alongside the definition in `Class.h`. With a partial map, MS ABI name mangling for `&UStruct::SuperStruct` can otherwise see a later declaration without its inheritance attribute and crash. Keep `--with-ue-reflection` to require CoreUObject explicitly. Use `--without-ue-reflection` only to compare trace-derived maps. Check additional declarations introduced by your own headers separately.
+
+Use the same generated map for the authored and registration objects. Keep the script's `.generated.h` and `.generated.cpp` outside the PCM. A body-only edit can then reuse the registration object. Regenerate reflection code on declaration changes and let the build driver check the registration dependencies before reuse.
+
+The generator selects public headers at observed module boundaries and derives `use` edges from the selected modules' public UBT dependencies. The adjacent `module.owners.json` lists entries and exclusions. The generator leaves stateful wrappers, implementation includes and header-unit exclusions as textual inputs. This is sample coverage. Review the exclusions, compile the generated map and verify the import graph. Regenerate after changes to target settings, public dependencies or relevant include patterns.
+
+Set `"header_module_map": "Generated/module.modulemap"` on each participating object. Keep its usual `include_dirs`, `system_include_dirs`, flags and source. Use standalone objects without a PCH or manual module flags. Put the cache outside include roots and use a separate cache per machine and target. The Worker builds missing PCMs on demand. The driver inspects new PCM input lists with `-module-file-info`, retains textual dependencies and verifies content before reusing a generation. A native input change can rotate the whole group. Ordinary script headers stay on the object dependency path unless they are actually compiled into a PCM.
+
+### Reusing a Win64 file compiler
+
+Standalone file plans use one-shot Workers by default. To reuse a native preamble for selected PCM objects, add the following top-level field and use the clone worker from your own build. The automatic Editor profile already selects eligible implementations.
+
+```json
+{
+  "win64_clone": {
+    "worker": "Toolchain/UEClingFileCompileCloneWorker.exe",
+    "header": "native.h",
+    "objects": ["Counter", "Registration"]
+  }
+}
+```
+
+Use an include-only native header that can safely precede every selected source. Its macros and declarations will be visible to each translation unit. The fallback compiler also gets this header via `-include`. Leave user code, generated declarations and registration definitions outside this header. Configure the registration CPP as its own object using the same module map and compiler options as the implementation. Regenerate script reflection inputs before the build when their declarations change. This driver consumes generated sources.
+
+Start `python -B Tools/ScriptCompiler/BuildIncremental.py --file-server` and send one JSON line such as `{"plan":"D:/Example/plan.json"}` per build on stdin. Read a single JSON response on stdout and publish the DLL only when `success` is true. The server serializes builds, rechecks dependencies on each request and keeps one compatible parent. On a cache miss each selected object gets a fresh child. The log records parent and child PIDs, clone times and any fallback. The link step still uses the plan's one-shot Worker. Close stdin to stop the server. The file parent also exits after 120 idle seconds. With a positional plan instead of the server, the parent lasts for that build only.
+
+The existing Notebook server has a separate session lifecycle. File clones cannot be selected for Notebook cells, PCH objects or objects with explicit forced includes.
+
+### Optional NTFS digest reuse
+
+Set `"win64_usn_cache": true` at plan level to reuse previously computed SHA-256 digests of the Worker, paired CppInterOp DLL, link libraries and driver-managed PCMs. The private cache records the volume GUID, journal ID, file ID, last file USN, size and modification time. The driver opens each candidate with write sharing denied. It reads the current file USN directly and falls back to content hashing when the journal cannot be accessed, the record is unsupported or the identity differs. It never creates or clears the journal.
+
+To reuse native header digests, independently select stable directories already declared in `include_dirs` or `system_include_dirs`. For example, the following plan field selects two engine include roots.
+
+```json
+{
+  "win64_header_usn_roots": [
+    "D:/UE_5.9/Engine/Source/Runtime/Core/Public",
+    "D:/UE_5.9/Engine/Source/Runtime/CoreUObject/Public"
+  ]
+}
+```
+
+Leave script and generated script directories outside the selected roots. Roots containing plan sources or the cache are rejected. Only regular files found by the include scan with a header suffix or no extension are eligible. Directory membership is enumerated on each build so that adding a higher-priority header also invalidates the lookup. Other inputs continue to use the existing validation path.
+
+The first successful build records native headers in `header-usn-v1.json`. By default, subsequent requests share a volume journal query within one build and open each dependency to check its own identity and USN. Omit `win64_header_usn_roots` or set it to an empty list to return to full header hashing.
+
+Set `"win64_header_journal": true` alongside the selected roots to skip opening unchanged native headers in the driver. Each successful build records a cursor per volume, parent directory identities and the header index fingerprint in `header-journal-v1.json`. The next build reads the interval up to the start of the current request, including any changes made while the driver was offline. It checks file IDs, directory changes and the size and time seen during the ordinary directory scan. The cursor advances only after a successful build. A change during compilation remains in the next interval.
+
+If a volume has a new journal, an unreadable interval, more than 4 MiB of changes or an unrecognized record format, the driver reverts to per-file checks for that volume. A changed file or replaced directory also takes the per-file path. Unusable file identities fall back to hashing the actual bytes. `header journal hits` counts dependencies that avoided an open, `covered` counts volumes with valid deltas, and `per_file` counts individual checks. The following `header USN hits` line counts hits from those individual checks only. This optimization leaves Clang's own validation enabled.
+
+The cache assumes a trusted local disk with ordinary NTFS writes. Discard the cache after a volume rollback or an offline disk image restore. Do not distribute a cache built with `-march=native` to another machine.
+
+Run `python -B -m unittest discover -s Tools/ScriptCompiler/tests -v` on Win64. Set `UECLING_TEST_WORKER` and `UECLING_TEST_CLONE_WORKER` to the absolute Worker EXE paths to include the native compiler, offline edit and file clone tests.
+
 ## Standalone Notebook cells
 
 On a Win64 Editor project, enable **Standalone Worker** on a Notebook cell and select **Build and Run**. The cell is a complete C++ translation unit. Its DLL must export a synchronous `extern "C" int UEClingNotebookRun()` entry point. The Notebook calls it on the game thread and shows the return value and the build log. The DLL is unloaded when the call returns, so the entry point must release its objects and callbacks before returning.
@@ -118,6 +200,30 @@ extern "C" __declspec(dllexport) int UEClingNotebookRun()
 The Notebook supplies an immutable source snapshot for `notebook_cell` and gives each cell its own object and link entries under `Saved/UECling/NotebookWorker/Cache`. Add the plan's engine and project PCH layers, explicit import libraries, and optional shared objects for cells which use them. The shared layers and objects are reused across cells. Re-running a cell reuses valid outputs and still invokes the entry point. A failed build leaves the previous DLL on disk and shows the error without invoking that DLL.
 
 Standalone cells run individually. Ordinary **Run To Here** skips them and continues to use the Notebook's live interpreter for the remaining cells.
+
+### Experimental Win64 UE module discovery for file scripts
+
+An internal file plan can opt in by supplying two files from the same Win64 Development Editor target. The host supplies these paths. A script only needs its normal C++ includes.
+
+```json
+{
+  "win64_ue_modules": {
+    "ubt": "D:/Project/Plugins/UECling/ModuleBuildInfos.json",
+    "uht": "D:/Project/Intermediate/Build/Win64/ExampleEditor/ExampleEditor.uhtmanifest"
+  }
+}
+```
+
+The first file is a UBT JsonExport target. Keep the base compiler, defines and CRT configuration. The driver runs a Clang dependency scan for each standalone source before checking the object cache. It resolves active missing includes against public module paths and uses the UHT manifest to identify reflected headers and generated include roots. It adds the public compile environment and adds each selected module's import library to links containing that object. Inspect `ue_modules` in the result and `module-discovery` in the cache. Ambiguous or unknown headers and unavailable module libraries fail the build.
+
+With the two paths alone the driver discovers missing includes only. A host can supply an existing `header_module_map` on a standalone object, or set `"header_modules": true` inside `win64_ue_modules` for automatic discovery and PCM generation. Choose one map source. The original plan remains unchanged on disk.
+
+* Automatic mode also checks the first native Public or Classes header on each active include branch. It uses the actual Clang path for a visible header, even if the import library is missing from the base plan. Headers beneath that boundary do not each add a link input.
+* A separate native-only probe traces the resolved entry headers and their dependencies. Eligible native entries and their immediate public includes are candidates. A cross-module header can be reachable through an intermediate UBT public dependency. The standalone map generator also accepts `--transitive` to reproduce that policy. Private include directories are never added by this rule. The generated map includes the reflection entry for CoreUObject. Clang builds PCMs on demand. Check `ue_modules.<id>.pcm_candidates`, `header_module_map`, the adjacent owners JSON and the actual PCM files to distinguish selection from import.
+* The cache keeps the native map separate from script bodies. For an initial block of simple literal includes with no later directives or potentially ambiguous escapes, the driver can also reuse Clang's discovery scan. It verifies the prefix, flags, search inventories, compiler and previously read headers. Other source shapes still use the Clang scan. An error leaves the previous linked generation available. Keep the cache outside all search roots.
+* Use this experiment for stable, independently includable native headers. A fresh discovery scan cannot transfer script-local macro state into a compiled module. Keep macro-sensitive inputs on the textual path and validate additional module families before rollout. The switch does not enable `-gmodules`. That flag can omit native type definitions from the script PDB.
+
+This mode targets modular Win64 x64 Development Editor binaries, matching import libraries and ordinary file objects. It cannot infer headers hidden behind an inactive `__has_include` branch, or every link dependency of inline code. It does not load dynamic modules, evaluate arbitrary UBT rules or combine discovery with PCH layers, file clones or Notebook cells.
 
 ### Warm Worker and on-disk checkpoints
 

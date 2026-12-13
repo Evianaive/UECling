@@ -15,6 +15,7 @@
 	"IsExperimentalVersion": false,
 	"Installed": false,
 	"Plugins": [
+		{ "Name": "UECppEditor", "Enabled": true, "Optional": true, "TargetAllowList": ["Editor"], "PlatformAllowList": ["Win64"] },
 		{ "Name": "CodeEditor", "Enabled": true },
 		{ "Name": "StructUtils", "Enabled": true },
 		{ "Name": "WebBrowserNativeProxy", "Enabled": true }

@@ -1,0 +1,164 @@
+"""Regression checks for interprocess results, IDE flags and batched reflection."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+from BuildIncremental import write_json
+from BuildTypedScripts import TypedBuild, compile_database, replace_json
+from GenerateTypedReflection import generated_header
+from ResolveUeModules import export_digest, target_index
+from TypedBuildService import EditorBuild, ensure_profile
+from TypedReflectionDiscovery import header_preview
+
+
+def sharing_error(code):
+    error = PermissionError("test")
+    error.winerror = code
+    return error
+
+
+class EditorWorkflow(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.header = self.root / "Types.h"
+        self.header.write_text('#include "Types.generated.h"\n' + "".join(
+            f"UCLASS()\nclass U{name} : public UObject\n{{\n GENERATED_BODY()\npublic:\n"
+            " UPROPERTY(EditAnywhere)\n int32 Value = 7;\n"
+            " UFUNCTION(BlueprintCallable)\n int32 Compute(int32 Delta) const;\n};\n"
+            for name in ("Counter", "Limiter")), encoding="utf-8")
+        self.source = self.root / "Types.cpp"
+        self.source.write_text('#include "Types.h"\n')
+
+    def test_win32_transient_reader_retry_is_bounded(self):
+        for publish in (write_json, replace_json):
+            with self.subTest(publish=publish.__name__):
+                out = self.root / "status.json"
+                out.write_text("old")
+                original = Path.replace
+                calls = []
+
+                def replace(path, target):
+                    calls.append(path)
+                    if len(calls) <= 2:
+                        self.assertEqual(target.read_text(), "old")
+                        raise sharing_error(31 + len(calls))
+                    return original(path, target)
+
+                with patch.object(Path, "replace", replace), patch("BuildIncremental.time.sleep"):
+                    publish(out, {} if publish is write_json else "{}")
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(json.loads(out.read_text()), {})
+                for code, count in [(5, 1), (32, 6)]:
+                    with patch.object(Path, "replace", side_effect=sharing_error(code)) as move, \
+                            patch("BuildIncremental.time.sleep"), self.assertRaises(PermissionError):
+                        publish(out, {} if publish is write_json else "{}")
+                    self.assertEqual(move.call_count, count)
+
+    def test_existing_project_profile_is_not_replaced(self):
+        path = self.root / "Config/UEClingTypedScripts.json"
+        path.parent.mkdir()
+        path.write_text('{"custom":true}')
+        self.assertEqual(ensure_profile(self.root / "Demo.uproject", self.root / "Saved", True), path)
+        self.assertEqual(path.read_text(), '{"custom":true}')
+
+    def test_progress_never_overwrites_a_reader_and_does_not_authorize_results(self):
+        plan = dict(version=1, cache="cache", worker="w.exe")
+        build = EditorBuild(self.root / "plan.json", plan, self.root)
+        first = self.root / "stage-0.json"
+        with first.open("rb") as held:
+            build.stage = "pch"
+            with patch("TypedBuildService.write_json", side_effect=sharing_error(5)):
+                build.stage = "modules"
+            self.assertEqual(build.stage, "modules")
+            build.stage = "compile"
+            self.assertEqual(json.load(held)["stage"], "profile")
+        stages = [json.loads((self.root / f"stage-{n}.json").read_text())["stage"] for n in range(3)]
+        self.assertEqual(stages, ["profile", "pch", "compile"])
+        self.assertEqual([p["stage"] for p in build.times], ["profile", "pch", "modules", "compile"])
+        self.assertIn("Progress unavailable", build.events[-1])
+        self.assertFalse((self.root / "result.ready").exists())
+
+    def test_export_snapshot_keeps_selection_and_detects_same_stamp_replacement(self):
+        from hashlib import sha256
+        ubt = self.root / "Modules.json"
+        uht = self.root / "Editor.uhtmanifest"
+        ubt.write_bytes(b"before")
+        uht.write_bytes(b"manifest")
+        config = dict(ubt=str(ubt), uht=str(uht))
+        expected = {str(p): sha256(p.read_bytes()).hexdigest() for p in (ubt, uht)}
+        plan = dict(version=1, cache="cache", worker="w.exe", target_inputs=expected)
+        build = TypedBuild(self.root / "profile.json", plan)
+        stamp = ubt.stat()
+        export_digest.cache_clear()
+        build.check_target(plan, config)
+        self.assertFalse(build.inputs_changed(expected))
+        self.assertEqual(export_digest(b"before"), expected[str(ubt)])
+        self.assertEqual(export_digest.cache_info().hits, 1)
+        ubt.write_bytes(b"change")
+        os.utime(ubt, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with patch("ResolveUeModules.load_index") as select:
+            target_index(build, config)
+            select.assert_called_once_with(b"before", b"manifest")
+        self.assertTrue(build.inputs_changed(expected))
+        with self.assertRaisesRegex(ValueError, "Target input changed"):
+            TypedBuild(self.root / "profile.json", plan).check_target(plan, config)
+
+    def test_header_uses_matching_consumer_environment(self):
+        build = TypedBuild(self.root / "profile.json", dict(version=1, cache="cache", worker="w.exe"))
+        nodes = [dict(id="Helper", source="Other.cpp", arguments=["-DHELPER=1"]),
+                 dict(id="Types", source="Types.cpp", include_dirs=["Generated"],
+                      arguments=["-DTEST=2", "-gmodules", "-MD", "-MF", "out.d"])]
+        commands, omitted = compile_database(build, nodes, [], header=self.header, owner="Types")
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(omitted, [])
+        self.assertEqual(commands[-1]["file"], self.header.as_posix())
+        flags = commands[-1]["arguments"]
+        self.assertIn("-fsyntax-only", flags)
+        self.assertIn("-DTEST=2", flags)
+        self.assertIn((self.root / "Generated").as_posix(), flags)
+        self.assertTrue(set(flags).isdisjoint(["-DHELPER=1", "-MD", "-MF", "-gmodules", "out.d"]))
+        self.assertEqual(flags[:-2], commands[-2]["arguments"][:-2])
+
+    def test_preview_only_predicts_unambiguous_method_names(self):
+        scans = header_preview(self.header)
+        self.assertEqual([s["class_name"] for s in scans], ["UCounter", "ULimiter"])
+        self.assertEqual(generated_header(scans, "Scripts").count("DECLARE_FUNCTION(execCompute)"), 2)
+        self.header.write_text(self.header.read_text().replace("int32 Compute", "virtual int32 Compute"))
+        self.assertIsNone(header_preview(self.header))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set the real Win64 Worker path")
+    def test_two_records_share_one_ast_and_match_per_class_output(self):
+        # Only external declarations needed for discovery. Clang still parses
+        # the field initializers, types, markers and author-written methods.
+        includes = self.root / "UObject"
+        includes.mkdir()
+        (includes / "ScriptMacros.h").touch()
+        (includes / "ObjectMacros.h").write_text(
+            "using int32 = int;\nstruct UObject { using ThisClass = UObject; };\n"
+            "struct UClass;\nenum class ETypeConstructPhase;\n"
+            "#define UCLASS(...)\n#define GENERATED_BODY(...)\n#define UPROPERTY(...)\n#define UFUNCTION(...)\n"
+            "namespace std { template<class T, class U> inline constexpr bool is_base_of_v = __is_base_of(T, U);\n"
+            "template<class T, class U> inline constexpr bool is_same_v = __is_same(T, U); }\n")
+        flags = self.root / "flags.json"
+        flags.write_text(json.dumps(["-std=c++20", "-I", self.root.as_posix()]))
+        for mode in ("old", "batch"):
+            out = self.root / mode
+            args = [sys.executable, str(TOOLS / "GenerateTypedReflection.py"),
+                    "--worker", os.environ["UECLING_TEST_WORKER"], "--arguments", str(flags),
+                    "--header", str(self.header), "--module", "Scripts", "--managed-load",
+                    "--output", str(out), "--metadata-output", str(out / "metadata.json")]
+            if mode == "batch":
+                args.append("--typed-ast")
+            result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("Types.generated.h", "Types.generated.cpp", "metadata.json"):
+            self.assertEqual((self.root / "old" / name).read_bytes(), (self.root / "batch" / name).read_bytes())
+        self.assertEqual((self.root / "batch/Types.generated.h").read_text(encoding="utf-8"),
+                         generated_header(header_preview(self.header), "Scripts"))

@@ -1,0 +1,334 @@
+#include "clang/Basic/TargetInfo.h"
+#include "clang/CodeGen/BackendUtil.h"
+#include "clang/Frontend/CompilerInstance.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/Basic/Diagnostic.h"
+#include "clang/Frontend/Utils.h"
+#include "clang/Interpreter/IncrementalExecutor.h"
+#include "clang/Interpreter/Interpreter.h"
+#include "clang/Interpreter/PartialTranslationUnit.h"
+#include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "llvm/Support/Allocator.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/StringSaver.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+#include <windows.h>
+#include <intrin.h>
+
+namespace {
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+#include "Win64SelfClone.inl"
+
+class CloneInterpreter final : public clang::Interpreter {
+public:
+  CloneInterpreter(std::unique_ptr<clang::CompilerInstance> compiler,
+                   llvm::Error &error,
+                   std::unique_ptr<clang::IncrementalExecutorBuilder> executor)
+      : Interpreter(std::move(compiler), error, std::move(executor), nullptr) {}
+};
+
+class CompileDependencies final : public clang::DependencyCollector {
+  bool needSystemDependencies() override { return true; }
+};
+
+double Elapsed(Clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+std::string Include(const fs::path &path) {
+  return "#include \"" + path.generic_u8string() + "\"\n";
+}
+
+std::string DependencyFile(const CompileDependencies &dependencies, const fs::path &anchor) {
+  std::string result = "UEClingDependencies:";
+  for (const auto &name : dependencies.getDependencies()) {
+    const auto path = fs::u8path(name);
+    if (path == anchor)
+      continue;
+    result += " \"" + path.generic_u8string() + "\"";
+  }
+  return result + '\n';
+}
+
+enum Code : DWORD { Success, ParseError = 20, EmitError, Oversize, CloneError, WaitError };
+
+class FileDiagnostics final : public clang::DiagnosticConsumer {
+public:
+  std::string Text;
+  void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
+                        const clang::Diagnostic &info) override {
+    clang::DiagnosticConsumer::HandleDiagnostic(level, info);
+    if (Text.size() >= DependencyCapacity)
+      return;
+    llvm::SmallString<256> message;
+    info.FormatDiagnostic(message);
+    if (info.hasSourceManager() && info.getLocation().isValid()) {
+      const auto pos = info.getSourceManager().getPresumedLoc(info.getLocation());
+      if (pos.isValid())
+        Text += std::string(pos.getFilename()) + ":" + std::to_string(pos.getLine()) +
+                ":" + std::to_string(pos.getColumn()) + ": ";
+    }
+    Text += level >= clang::DiagnosticsEngine::Error ? "error: " :
+            level == clang::DiagnosticsEngine::Warning ? "warning: " : "note: ";
+    Text += message.str().str() + "\n";
+  }
+};
+
+DWORD EmitObject(CloneInterpreter &interpreter, llvm::StringRef code,
+                 llvm::SmallVectorImpl<char> &bytes) {
+  auto unit = interpreter.Parse(code);
+  if (!unit) {
+    llvm::consumeError(unit.takeError());
+    return ParseError;
+  }
+  if (!unit->TheModule)
+    return EmitError;
+  auto &compiler = *interpreter.getCompilerInstance();
+  clang::emitBackendOutput(compiler, compiler.getCodeGenOpts(),
+                           compiler.getTarget().getDataLayoutString(), unit->TheModule.get(),
+                           clang::Backend_EmitObj, compiler.getVirtualFileSystemPtr(),
+                           std::make_unique<llvm::raw_svector_ostream>(bytes));
+  if (compiler.getDiagnostics().hasErrorOccurred() || bytes.empty())
+    return EmitError;
+  return Success;
+}
+
+bool WriteOutput(const fs::path &path, llvm::StringRef bytes) {
+  std::error_code error;
+  llvm::raw_fd_ostream output(path.generic_u8string(), error, llvm::sys::fs::OF_None);
+  if (error)
+    return false;
+  output.write(bytes.data(), bytes.size());
+  output.close();
+  return !output.has_error();
+}
+
+bool Publish(const fs::path &path, llvm::StringRef bytes) {
+  auto temporary = path;
+  temporary += L".tmp";
+  return WriteOutput(temporary, bytes) && MoveFileExW(temporary.c_str(), path.c_str(),
+                                                      MOVEFILE_REPLACE_EXISTING);
+}
+
+struct CloneResult {
+  DWORD Code = CloneError;
+  DWORD Child = 0;
+  LONG Native = 0;
+  double CloneMs = 0;
+  double RunMs = 0;
+  double WriteMs = 0;
+};
+
+CloneResult CompileInChild(CloneInterpreter &interpreter, const CompileDependencies &dependencies,
+                          const fs::path &anchor, SharedProgress &progress,
+                          CloneUserProcess clone, TerminateSelf terminate,
+                          HANDLE job, const fs::path &source, const fs::path &objectPath,
+                          const fs::path &dependencyPath) {
+  ResetProgress(progress);
+  const DWORD parent = GetCurrentProcessId();
+  NativeCloneInfo info{};
+  info.Length = sizeof(info);
+  const auto started = Clock::now();
+  const LONG status = clone(CreateSuspended, nullptr, nullptr, nullptr, &info);
+  if (status == StatusProcessCloned) {
+    InterlockedExchange(&progress.ChildPid, static_cast<LONG>(GetCurrentProcessId()));
+    SetStage(&progress, ParsingContinuation);
+    // The clone does not inherit a usable stderr stream. Attach a diagnostic
+    // consumer in the child only, preserving the parent's clean parse state.
+    auto &ci = *interpreter.getCompilerInstance();
+    FileDiagnostics messages;
+    ci.getDiagnostics().setClient(&messages, false);
+    llvm::SmallVector<char, 0> bytes;
+    const auto code = EmitObject(interpreter, Include(source), bytes);
+    if (code != Success) {
+      // Failed compilations never publish object bytes, so the dependency
+      // slot is available for the child's bounded error report.
+      const size_t length = std::min(messages.Text.size(), DependencyCapacity);
+      std::memcpy(progress.Dependencies, messages.Text.data(), length);
+      InterlockedExchange(&progress.DependencyLength, static_cast<LONG>(length));
+      FinishChild(terminate, code);
+    }
+    const auto dependencyBytes = DependencyFile(dependencies, anchor);
+    if (bytes.size() > ArtifactCapacity || dependencyBytes.size() > DependencyCapacity)
+      FinishChild(terminate, Oversize);
+    std::memcpy(progress.Artifact, bytes.data(), bytes.size());
+    InterlockedExchange(&progress.ArtifactLength, static_cast<LONG>(bytes.size()));
+    std::memcpy(progress.Dependencies, dependencyBytes.data(), dependencyBytes.size());
+    InterlockedExchange(&progress.DependencyLength, static_cast<LONG>(dependencyBytes.size()));
+    SetStage(&progress, Complete);
+    FinishChild(terminate, Success);
+  }
+  CloneResult result;
+  result.Native = status;
+  result.CloneMs = Elapsed(started);
+  if (status != 0)
+    return result;
+  const OwnedHandle child(info.Process);
+  const OwnedHandle thread(info.Thread);
+  const DWORD childPid = child.Get() ? GetProcessId(child.Get()) : 0;
+  const auto reportedPid = reinterpret_cast<ULONG_PTR>(info.ProcessId);
+  if (!childPid || childPid == parent || reportedPid != childPid)
+    return result;
+  if (!thread.Get() ||
+      GetProcessIdOfThread(thread.Get()) != childPid) {
+    TerminateProcess(child.Get(), CloneError);
+    WaitForSingleObject(child.Get(), PerChildTimeoutMs);
+    return result;
+  }
+  result.Child = childPid;
+  const auto resumed = Clock::now();
+  if (!AssignProcessToJobObject(job, child.Get()) || ResumeThread(thread.Get()) != 1 ||
+      WaitForSingleObject(child.Get(), PerChildTimeoutMs) != WAIT_OBJECT_0) {
+    std::fprintf(stderr, "cloned_child=%lu resume_or_wait_error=%lu\n", childPid, GetLastError());
+    TerminateProcess(child.Get(), WaitError);
+    WaitForSingleObject(child.Get(), PerChildTimeoutMs);
+    result.Code = WaitError;
+    return result;
+  }
+  result.RunMs = Elapsed(resumed);
+  if (!GetExitCodeProcess(child.Get(), &result.Code) ||
+      DWORD(progress.ChildPid) != childPid) {
+    result.Code = WaitError;
+    return result;
+  }
+  if (result.Code != Success) {
+    const LONG count = progress.DependencyLength;
+    if ((result.Code == ParseError || result.Code == EmitError) &&
+        count > 0 && size_t(count) <= DependencyCapacity)
+      WriteOutput(objectPath.parent_path() / "clone.log", {progress.Dependencies, size_t(count)});
+    return result;
+  }
+  const LONG length = progress.ArtifactLength;
+  const LONG dependencyLength = progress.DependencyLength;
+  const auto writing = Clock::now();
+  if (progress.Stage != Complete || length <= 0 || size_t(length) > ArtifactCapacity ||
+      dependencyLength <= 0 || size_t(dependencyLength) > DependencyCapacity ||
+      !WriteOutput(objectPath, {progress.Artifact, size_t(length)}) ||
+      !WriteOutput(dependencyPath, {progress.Dependencies, size_t(dependencyLength)}))
+    result.Code = EmitError;
+  result.WriteMs = Elapsed(writing);
+  return result;
+}
+} // namespace
+
+int wmain(int argc, wchar_t **argv) {
+  if (argc != 5) {
+    std::fprintf(stderr, "usage: UEClingFileCompileCloneWorker session preamble owner-pid idle-ms\n");
+    return 64;
+  }
+  const fs::path session(argv[1]);
+  const fs::path preamble(argv[2]);
+  const DWORD ownerPid = std::wcstoul(argv[3], nullptr, 10);
+  const DWORD idleTimeoutMs = std::wcstoul(argv[4], nullptr, 10);
+  const OwnedHandle owner(OpenProcess(SYNCHRONIZE, FALSE, ownerPid));
+  if (!owner.Get() || !idleTimeoutMs)
+    return 9;
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+  const auto started = Clock::now();
+  const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto clone = reinterpret_cast<CloneUserProcess>(GetProcAddress(ntdll, "RtlCloneUserProcess"));
+  const auto terminate = reinterpret_cast<TerminateSelf>(GetProcAddress(ntdll, "NtTerminateProcess"));
+  if (!clone || !terminate)
+    return 10;
+  const OwnedHandle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                               0, sizeof(SharedProgress), nullptr));
+  SharedProgressView view(mapping.Get());
+  const OwnedHandle job(CreateJobObjectW(nullptr, nullptr));
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags =
+      JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+  if (!view.Get() || !job.Get() || !SetInformationJobObject(
+        job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+    return 11;
+
+  const auto response = llvm::MemoryBuffer::getFile((session / L"worker.rsp").generic_u8string());
+  if (!response)
+    return 12;
+  llvm::BumpPtrAllocator allocator;
+  llvm::StringSaver saver(allocator);
+  llvm::SmallVector<const char *, 128> tokens;
+  llvm::cl::TokenizeWindowsCommandLine((*response)->getBuffer(), saver, tokens);
+  if (tokens.size() < 2 || llvm::StringRef(tokens.front()) != "clang") {
+    llvm::errs() << "unexpected compile response tail\n";
+    return 12;
+  }
+
+  llvm::InitializeNativeTarget();
+  llvm::InitializeNativeTargetAsmPrinter();
+  llvm::InitializeNativeTargetAsmParser();
+  llvm::ExitOnError check("prepare warm clone: ");
+  clang::IncrementalCompilerBuilder builder;
+  std::vector<const char *> arguments(tokens.begin() + 1, tokens.end());
+  builder.SetCompilerArgs(arguments);
+  auto compiler = check(builder.CreateCpp());
+  auto &inputs = compiler->getFrontendOpts().Inputs;
+  if (inputs.size() != 1 || compiler->getFrontendOpts().ProgramAction != clang::frontend::EmitObj)
+    return 13;
+  const auto anchor = session / L"anchor.cpp";
+  inputs[0] = clang::FrontendInputFile(anchor.generic_u8string(), inputs[0].getKind(), inputs[0].isSystem());
+  auto dependencies = std::make_shared<CompileDependencies>();
+  compiler->addDependencyCollector(dependencies);
+  auto executor = std::make_unique<clang::IncrementalExecutorBuilder>();
+  executor->JITBuilder = std::make_unique<llvm::orc::LLJITBuilder>();
+  executor->JITBuilder->setNumCompileThreads(0);
+  llvm::Error error = llvm::Error::success();
+  CloneInterpreter interpreter(std::move(compiler), error, std::move(executor));
+  check(std::move(error));
+
+  auto stable = interpreter.Parse(Include(preamble));
+  if (!stable) {
+    llvm::logAllUnhandledErrors(stable.takeError(), llvm::errs(), "warm_preamble: ");
+    return 14;
+  }
+  const DWORD parent = GetCurrentProcessId();
+  if (!WriteOutput(session / L"preamble.d", DependencyFile(*dependencies, anchor)) ||
+      !Publish(session / L"ready", llvm::formatv("{0}\t{1:F6}\n", parent, Elapsed(started)).str()))
+    return 14;
+
+  const auto request = session / L"request";
+  const auto stop = session / L"stop";
+  auto lastActivity = Clock::now();
+  while (WaitForSingleObject(owner.Get(), 10) == WAIT_TIMEOUT &&
+         (idleTimeoutMs == INFINITE || Elapsed(lastActivity) < idleTimeoutMs) &&
+         GetFileAttributesW(stop.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    std::ifstream input(request, std::ios::binary);
+    if (!input)
+      continue;
+    std::string source, destination;
+    const bool valid = static_cast<bool>(std::getline(input, source) && std::getline(input, destination)) &&
+                       !source.empty() && !destination.empty();
+    input.close();
+    if (!DeleteFileW(request.c_str()) || !valid)
+      return 15;
+    const auto begin = Clock::now();
+    const auto output = fs::u8path(destination);
+    const auto result = CompileInChild(interpreter, *dependencies, anchor, *view.Get(), clone, terminate,
+                                      job.Get(), fs::u8path(source), output / L"clone.obj", output / L"clone.d");
+    if (!Publish(output / L"clone-result", llvm::formatv("{0}\t{1}\t{2}\t{3}\t{4:F6}\t{5:F6}\t{6:F6}\t{7:F6}\n",
+                 result.Code, parent, result.Child, result.Native, result.CloneMs,
+                 result.RunMs, result.WriteMs, Elapsed(begin)).str()))
+      return 16;
+    lastActivity = Clock::now();
+  }
+  Publish(session / L"stopped", "\n");
+  return 0;
+}

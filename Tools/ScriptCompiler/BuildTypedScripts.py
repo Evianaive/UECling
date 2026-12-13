@@ -1,0 +1,689 @@
+"""Compile an authored typed UECling script using an incremental project profile."""
+
+import argparse
+from contextlib import nullcontext
+from copy import deepcopy
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from BuildIncremental import (
+    DEP_TARGET,
+    Build,
+    affected_actions,
+    canonical_json,
+    configure_dynamic_crt,
+    dependency_names,
+    digest,
+    initialize_caches,
+    locked_cache,
+    prepare_file_inputs,
+    read_dependencies,
+    readonly_module_args,
+    replace_file,
+    save_caches,
+    validate_names,
+    write_response,
+)
+
+
+GENERATOR = Path(__file__).with_name("GenerateTypedReflection.py")
+DISCOVERY = GENERATOR.with_name("TypedReflectionDiscovery.py")
+CLANG_DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?: (fatal error|error|warning|note): (.+)$")
+TOOL_DIAGNOSTIC = re.compile(r"^(?:clang(?:-\d+)?|lld-link): (fatal error|error|warning|note): (.+)$")
+DISCOVERY_DIAGNOSTIC = re.compile(r"^Typed reflection generation failed: (.+?):(\d+): (.+)$")
+DEPENDENCY_FLAGS = {"-M", "-MM", "-MD", "-MMD", "-MG", "-MP", "-MV", "-fmodule-file-deps", "-fno-module-file-deps"}
+DEPENDENCY_PATH_FLAGS = ("-MF", "-MT", "-MQ", "-MJ")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def fingerprint(value):
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+class TypedBuild(Build):
+    def __init__(self, profile_path, profile):
+        super().__init__(profile_path, profile, None, lambda s: print(s, file=sys.stderr))
+        self.stage = "profile"
+        self.logs = []
+        self.built_actions = []
+        self.generated_include = None
+        self.registration_directory = None
+        self.batch_reflection = False
+        self.target_exports = {}
+
+    def check_target(self, profile, modules):
+        from ResolveUeModules import export_digest
+        exports = {self.path(modules[k]) for k in ("ubt", "uht")} if modules else set()
+        for name, expected in profile.get("target_inputs", {}).items():
+            path = self.path(name)
+            if path in exports:
+                contents = path.read_bytes()
+                self.target_exports[str(path)] = contents
+                self.hashes[str(path)] = export_digest(contents)
+            if self.file_hash(path) != expected:
+                raise ValueError(f"Target input changed. Regenerate the typed profile: {name}")
+
+    def inputs_changed(self, snapshot):
+        # The final check must still read the live exports. Compare their
+        # complete bytes with the exact snapshot used to select UE modules.
+        for name, expected in snapshot.items():
+            if name in self.target_exports:
+                if Path(name).read_bytes() != self.target_exports[name]:
+                    return True
+            elif digest(Path(name)) != expected:
+                return True
+        return False
+
+    def inventory(self, root):
+        if root not in (self.generated_include, self.registration_directory):
+            return super().inventory(root)
+        # Only the driver-owned, generation-specific directory may be an include root in the cache.
+        return fingerprint(sorted(path.name for path in root.iterdir()))
+
+    def record_log(self, path):
+        self.logs.append((self.stage, path))
+
+    def run_worker(self, mode, response, log):
+        self.record_log(log)
+        return super().run_worker(mode, response, log)
+
+    def action(self, name, key, build_outputs, source=None):
+        if name.startswith(("include-scan-", "native-map-")):
+            return super().action(name, key, build_outputs)
+
+        def execute(destination):
+            self.built_actions.append(name)
+            return build_outputs(destination)
+
+        return super().action(name, key, execute, source=source)
+
+    def preview(self, declaration, header):
+        from GenerateTypedReflection import generated_header, replace_if_changed
+        from TypedReflectionDiscovery import header_preview, DiscoveryError
+        try:
+            scans = header_preview(header)
+        except DiscoveryError:
+            # The regular generator supplies file and line diagnostics.
+            return None
+        if not scans:
+            return None
+        text = generated_header(scans, declaration["module"])
+        folder = self.cache / "typed-includes" / fingerprint([header.name, text])
+        folder.mkdir(parents=True, exist_ok=True)
+        include = folder / (header.stem + ".generated.h")
+        replace_if_changed(include, text)
+        if any(item != include for item in folder.iterdir()):
+            raise ValueError(f"Unexpected file in generated include directory: {folder}")
+        self.generated_include = folder
+        return include
+
+    def generate(self, declaration, implementation, pch, modules=None, preview=None):
+        header = self.path(declaration["header"])
+        user_includes = [self.path(path) for path in implementation.get("include_dirs", [])]
+        system_includes = [self.path(path) for path in implementation.get("system_include_dirs", [])]
+        roots = dict.fromkeys([header.parent, *user_includes, *system_includes])
+        explicit = [header, Path(__file__).resolve(), GENERATOR.resolve(), DISCOVERY.resolve()]
+        module_map = self.path(implementation["header_module_map"]) if preview and implementation.get("header_module_map") else None
+        if module_map:
+            explicit.append(module_map)
+        if modules:
+            explicit.extend([self.path(modules["ubt"]), self.path(modules["uht"]),
+                             GENERATOR.with_name("ResolveUeModules.py").resolve()])
+        explicit.extend(self.path(path) for path in implementation.get("inputs", []))
+        inputs = [*self.global_inputs, *explicit]
+        if pch is not None:
+            inputs.append(pch)
+
+        def reflection_flags(node):
+            flags = ["--no-default-config", "-nostdinc", "-fpch-validate-input-files-content"]
+            flags.extend(a for a in node.get("arguments", []) if module_map or a != "-gmodules")
+            for field, option in (("include_dirs", "-I"), ("system_include_dirs", "-isystem")):
+                for path in node.get(field, []):
+                    flags.extend([option, self.path(path).as_posix()])
+            if pch is not None:
+                flags.extend(["-include-pch", pch.as_posix()])
+            return flags
+
+        predefined = self.snapshot(inputs)
+        key = {
+            "directory": str(self.directory),
+            "module": declaration["module"],
+            "managed_load": True,
+            "typed_ast": self.batch_reflection,
+            "preview": str(preview) if preview else None,
+            "arguments": reflection_flags(implementation),
+            "inventory": {str(path): self.inventory(path) for path in roots},
+            "inputs": predefined,
+        }
+
+        def generate_outputs(destination):
+            node = implementation
+            if modules and not preview:
+                # The authored declaration can itself introduce a UE header.
+                # Clang -MG sees the future generated header as missing too.
+                from ResolveUeModules import target_index, scan_entries
+                index = target_index(self, modules)
+                node = deepcopy(implementation)
+                node["source"] = str(header)
+                scan = scan_entries(self, node, destination, False, write_response, dependency_names)
+                pending = dict.fromkeys(name for name in dependency_names(scan["dependencies"])
+                                        if not Path(name).is_absolute() and name != header.stem + ".generated.h")
+                index.expand(node, [index.owner(name)["module"] for name in pending])
+            generated = destination / "generated"
+            metadata = destination / "metadata.json"
+            depfile = destination / "dependencies.d"
+            arguments = destination / "arguments.json"
+            log = destination / "generator.log"
+            self.record_log(log)
+            flags = reflection_flags(node)
+            context = nullcontext({})
+            if module_map:
+                # Use exactly the consumer's search order, flags, map and
+                # validated cache generation. The script remains textual.
+                compiler_key = {**key, "arguments": node.get("arguments", []),
+                                "include_dirs": list(map(str, user_includes)),
+                                "system_include_dirs": list(map(str, system_includes))}
+                context = self.header_modules(module_map, compiler_key, flags)
+            with context as module_inputs:
+                arguments.write_text(json.dumps([
+                    *flags, "-MD", "-MV", "-fmodule-file-deps", "-MT", DEP_TARGET[:-1],
+                    "-MF", depfile.as_posix(),
+                ]), encoding="utf-8")
+                with log.open("w", encoding="utf-8") as output:
+                    exit_code = subprocess.run([
+                        sys.executable, "-B", str(GENERATOR.resolve()), "--managed-load",
+                        *(["--typed-ast"] if self.batch_reflection else []),
+                        "--worker", str(self.worker), "--arguments", str(arguments),
+                        "--header", str(header), "--module", declaration["module"],
+                        "--output", str(generated), "--metadata-output", str(metadata),
+                    ], cwd=self.directory, env=self.environment, stdout=output, stderr=subprocess.STDOUT).returncode
+                if exit_code:
+                    raise ValueError(f"Typed reflection generator exited {exit_code}. See {log}")
+            actual = generated / (header.stem + ".generated.h")
+            if preview and preview.read_bytes() != actual.read_bytes():
+                raise ValueError(f"The generated header does not match Clang's declarations for {header}")
+            registration = generated / (header.stem + ".generated.cpp")
+            if preview:
+                # There is only one include root for the checked header.
+                # A sibling copy next to the .cpp would be found first by
+                # MSVC's ancestor-file search extension.
+                target = destination / "registration" / registration.name
+                target.parent.mkdir()
+                registration.replace(target)
+                registration = target
+            # The generator emits a temporary wrapper and bootstrap header beside its output.
+            # Those files are removed when the real generated files are written.
+            dependencies = {
+                path for path in read_dependencies(depfile, self.directory)
+                if not (
+                    path.parent.parent == destination
+                    and path.parent.name.startswith("UEClingTypedDiscovery-")
+                )
+            }
+            if header not in dependencies:
+                raise ValueError(f"Clang dependency list omitted authored header {header}")
+            if any(digest(path) != predefined[str(path)] for path in explicit):
+                raise ValueError(f"A typed reflection input changed while building {header}")
+            return {
+                "header": preview or actual,
+                "source": registration,
+                "metadata": metadata,
+            }, dependencies.union(inputs, map(Path, module_inputs))
+
+        return self.action(f'generate-{declaration["id"]}', key, generate_outputs, source=header)
+
+def validate_profile(profile):
+    declarations = profile["typed_headers"]
+    links = profile["links"]
+    objects = profile["objects"]
+    if len(declarations) != 1 or len(links) != 1:
+        raise ValueError("A managed profile requires exactly one typed header and one link target")
+    declaration, = declarations
+    link, = links
+    validate_names([*objects, declaration], "object")
+    validate_names(links, "link")
+    object_names = {item["id"] for item in objects}
+    consumers = declaration["objects"]
+    if not isinstance(consumers, list) or not consumers or len(consumers) != len(set(consumers)):
+        raise ValueError("The typed header requires an ordered, nonempty list of distinct object IDs")
+    if not set(consumers).issubset(object_names):
+        raise ValueError("Every typed header object must be a declared authored object")
+    members = link["objects"]
+    if (not isinstance(members, list) or len(members) != len(set(members))
+            or not set(consumers).issubset(members) or declaration["id"] not in members):
+        raise ValueError("The link must include the generated registration and its declared authored objects once")
+    if not set(members).issubset(object_names | {declaration["id"]}):
+        raise ValueError("The link names an undeclared object")
+    return declaration, link, objects
+
+
+def read_generated_metadata(path, header, module):
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    source = metadata["source"]
+    defaults = metadata["defaults"]
+    fields = metadata["fields"]
+    classes = metadata["classes"]
+    if (not isinstance(source["path"], str) or Path(source["path"]).resolve() != header
+            or type(source["line"]) is not int or source["line"] < 1
+            or not isinstance(defaults, dict)
+            or any(type(value) is not int or not -2147483648 <= value <= 2147483647 for value in defaults.values())
+            or not SHA256.fullmatch(metadata["compatibility_header_sha256"])
+            or not isinstance(fields, list)
+            or any(not isinstance(field["name"], str) or not field["name"]
+                   or not SHA256.fullmatch(field["declaration_sha256"]) for field in fields)
+            or (metadata["additive_base_header_sha256"] != ""
+                and not SHA256.fullmatch(metadata["additive_base_header_sha256"]))
+            or not SHA256.fullmatch(metadata["glue_abi_sha256"])):
+        raise ValueError(f"Invalid typed reflection metadata in {path}")
+    class_path = re.compile(rf"/Script/{re.escape(module)}\.[A-Za-z_][A-Za-z_0-9]*")
+    if (not isinstance(classes, list) or not classes or classes[0]["source"] != source
+            or any(not class_path.fullmatch(entry["path"]) or entry["source"]["path"] != source["path"]
+                   or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in classes)
+            or len({entry['path'].casefold() for entry in classes}) != len(classes)):
+        raise ValueError(f"Invalid typed class list in {path}")
+    return metadata
+
+
+def registration_compatibility(build, profile, consumer, header, generated, metadata):
+    """Identity of the classes shared with the active Editor, for plugin-owned plans only.
+
+    The whole DLL is relinked. An extra implementation file is not by itself
+    an ABI change. Declaration discovery and the compiled registration, on
+    the other hand, must agree on the class and all its real header inputs.
+    This key is never used for deciding whether to reuse an OBJ or a PCM.
+    """
+    declaration, = profile["typed_headers"]
+    link, = profile["links"]
+    token = declaration["id"]
+    if declaration["objects"] != [consumer["id"]] or profile.get("pch_layers"):
+        raise ValueError("Expected one standalone reflection owner in the generated profile")
+    generation = build.actions[f"generate-{token}"]
+    registration = build.actions[f"obj-{token}"]
+    for action in (generation, registration):
+        if str(header) not in action["inputs"]:
+            raise ValueError(f"Missing class declaration dependency in the registration plan: {header}")
+
+    # Keep the effective owner flags, ordered search roots and the actual
+    # generated map contents. A different cache directory can hold the same
+    # map after a sibling .cpp was added to a watched directory.
+    owner = dict(consumer)
+    module_map = owner.pop("header_module_map", None)
+    context = {k: v for k, v in profile.items() if k not in ("source_roots", "objects", "links")}
+    context["owner"] = owner
+    context["link"] = {k: v for k, v in link.items() if k != "objects"}
+    if module_map:
+        context["map"] = build.file_hash(build.path(module_map))
+    inputs = build.snapshot([Path(__file__).with_name("BuildIncremental.py").resolve(),
+                             *(build.path(lib) for lib in link.get("libraries", []))])
+    outputs = set(generation["outputs"].values())
+    pcm_root = build.cache / "pcm"
+    modules = set()
+    for path in set(generation["inputs"]).union(registration["inputs"]):
+        if path in outputs or path == module_map:
+            continue
+        # header_modules verifies the actual PCMs and records the complete
+        # native input closure alongside them. Keep those source digests and
+        # module names instead of the generation-dependent PCM filenames.
+        if module_map and path.endswith(".pcm") and Path(path).is_relative_to(pcm_root):
+            modules.add(Path(path).stem.split("-", 1)[0])
+            continue
+        inputs[path] = build.hashes.get(path) or build.file_hash(Path(path))
+    inputs[str(header)] = metadata["compatibility_header_sha256"]
+    return fingerprint({"version": 1, "registration": context, "inputs": inputs, "modules": sorted(modules),
+                        "header": build.file_hash(generated["header"]), "glue": metadata["glue_abi_sha256"]})
+
+
+def build_compatibility(build, profile, authored, header, generated, metadata, *, managed_owner=None):
+    body = None
+    if managed_owner is not None:
+        body = registration_compatibility(build, profile, managed_owner, header, generated, metadata)
+        if len(authored) != 1 or not metadata["additive_base_header_sha256"]:
+            return body, None
+    # Preserve the full original identity for hand-authored plans and the
+    # stricter, single-implementation structural migration protocol.
+    # Paths to compiled artifacts change as the action cache grows.
+    outputs = {
+        Path(path) for action in build.actions.values() for path in action["outputs"].values()
+    }
+    authored_sources = {}
+    for node in authored:
+        source = build.path(node["source"])
+        if source.suffix.lower() in (".cpp", ".cc", ".cxx"):
+            explicit = {build.path(path) for path in node.get("inputs", [])}
+            if source not in explicit and source not in build.global_inputs:
+                authored_sources[f'obj-{node["id"]}'] = source
+    inputs = {
+        Path(__file__).resolve(), GENERATOR.resolve(), DISCOVERY.resolve(),
+        Path(__file__).with_name("BuildIncremental.py").resolve(),
+    }
+    input_names = set()
+    for name, action in build.actions.items():
+        # An authored source included by another action remains a compatibility input.
+        own = str(authored_sources.get(name, "")).casefold()
+        input_names.update(value for value in action["inputs"] if value.casefold() != own)
+    # Every action input was already verified or snapshotted by this job.
+    # Keep exact paths in the fingerprint without parsing and sorting the
+    # entire UE include tree again for each body edit.
+    input_hashes = build.snapshot(inputs - outputs)
+    output_names = {str(path).casefold() for path in outputs}
+    for path in input_names:
+        if path.casefold() not in output_names:
+            input_hashes[path] = build.hashes.get(path) or build.file_hash(Path(path))
+    input_hashes[str(header)] = metadata["compatibility_header_sha256"]
+    compatibility = body or fingerprint({
+        "profile": profile,
+        "inputs": input_hashes,
+        "generated": {
+            "header": build.file_hash(generated["header"]),
+            "source": metadata["glue_abi_sha256"],
+        },
+    })
+    # Only this DLL compiles against the script's native layout in the first
+    # managed structural profile. Multiple authored TUs need a wider closure.
+    if len(authored) != 1 or not metadata["additive_base_header_sha256"]:
+        return compatibility, None
+    input_hashes[str(header)] = metadata["additive_base_header_sha256"]
+    structural = {"base": fingerprint({"profile": profile, "inputs": input_hashes}),
+                  "fields": metadata["fields"]}
+    return compatibility, structural
+
+
+def database_flags(arguments):
+    flags = []
+    opaque_pch = False
+    tokens = iter(arguments)
+    for flag in tokens:
+        if flag == "-include-pch":
+            next(tokens, None)
+            opaque_pch = True
+        elif flag.startswith("-include-pch="):
+            opaque_pch = True
+        elif flag in DEPENDENCY_PATH_FLAGS or flag in ("-dependency-file", "-serialize-diagnostics"):
+            next(tokens, None)
+        elif (flag != "-gmodules" and flag not in DEPENDENCY_FLAGS and not flag.startswith(DEPENDENCY_PATH_FLAGS)
+              and not flag.startswith(("-dependency-file=", "-serialize-diagnostics="))):
+            flags.append(flag)
+    return flags, opaque_pch
+
+
+def compile_database(build, authored, pch_layers, *, header=None, owner=None):
+    layers = {layer["id"]: layer for layer in pch_layers}
+    commands = []
+    omitted_pch = []
+    for node in authored:
+        lineage = []
+        parent = node.get("pch")
+        while parent:
+            layer = layers[parent]
+            lineage.append(layer)
+            parent = layer.get("parent")
+        lineage.reverse()
+
+        arguments = ["clang++", "--no-default-config", "-nostdinc"]
+        # clang processes a binary PCH before ordinary forced includes. The
+        # language server reads the same PCH sources in parent-to-child order.
+        for layer in lineage:
+            arguments.extend(["-include", build.path(layer["source"]).as_posix()])
+        flags, has_opaque_pch = database_flags(node.get("arguments", []))
+        arguments.extend(flags)
+        for field, flag in (("include_dirs", "-I"), ("system_include_dirs", "-isystem")):
+            paths = dict.fromkeys(
+                build.path(path) for entry in (node, *lineage) for path in entry.get(field, [])
+            )
+            for path in paths:
+                arguments.extend([flag, path.as_posix()])
+
+        source = build.path(node["source"]).as_posix()
+        commands.append({"directory": build.directory.as_posix(), "file": source,
+                         "arguments": [*arguments, "-x", "c++", "-c", source]})
+        if header is not None and node["id"] == owner:
+            # A header is often the first visible tab. Resolve its generated
+            # include, macros and native types with the same consumer flags.
+            path = build.path(header).as_posix()
+            commands.append({"directory": build.directory.as_posix(), "file": path,
+                             "arguments": [*arguments, "-x", "c++", "-fsyntax-only", path]})
+        if has_opaque_pch:
+            omitted_pch.append(source)
+    return commands, omitted_pch
+
+
+def prepare_clones(build, profile, nodes):
+    """Select only resolved, standalone authored TUs. Never clone registration."""
+    worker = profile.get("win64_typed_clone")
+    if not worker:
+        return
+    if not isinstance(worker, str) or not profile.get("win64_ue_modules", {}).get("header_modules"):
+        raise ValueError("win64_typed_clone requires automatic header modules and a Worker path")
+    build.clone_worker = build.path(worker)
+    if not build.clone_worker.is_file():
+        build.report("File clone Worker unavailable. Using the regular file compiler.")
+        return
+    build.clone_header = GENERATOR.with_name("Preambles") / "File.h"
+    build.typed_clones = True
+    build.binary_paths.add(build.clone_worker)
+    build.clone_objects = {node["id"] for node in nodes if node.get("header_module_map")
+                           and not any(a.startswith(("-include", "/FI")) for a in node.get("arguments", []))}
+
+
+def notebook_context(build, authored, link):
+    # Use the richest complete environment from one real TU. Combining unrelated
+    # maps by concatenation would change macro visibility and module ownership.
+    contexts = [json.loads(build.file_contexts[node["id"]].read_text(encoding="utf-8"))
+                for node in authored if node["id"] in build.file_contexts]
+    if not contexts:
+        return None
+    ctx = max(contexts, key=lambda x: len(x["pcm"]))
+    if not ctx["pcm"]:
+        return None
+    # Bind immutable PCMs by name. A Notebook must never populate or replace a
+    # file Worker's validated generation behind its back.
+    args = readonly_module_args(ctx["arguments"], ctx["pcm"])
+    libraries = [str(build.path(v)) for v in link["libraries"]
+                 if Path(v).name.lower().startswith("unrealeditor-")]
+    return dict(arguments=args, pcm=ctx["pcm"], libraries=libraries,
+                identity=fingerprint([args, libraries, build.snapshot(map(Path, ctx["pcm"]))]))
+
+
+def build_candidate(build, profile, profile_path, result, compile_commands=None, file_parent=None,
+                    *, managed_profile=False):
+    # Keep transient paths and discovered options out of the profile fingerprint.
+    original_profile = profile
+    profile = deepcopy(profile)
+    declaration, link, authored = validate_profile(profile)
+    if build.clone_objects:
+        raise ValueError("Use win64_typed_clone with automatic typed profiles")
+    modules = profile.get("win64_ue_modules")
+    if "win64_ue_modules" in profile and (not isinstance(modules, dict) or profile.get("pch_layers")
+                                          or not all(isinstance(modules.get(k), str) for k in ("ubt", "uht"))):
+        raise ValueError("Automatic typed UE modules require a file profile without PCH")
+    build.check_target(profile, modules)
+    configure_dynamic_crt(profile)
+    implementation = next(node for node in authored if node["id"] == declaration["objects"][0])
+    header = build.path(declaration["header"])
+    tracked = [profile_path, header, *(build.path(node["source"]) for node in authored),
+               *(build.path(path) for path in profile.get("target_inputs", {}))]
+    source_snapshot = build.snapshot(tracked)
+    authored_ids = set(declaration["objects"])
+    with locked_cache(build.cache):
+        initialize_caches(build, profile)
+        if modules:
+            build.configure_header_cache(profile, before_discovery=True)
+        build.stage = "pch"
+        pch_layers = profile.get("pch_layers", [])
+        layers = build.pch_layers(pch_layers)
+        parent = layers[implementation["pch"]] if implementation.get("pch") else None
+        build.stage = "generate"
+        preview = None
+        if build.batch_reflection and modules and modules.get("header_modules"):
+            preview = build.preview(declaration, header)
+        if not preview:
+            generated = build.generate(declaration, implementation, parent, modules)
+            build.generated_include = generated["header"].parent
+        include = str(build.generated_include)
+        authored_nodes = [
+            {**node, "include_dirs": list(dict.fromkeys([include, str(header.parent), *node.get("include_dirs", [])]))}
+            if managed_profile or node["id"] in authored_ids else node
+            for node in authored
+        ]
+        build.stage = "modules"
+        # Registration is generated from the header consumed by the first TU.
+        # Reuse its resolved search order, macros and module cache verbatim.
+        link_inputs = [name for name in link["objects"] if name != declaration["id"]]
+        resolved_link = {**link, "objects": link_inputs, "libraries": list(link.get("libraries", []))}
+        plan = {**profile, "objects": authored_nodes, "links": [resolved_link]}
+        resolved = prepare_file_inputs(build, plan)
+        if resolved is not None:
+            result["ue_modules"] = resolved
+        consumer = next(node for node in authored_nodes if node["id"] == implementation["id"])
+        if preview:
+            build.stage = "generate"
+            generated = build.generate(declaration, consumer, parent, modules, preview)
+        metadata = read_generated_metadata(generated["metadata"], header, declaration["module"])
+        build.registration_directory = generated["source"].parent
+        registration = {**consumer, "id": declaration["id"], "source": str(generated["source"])}
+
+        build.stage = "compile"
+        prepare_clones(build, profile, authored_nodes)
+        lifetime = nullcontext(file_parent)
+        if build.clone_objects and file_parent is None:
+            from FileClone import FileClone
+            lifetime = FileClone()
+        with lifetime as build.file_parent:
+            objects = build.objects([*authored_nodes, registration], layers)
+        result["notebook"] = notebook_context(build, authored_nodes, resolved_link)
+        build.stage = "link"
+        outputs = build.link({**link, "libraries": resolved_link["libraries"]}, objects)
+        links = {link["id"]: {kind: str(path) for kind, path in outputs.items()}}
+        build.stage = "verify"
+        if build.inputs_changed(source_snapshot):
+            raise ValueError("An authored source or project profile changed during the build")
+        compatibility, structural = build_compatibility(
+            build, original_profile, authored, header, generated, metadata,
+            managed_owner=consumer if managed_profile else None)
+        result["compatibility_scope"] = "registration" if managed_profile else "full-profile"
+        generation = fingerprint({"links": links, "dll": build.file_hash(outputs["dll"])})
+        save_caches(build)
+        build.save_graph()
+        if compile_commands is not None:
+            try:
+                commands, omitted_pch = compile_database(build, authored_nodes, pch_layers,
+                                                          header=header, owner=consumer["id"])
+                text = json.dumps(commands, indent=2, ensure_ascii=False) + "\n"
+                if not compile_commands.is_file() or compile_commands.read_bytes() != text.encode("utf-8"):
+                    compile_commands.parent.mkdir(parents=True, exist_ok=True)
+                    replace_json(compile_commands, text)
+                result["compile_commands"] = str(compile_commands)
+                for source in omitted_pch:
+                    result["diagnostics"].append({
+                        "stage": "compile_commands", "severity": "warning", "path": source,
+                        "message": "IDE flags omit an opaque -include-pch argument; declare PCH sources in pch_layers for textual replay",
+                    })
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                result["diagnostics"].append({"stage": "compile_commands", "severity": "warning", "message": str(error)})
+    result.update({
+        "ok": True, "stage": "complete", "generation": generation, "compatibility": compatibility,
+        "links": links, "graph": str(build.graph_path),
+        "source": metadata["source"], "defaults": metadata["defaults"], "classes": metadata["classes"],
+        "structural": structural,
+    })
+
+
+def collect_diagnostics(build, result):
+    for stage, log in build.logs:
+        if not log.is_file():
+            continue
+        with log.open(encoding="utf-8", errors="replace") as contents:
+            for line in contents:
+                line = line.strip()
+                diagnostic = {"stage": stage, "log": str(log)}
+                if match := CLANG_DIAGNOSTIC.match(line):
+                    path, row, column, severity, message = match.groups()
+                    diagnostic.update(path=path, line=int(row), column=int(column or 0))
+                elif match := TOOL_DIAGNOSTIC.match(line):
+                    severity, message = match.groups()
+                elif match := DISCOVERY_DIAGNOSTIC.match(line):
+                    path, row, message = match.groups()
+                    diagnostic.update(path=path, line=int(row))
+                    severity = "error"
+                elif line.startswith("Typed reflection generation failed: "):
+                    severity, message = "error", line
+                else:
+                    continue
+                result["diagnostics"].append({**diagnostic, "severity": severity, "message": message})
+
+
+def replace_json(path, text):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        file.write(text.encode("utf-8"))
+        temporary = Path(file.name)
+    try:
+        replace_file(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_result(path, result):
+    text = json.dumps(result, indent=2, ensure_ascii=True) + "\n"
+    if path is not None:
+        replace_json(path, text)
+    print(text, end="")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("profile", type=Path)
+    cli.add_argument("--result", type=Path, help="write the same structured result to a UTF-8 JSON file")
+    cli.add_argument("--compile-commands", type=Path, metavar="ABSOLUTE_PATH",
+                     help="export authored compile commands after a successful build")
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument("--dependencies", action="store_true", help="read the last successful build graph")
+    modes.add_argument("--affected", type=Path, action="append", metavar="PATH",
+                       help="query affected actions from the last successful graph, repeat for more paths")
+    args = cli.parse_args()
+    profile_path = args.profile.resolve()
+    if args.result is not None and args.result.resolve() == profile_path:
+        cli.error("the result path cannot overwrite the project profile")
+    compile_commands = args.compile_commands
+    if compile_commands is not None:
+        if not compile_commands.is_absolute() or compile_commands.suffix.lower() != ".json":
+            cli.error("--compile-commands requires an absolute JSON path")
+        if args.dependencies or args.affected:
+            cli.error("--compile-commands requires a build")
+        compile_commands = compile_commands.resolve()
+        if compile_commands in (profile_path, args.result.resolve() if args.result is not None else None):
+            cli.error("the compilation database, project profile and result must have distinct paths")
+    result = {"version": 1, "ok": False, "stage": "profile", "generation": None,
+              "compatibility": None, "links": {}, "graph": None, "diagnostics": []}
+    build = None
+    try:
+        if sys.version_info < (3, 12):
+            raise ValueError("BuildTypedScripts requires Python 3.12 or newer")
+        profile = json.loads(profile_path.read_text(encoding="utf-8-sig"))
+        build = TypedBuild(profile_path, profile)
+        if args.dependencies or args.affected:
+            build.stage = "query"
+            graph = build.load_graph()
+            payload = affected_actions(graph, args.affected) if args.affected else graph
+            result.update(ok=True, stage="query", graph=str(build.graph_path), **payload)
+        else:
+            build_candidate(build, profile, profile_path, result, compile_commands)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        result["stage"] = build.stage if build is not None else "profile"
+        result["diagnostics"].append({"stage": result["stage"], "severity": "error", "message": str(error)})
+    if build is not None:
+        collect_diagnostics(build, result)
+        result["built_actions"] = build.built_actions
+        result["logs"] = [{"stage": stage, "path": str(path)} for stage, path in build.logs]
+        if build.graph_path.is_file():
+            result["graph"] = str(build.graph_path)
+    write_result(args.result, result)
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

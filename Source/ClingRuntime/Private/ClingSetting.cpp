@@ -3,16 +3,22 @@
 
 #include "ClingSetting.h"
 #include "ClingRuntime.h"
+#include "ClingInterpreterWorker.h"
 
 #include <CppInterOp/CppInterOp.h>
 
 #include "JsonObjectConverter.h"
 #include "ClingLog/ClingLog.h"
 #include "HAL/FileManagerGeneric.h"
+#include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
+#include "Misc/ScopeExit.h"
 #include "PluginDescriptor.h"
 #include "ClingCompileSetting.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
 
 FString GetPluginDir()
 {
@@ -65,19 +71,21 @@ bool ResolveCompilePath(const FString& Path, FString& Resolved)
 }
 }
 
-FString FClingPCHProfile::GetPCHHeaderPath() const
+FString FClingPCHProfile::GetPCHHeaderPath(bool bForNativeArtifact) const
 {
-	return GetPCHOutputDirectory() / FString::Printf(TEXT("ClingPCH_%s.h"), *ProfileName.ToString());
+	return GetPCHOutputDirectory() / FString::Printf(TEXT("ClingPCH_%s%s.h"), *ProfileName.ToString(),
+		bForNativeArtifact ? TEXT("_Artifact") : TEXT(""));
 }
 
-FString FClingPCHProfile::GetPCHBinaryPath() const
+FString FClingPCHProfile::GetPCHBinaryPath(bool bForNativeArtifact) const
 {
-	return GetPCHHeaderPath() + TEXT(".pch");
+	return GetPCHHeaderPath(bForNativeArtifact) + TEXT(".pch");
 }
 
-FString FClingPCHProfile::GetRspFilePath() const
+FString FClingPCHProfile::GetRspFilePath(bool bForNativeArtifact) const
 {
-	return GetPCHOutputDirectory() / FString::Printf(TEXT("ClingIncludePaths_%s.rsp"), *ProfileName.ToString());
+	return GetPCHOutputDirectory() / FString::Printf(TEXT("ClingIncludePaths_%s%s.rsp"), *ProfileName.ToString(),
+		bForNativeArtifact ? TEXT("_Artifact") : TEXT(""));
 }
 
 UClingSetting::UClingSetting()
@@ -92,6 +100,7 @@ UClingSetting::UClingSetting()
 	// Initialize default PCH profile
 	DefaultPCHProfile.ProfileName = TEXT("Default");
 	DefaultPCHProfile.bEnabled = true;
+	DefaultPCHProfile.bPrecompileSlateHeaders = true;
 }
 
 FName UClingSetting::GetCategoryName() const
@@ -342,7 +351,8 @@ void UClingSetting::RefreshGeneratedHeaderIncludePaths()
 
 
 // Common PCH content generation (shared across all profiles)
-void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FModuleCompileInfo>& ModuleBuildInfos)
+void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FModuleCompileInfo>& ModuleBuildInfos,
+	bool bForNativeArtifact)
 {
 	OutPCHLines.Add(TEXT("#pragma once"));
 	OutPCHLines.Add(TEXT("#include \"") + UClingSetting::GetGlobalBuildDefinsPath().Replace(TEXT("\\"), TEXT("/")) + TEXT("\""));
@@ -356,17 +366,28 @@ void GenerateCommonPCHContent(TArray<FString>& OutPCHLines, const TMap<FName, FM
 			OutPCHLines.Add(TEXT("#define ") + Define);
 		}
 		const FString MacroPrefix = TEXT("#define ") + ModuleBuildInfo.Value.Name.ToString().ToUpper();
-		OutPCHLines.Add(MacroPrefix + TEXT("_API"));
+		const TCHAR* Import = bForNativeArtifact && ModuleBuildInfo.Value.Type == TEXT("CPlusPlus")
+			? TEXT(" __declspec(dllimport)") : TEXT("");
+		OutPCHLines.Add(MacroPrefix + TEXT("_API") + Import);
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
-		OutPCHLines.Add(MacroPrefix + TEXT("_NON_ATTRIBUTED_API"));
+		OutPCHLines.Add(MacroPrefix + TEXT("_NON_ATTRIBUTED_API") + Import);
 #endif
 	}
 
-	// fix msvc
-#ifdef __clang__
-#else
-	OutPCHLines.Add(TEXT("#include \"Microsoft/MinimalWindowsApi.h\""));
-	OutPCHLines.Add(TEXT("#include \"Runtime/Core/Private/Microsoft/MinimalWindowsApi.cpp\""));
+#if PLATFORM_WINDOWS && !defined(__clang__)
+	// MSVC-built Core resolves these Windows declarations via the Win32
+	// import libraries. Use its linkage in the Clang-generated native DLL.
+	if (bForNativeArtifact)
+	{
+		OutPCHLines.Append({TEXT("#include \"CoreTypes.h\""), TEXT("#pragma push_macro(\"__clang__\")"),
+			TEXT("#undef __clang__"), TEXT("#include \"Microsoft/MinimalWindowsApi.h\""),
+			TEXT("#pragma pop_macro(\"__clang__\")")});
+	}
+	else
+	{
+		OutPCHLines.Add(TEXT("#include \"Microsoft/MinimalWindowsApi.h\""));
+		OutPCHLines.Add(TEXT("#include \"Runtime/Core/Private/Microsoft/MinimalWindowsApi.cpp\""));
+	}
 #endif
 
 	// default pch includes
@@ -406,19 +427,25 @@ void UClingSetting::GenerateRspFile()
 	GenerateRspFileForProfile(TEXT("Default"));
 }
 
-static bool WriteProfileResponseFile(UClingSetting& Settings, const FClingPCHProfile& Profile)
+static bool WriteProfileResponseFile(UClingSetting& Settings, const FClingPCHProfile& Profile,
+	bool bForNativeArtifact = false, const FString& ResponseOverride = FString(), const FString& OutputOverride = FString())
 {
 	TArray<FString> RspLines;
 	GenerateCommonRspContent(RspLines, &Settings);
+	if (bForNativeArtifact)
+	{
+		RspLines.Add(TEXT("-fno-delayed-template-parsing"));
+	}
 	if (Profile.bInstantiateTemplates)
 	{
 		RspLines.Add(TEXT("-fpch-instantiate-templates"));
 	}
 
-	const FString PCHPath = Profile.GetPCHHeaderPath().Replace(TEXT("\\"), TEXT("/"));
-	const FString RspPath = Profile.GetRspFilePath();
+	const FString PCHPath = Profile.GetPCHHeaderPath(bForNativeArtifact).Replace(TEXT("\\"), TEXT("/"));
+	const FString RspPath = ResponseOverride.IsEmpty() ? Profile.GetRspFilePath(bForNativeArtifact) : ResponseOverride;
+	const FString OutputPath = OutputOverride.IsEmpty() ? PCHPath + TEXT(".pch") : OutputOverride.Replace(TEXT("\\"), TEXT("/"));
 
-	RspLines.Add(TEXT("-o \"") + PCHPath + TEXT(".pch\""));
+	RspLines.Add(TEXT("-o \"") + OutputPath + TEXT("\""));
 	RspLines.Add(TEXT("\"") + PCHPath + TEXT("\""));
 
 	TArray<FString> Existing;
@@ -447,56 +474,49 @@ void UClingSetting::GeneratePCHHeaderFile(bool bForce)
 
 void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bForce)
 {
-	TArray<FString> PCHLines;
-	GenerateCommonPCHContent(PCHLines, ModuleBuildInfos);
+	WritePCHHeader(ProfileName, bForce, false);
+}
 
-	// Add profile-specific includes
+bool UClingSetting::WritePCHHeader(FName ProfileName, bool bForce, bool bForNativeArtifact)
+{
+	TArray<FString> PCHLines;
+	GenerateCommonPCHContent(PCHLines, ModuleBuildInfos, bForNativeArtifact);
+
 	const FClingPCHProfile& Profile = GetProfile(ProfileName);
 	for (const FString& IncludeFile : Profile.AdditionalIncludeFiles)
 	{
 		PCHLines.Add(TEXT("#include \"") + IncludeFile + TEXT("\""));
 	}
-
-	using FHashBuffer = TTuple<uint32,uint32,uint32,uint32>;
-	auto HashFString = [](const FString& InString) -> FHashBuffer
+	if (bForNativeArtifact && Profile.bPrecompileSlateHeaders && ModuleBuildInfos.Contains(TEXT("Slate")))
 	{
-		FMD5 NewFileHash;
-		FHashBuffer HashBuffer = FHashBuffer(0,0,0,0);
-		NewFileHash.Update(reinterpret_cast<const uint8*>(GetData(InString)), InString.Len() * sizeof(TCHAR));
-		NewFileHash.Final(reinterpret_cast<uint8*>(&HashBuffer));
-		return HashBuffer;
-	};
-
-	FString NewPCHContent = FString::Join(PCHLines, TEXT("\n")) + TEXT("\n");
-	FString PCHPath = Profile.GetPCHHeaderPath();
-	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(PCHPath), true))
-	{
-		UE_LOG(LogCling, Error, TEXT("Could not create directory for PCH header: %s"), *PCHPath);
-		return;
+		// Prefix replay starts from a clean compiler. Keep stable Slate
+		// declarations in its PCH for reuse across edits.
+		PCHLines.Append({
+			TEXT("#include \"Widgets/SBoxPanel.h\""),
+			TEXT("#include \"Widgets/SOverlay.h\""),
+			TEXT("#include \"Widgets/Layout/SBorder.h\""),
+			TEXT("#include \"Widgets/Layout/SBox.h\""),
+			TEXT("#include \"Widgets/Layout/SSpacer.h\""),
+			TEXT("#include \"Widgets/Input/SButton.h\""),
+			TEXT("#include \"Widgets/Text/STextBlock.h\"")
+		});
 	}
 
-	// Check the current file status
-	FString ExistingContent;
-	if (FFileHelper::LoadFileToString(ExistingContent, *PCHPath))
+	const FString Content = FString::Join(PCHLines, TEXT("\n")) + TEXT("\n");
+	const FString PCHPath = Profile.GetPCHHeaderPath(bForNativeArtifact);
+	FString Existing;
+	if (!bForce && FFileHelper::LoadFileToString(Existing, *PCHPath) && Existing == Content)
 	{
-		auto NewMD5 = HashFString(NewPCHContent);
-		auto ExistingMD5 = HashFString(ExistingContent);
+		return true;
+	}
 
-		if (NewMD5 != ExistingMD5)
-		{
-			FFileHelper::SaveStringToFile(NewPCHContent, *PCHPath);
-			UE_LOG(LogCling, Log, TEXT("PCH header file [%s] content updated (MD5 changed)"), *ProfileName.ToString());
-		}
-		else
-		{
-			UE_LOG(LogCling, Log, TEXT("PCH header file [%s] unchanged, skipping save"), *ProfileName.ToString());
-		}
-	}
-	else
+	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(PCHPath), true) ||
+		!FFileHelper::SaveStringToFile(Content, *PCHPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 	{
-		FFileHelper::SaveStringToFile(NewPCHContent, *PCHPath);
-		UE_LOG(LogCling, Log, TEXT("PCH header file [%s] created"), *ProfileName.ToString());
+		UE_LOG(LogCling, Error, TEXT("Could not write PCH header: %s"), *PCHPath);
+		return false;
 	}
+	return true;
 }
 
 void UClingSetting::UpdateBuildGlobalDefinesFile(bool bForce)
@@ -529,22 +549,22 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 	TryGeneratePCHForProfile(ProfileName, bForce);
 }
 
-bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce)
+bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, bool bForNativeArtifact)
 {
 	SCOPED_NAMED_EVENT(GeneratePCH, FColor::Red)
 	const double StartSeconds = FPlatformTime::Seconds();
 	const FClingPCHProfile& Profile = GetProfile(ProfileName);
 	UpdateBuildGlobalDefinesFile(false);
-	GeneratePCHHeaderFileForProfile(ProfileName, false);
-	if (!WriteProfileResponseFile(*this, Profile))
+	if (!WritePCHHeader(ProfileName, false, bForNativeArtifact) ||
+		!WriteProfileResponseFile(*this, Profile, bForNativeArtifact))
 	{
 		return false;
 	}
 
 	auto& FM = FFileManagerGeneric::Get();
-	FString PCHSourcePath = Profile.GetPCHHeaderPath();
-	FString PCHBinaryPath = Profile.GetPCHBinaryPath();
-	FString RspPath = Profile.GetRspFilePath();
+	FString PCHSourcePath = Profile.GetPCHHeaderPath(bForNativeArtifact);
+	FString PCHBinaryPath = Profile.GetPCHBinaryPath(bForNativeArtifact);
+	FString RspPath = Profile.GetRspFilePath(bForNativeArtifact);
 
 	auto PCHSourceFileTime = FM.GetTimeStamp(*PCHSourcePath);
 	auto BuildGlobalDefinesTime = FM.GetTimeStamp(*GetGlobalBuildDefinsPath());
@@ -564,7 +584,35 @@ bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce)
 	}
 
 	const double CompilerStartSeconds = FPlatformTime::Seconds();
-	const int CompilerExitCode = CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+	int32 CompilerExitCode = -1;
+#if PLATFORM_WINDOWS
+	const FString Worker = FindClingCompilerWorker();
+	const FString Generation = TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString StagingPCH = PCHBinaryPath + Generation + TEXT(".pch");
+	const FString StagingRsp = RspPath + Generation + TEXT(".rsp");
+	ON_SCOPE_EXIT
+	{
+		IFileManager::Get().Delete(*StagingPCH, false, true, true);
+		IFileManager::Get().Delete(*StagingRsp, false, true, true);
+	};
+	FString Diagnostics;
+	if (!FPaths::FileExists(Worker) || !WriteProfileResponseFile(*this, Profile, bForNativeArtifact, StagingRsp, StagingPCH))
+	{
+		UE_LOG(LogCling, Error, TEXT("Cannot prepare the isolated PCH build [%s] at %s"), *ProfileName.ToString(), *Worker);
+		return false;
+	}
+	const FString Args = FString::Printf(TEXT("--compile-only \"%s\""), *StagingRsp);
+	const bool bRan = FPlatformProcess::ExecProcess(*Worker, *Args, &CompilerExitCode, nullptr, &Diagnostics, nullptr, true);
+	if (!bRan || CompilerExitCode != 0 || IFileManager::Get().FileSize(*StagingPCH) <= 0 ||
+		!::MoveFileExW(*StagingPCH, *PCHBinaryPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	{
+		UE_LOG(LogCling, Error, TEXT("PCH [%s] isolated build or publication failed (exit=%d): %s"),
+			*ProfileName.ToString(), CompilerExitCode, *Diagnostics);
+		return false;
+	}
+#else
+	CompilerExitCode = CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());
+#endif
 	const double EndSeconds = FPlatformTime::Seconds();
 	const double CompilerMs = (EndSeconds - CompilerStartSeconds) * 1000.0;
 	const double TotalMs = (EndSeconds - StartSeconds) * 1000.0;

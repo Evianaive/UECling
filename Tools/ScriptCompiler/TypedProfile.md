@@ -1,0 +1,58 @@
+# UECling script assets on Win64
+
+## Start in a built project
+
+1. Install the matching source plugin under `Plugins/UECling` in a UE 5.9 C++ project. Keep the matching Win64 compiler, clone worker, CppInterOp DLL and SDK together. For the integrated C++ editor, also install the compatible `Plugins/UECppEditor` **before** building the Editor target. Rebuild after changing this selection.
+2. Build the project's **Win64 Development Editor** target. UBT and the plugin's UHT extension provide `ModuleBuildInfos.json`, generated header paths, the target manifest, generated C++20 definitions and shared response file. The prototype expects a conventional project module named after the project. Rebuild the target after changing the engine, SDK, enabled native modules or target configuration.
+3. Create **Miscellaneous → UECling Typed Script** in the Content Browser. Open the asset. Existing project scripts are discovered automatically. If there are none, choose **Create Script Draft**, review the two tabs and choose **Save and Build**. Draft creation alone leaves the source directory unchanged. The [counter example](AuthoringTypedScript.md) illustrates the supported declarations.
+4. Check the status and diagnostics below the editor. A failed compile leaves the previous compatible generation active. Click a diagnostic to jump to the line. **Build Log** opens the per-job log. External saves in the watched source directories also request builds.
+
+The plugin uses the Engine's Python 3.13 on Win64 when available, then searches for Python on PATH. Python 3.12 or later is required. The Editor owns the build service. It derives the automatic profile from current project inputs and writes it to `Saved/UECling/FileScripts/UEClingTypedScripts.json`. Script authors only maintain their sources and assets. No script Build.cs, manually listed import libraries or standalone setup command is needed.
+
+## Editing and language service
+
+The optional project-local UECppEditor supplies the Slate C++ document view. The asset owns the open files, dirty state, conflict handling and build request. Without the compatible plugin, the Editor uses the built-in highlighted source view. `-UEClingBasicEditor` selects that view for a session.
+
+| Action | Shortcut |
+| --- | --- |
+| Save all modified source tabs | Ctrl+S |
+| Save and build, or build again when clean | F7 |
+| Find, replace, go to line | Ctrl+F, Ctrl+H, Ctrl+G |
+| Next or previous match | F3, Shift+F3 |
+| Go to definition, return, go forward with clice | F12, Alt+Left, Alt+Right |
+| Request completion with clice | Ctrl+Space |
+
+A clean tab follows external edits. A dirty tab keeps the draft and rejects a stale save. Copy any edits you want to keep before choosing **Reload This File**. **Reload All** asks before discarding edits. Use UTF-8 source files. The writer preserves the UTF-8 BOM and existing line breaks on a line-for-line edit.
+
+For optional semantic support, pass `-Clice="D:/Tools/clice/bin/clice.exe"` with the path to your installed clice binary. The last successful build supplies `Saved/UECling/FileScripts/compile_commands.json` with the actual include order, import macros and generated declarations for the implementation and its header. Editor analysis does not own the compiler's PCM cache. A binary-only custom PCH cannot be replayed by the language service. Supply its original headers as PCH layers if needed.
+
+## Compilation, execution and debugging
+
+- The active target's exports supply the module index. Resolution follows actual includes, checks ownership and ambiguity, expands public dependencies and chooses import libraries. The compiler builds a **subset** of native headers as Clang modules. Headers with unsuitable preprocessing semantics remain textual. Ordinary scripts remain .h/.cpp files. Include UE headers such as `#include "Blueprint/UserWidget.h"` directly.
+- The reflection pass scans the marked declarations, validates the class records in a batched Clang AST pass, checks the generated header and emits a separate registration translation unit. The Editor receives the linked script DLL and matching PDB. It does not compile the authored C++ in the game thread.
+- A warm file compiler parent can create a fresh child per authored translation unit. Children consume verified PCMs read-only. The ordinary external compiler builds missing PCMs and registration objects. The service reuses unchanged actions and a persistent linker for automatic profiles. A change to a method body typically needs just its object and a new DLL/PDB. A cold build also pays for discovery, native module compilation and reflection.
+- Automatic profiles default to **Fast Script Debug Info** (`-gmodules` with CodeView). Some UE type information can be absent from a standalone PDB. For fuller type information, turn that setting off and restart, or launch with `-UEClingFullDebug`. This switch overrides `-UEClingFastDebug`. **Tools → UECling → Reload Scripts for Debugger** requests a fresh DLL/PDB pair and can reuse valid objects. The active script's source breakpoints use the DLL path. In-memory Notebook delivery has separate debug support.
+- Compilation failures are isolated in external processes. Loaded native script code, constructors and callbacks execute inside UE and must be trusted. Notebook uses a separate incremental session. Its experimental `-UEClingExperimentalMemoryLink` option transfers a COFF object over shared memory and links it in the Editor. Ordinary DLL delivery is the default. Neither path restores a full compiler process image.
+
+## Scope and maintenance
+
+Automatic profiles track implementation work separately from the declarations already loaded in UE. Adding a plain helper .cpp or editing a template used only by implementations rebuilds affected objects and relinks the script DLL. A helper can include the reflected header using the same generated declarations. The registration check includes the actual declaration dependencies, compiler options, native module map contents, generated interface and reflection glue. A change in those inputs may still require an Editor restart. The restricted field migration protocol remains limited to one implementation. Hand-authored profiles retain the conservative whole-profile check.
+
+Automatic discovery expects **one reflected header** under `Scripts` with its own final `.generated.h` include and a matching implementation. It supports multiple classes in that header and additional plain .cpp files with distinct stems. Keep the project and reflected class names stable. The automatic package is `/Script/<ProjectName>Scripts`. Reflected fields currently support ordinary int32 and float members. Reflected functions return int32 and accept zero or one int32 argument. See the authoring guide for supported specifiers and the restricted layout migration case. Incompatible changes leave the previous class active and can require a restart. Arbitrary unreflected member state cannot be migrated generically.
+
+An existing `Config/UEClingTypedScripts.json` is an explicit override. Its flags and watch roots win. The service never overwrites it. For maintainers who need to select a package manually, run the following from this tools directory with a matching worker.
+
+```powershell
+python CreateTypedProfile.py D:/Game/Game.uproject --worker D:/Host/bin/UEClingScriptCompiler.exe --scripts Scripts/MyPackage
+```
+
+Use `--header Scripts/Score.h` and optional repeated `--source` arguments for explicit selection, with the matching implementation first. `--module` keeps an existing reflected package name. The CLI defaults to fast debug information and accepts `--full-debug`. Use `--replace` only to refresh a generated override. Manually authored profiles keep their explicitly selected build flags and may use the standalone compiler/linker paths.
+
+The build service stores the job profile, progress, log and structured result under `Saved/UECling/FileScripts/<job-id>`. The dependency graph and native caches live under `Saved/UECling/TypedActions-<Module>`. Keep caches local to a project. A lost NTFS journal interval or an unverified directory forces fresh validation. An offline edit can invalidate a header even if its size and timestamp were restored.
+
+```powershell
+python BuildTypedScripts.py D:/Game/Saved/UECling/FileScripts/UEClingTypedScripts.json --affected Scripts/Score.cpp
+python BuildTypedScripts.py D:/Game/Saved/UECling/FileScripts/UEClingTypedScripts.json --dependencies
+```
+
+These queries read the last successful graph. Failed builds keep it available. Header probes and include discovery have separate action logs. For the actual imported PCM set, inspect the successful job's module context and compiler dependency list.

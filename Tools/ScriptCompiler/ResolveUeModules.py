@@ -1,0 +1,333 @@
+"""Opt-in module discovery for standalone Win64 file builds with UBT JsonExport."""
+import hashlib
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+
+from GenerateHeaderModules import generate, parse_includes, public_dependencies, textual_reason, trace_includes
+
+
+class ModuleIndex:
+    def __init__(self, target, manifest):
+        if target["Platform"] != "Win64" or target["Configuration"] != "Development":
+            raise ValueError("Automatic UE modules require a Win64 Development export")
+        if target["Name"] != manifest["TargetName"] or not target["Name"].endswith("Editor"):
+            raise ValueError("Expected UBT and UHT exports for the same Editor target")
+        self.target = target
+        self.modules = target["Modules"]
+        self.generated = {}
+        self.headers = {}
+        for entry in manifest["Modules"]:
+            name = entry["Name"]
+            if name not in self.modules:
+                continue
+            if Path(entry["BaseDirectory"]) != Path(self.modules[name]["Directory"]):
+                raise ValueError(f"UBT and UHT disagree on the root for {name}")
+            self.generated[name] = entry["OutputDirectory"]
+            for key in ("PublicHeaders", "ClassesHeaders"):
+                for header in entry.get(key, []):
+                    self.headers[Path(header)] = name
+        self.roots = {}
+        self.native_roots = {}
+        for name, module in self.modules.items():
+            if module["Type"] == "CPlusPlus":
+                for root in module["PublicIncludePaths"]:
+                    root = Path(root)
+                    self.roots.setdefault(root, set()).add(name)
+                    if root.name in {"Public", "Classes"} and root.parent == Path(module["Directory"]):
+                        self.native_roots.setdefault(root, set()).add(name)
+        self.binaries = {}
+        for binary in target["Binaries"]:
+            if binary["Type"] == "DynamicLinkLibrary":
+                for name in binary["Modules"]:
+                    self.binaries[name] = Path(binary["File"])
+
+    def owner(self, spelling):
+        """Never choose between two public headers by incidental JSON order."""
+        path = Path(spelling)
+        if path.anchor or ".." in path.parts:
+            raise ValueError(f"Unresolved non-module include: {spelling}")
+        hits = {}
+        for root, names in self.roots.items():
+            file = root / path
+            if not file.is_file():
+                continue
+            actual = self.headers.get(file)
+            for name in names:
+                if actual is None or actual == name:
+                    hits[name, file] = actual is not None
+        if not hits:
+            raise ValueError(f"No UE public header for {spelling} in this UBT target")
+        if len(hits) != 1:
+            detail = ", ".join(f"{name}: {file}" for name, file in sorted(hits))
+            raise ValueError(f"Ambiguous UE include {spelling}: {detail}")
+        (name, file), reflected = next(iter(hits.items()))
+        return dict(include=spelling.replace("\\", "/"), module=name, header=str(file), uht=reflected)
+
+    def library(self, name):
+        dll = self.binaries.get(name)
+        if not dll or not dll.is_file() or dll.suffix.lower() != ".dll" or dll.parent.name != "Win64":
+            raise ValueError(f"No Win64 module DLL for {name}: {dll}")
+        folder = dll.parents[2] / "Intermediate/Build/Win64/x64/UnrealEditor/Development" / name
+        lib = folder / dll.with_suffix(".lib").name
+        if not lib.is_file():
+            raise ValueError(f"No matching import library for {name}: {lib}")
+        return str(lib)
+
+    def public_dependencies(self, names):
+        return public_dependencies(self.modules, names)
+
+    def native_header(self, path):
+        for root in path.parents:
+            owners = self.native_roots.get(root)
+            if owners:
+                if len(owners) != 1:
+                    raise ValueError(f"Ambiguous module ownership for {path}")
+                name = next(iter(owners))
+                if self.headers.get(path, name) != name:
+                    raise ValueError(f"UBT and UHT disagree on {path}")
+                return dict(include=path.relative_to(root).as_posix(), module=name,
+                            header=str(path), uht=path in self.headers)
+
+    def visible_entries(self, trace):
+        for entry in self.entries_for_trace(trace.read_bytes()):
+            yield entry.copy()
+
+    @lru_cache(maxsize=4)
+    def entries_for_trace(self, data):
+        # Stop at the first native header on each branch. Its descendants
+        # are compilation inputs, not necessarily script link dependencies.
+        native_depth = None
+        entries = []
+        for depth, path in parse_includes(data.decode("utf-8", errors="replace")):
+            if native_depth and depth > native_depth:
+                continue
+            native_depth = None
+            item = self.native_header(path)
+            if item:
+                native_depth = depth
+                entries.append(item)
+        return tuple(entries)
+
+    def pcm_candidates(self, trace):
+        # Bound automatic promotion to native entry headers and their first
+        # level of includes. Clang will still parse their transitive inputs.
+        selected = set()
+        allowed = set()
+        for depth, path in trace_includes(trace):
+            if depth > 2:
+                continue
+            item = self.native_header(path)
+            if depth == 1:
+                allowed = set(self.public_dependencies([item["module"]])) if item else set()
+            if item and item["module"] in allowed and not textual_reason(path):
+                selected.add(item["module"])
+        return sorted(selected)
+
+    def expand(self, node, names):
+        args = node.setdefault("arguments", [])
+        defined = {arg[2:].split("=")[0] for arg in args if arg.startswith(("-D", "-U"))}
+        paths = {Path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
+        full = dict.fromkeys(self.public_dependencies(names))
+        # UEBuildModule.FindIncludePathModulesInPublicCompileEnvironment
+        # propagates search roots without introducing a link dependency.
+        search = list(full)
+        seen = set(full)
+        for name in search:
+            for child in self.modules[name].get("PublicIncludePathModules", []):
+                if child not in seen:
+                    seen.add(child)
+                    search.append(child)
+        for name in search:
+            module = self.modules[name]
+            roots = list(module["PublicIncludePaths"])
+            if self.generated.get(name):
+                roots.append(self.generated[name])
+            for key, values in (("include_dirs", roots),
+                                ("system_include_dirs", module.get("PublicSystemIncludePaths", []))):
+                for value in values:
+                    if Path(value) not in paths and Path(value).is_dir():
+                        paths.add(Path(value))
+                        node.setdefault(key, []).append(value)
+            if name not in full:
+                continue
+            defs = list(module["PublicDefinitions"])
+            if module["Type"] == "CPlusPlus":
+                defs.extend(name.upper() + end + "=DLLIMPORT" for end in ("_API", "_NON_ATTRIBUTED_API"))
+            for definition in defs:
+                macro = definition.split("=")[0]
+                if macro not in defined:
+                    args.append("-D" + definition)
+                    defined.add(macro)
+
+
+def scan_args(node, resolve):
+    # The incremental parser keeps accepting new buffers at EOF. Dependency
+    # preprocessing needs the normal finite-input mode, not that parser.
+    args = ["clang", "--no-default-config", "-nostdinc"]
+    for flag in node.get("arguments", []):
+        if flag == "-fincremental-extensions":
+            if args[-1] == "-Xclang":
+                args.pop()
+        else:
+            args.append(flag)
+    for key, flag in (("include_dirs", "-I"), ("system_include_dirs", "-isystem")):
+        for path in node.get(key, []):
+            args.extend([flag, resolve(path).as_posix()])
+    return args
+
+
+@lru_cache(maxsize=1)
+def load_index(ubt, uht):
+    # The file server can reuse the parsed index only for identical exports.
+    return ModuleIndex(json.loads(ubt), json.loads(uht))
+
+
+@lru_cache(maxsize=2)
+def export_digest(contents):
+    # Key by the two full byte strings, never by a timestamp or a path.
+    # Equal-length edits with restored timestamps must invalidate the index.
+    return hashlib.sha256(contents).hexdigest()
+
+
+def target_index(build, config):
+    snapshots = getattr(build, "target_exports", {})
+
+    def read(name):
+        path = build.path(config[name])
+        return snapshots[str(path)] if str(path) in snapshots else path.read_bytes()
+
+    return load_index(read("ubt"), read("uht"))
+
+
+def plain_prefix(source):
+    """Conservative cache eligibility only. Clang still resolves every include."""
+    data = source.read_bytes().removeprefix(b"\xef\xbb\xbf")
+    match = re.match(rb'(?:[ \t\r\n]*#[ \t]*include[ \t]*(?:"[\w./-]+"|<[\w./-]+>)[ \t]*\r?\n)+', data)
+    # Keep rejecting directives, line splices, %: and possible trigraphs.
+    # A ternary, modulo or printf format in a function body has no such effect.
+    if match and not re.search(rb'[#\\]|%:|\?\?', data[match.end():]):
+        return match[0].decode("ascii")
+
+
+def scan_entries(build, node, work, automatic, write_response, dependency_names):
+    name = node["id"]
+    source = build.path(node["source"])
+    prefix = plain_prefix(source) if automatic else None
+    args = scan_args(node, build.path)
+    if automatic:
+        args.extend(["-H", "-fshow-skipped-includes"])
+
+    def scan(folder):
+        response, depfile = folder / f"{name}.rsp", folder / f"{name}.d"
+        trace = folder / f"{name}.log"
+        depfile.unlink(missing_ok=True)
+        write_response(response, args + [
+            "-x", "c++", "-M", "-MG", "-MV", "-MT", "UEClingDependencies",
+            "-MF", depfile.as_posix(), source.as_posix()])
+        build.run_worker("--compile-only", response, trace)
+        return {"dependencies": depfile, "trace": trace}
+
+    if not prefix:
+        return scan(work)
+    # Keep the scan distinct from the OBJ. Function edits can reuse the scan,
+    # but new earlier search hits, header edits and changed flags invalidate it.
+    roots = [source.parent, *(build.path(p) for k in ("include_dirs", "system_include_dirs")
+                              for p in node.get(k, []))]
+    key = dict(source=str(source), directory=str(build.directory), prefix=prefix, args=args,
+               search={str(r): build.inventory(r) for r in roots},
+               compiler=build.snapshot([*build.global_inputs, Path(__file__).resolve()]))
+
+    def cached_scan(folder):
+        files = scan(folder)
+        paths = {Path(s) for s in dependency_names(files["dependencies"]) if Path(s).is_absolute()}
+        if source not in paths or plain_prefix(source) != prefix:
+            raise ValueError(f"Unstable discovery input: {source}")
+        return files, (paths - {source}).union(build.global_inputs)
+
+    return build.action("include-scan-" + name, key, cached_scan)
+
+
+def resolve_modules(build, plan, write_response, dependency_names):
+    config = plan["win64_ue_modules"]
+    if not isinstance(config, dict) or not all(isinstance(config.get(k), str) for k in ("ubt", "uht")):
+        raise ValueError("win64_ue_modules requires ubt and uht manifest paths")
+    automatic = config.get("header_modules", False)
+    if not isinstance(automatic, bool):
+        raise ValueError("win64_ue_modules.header_modules must be a boolean")
+    if plan.get("pch_layers") or plan.get("win64_clone"):
+        raise ValueError("Automatic UE modules currently require standalone file objects")
+    index = target_index(build, config)
+    summary = {}
+    work = build.cache / "module-discovery"
+    work.mkdir(exist_ok=True)
+    for node in plan["objects"]:
+        key = node["id"]
+        if node.get("pch") or (automatic and node.get("header_module_map")):
+            raise ValueError(f"Expected a standalone file object: {key}")
+        scan = scan_entries(build, node, work, automatic, write_response, dependency_names)
+        # -MG keeps missing includes as written, including those in local headers.
+        # Source and search paths above are absolute. A relative name here is
+        # unresolved even when an unrelated file exists in the worker's cwd.
+        missing = dict.fromkeys(n for n in dependency_names(scan["dependencies"]) if not Path(n).is_absolute())
+        items = list(index.visible_entries(scan["trace"])) if automatic else []
+        search = getattr(build, "native_search", None)
+        items.extend(search.owner(index, n) if search else index.owner(n) for n in missing)
+        items = list({Path(item["header"]): item for item in items}.values())
+        selected = list(dict.fromkeys(item["module"] for item in items))
+        index.expand(node, selected)
+        libraries = [index.library(name) for name in selected]
+        summary[key] = dict(matches=items, modules=selected, libraries=libraries)
+        for item in items:
+            build.report(f"UE include {item['include']} -> {item['module']} ({key})")
+    for link in plan.get("links", []):
+        libs = link.setdefault("libraries", [])
+        seen = {build.path(lib) for lib in libs}
+        for key in link["objects"]:
+            for lib in summary[key]["libraries"]:
+                if Path(lib) not in seen:
+                    seen.add(Path(lib))
+                    libs.append(lib)
+    return summary, index
+
+
+def prepare_header_modules(build, plan, index, summary, write_response, read_dependencies):
+    """Cache a native-only probe independently of script bodies and paths."""
+    config = plan["win64_ue_modules"]
+    tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
+    inputs = [*build.global_inputs, *tools, build.path(config["ubt"]), build.path(config["uht"])]
+    for node in plan["objects"]:
+        record = summary[node["id"]]
+        headers = [Path(item["header"]) for item in record["matches"]]
+        if not headers:
+            continue
+        args = scan_args(node, build.path)
+        roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
+        key = dict(headers=list(map(str, headers)), args=args, directory=str(build.directory),
+                   inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
+        identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
+
+        def probe(folder):
+            source = folder / "entries.cpp"
+            source.write_text("".join(f'#include "{h.as_posix()}"\n' for h in headers), encoding="utf-8")
+            depfile, trace, rsp = folder / "entries.d", folder / "includes.log", folder / "entries.rsp"
+            write_response(rsp, args + ["-x", "c++", "-M", "-MV", "-H", "-fshow-skipped-includes",
+                                        "-MT", "UEClingDependencies", "-MF", depfile.as_posix(), source.as_posix()])
+            build.run_worker("--compile-only", rsp, trace)
+            dependencies = read_dependencies(depfile, build.directory, build.regular_files)
+            if not set(headers) <= dependencies or not trace.stat().st_size:
+                raise ValueError(f"Incomplete native include trace: {trace}")
+            modules = index.pcm_candidates(trace)
+            mapping, owners = generate(index.target, modules, [trace], transitive=True)
+            output = folder / "module.modulemap"
+            report = folder / "module.owners.json"
+            output.write_text(mapping, encoding="utf-8")
+            report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
+            return {"map": output, "owners": report}, dependencies
+
+        result = build.action("native-map-" + identity, key, probe)
+        owners = json.loads(result["owners"].read_text(encoding="utf-8"))
+        record["pcm_candidates"] = list(owners["entries"])
+        if record["pcm_candidates"]:
+            node["header_module_map"] = record["header_module_map"] = str(result["map"])

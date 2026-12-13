@@ -5,7 +5,6 @@
 #include "Modules/ModuleManager.h"
 #include "ClingRuntime.h"
 #include "ClingSetting.h"
-#include "CppInterOp/CppInterOp.h"
 #include "Async/Async.h"
 #include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "ClingSemanticInfoProvider.h"
@@ -688,6 +687,30 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 						]
 					]
 										
+#if PLATFORM_WINDOWS
+					+SHorizontalBox::Slot()
+					.AutoWidth()
+					.Padding(15.0f, 0.0f, 0.0f, 0.0f)
+					[
+						SNew(SComboButton)
+						.ToolTipText(INVTEXT("Choose where regular Notebook cells execute"))
+						.IsEnabled_Lambda([this]()
+						{
+							return NotebookAsset && !NotebookAsset->bIsCompiling && !NotebookAsset->bIsProcessingQueue &&
+								!NotebookAsset->bIsInitializingInterpreter;
+						})
+						.OnGetMenuContent(this, &SNumericNotebook::GenerateInterpreterBackendMenu)
+						.ButtonContent()
+						[
+							SNew(STextBlock)
+							.Text_Lambda([this]()
+							{
+								return NotebookAsset && NotebookAsset->GetInterpreterBackend() == EClingInterpreterBackend::ExternalWorker
+									? INVTEXT("External Worker") : INVTEXT("Embedded Interpreter");
+							})
+						]
+					]
+#endif
 					// Interpreter Initialization Status
 					+SHorizontalBox::Slot()
 					.AutoWidth()
@@ -1032,6 +1055,28 @@ void SNumericNotebook::OnPCHProfileSelected(FName ProfileName)
 		NotebookAsset->MarkPackageDirty();
 	}
 }
+
+#if PLATFORM_WINDOWS
+TSharedRef<SWidget> SNumericNotebook::GenerateInterpreterBackendMenu()
+{
+	FMenuBuilder MenuBuilder(true, nullptr);
+	MenuBuilder.AddMenuEntry(INVTEXT("Embedded Interpreter"), INVTEXT("Run regular cells inside Unreal Editor"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SNumericNotebook::OnInterpreterBackendSelected,
+			EClingInterpreterBackend::Embedded)));
+	MenuBuilder.AddMenuEntry(INVTEXT("External Worker"), INVTEXT("Run regular cells in a persistent Worker process"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SNumericNotebook::OnInterpreterBackendSelected,
+			EClingInterpreterBackend::ExternalWorker)));
+	return MenuBuilder.MakeWidget();
+}
+
+void SNumericNotebook::OnInterpreterBackendSelected(EClingInterpreterBackend Backend)
+{
+	if (NotebookAsset)
+	{
+		NotebookAsset->SetInterpreterBackend(Backend);
+	}
+}
+#endif
 
 void SClingNotebookDetailsPanel::OnDetailSearchTextChanged(const FText& InText)
 {

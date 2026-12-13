@@ -147,6 +147,10 @@ private:
 	
 	// PCH Profile selection
 	TSharedRef<SWidget> GeneratePCHProfileMenu();
+#if PLATFORM_WINDOWS
+	TSharedRef<SWidget> GenerateInterpreterBackendMenu();
+	void OnInterpreterBackendSelected(EClingInterpreterBackend Backend);
+#endif
 	void OnPCHProfileSelected(FName ProfileName);
 	TSharedRef<SWidget> GenerateStickyHeader(int32 CellIndex);
 	void ToggleCellExpanded(int32 CellIndex);

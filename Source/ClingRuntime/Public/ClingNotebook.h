@@ -5,10 +5,12 @@
 #include "Async/Future.h"
 #include "Tasks/Task.h"
 #include "ClingCoroUtils.h"
+#include "ClingInterpreterSession.h"
 #include "ClingSemanticInfoProvider.h"
-#include "CppInterOp/CppInterOp.h"
 #include "ClingPropertyBag/ClingPropertyBag.h"
 #include "ClingNotebook.generated.h"
+
+struct FClingNotebookNativeCall;
 
 UENUM(BlueprintType)
 enum class EClingCellCompilationState : uint8
@@ -25,6 +27,9 @@ struct FClingCellCompilationResult
 
 	UPROPERTY(VisibleAnywhere, Category = "Cling")
 	FString ErrorOutput;
+
+	UPROPERTY(VisibleAnywhere, Category = "Cling")
+	FString StdOutput;
 
 	UPROPERTY(VisibleAnywhere, Category = "Cling")
 	bool bSuccess = false;
@@ -123,7 +128,7 @@ struct FClingFunctionSignature
 
 	TDelegate<void(const struct FClingFunctionSignature&)> OnExecute;
 
-	CppImpl::JitCall CachedCall;
+	TSharedPtr<const FClingNotebookNativeCall> CachedCall;
 };
 
 USTRUCT()
@@ -181,15 +186,8 @@ struct FClingNotebookCellData
 
 struct FClingInterpreterResult
 {
-	CppImpl::CppInterpWrapper Interpreter;
-	bool bSuccess = false;
+	FClingInterpreterSession Interpreter;
 	FString ErrorMessage;
-
-	FClingInterpreterResult() = default;
-	explicit FClingInterpreterResult(const CppImpl::CppInterpWrapper& InInterpreter)
-		: Interpreter(InInterpreter), bSuccess(Interpreter.GetInterpreter() != nullptr) {}
-	FClingInterpreterResult(const CppImpl::CppInterpWrapper& InInterpreter, const FString& InError)
-		: Interpreter(InInterpreter), bSuccess(Interpreter.GetInterpreter() != nullptr), ErrorMessage(InError) {}
 };
 
 /**
@@ -237,8 +235,9 @@ public:
 	bool bIsProcessingQueue = false;
 
 	// Interpreter management
-	CppImpl::CppInterpWrapper& GetInterpreter();
-	ClingCoro::TClingTask<FClingInterpreterResult> GetInterpreterAsync();
+	FClingInterpreterSession GetInterpreter() const { return Interpreter; }
+	EClingInterpreterBackend GetInterpreterBackend() const { return InterpreterBackend; }
+	void SetInterpreterBackend(EClingInterpreterBackend Backend);
 	void RestartInterpreter();
 
 private:
@@ -249,8 +248,9 @@ private:
 	bool DoesCellEditRequireReplay(int32 CellIndex) const;
 
 	// Async operations using Coroutines
+	ClingCoro::TClingTask<FClingInterpreterResult> GetInterpreterAsync();
 	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
-	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(CppImpl::CppInterpWrapper& Interp, int32 CellIndex);
+	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(FClingInterpreterSession Session, int32 CellIndex);
 	void OnCellCompilationComplete(int32 CellIndex, const FClingCellCompilationResult& Result);
 
 	// Static coroutine: avoids MSVC lambda-coroutine capture-dangling-pointer bug.
@@ -262,10 +262,6 @@ private:
 #if WITH_EDITOR
 	void UpdateCellSignatures(int32 CellIndex);
 #endif
-
-	// Compilation execution (extracted common logic)
-	FClingCellCompilationResult ExecuteCellCompilation(CppImpl::CppInterpWrapper& Interp, const FString& Code);
-
 
 public:
 	// Cell Management
@@ -298,7 +294,10 @@ public:
 #endif
 
 private:
-	CppImpl::CppInterpWrapper Interpreter;
+	UPROPERTY(VisibleAnywhere, Category = "Cling")
+	EClingInterpreterBackend InterpreterBackend = EClingInterpreterBackend::ExternalWorker;
+
+	FClingInterpreterSession Interpreter;
 	bool bIsRunningStandaloneWorker = false;
 	// The prior results before this cell remain visible while their code replays.
 	int32 FirstInvalidatedCell = INDEX_NONE;

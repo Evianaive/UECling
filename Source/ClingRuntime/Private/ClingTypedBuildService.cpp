@@ -1,0 +1,89 @@
+#include "ClingTypedBuildService.h"
+
+#if WITH_EDITOR && PLATFORM_WINDOWS
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Windows/WindowsHWrapper.h"
+
+bool FClingTypedBuildService::IsRunning()
+{
+	return Handle.IsValid() && FPlatformProcess::IsProcRunning(Handle);
+}
+
+void FClingTypedBuildService::Stop()
+{
+	if (Handle.IsValid())
+	{
+		if (IsRunning())
+		{
+			FFileHelper::SaveStringToFile(TEXT("stop"), *(Directory / TEXT("stop")));
+			const double Deadline = FPlatformTime::Seconds() + 0.25;
+			while (IsRunning() && FPlatformTime::Seconds() < Deadline)
+			{
+				FPlatformProcess::Sleep(0.01f);
+			}
+			if (IsRunning())
+			{
+				FPlatformProcess::TerminateProc(Handle);
+			}
+		}
+		FPlatformProcess::CloseProc(Handle);
+		Handle.Reset();
+	}
+	if (Lifetime)
+	{
+		::CloseHandle(Lifetime);
+		Lifetime = nullptr;
+	}
+	Identity.Reset();
+}
+
+bool FClingTypedBuildService::Submit(const FString& Python, const FString& Driver, const FString& Root,
+	const FString& JobId, bool bFast, FString& Error)
+{
+	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
+	const FString Key = Python + TEXT("|") + Driver + TEXT("|") + Project + (bFast ? TEXT("|fast") : TEXT("|full"));
+	if (!IsRunning() || Key != Identity)
+	{
+		Stop();
+		Directory = Root / (TEXT("service-") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
+		if (!IFileManager::Get().MakeDirectory(*Directory, true))
+		{
+			Error = FString::Printf(TEXT("Could not create %s"), *Directory);
+			return false;
+		}
+		const FString Args = FString::Printf(TEXT("-B -u \"%s\" \"%s\" \"%s\" %u%s"),
+			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), bFast ? TEXT(" --fast-debug") : TEXT(" --full-debug"));
+		Handle = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0, *Directory, nullptr);
+		if (!Handle.IsValid())
+		{
+			Error = FString::Printf(TEXT("Could not start the typed build service with %s."), *Python);
+			return false;
+		}
+		// The lifetime job also owns any descendants still working when the Editor exits.
+		Lifetime = ::CreateJobObjectW(nullptr, nullptr);
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION Limits = {};
+		Limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+			JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+		if (!Lifetime || !::SetInformationJobObject(Lifetime, JobObjectExtendedLimitInformation, &Limits, sizeof(Limits)) ||
+			!::AssignProcessToJobObject(Lifetime, Handle.Get()))
+		{
+			Error = FString::Printf(TEXT("Could not bind the build service to this Editor (Windows error %u)."), ::GetLastError());
+			Stop();
+			return false;
+		}
+		Identity = Key;
+	}
+	const FString Pending = Directory / TEXT("pending");
+	const FString Request = Directory / TEXT("request");
+	if (!FFileHelper::SaveStringToFile(JobId, *Pending, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) ||
+		!IFileManager::Get().Move(*Request, *Pending, false))
+	{
+		Error = FString::Printf(TEXT("Could not queue a build in %s."), *Directory);
+		Stop();
+		return false;
+	}
+	return true;
+}
+#endif

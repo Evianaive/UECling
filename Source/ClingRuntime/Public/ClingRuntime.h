@@ -8,6 +8,7 @@
 #include "Templates/Function.h"
 #include "ClingSemanticInfoProvider.h"
 #include "ClingInterpreterPool.h"
+#include "ClingInterpreterSession.h"
 
 #include "CppInterOp/CppInterOp.h"
 
@@ -29,7 +30,13 @@ public:
 
 	bool IsConfiguredScriptCacheUnavailable() const;
 	bool ReinstanceScriptCache(TFunctionRef<void(const TMap<UClass*, UClass*>&)> ReinstanceClasses);
+	bool ReinstanceScriptCache(const FString& StagedGeneration,
+		TFunctionRef<bool(const TMap<UClass*, UClass*>&)> ReinstanceClasses);
 	void SubmitSavedScriptAsset(const FString& PackageName, const FString& Source, const FString& SavedFilename);
+	FClingInterpreterExecutionResult ProcessConsoleInput(const FString& Source);
+	void RestartConsoleInterpreter();
+	FString DiagnoseCppSource(const FString& Source);
+	int64 CompileCppNode(const FString& Source, const FString& LambdaName, FString& OutError);
 
 	CppImpl::CppInterpWrapper BaseInterp;
 	TArray<CppImpl::CppInterpWrapper> Interps;
@@ -54,7 +61,9 @@ public:
 	static CppImpl::CppInterpWrapper StartInterpreterInternal(FName PCHProfile = TEXT("Default"));
 
 private:
-	bool PrepareCompilerProfile(FName PCHProfile);
+	friend class FClingInterpreterSession;
+	static void BuildInterpreterArguments(FName PCHProfile, TArray<FString>& Args, bool bForNativeArtifact = false);
+	bool PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact = false);
 	void LogStartupReady();
 
 	FCriticalSection CppInterOpLock;
@@ -64,8 +73,10 @@ private:
 	bool bDeferCompilerStartup = false;
 	bool bIncludePathsReady = false;
 	TSet<FName> PreparedPCHProfiles;
+	TSet<FName> PreparedArtifactPCHProfiles;
 	FClingSemanticInfoProvider EmptySemanticInfoProvider;
 	TMap<void*, FClingSemanticInfoProvider> SemanticInfoProviders;
 
 	FClingInterpreterPool InterpreterPool;
+	FClingInterpreterSession ConsoleInterpreter;
 };

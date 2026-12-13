@@ -1,14 +1,9 @@
 ﻿
 #include "ClingCommandExecutor.h"
-#include "CppInterOp/CppInterOp.h"
+#include "ClingRuntime.h"
 #include "Toolkits/GlobalEditorCommonCommands.h"
 
 #define LOCTEXT_NAMESPACE "ClingCommandExecutor"
-
-FClingCommandExecutor::FClingCommandExecutor(CppImpl::CppInterpWrapper& InInterpreter)
-	:Interpreter(InInterpreter)
-{	
-}
 
 FName FClingCommandExecutor::StaticName()
 {
@@ -52,47 +47,22 @@ bool FClingCommandExecutor::Exec(const TCHAR* Input)
 	SCOPED_NAMED_EVENT(Cling_EXEC, FColor::Red);
 	IConsoleManager::Get().AddConsoleHistoryEntry(TEXT("Cling"), Input);
 	UE_LOG(LogTemp, Log, TEXT("%s"), Input);
-	FString InputString = Input;
-	if(InputString.StartsWith(".r"))
+	FClingRuntimeModule& Runtime = FClingRuntimeModule::Get();
+	const FString Source(Input);
+	if (Source.StartsWith(TEXT(".r")))
 	{
-		if(RestartInterpreter.IsBound())
-			Interpreter = RestartInterpreter.Execute();
+		Runtime.RestartConsoleInterpreter();
 		return true;
 	}
-	if (!Interpreter.IsValid() && AcquireInterpreter.IsBound())
+	const FClingInterpreterExecutionResult Result = Runtime.ProcessConsoleInput(Source);
+	if (!Result.bSuccess)
 	{
-		Interpreter = AcquireInterpreter.Execute();
+		UE_LOG(LogTemp, Error, TEXT("%s"), *Result.Diagnostics);
 	}
-	if (!Interpreter.IsValid())
+	if (!Result.Output.IsEmpty())
 	{
-		UE_LOG(LogTemp, Error, TEXT("Unable to start the C++ interpreter"));
-		return true;
+		UE_LOG(LogTemp, Log, TEXT("%s"), *Result.Output);
 	}
-	// else if(InputString.StartsWith(".pch"))
-	// {
-	// 	FString Left,Right;
-	// 	InputString.Split(" ",&Left,&Right);
-	// 	while(Right.StartsWith(" "))
-	// 		Right.RemoveAt(0);
-	// 	Right.Split(" ",&Left,&Right);
-	// 	::GeneratePCH(Interpreter,
-	// 		StringCast<ANSICHAR>(*Left).Get(),
-	// 		StringCast<ANSICHAR>(*Right).Get());
-	// }
-	// else
-	// {
-	// 	::ProcessCommand(Interpreter,TCHAR_TO_ANSI(Input),nullptr);	
-	// }
-	
-	Interpreter.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
-	int32 CompilationResult = Interpreter.Process(TCHAR_TO_ANSI(Input));
-	auto CompileResultCallBack = CompilationResult==0
-	?[](const char* Result){}
-	:[](const char* Result)
-	{
-		UE_LOG(LogTemp,Error,TEXT("%hs"),Result)
-	};
-	Interpreter.EndStdStreamCapture(CompileResultCallBack);
 	return true;
 }
 

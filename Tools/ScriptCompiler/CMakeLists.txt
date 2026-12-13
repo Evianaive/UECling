@@ -22,9 +22,10 @@ foreach(required_file IN ITEMS
   endif()
 endforeach()
 
-add_executable(UEClingScriptCompiler Main.cpp NotebookWarmCompiler.cpp)
+add_executable(UEClingScriptCompiler Main.cpp NotebookArtifactCompiler.cpp NotebookInterpreter.cpp NotebookWarmCompiler.cpp TypedAst.cpp)
 target_compile_features(UEClingScriptCompiler PRIVATE cxx_std_17)
 target_compile_definitions(UEClingScriptCompiler PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(UEClingScriptCompiler PRIVATE ../../Source/ClingRuntime/Private)
 target_include_directories(UEClingScriptCompiler SYSTEM PRIVATE
   "${cppinterop_include}" ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 target_link_libraries(UEClingScriptCompiler PRIVATE
@@ -35,3 +36,26 @@ add_custom_command(TARGET UEClingScriptCompiler POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${cppinterop_dll}" "$<TARGET_FILE_DIR:UEClingScriptCompiler>"
   VERBATIM)
+
+# Keep a separate executable for disposable file TUs. Notebook children retain
+# incremental parser state, while file children always exit after a single OBJ.
+add_executable(UEClingFileCompileCloneWorker FileCompileCloneWorker.cpp)
+target_compile_features(UEClingFileCompileCloneWorker PRIVATE cxx_std_17)
+target_compile_definitions(UEClingFileCompileCloneWorker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(UEClingFileCompileCloneWorker SYSTEM PRIVATE ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+target_link_libraries(UEClingFileCompileCloneWorker PRIVATE clangInterpreter clangSerialization clangCodeGen
+  clangFrontend LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser)
+target_link_options(UEClingFileCompileCloneWorker PRIVATE /INCREMENTAL:NO)
+
+# Optional Notebook experiment, deliberately separate from ClingRuntime.
+add_library(UEClingMemoryLink SHARED NotebookMemoryLink.cpp)
+target_compile_features(UEClingMemoryLink PRIVATE cxx_std_17)
+target_compile_definitions(UEClingMemoryLink PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(UEClingMemoryLink SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(UEClingMemoryLink PRIVATE LLVMOrcJIT LLVMX86CodeGen LLVMX86AsmParser)
+target_link_options(UEClingMemoryLink PRIVATE /INCREMENTAL:NO /OPT:REF)
+if(MSVC)
+  foreach(worker IN ITEMS UEClingScriptCompiler UEClingFileCompileCloneWorker UEClingMemoryLink)
+    target_compile_options(${worker} PRIVATE /utf-8 /MP1)
+  endforeach()
+endif()

@@ -1,7 +1,8 @@
 """Build a plan with the Win64 UEClingScriptCompiler and a private local cache."""
 
 import argparse
-from contextlib import contextmanager
+from collections import defaultdict, deque
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import msvcrt
@@ -12,10 +13,12 @@ import re
 import subprocess
 import sys
 from threading import Thread
+import time
 import uuid
 
 
 DEP_TARGET = "UEClingDependencies:"
+GRAPH_FORMAT = 1
 CACHE_FORMAT = 1
 NAME_PATTERN = re.compile(r"[a-zA-Z0-9_-]+")
 DEP_TOKEN = re.compile(r'\s*(?:"([^"\n]+)"|([^\s"]+))(?=\s|$)')
@@ -30,10 +33,23 @@ def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def write_json(path, value):
+def write_json(path, value, *, compact=False):
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    temporary.write_text(json.dumps(value, indent=None if compact else 2) + "\n", encoding="utf-8")
+    replace_file(temporary, path)
+
+
+def replace_file(temporary, path):
+    # Readers of a cache or profile can briefly deny replacement on Windows.
+    # Only retry sharing violations, never other I/O failures.
+    for attempt in range(6):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as error:
+            if attempt == 5 or getattr(error, "winerror", None) not in (32, 33):
+                raise
+            time.sleep(.005 * (attempt + 1))
 
 
 def clang_argument(value):
@@ -44,18 +60,48 @@ def write_response(path, arguments):
     path.write_text("\n".join(map(clang_argument, arguments)) + "\n", encoding="utf-8")
 
 
-def read_dependencies(path, directory):
+def configure_dynamic_crt(plan):
+    """Opt in for the entire Win64 release plan, including PCH and generated TUs."""
+    if "win64_dynamic_crt" not in plan:
+        return
+    config = plan["win64_dynamic_crt"]
+    vc, ucrt = Path(config["vc_lib_dir"]), Path(config["ucrt_lib_dir"])
+    libraries = [vc / name for name in ("msvcprt.lib", "msvcrt.lib", "vcruntime.lib")]
+    libraries.append(ucrt / "ucrt.lib")
+    for node in [*plan.get("pch_layers", []), *plan.get("objects", [])]:
+        args = node.setdefault("arguments", [])
+        if any(re.match(r"^(?:-fms-runtime-lib=|[-/]M[TD]d?$|[-/][DU](_DLL|_MT|_DEBUG)(=|$))", a)
+               for a in args):
+            raise ValueError(f'Conflicting runtime option for {node["id"]}')
+        args.append("-fms-runtime-lib=dll")
+    for node in plan.get("links", []):
+        libs = node.setdefault("libraries", [])
+        for lib in libs:
+            if re.fullmatch(r"(?:libcp?mt|msvcp?rt|(?:lib)?(?:ucrt|vcruntime))d?\.lib",
+                            Path(lib).name, re.I):
+                raise ValueError(f"Remove explicit CRT library when using win64_dynamic_crt: {lib}")
+        libs.extend(str(lib) for lib in libraries)
+
+
+def dependency_names(path):
     line = path.read_text(encoding="utf-8").replace("\\\n", " ").strip()
     if not line.startswith(DEP_TARGET):
         raise ValueError(f"Unexpected Clang dependency target in {path}")
     position = len(DEP_TARGET)
-    paths = set()
     while position < len(line):
         match = DEP_TOKEN.match(line, position)
         if not match:
             raise ValueError(f"Malformed Clang dependency list in {path}")
-        paths.add((directory / (match[1] or match[2])).resolve())
+        yield (match[1] or match[2]).replace("/", os.sep)
         position = match.end()
+
+
+def read_dependencies(path, directory, regular_files=()):
+    paths = set()
+    for name in dependency_names(path):
+        # Exact matches came from this build's scan below a resolved root.
+        # Relative paths, aliases and reparse points still need resolution.
+        paths.add(Path(name) if name in regular_files else (directory / name).resolve())
     return paths
 
 
@@ -185,15 +231,49 @@ class Build:
         if plan["version"] != 1:
             raise ValueError("Expected build plan version 1")
         self.directory = (plan_path.parent / plan.get("directory", ".")).resolve(strict=True)
+        self.resolved = {}
+        self.native_search = None
+        self.force_link = False
+        self.versioned_images = False
         self.cache = self.path(plan["cache"])
         if self.directory.is_relative_to(self.cache):
             raise ValueError("The cache cannot contain the build directory")
+        plan_id = hashlib.sha256(os.path.normcase(str(plan_path)).encode("utf-8")).hexdigest()
+        self.graph_path = self.cache / "graphs" / f"{plan_id}.json"
+        self.actions = {}
         self.worker = self.path(plan["worker"])
         self.global_inputs = [self.worker, self.worker.with_name("clangCppInterOp.dll")]
         self.global_inputs.extend(self.path(path) for path in plan.get("inputs", []))
         self.hashes = {}
         self.inventories = {}
+        self.regular_files = set()
+        self.binary_cache = None
+        self.binary_paths = set()
+        self.header_cache = None
+        self.header_journal = None
+        self.header_prefixes = ()
+        self.track_resolved_native_headers = False
         self.warm = warm
+        self.file_parent = None
+        self.file_contexts = {}
+        self.clone_objects = set()
+        if "win64_clone" in plan:
+            config = plan["win64_clone"]
+            selected = config["objects"]
+            if not isinstance(selected, list) or not selected or not all(isinstance(s, str) for s in selected):
+                raise ValueError("win64_clone needs an explicit list of object IDs")
+            self.clone_objects = set(selected)
+            nodes = {o["id"]: o for o in plan.get("objects", [])}
+            if len(selected) != len(self.clone_objects) or not self.clone_objects <= nodes.keys():
+                raise ValueError("Unknown or duplicate win64_clone object ID")
+            for name in selected:
+                node = nodes[name]
+                if (node.get("pch") or node.get("_notebook_warm") or not node.get("header_module_map")
+                        or any(a.startswith(("-include", "/FI")) for a in node.get("arguments", []))):
+                    raise ValueError(f"win64_clone requires a standalone PCM object without forced includes: {name}")
+            self.clone_worker = self.path(config["worker"])
+            self.clone_header = self.path(config["header"])
+            self.binary_paths.add(self.clone_worker)
         self.checkpoint = None
         self.report = report
         self.environment = os.environ.copy()
@@ -205,46 +285,133 @@ class Build:
             self.environment.pop(variable, None)
 
     def path(self, name):
-        return (self.directory / name).resolve()
+        # A single build traverses the same search roots for the scanner,
+        # registration, compiler and compile_commands. A previous canonical
+        # search root can be reused only after its whole namespace is checked.
+        if name not in self.resolved:
+            candidate = self.directory / name
+            checked = self.native_search.resolved_directory(candidate, self.cache) if self.native_search else None
+            self.resolved[name] = checked or candidate.resolve()
+        return self.resolved[name]
+
+    def configure_header_cache(self, plan, *, before_discovery=False):
+        roots = plan.get("win64_header_usn_roots", [])
+        if not isinstance(roots, list) or not all(isinstance(p, str) and p for p in roots):
+            raise ValueError("win64_header_usn_roots must be a list of native include directories")
+        if not roots:
+            return
+        from BinaryUsn import BinaryUsnCache
+        nodes = [*plan.get("objects", []), *plan.get("pch_layers", [])]
+        includes = {self.path(p) for node in nodes for key in ("include_dirs", "system_include_dirs")
+                    for p in node.get(key, [])}
+        native = {self.path(p) for p in roots}
+        if not native <= includes:
+            if before_discovery:
+                return  # Validate again once discovery has expanded the search paths.
+            raise ValueError("win64_header_usn_roots must select declared include directories")
+        sources = [self.path(node["source"]) for node in nodes]
+        if any(path.is_relative_to(root) for root in native for path in [self.cache, *sources]):
+            raise ValueError("Native header roots cannot contain sources or the build cache")
+        self.header_prefixes = tuple(str(root) + os.sep for root in native)
+        self.header_cache = BinaryUsnCache(self.cache / "header-usn-v1.json", batch_volumes=True)
+        if plan.get("win64_header_journal") is True:
+            from HeaderJournal import HeaderJournal
+            self.header_journal = HeaderJournal(self.header_cache, native)
 
     def file_hash(self, path):
-        if path not in self.hashes:
-            self.hashes[path] = digest(path)
-        return self.hashes[path]
+        name = str(path)
+        if name not in self.hashes:
+            if self.binary_cache and (path in self.binary_paths or
+                    (path.suffix == ".pcm" and path.is_relative_to(self.cache / "pcm"))):
+                self.hashes[name] = self.binary_cache.digest(path, digest)
+            elif (self.header_cache and name in self.regular_files and name.startswith(self.header_prefixes)
+                  and path.suffix.lower() in ("", ".h", ".hpp", ".hxx", ".hh", ".inl", ".inc")):
+                if self.native_search and self.header_journal and name not in self.header_journal.guarded:
+                    # Reused directory inventories do not provide fresh file
+                    # timestamps. Check the actual consumed headers instead.
+                    info = path.stat(follow_symlinks=False)
+                    if not info.st_reparse_tag:
+                        self.header_journal.observe(name, info)
+                cached = self.header_journal.reuse(path) if self.header_journal else None
+                self.hashes[name] = cached if cached is not None else self.header_cache.digest(path, digest)
+            else:
+                self.hashes[name] = digest(path)
+        return self.hashes[name]
 
     def inventory(self, root):
         if root in self.inventories:
             return self.inventories[root]
+        search = self.native_search
+        if search and search.resolved_directory(root, self.cache):
+            identity, regular = search.inventory(root, self.cache)
+            self.regular_files.update(regular)
+            self.inventories[root] = identity
+            return identity
         if not root.is_dir() or root.is_relative_to(self.cache):
             raise ValueError(f"Invalid include directory: {root}")
         paths = []
+        search = search if not root.is_relative_to(self.directory) else None
+        if search:
+            hit = search.inventory(root, self.cache)
+            if hit is not None:
+                identity, regular = hit
+                self.regular_files.update(regular)
+                self.inventories[root] = identity
+                return identity
+            folders, regular = [], set()
 
-        def raise_walk_error(error):
-            raise error
-
-        for parent, directories, files in os.walk(root, onerror=raise_walk_error):
-            parent = Path(parent)
-            if self.cache.parent == parent and self.cache.name in directories:
-                directories.remove(self.cache.name)
-            for name in directories:
-                directory = parent / name
-                if directory.is_symlink() or directory.is_junction():
-                    raise ValueError(f"Use a real directory for include search: {directory}")
-            paths.extend(
-                ((parent / name).relative_to(root).as_posix(),
-                 str((parent / name).resolve()) if (parent / name).is_symlink() else "")
-                for name in files
-            )
+        # Reuse the attributes from FindFirstFile/FindNextFile. Calling
+        # Path.is_symlink separately on every SDK header issues another stat.
+        pending = [(root, "")]
+        while pending:
+            parent, prefix = pending.pop()
+            if search:
+                folders.append(parent)
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    if entry.is_dir():
+                        child = parent / entry.name
+                        if child == self.cache:
+                            continue
+                        if entry.is_symlink() or entry.is_junction():
+                            raise ValueError(f"Use a real directory for include search: {child}")
+                        pending.append((child, prefix + entry.name + "/"))
+                    else:
+                        target = str(Path(entry.path).resolve()) if entry.is_symlink() else ""
+                        if target:
+                            search = None
+                        if not target:
+                            info = entry.stat(follow_symlinks=False)
+                            if not info.st_reparse_tag:
+                                self.regular_files.add(entry.path)
+                                if search:
+                                    regular.add(entry.path)
+                                if self.header_journal:
+                                    self.header_journal.observe(entry.path, info)
+                            else:
+                                search = None
+                        paths.append((prefix + entry.name, target))
         identity = hashlib.sha256(canonical_json(sorted(paths)).encode("utf-8")).hexdigest()
         self.inventories[root] = identity
+        if search:
+            search.remember(root, self.cache, folders, identity, regular)
         return identity
 
     def snapshot(self, paths):
         return {str(path): self.file_hash(path) for path in sorted(set(paths))}
 
     def unchanged(self, previous):
+        # Preamble, PCM and object inventories share many inputs. Compare the
+        # saved keys directly, without rebuilding a sorted snapshot for each.
+        # This digest table is private to one build_plan call.
         try:
-            return self.snapshot(Path(path) for path in previous) == previous
+            for name, expected in previous.items():
+                current = self.hashes.get(name)
+                if current is None:
+                    current = self.file_hash(Path(name))
+                if current != expected:
+                    return False
+            return True
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return False
 
@@ -268,7 +435,15 @@ class Build:
                 diagnostics = output.read().decode("utf-8", errors="replace").strip()
             raise ValueError(f"Worker exited {result.returncode}. See {log}\n{diagnostics}")
 
-    def action(self, name, key, build_outputs):
+    def record_action(self, name, source, record):
+        if not name.startswith(("include-scan-", "native-map-")):
+            self.actions[name] = {
+                "source": str(source) if source is not None else None,
+                "inputs": list(record["inputs"]),
+                "outputs": record["paths"],
+            }
+
+    def action(self, name, key, build_outputs, source=None):
         if not NAME_PATTERN.fullmatch(name):
             raise ValueError(f"Invalid build action name: {name}")
         action = self.cache / name
@@ -279,11 +454,13 @@ class Build:
             previous = json.loads(index.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
             previous = {}
-        if (isinstance(previous, dict) and previous.get("format") == CACHE_FORMAT
+        if (not (self.force_link and name.startswith("link-"))
+                and isinstance(previous, dict) and previous.get("format") == CACHE_FORMAT
                 and previous.get("key") == key_digest
                 and all(isinstance(previous.get(field), dict) and previous[field]
                         for field in ("inputs", "outputs", "paths"))
                 and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])):
+            self.record_action(name, source, previous)
             self.report(f"reused {name}")
             return {kind: Path(path) for kind, path in previous["paths"].items()}
 
@@ -295,9 +472,61 @@ class Build:
             "outputs": self.snapshot(outputs.values()),
             "paths": {kind: str(path) for kind, path in outputs.items()},
         }
-        write_json(index, record)
+        write_json(index, record, compact=True)
+        self.record_action(name, source, record)
         self.report(f"built {name}")
         return outputs
+
+    @contextmanager
+    def header_modules(self, module_map, key, arguments):
+        # Verify PCM inputs separately from ordinary TU inputs. Clang can
+        # accept stale PCMs when a sync preserves both file size and mtime.
+        identity = {
+            "compiler": self.snapshot(self.global_inputs),
+            "map": self.snapshot([module_map]),
+            "directory": key["directory"], "arguments": key["arguments"],
+            "include_dirs": key["include_dirs"], "system_include_dirs": key["system_include_dirs"],
+            "search": {root: key["inventory"][root] for root in
+                       key["include_dirs"] + key["system_include_dirs"]},
+        }
+        folder = self.cache / "pcm" / hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
+        folder.mkdir(parents=True, exist_ok=True)
+        index = folder / "current.json"
+        try:
+            saved = json.loads(index.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            saved = {}
+        generation, inputs = folder / uuid.uuid4().hex, {}
+        if (isinstance(saved, dict) and isinstance(saved.get("generation"), str)
+                and re.fullmatch("[a-f0-9]{32}", saved["generation"])
+                and isinstance(saved.get("inputs"), dict) and saved["inputs"]):
+            previous = folder / saved["generation"]
+            # Reject unindexed PCMs left by failed or interrupted compiles.
+            known = {Path(p) for p in saved["inputs"] if p.endswith(".pcm")}
+            if known == set(previous.rglob("*.pcm")) and self.unchanged(saved["inputs"]):
+                generation, inputs = previous, saved["inputs"]
+        arguments.extend(["-fmodules", "-fcxx-modules", "-fno-implicit-module-maps",
+                          "-fmodule-map-file=" + module_map.as_posix(),
+                          "-fmodules-cache-path=" + generation.as_posix()])
+        yield inputs
+        # Under locked_cache, inspect only new PCMs. A normal script header
+        # edit should invalidate its OBJ without invalidating native modules.
+        changed = False
+        for pcm in generation.rglob("*.pcm"):
+            if str(pcm) in inputs:
+                continue
+            response = pcm.with_suffix(".info.rsp")
+            log = pcm.with_suffix(".info.log")
+            write_response(response, ["clang", "--no-default-config", "-module-file-info", pcm.as_posix()])
+            self.run_worker("--compile-only", response, log)
+            paths = {Path(name.removesuffix(" [System]")) for name in
+                     re.findall(r"^  Input file: (.+)$", log.read_text(encoding="utf-8"), re.M)}
+            if not paths or any(not path.is_absolute() for path in paths):
+                raise ValueError(f"Cannot verify inputs for {pcm}")
+            inputs.update(self.snapshot(paths | {pcm}))
+            changed = True
+        if changed:
+            write_json(index, {"generation": generation.name, "inputs": inputs})
 
     def compile(self, node, parent, suffix, action_kind=None):
         source = self.path(node["source"])
@@ -305,7 +534,20 @@ class Build:
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
         roots = dict.fromkeys([source.parent, *user_includes, *system_includes])
         local_inputs = [source, *(self.path(path) for path in node.get("inputs", []))]
+        module_map = self.path(node["header_module_map"]) if node.get("header_module_map") else None
+        if module_map:
+            if parent or suffix != "obj" or any(
+                    arg.startswith(("-fmodule", "-fno-module", "-include-pch", "-fcxx-modules"))
+                    for arg in node.get("arguments", [])):
+                raise ValueError("header_module_map needs a standalone object without PCH or module flags")
+            local_inputs.append(module_map)
+        clone = suffix == "obj" and node["id"] in self.clone_objects
+        if clone:
+            roots.setdefault(self.clone_header.parent)
+            local_inputs.append(self.clone_header)
         dependencies = [*self.global_inputs, *local_inputs]
+        if clone:
+            dependencies.append(self.clone_worker)
         if parent:
             dependencies.append(parent)
         checkpoint = self.checkpoint if suffix == "obj" and node.get("_notebook_warm") else None
@@ -321,6 +563,11 @@ class Build:
         }
         if checkpoint:
             key["notebook_checkpoint"] = str(checkpoint)
+        if module_map:
+            key["header_module_map"] = str(module_map)
+            key["module_context"] = 1
+        if clone:
+            key["file_clone"] = [str(self.clone_worker), str(self.clone_header)]
 
         def compile_action(destination):
             output = destination / f'{node["id"]}.{suffix}'
@@ -343,22 +590,55 @@ class Build:
             else:
                 if parent:
                     arguments.extend(["-include-pch", parent.as_posix()])
-                if suffix == "obj":
-                    arguments.append("-c")
-                arguments.extend([
+                tail = [
                     "-x", language, "-MD", "-MV", "-fmodule-file-deps", "-MT", DEP_TARGET[:-1],
                     "-MF", depfile.as_posix(), "-o", output.as_posix(), source.as_posix(),
-                ])
-                write_response(response, arguments)
-                self.run_worker("--compile-only", response, destination / "worker.log")
-                discovered = read_dependencies(depfile, self.directory)
-                if source not in discovered:
-                    raise ValueError(f"Clang dependency list omitted {source}")
+                ]
+                modules = self.header_modules(module_map, key, arguments) if module_map else nullcontext()
+                with modules as module_inputs:
+                    discovered = None
+                    # Never let a bounded child create large cold modules. A
+                    # killed implicit builder can strand a PCM writer lock.
+                    typed_clone = clone and bool(getattr(self, "typed_clones", False))
+                    if typed_clone and not module_inputs:
+                        self.report(f'building cold modules before cloning {node["id"]}')
+                    elif clone:
+                        clone_args = arguments
+                        if typed_clone:
+                            clone_args = readonly_module_args(arguments, module_inputs)
+                        discovered = self.file_parent.compile(
+                            self, self.clone_worker, self.clone_header, clone_args, key["inventory"],
+                            source, output, depfile, write_response, read_dependencies)
+                    if discovered is None:
+                        ordinary = list(arguments)
+                        if clone:
+                            ordinary.extend(["-include", self.clone_header.as_posix()])
+                        if suffix == "obj":
+                            ordinary.append("-c")
+                        write_response(response, ordinary + tail)
+                        self.run_worker("--compile-only", response, destination / "worker.log")
+                        discovered = read_dependencies(depfile, self.directory, self.regular_files)
+                    if source not in discovered:
+                        raise ValueError(f"Clang dependency list omitted {source}")
+                if module_map:
+                    # The incremental interpreter's dependency collector may omit
+                    # lazily loaded PCM inputs. Track them on the OBJ as well.
+                    if clone:
+                        discovered.update(map(Path, module_inputs))
+                    context = destination / "module-context.json"
+                    write_json(context, {"arguments": arguments[1:],
+                                         "pcm": sorted(p for p in module_inputs if p.endswith(".pcm"))})
             if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
-            return {suffix: output}, discovered.union(dependencies)
+            outputs = {suffix: output}
+            if module_map:
+                outputs["context"] = context
+            return outputs, discovered.union(dependencies)
 
-        return self.action(f'{action_kind or suffix}-{node["id"]}', key, compile_action)[suffix]
+        outputs = self.action(f'{action_kind or suffix}-{node["id"]}', key, compile_action, source=source)
+        if module_map:
+            self.file_contexts[node["id"]] = outputs["context"]
+        return outputs[suffix]
 
     def pch_layers(self, nodes):
         layers = {}
@@ -410,9 +690,14 @@ class Build:
             "members": list(map(str, members)), "libraries": list(map(str, libraries)),
             "inputs": self.snapshot(dependencies),
         }
+        if self.versioned_images:
+            key["versioned_images"] = True
 
         def link_action(destination):
-            dll = destination / f'{node["id"]}.dll'
+            # VS can keep multiple generations loaded at one source path.
+            # A distinct image name also distinguishes their PDB basenames.
+            suffix = "-" + destination.name if self.versioned_images else ""
+            dll = destination / f'{node["id"]}{suffix}.dll'
             pdb = dll.with_suffix(".pdb")
             response = destination / "link.rsp"
             flags = [
@@ -426,6 +711,69 @@ class Build:
             return {"dll": dll, "pdb": pdb}, dependencies
 
         return self.action(f'link-{node["id"]}', key, link_action)
+
+    def save_graph(self):
+        dependents = defaultdict(list)
+        for name, action in self.actions.items():
+            for path in action["inputs"]:
+                dependents[path].append(name)
+        graph = {
+            "version": GRAPH_FORMAT,
+            "directory": str(self.directory),
+            "actions": self.actions,
+            "dependents": dependents,
+        }
+        self.graph_path.parent.mkdir(exist_ok=True)
+        # Keep the graph of the preceding successful plan until all new actions finish.
+        write_json(self.graph_path, graph, compact=True)
+
+    def load_graph(self):
+        try:
+            graph = json.loads(self.graph_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            raise ValueError("This plan has no successful build to query") from error
+        if graph["version"] != GRAPH_FORMAT:
+            raise ValueError("Unsupported dependency graph version. Run the build plan again")
+        return graph
+
+
+def readonly_module_args(arguments, inputs):
+    """Bind a verified generation without granting the client an implicit writer."""
+    args = [a for a in arguments if not a.startswith("-fmodules-cache-path=")]
+    args.append("-fno-implicit-modules")
+    for pcm in sorted(p for p in inputs if p.endswith(".pcm")):
+        name = Path(pcm).stem.split("-")[0]
+        args.append(f"-fmodule-file={name}={Path(pcm).as_posix()}")
+    return args
+
+
+def affected_actions(graph, changed):
+    directory = Path(graph["directory"])
+    files = list(dict.fromkeys((directory / path).resolve() for path in changed))
+    pending = deque(files)
+    dependents = defaultdict(list)
+    for path, names in graph["dependents"].items():
+        dependents[Path(path)].extend(names)
+    seen = set(files)
+    causes = {}
+    while pending:
+        path = pending.popleft()
+        for name in dependents.get(path, ()):
+            if name in causes:
+                continue
+            causes[name] = str(path)
+            for output in graph["actions"][name]["outputs"].values():
+                output_path = Path(output)
+                if output_path not in seen:
+                    seen.add(output_path)
+                    pending.append(output_path)
+    return {
+        "changed": list(map(str, files)),
+        "actions": {
+            name: {"via": causes[name], "source": action["source"]}
+            for name, action in graph["actions"].items() if name in causes
+        },
+    }
 
 
 def validate_names(nodes, label):
@@ -467,14 +815,87 @@ def bind_notebook_cell(plan, key, source, cache):
     return link_id
 
 
-def build_plan(plan_path, notebook, warm, report):
+def initialize_caches(build, plan):
+    if plan.get("win64_usn_cache") is True:
+        from BinaryUsn import BinaryUsnCache
+        build.binary_cache = BinaryUsnCache(build.cache / "binary-usn-v1.json")
+        build.binary_paths.update([build.worker, build.worker.with_name("clangCppInterOp.dll")])
+
+
+def prepare_file_inputs(build, plan, notebook_link=None):
+    link_nodes = plan.get("links", [])
+    module_report = None
+    if "win64_ue_modules" in plan:
+        if notebook_link:
+            raise ValueError("win64_ue_modules is for file plans only")
+        validate_names(plan["objects"], "object")
+        from ResolveUeModules import resolve_modules
+        if (build.header_cache is None and isinstance(plan["win64_ue_modules"], dict)
+                and plan["win64_ue_modules"].get("header_modules")):
+            build.configure_header_cache(plan, before_discovery=True)
+        module_report, module_index = resolve_modules(build, plan, write_response, dependency_names)
+    if build.header_cache is None:
+        build.configure_header_cache(plan)
+    elif build.track_resolved_native_headers and build.header_journal:
+        # The automatic profile only knows the bootstrap roots before -MG.
+        # Newly discovered UE and generated native headers can use the same
+        # per-file proof on tracked volumes. Never promote a project directory.
+        project = str(build.directory).casefold() + os.sep
+        cache = str(build.cache).casefold() + os.sep
+        roots = {build.path(p) for node in plan["objects"]
+                 for field in ("include_dirs", "system_include_dirs") for p in node.get(field, ())}
+        extra = set()
+        for root in roots:
+            prefix = str(root) + os.sep
+            lower = prefix.casefold()
+            if (root.drive in build.header_journal.cursors and not lower.startswith(project)
+                    and not project.startswith(lower) and not cache.startswith(lower) and not lower.startswith(cache)):
+                extra.add(prefix)
+        build.header_prefixes += tuple(sorted(extra.difference(build.header_prefixes)))
+    if build.binary_cache:
+        build.binary_paths.update(build.path(lib) for node in link_nodes
+                                  for lib in node.get("libraries", []) if Path(lib).suffix.lower() == ".lib")
+    if plan.get("win64_ue_modules", {}).get("header_modules"):
+        from ResolveUeModules import prepare_header_modules
+        prepare_header_modules(build, plan, module_index, module_report, write_response, read_dependencies)
+    return module_report
+
+
+def save_caches(build):
+    report = build.report
+    if build.binary_cache:
+        cache = build.binary_cache
+        write_json(cache.path, cache.current)
+        report(f"binary USN hits={cache.hits} tracked={len(cache.current)} fallbacks={cache.fallbacks}")
+    if build.header_cache:
+        cache = build.header_cache
+        if cache.current != cache.previous:
+            write_json(cache.path, cache.current)
+        journal = build.header_journal
+        if journal and cache.current:
+            write_json(journal.path, journal.checkpoint())
+            report(f"header journal hits={journal.hits} covered={len(journal.deltas)}/{len(journal.drives)} "
+                   f"per_file={len(cache.current) + cache.fallbacks - journal.hits}")
+        report(f"header USN hits={cache.hits} tracked={len(cache.current)} fallbacks={cache.fallbacks}")
+
+
+def build_plan(plan_path, notebook, warm, report, file_parent=None):
     plan_path = Path(plan_path).resolve()
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     notebook_link = bind_notebook_cell(plan, *notebook) if notebook else None
+    configure_dynamic_crt(plan)
     build = Build(plan_path, plan, warm, report)
     link_nodes = plan.get("links", [])
     validate_names(link_nodes, "link")
-    with locked_cache(build.cache):
+    if build.clone_objects and notebook_link:
+        raise ValueError("win64_clone is for file plans only")
+    lifetime = nullcontext(file_parent)
+    if build.clone_objects and file_parent is None:
+        from FileClone import FileClone
+        lifetime = FileClone()
+    with locked_cache(build.cache), lifetime as build.file_parent:
+        initialize_caches(build, plan)
+        module_report = prepare_file_inputs(build, plan, notebook_link)
         pch_nodes = plan.get("pch_layers", [])
         layers = build.pch_layers(pch_nodes)
         if notebook_link and plan.get("notebook_warm"):
@@ -485,12 +906,17 @@ def build_plan(plan_path, notebook, warm, report):
                 build.report(f"warm checkpoint unavailable: {error}")
         objects = build.objects(plan.get("objects", []), layers)
         links = {node["id"]: build.link(node, objects) for node in link_nodes}
+        save_caches(build)
+        if not notebook_link:
+            build.save_graph()
     result = {
         "pch_layers": {name: str(path) for name, path in layers.items()},
         "objects": {name: str(path) for name, path in objects.items()},
         "links": {name: {kind: str(path) for kind, path in outputs.items()}
                   for name, outputs in links.items()},
     }
+    if "win64_ue_modules" in plan:
+        result["ue_modules"] = module_report
     if notebook_link:
         result["notebook_dll"] = str(links[notebook_link]["dll"])
         if build.checkpoint:
@@ -498,13 +924,13 @@ def build_plan(plan_path, notebook, warm, report):
     return result
 
 
-def notebook_server(warm):
+def build_server(warm, file_parent=None):
     for line in sys.stdin:
         messages = []
         try:
             request = json.loads(line)
-            result = build_plan(request["plan"], (request["key"], request["source"], request["cache"]),
-                                warm, messages.append)
+            notebook = None if file_parent else (request["key"], request["source"], request["cache"])
+            result = build_plan(request["plan"], notebook, warm, messages.append, file_parent)
             result["success"] = True
         except (OSError, ValueError, KeyError, TypeError) as error:
             messages.append(str(error))
@@ -520,13 +946,26 @@ def main():
     mode.add_argument("--notebook-cell", nargs=3, metavar=("KEY", "SOURCE", "CACHE"),
                       help="Build an independent Notebook cell with the plan's notebook target")
     mode.add_argument("--notebook-server", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--file-server", action="store_true", help="Build file plans from JSON lines, reusing a compatible Win64 file parent")
+    mode.add_argument("--dependencies", action="store_true", help="Show the last successful file plan graph")
+    mode.add_argument("--affected", type=Path, action="append", metavar="PATH",
+                      help="List affected actions in the last successful file plan")
     options = parser.parse_args()
-    if options.notebook_server == bool(options.plan):
-        parser.error("Specify a build plan or --notebook-server")
+    if (options.notebook_server or options.file_server) == bool(options.plan):
+        parser.error("Specify a build plan, --file-server or --notebook-server")
     warm = WarmCompiler()
     try:
-        if options.notebook_server:
-            notebook_server(warm)
+        if options.dependencies or options.affected:
+            path = options.plan.resolve()
+            build = Build(path, json.loads(path.read_text(encoding="utf-8-sig")), None, print)
+            graph = build.load_graph()
+            print(json.dumps(affected_actions(graph, options.affected) if options.affected else graph, indent=2))
+        elif options.notebook_server:
+            build_server(warm)
+        elif options.file_server:
+            from FileClone import FileClone
+            with FileClone() as parent:
+                build_server(warm, parent)
         else:
             result = build_plan(options.plan, options.notebook_cell, warm, lambda line: print(line, file=sys.stderr))
             print(json.dumps(result, indent=2))

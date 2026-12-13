@@ -15,4 +15,5 @@ public:
 	using SMultiLineEditableTextBox::FArguments;
 	/** Constructs this widget with InArgs */
 	void Construct(const FArguments& InArgs);
+	TSharedPtr<SMultiLineEditableText> GetTextWidget() const { return EditableText; }
 };

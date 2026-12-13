@@ -1,0 +1,35 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+FString FindClingCompilerWorker();
+
+#if WITH_EDITOR && PLATFORM_WINDOWS
+class FJsonObject;
+
+struct FClingWorkerReply
+{
+	TSharedPtr<FJsonObject> Fields;
+	FString Error;
+	bool bSuccess = false;
+	TArray<uint8> Object;
+};
+
+class FClingInterpreterWorker
+{
+public:
+	FClingInterpreterWorker();
+	~FClingInterpreterWorker();
+
+	bool Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments, const FString& OutputDirectory,
+		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink);
+	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
+	static FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request);
+	static void InvalidateTemplates(FName Profile = NAME_None);
+
+private:
+	struct FProcess;
+	TUniquePtr<FProcess> Process;
+	FCriticalSection Mutex;
+};
+#endif

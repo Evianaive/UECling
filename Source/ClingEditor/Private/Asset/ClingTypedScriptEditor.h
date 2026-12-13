@@ -1,0 +1,86 @@
+#pragma once
+
+#include "Asset/ClingTypedScriptSource.h"
+#include "Framework/Text/TextLayout.h"
+#include "Toolkits/AssetEditorToolkit.h"
+
+class SCppEditor;
+class SMultiLineEditableText;
+class SScrollBox;
+class SEditableTextBox;
+namespace ClingFileScripts { struct FDiagnostic; }
+class UClingTypedScriptAsset;
+struct FPropertyChangedEvent;
+
+class FClingTypedScriptEditor final : public FAssetEditorToolkit
+{
+public:
+	~FClingTypedScriptEditor() override;
+	void InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset);
+	FName GetToolkitFName() const override;
+	FText GetBaseToolkitName() const override;
+	FString GetWorldCentricTabPrefix() const override;
+	FLinearColor GetWorldCentricTabColorScale() const override;
+	void RegisterTabSpawners(const TSharedRef<FTabManager>& InTabManager) override;
+	void UnregisterTabSpawners(const TSharedRef<FTabManager>& InTabManager) override;
+
+private:
+#if WITH_DEV_AUTOMATION_TESTS
+	friend struct FClingTypedEditorProbe;
+	friend struct FClingStarterProbe;
+	friend struct FClingTypedSaveProbe;
+#endif
+	void SaveAsset_Execute() override;
+	bool OnRequestClose(EAssetEditorCloseReason CloseReason) override;
+	TSharedRef<SDockTab> SpawnSources(const FSpawnTabArgs& Args);
+	TSharedRef<SDockTab> SpawnDetails(const FSpawnTabArgs& Args);
+	void ReloadSources();
+	FReply CreateStarter();
+	FReply ReloadCurrentSource();
+	void RefreshFileTabs();
+	void SelectSource(int32 Index);
+	void OnSourceTextChanged(const FText& Text);
+	void OnPathsChanged(const FPropertyChangedEvent& Event);
+	bool HasSourceEdits() const;
+	bool SaveSourceEdits();
+	bool SaveEditedAsset();
+	FReply ReloadFromDisk();
+	void OnSourceChanged(const FString& Path);
+	void RefreshDiagnostics();
+	FReply GoToDiagnostic(const ClingFileScripts::FDiagnostic& Item);
+	FReply OnEditorKey(const FGeometry& Geometry, const FKeyEvent& Event);
+	FReply ShowFind(bool bReplace, bool bLine);
+	FReply HideFind();
+	FReply FindNext(bool bReverse);
+	FReply ReplaceNext();
+	FReply SaveAndBuild();
+	void SearchChanged(const FText& Text);
+	void Navigate(FTextLocation Location);
+	TSharedRef<SWidget> CreateSearchBar();
+	TSharedRef<SWidget> CreateCodeView();
+	bool NavigateToSource(const FString& Path, int32 Line, int32 Column);
+	FSlateColor StatusColor() const;
+	FText BuildStatusText() const;
+	int32 FindSource(const FString& Path) const;
+
+	UClingTypedScriptAsset* Asset = nullptr;
+	TArray<ClingTypedScriptAssets::FSource> Sources;
+	TSharedPtr<SMultiLineEditableText> SourceEditor;
+	TSharedPtr<SCppEditor> CppEditor;
+	TSharedPtr<SScrollBox> FileTabs;
+	TSharedPtr<SScrollBox> Problems;
+	TSharedPtr<SEditableTextBox> SearchBox, ReplaceBox;
+	TMap<FString, FTextLocation> Carets;
+	TSet<FString> Conflicts;
+	FString LastQuery;
+	bool bShowFind = false;
+	bool bShowReplace = false;
+	bool bGoToLine = false;
+	int32 MatchCount = 0;
+	int32 IssueCount = 0;
+	FText Notice;
+	int32 SelectedSource = INDEX_NONE;
+	bool bSyncingText = false;
+	bool bStarterDraft = false;
+	bool bSourcePathsChanged = false;
+};

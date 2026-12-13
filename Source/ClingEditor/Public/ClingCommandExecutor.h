@@ -1,15 +1,12 @@
 #pragma once
-#include "CppInterOp/CppInterOp.h"
+#include "HAL/IConsoleManager.h"
 
-DECLARE_DELEGATE_RetVal(CppImpl::CppInterpWrapper, FGetClingInterpreter)
 /**
  * Executor for "Cling" commands
  */
 class FClingCommandExecutor : public IConsoleCommandExecutor
 {
 public:
-	// FClingCommandExecutor(IPythonScriptPlugin* InPythonScriptPlugin);
-	FClingCommandExecutor(CppImpl::CppInterpWrapper& InInterpreter);
 	static FName StaticName();
 	virtual FName GetName() const override;
 	virtual FText GetDisplayName() const override;
@@ -27,8 +24,4 @@ public:
 #if ENGINE_MAJOR_VERSION==5 && ENGINE_MINOR_VERSION>=5
 	virtual void GetSuggestedCompletions(const TCHAR* Input, TArray<FConsoleSuggestion>& Out) override;
 #endif
-	FGetClingInterpreter AcquireInterpreter;
-	FGetClingInterpreter RestartInterpreter;
-private:
-	CppImpl::CppInterpWrapper Interpreter;
 };

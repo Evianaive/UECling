@@ -24,6 +24,10 @@ struct FClingPCHProfile
 	UPROPERTY(EditAnywhere, Config, Category = "PCH")
 	TArray<FString> AdditionalIncludeFiles;
 
+	/** Precompile common Slate headers for notebook DLL compilation when Slate is available. */
+	UPROPERTY(EditAnywhere, Config, Category = "PCH")
+	bool bPrecompileSlateHeaders = false;
+
 	/** Perform pending template instantiations while building this profile's PCH. */
 	UPROPERTY(EditAnywhere, Config, Category = "PCH")
 	bool bInstantiateTemplates = false;
@@ -44,13 +48,13 @@ struct FClingPCHProfile
 	int32 PoolSize = 1;
 
 	/** Get the PCH header file path for this profile */
-	FString GetPCHHeaderPath() const;
+	FString GetPCHHeaderPath(bool bForNativeArtifact = false) const;
 
 	/** Get the PCH binary file path for this profile */
-	FString GetPCHBinaryPath() const;
+	FString GetPCHBinaryPath(bool bForNativeArtifact = false) const;
 
 	/** Get the RSP file path for this profile */
-	FString GetRspFilePath() const;
+	FString GetRspFilePath(bool bForNativeArtifact = false) const;
 };
 
 /**
@@ -142,6 +146,9 @@ public:
 
 	UPROPERTY(EditAnywhere,Config,DisplayName="Verbose (Enable verbose output)")
 	bool bVerbose{false};
+	/** Use module debug information for automatic Win64 script profiles. Turn off to emit more standalone type information in the PDB. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Fast Script Debug Info"))
+	bool bFastScriptDebugInfo = true;
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winvalid-offsetof (Enable warning when using offsetof macro on non-standard-layout (non-POD) types, which is undefined behavior per C++ standard)")
 	bool bEnableInvalidOffsetOf{false};
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winconsistent-missing-override (Enable warning when some overrides of a virtual function use override keyword while others omit it in the same inheritance hierarchy)")
@@ -213,7 +220,7 @@ public:
 	void GeneratePCH(bool bForce = false);
 	UFUNCTION(BlueprintCallable, CallInEditor, meta=(DisplayName="Generate PCH (Profile)"))
 	void GeneratePCHForProfile(FName ProfileName, bool bForce = false);
-	bool TryGeneratePCHForProfile(FName ProfileName, bool bForce = false);
+	bool TryGeneratePCHForProfile(FName ProfileName, bool bForce = false, bool bForNativeArtifact = false);
 
 	/** Generate all enabled PCH profiles */
 	UFUNCTION(BlueprintCallable)
@@ -222,4 +229,7 @@ public:
 	void ReGenerateAllPCHs(){GenerateAllPCHProfiles(true);}
 	
 	void IterThroughIncludePaths(TFunction<void(const FString&)> InFunc);
+private:
+	bool WritePCHHeader(FName ProfileName, bool bForce, bool bForNativeArtifact);
+
 };

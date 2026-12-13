@@ -16,7 +16,6 @@
 #include "RecoverCodeGeneration.h"
 
 //We have to recompile these files because they are not exported!
-#include <CppInterOp/CppInterOp.h>
 
 #include "ClingScriptMarks.h"
 #include "ClingSetting.h"
@@ -103,7 +102,7 @@ public:
 			FunctionDeclare = CurNode->GenerateCode(true);
 		// Node have a temp local file
 		else
-			FunctionDeclare = FString::Printf(TEXT("#include \"%s\""),*CurNode->GetTempFileName());
+			FunctionDeclare = FString::Printf(TEXT("#include \"%s\""),*CurNode->GetTempFilePath());
 		
 		int64 FunctionPtr = 0;
 		
@@ -140,37 +139,20 @@ public:
 			LogInformation = NSLOCTEXT("KismetCompiler", "CompileCppScriptFaild_Error", "faild to compile cpp script of @@, node must be compiled after read back all code from IDE!").ToString();
 			return;
 		}
-		auto& Module = FClingRuntimeModule::Get();
-		CppImpl::CppInterpWrapper& RecordedInterp = Module.GetInterp();
-		CppImpl::CppInterpWrapper& Wrapper = RecordedInterp.IsValid() ? RecordedInterp : Module.EnsureBaseInterpreter();
-		if (!Wrapper.IsValid())
+		FString Diagnostics;
+		FunctionPtr = FClingRuntimeModule::Get().CompileCppNode(
+			FunctionDeclare, CurNode->GetLambdaName(), Diagnostics);
+		if (!Diagnostics.IsEmpty())
 		{
-			LogInformation = NSLOCTEXT("KismetCompiler", "CppScriptInterpreterUnavailable", "Unable to start the C++ interpreter.").ToString();
-			return;
+			UE_LOG(LogTemp, Warning, TEXT("%s"), *Diagnostics);
 		}
-		
-		Wrapper.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
-		int32 CompilationResult = Wrapper.Declare(StringCast<ANSICHAR>(*FunctionDeclare).Get());
-		auto CompileResultCallBack = CompilationResult==0
-		?[](const char* Result){}
-		:[](const char* Result)
-		{
-			UE_LOG(LogTemp,Error,TEXT("%hs"),Result)
-		};
-		Wrapper.EndStdStreamCapture(CompileResultCallBack);
-		
-		FString StubLambda;
-		StubLambda += FString::Printf(TEXT("{\n\tsigned long long& FunctionPtr = *(signed long long*)%I64d;\n"),size_t(&FunctionPtr));
-		StubLambda += FString::Printf(TEXT("\tFunctionPtr = reinterpret_cast<int64>((void(*)(signed long long*))(%s));\n}"),*CurNode->GetLambdaName());
-		
+
 		auto* CompileResult = reinterpret_cast<FCppScriptCompiledResult*>(CurNode->ResultPtr);
-		Wrapper.Process(StringCast<ANSICHAR>(*StubLambda).Get());
-		
 		if(CompileResult)
 		{
 			CompileResult->CodePreview = FunctionDeclare;
 			CompileResult->FunctionPtrAddress = FunctionPtr;
-			CompileResult->bGuidCompiled = true;
+			CompileResult->bGuidCompiled = FunctionPtr != 0;
 			CompileResult->FunctionGuid = CurNode->FunctionGuid;
 		}
 	}

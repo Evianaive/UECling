@@ -1,13 +1,11 @@
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "ClingNotebook.h"
-#include "ClingRuntime.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Paths.h"
-#include "Misc/ScopeLock.h"
 #include "UObject/StrongObjectPtrTemplates.h"
 #include "UObject/UObjectGlobals.h"
 
@@ -19,6 +17,8 @@ struct FNotebookTestState
 {
 	TStrongObjectPtr<UClingNotebook> Notebook;
 	FString ProjectionPath;
+	FGuid FirstSessionId;
+	FClingInterpreterScope FirstScope;
 	double Deadline = 0.0;
 	int32 Stage = 0;
 
@@ -42,29 +42,35 @@ bool AreCellsSuccessful(FAutomationTestBase& Test, const UClingNotebook& Noteboo
 	return bSuccessful;
 }
 
-bool TestSnapshot(FAutomationTestBase& Test, UClingNotebook& Notebook, int32 Expected)
+bool TestValue(FAutomationTestBase& Test, const UClingNotebook& Notebook, const TCHAR* Expression, int64 Expected)
 {
-	CppImpl::CppInterpWrapper& Interpreter = Notebook.GetInterpreter();
-	FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-	const auto ReadState = reinterpret_cast<int (*)()>(Interpreter.GetFunctionAddress("UEClingNotebookTestReadState"));
-	return Test.TestTrue(TEXT("The live Notebook JIT exposes the state reader"), ReadState != nullptr) &&
-		Test.TestEqual(TEXT("The Notebook's live native state"), ReadState(), Expected);
+	int64 Value = 0;
+	FString Error;
+	const bool bEvaluated = Notebook.GetInterpreter().EvaluateInteger(Expression, Value, Error);
+	if (bEvaluated)
+	{
+		Test.AddInfo(FString::Printf(TEXT("%s returned %lld"), Expression, Value));
+	}
+	return Test.TestTrue(FString::Printf(TEXT("Evaluate %s %s"), Expression, *Error), bEvaluated) &&
+		Test.TestEqual(Expression, Value, Expected);
 }
 
-bool BumpStateBetweenRuns(FAutomationTestBase& Test, UClingNotebook& Notebook)
+bool TestSnapshot(FAutomationTestBase& Test, const UClingNotebook& Notebook, int64 Expected)
 {
-	CppImpl::CppInterpWrapper& Interpreter = Notebook.GetInterpreter();
-	FScopeLock Lock(&FClingRuntimeModule::Get().GetCppInterOpLock());
-	const auto BumpState = reinterpret_cast<int (*)(int)>(Interpreter.GetFunctionAddress("UEClingNotebookTestBumpState"));
-	return Test.TestTrue(TEXT("The live Notebook JIT exposes the native mutator"), BumpState != nullptr) &&
-		Test.TestEqual(TEXT("Native mutation between separate Run commands"), BumpState(7), 19);
+	return TestValue(Test, Notebook, TEXT("UEClingNotebookTestReadState()"), Expected);
 }
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingNotebookSequentialExecutionTest, "UECling.Notebook.SequentialExecution",
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FClingNotebookSequentialExecutionTest, "UECling.Notebook.SequentialExecution",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FClingNotebookSequentialExecutionTest::RunTest(const FString&)
+void FClingNotebookSequentialExecutionTest::GetTests(TArray<FString>& OutNames, TArray<FString>& OutCommands) const
+{
+	OutNames = {TEXT("Embedded"), TEXT("ExternalWorker")};
+	OutCommands = OutNames;
+}
+
+bool FClingNotebookSequentialExecutionTest::RunTest(const FString& Backend)
 {
 	const FString Name = TEXT("UEClingNotebookAutomation_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
@@ -75,14 +81,18 @@ bool FClingNotebookSequentialExecutionTest::RunTest(const FString&)
 
 	const TSharedRef<FNotebookTestState> State = MakeShared<FNotebookTestState>();
 	State->Notebook.Reset(NewObject<UClingNotebook>(GetTransientPackage(), FName(*Name)));
+	State->Notebook->SetInterpreterBackend(Backend == TEXT("ExternalWorker")
+		? EClingInterpreterBackend::ExternalWorker : EClingInterpreterBackend::Embedded);
 	State->ProjectionPath = FPaths::ConvertRelativePathToFull(
 		Plugin->GetBaseDir() / TEXT("Source/ClingScript/Private/Notebook") / (Name + TEXT(".h")));
 	State->AppendCell(TEXT("int UEClingNotebookTestState = 10;\n"
+		"struct UEClingNotebookTestScope {};\n"
 		"extern \"C\" int UEClingNotebookTestReadState() { return UEClingNotebookTestState; }\n"
 		"extern \"C\" int UEClingNotebookTestBumpState(int Delta) { return UEClingNotebookTestState += Delta; }\n"));
 	State->AppendCell(TEXT("int UEClingNotebookTestPrefix = (UEClingNotebookTestState += 2);\n"));
+	State->Notebook->Cells[1].bExecuteInGameThread = true;
 	State->Deadline = FPlatformTime::Seconds() + StageTimeoutSeconds;
-	State->Notebook->RunToHere(1);
+	State->Notebook->RunCell(0);
 
 	AddCommand(new FFunctionLatentCommand([this, State]()
 	{
@@ -117,16 +127,41 @@ bool FClingNotebookSequentialExecutionTest::RunTest(const FString&)
 		switch (State->Stage++)
 		{
 		case 0:
+		{
+			if (!AreCellsSuccessful(*this, Notebook, 0) || !TestSnapshot(*this, Notebook, 10))
+			{
+				return Finish();
+			}
+			const FClingInterpreterSession Session = Notebook.GetInterpreter();
+			State->FirstSessionId = Session.GetId();
+			FString Error;
+			State->FirstScope = Session.GetScope(TEXT("UEClingNotebookTestScope"), Error);
+			if (!TestTrue(FString::Printf(TEXT("Get an opaque handle for the first cell's type %s"), *Error), State->FirstScope.IsValid()))
+			{
+				return Finish();
+			}
+			Notebook.RunCell(1);
+			break;
+		}
+
+		case 1:
+		{
+			FString Error;
+			const FClingInterpreterSession Session = Notebook.GetInterpreter();
 			if (!AreCellsSuccessful(*this, Notebook, 1) || !TestSnapshot(*this, Notebook, 12) ||
-				!BumpStateBetweenRuns(*this, Notebook))
+				!TestEqual(TEXT("Independent Run commands used the same session"), Session.GetId(), State->FirstSessionId) ||
+				!TestEqual(TEXT("Resolve the first cell's opaque scope after the second cell"),
+					Session.GetName(State->FirstScope, Error), FString(TEXT("UEClingNotebookTestScope"))) ||
+				!TestValue(*this, Notebook, TEXT("UEClingNotebookTestBumpState(7)"), 19))
 			{
 				return Finish();
 			}
 			State->AppendCell(TEXT("int UEClingNotebookTestAppend = (UEClingNotebookTestState += 3);\n"));
 			Notebook.RunCell(2);
 			break;
+		}
 
-		case 1:
+		case 2:
 			if (!AreCellsSuccessful(*this, Notebook, 2) || !TestSnapshot(*this, Notebook, 22))
 			{
 				return Finish();
@@ -135,17 +170,23 @@ bool FClingNotebookSequentialExecutionTest::RunTest(const FString&)
 			Notebook.RunToHere(2);
 			break;
 
-		case 2:
+		case 3:
+		{
 			if (!AreCellsSuccessful(*this, Notebook, 2) || !TestSnapshot(*this, Notebook, 17))
 			{
 				return Finish();
 			}
+			const FClingInterpreterSession Session = Notebook.GetInterpreter();
+			FString Error;
+			TestTrue(TEXT("Replay uses a fresh session and rejects scope handles from the previous one"),
+				Session.GetId() != State->FirstSessionId && Session.GetName(State->FirstScope, Error).IsEmpty() && !Error.IsEmpty());
 			State->AppendCell(TEXT("#error UECLING_NOTEBOOK_TEST_INTENTIONAL_FAILURE\n"));
 			State->AppendCell(TEXT("int UEClingNotebookTestTail = (UEClingNotebookTestState += 5);\n"));
 			Notebook.RunToHere(4);
 			break;
+		}
 
-		case 3:
+		case 4:
 		{
 			const FClingNotebookCellData& Failed = Notebook.Cells[3];
 			const FClingNotebookCellData& Skipped = Notebook.Cells[4];
@@ -165,7 +206,7 @@ bool FClingNotebookSequentialExecutionTest::RunTest(const FString&)
 			break;
 		}
 
-		case 4:
+		case 5:
 			if (AreCellsSuccessful(*this, Notebook, 4))
 			{
 				TestSnapshot(*this, Notebook, 23);

@@ -2,7 +2,9 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 
+#include "ClingInterpreterWorker.h"
 #include "ClingLog/ClingLog.h"
+#include "ClingFileScriptCompiler.h"
 #include "ClingScriptCache.h"
 #include "ClingSetting.h"
 #include "Containers/Ticker.h"
@@ -117,7 +119,7 @@ bool Start(const FRequest& Request, const FJsonObject& Profile, FJob& Job)
 	const FString PluginDir = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(TEXT("UECling"))->GetBaseDir());
 	const FString LLVM = PluginDir / TEXT("Source/ThirdParty/ClingLibrary/LLVM");
 	const FString Resource = LLVM / TEXT("lib/clang/22/include");
-	const FString Worker = LLVM / TEXT("bin/RelWithDebInfo/UEClingScriptCompiler.exe");
+	const FString Worker = FindClingCompilerWorker();
 	TArray<FString> SystemDirectories, LibraryDirectories, Libraries;
 	if (!Profile.TryGetNumberField(TEXT("version"), Format) || Format != 1 ||
 		!Profile.TryGetNumberField(TEXT("engine_changelist"), Changelist) ||
@@ -277,6 +279,10 @@ bool Tick(float)
 
 	if (Pending.IsSet())
 	{
+		if (ClingFileScripts::HasBuildWork())
+		{
+			return true;
+		}
 		FRequest Request = MoveTemp(Pending.GetValue());
 		Pending.Reset();
 		TSharedPtr<FJsonObject> Profile;
@@ -328,9 +334,15 @@ void ClingSavedScriptCompiler::Shutdown()
 	Running.Reset();
 }
 
+bool ClingSavedScriptCompiler::HasBuildWork()
+{
+	return Pending.IsSet() || Running.IsSet();
+}
+
 #else
 
 void ClingSavedScriptCompiler::Submit(const FString&, const FString&, const FString&) {}
 void ClingSavedScriptCompiler::Shutdown() {}
+bool ClingSavedScriptCompiler::HasBuildWork() { return false; }
 
 #endif

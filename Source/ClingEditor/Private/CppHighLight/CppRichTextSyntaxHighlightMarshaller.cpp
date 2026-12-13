@@ -7,7 +7,6 @@
 #include "Fonts/FontMeasure.h"
 #include "ClingRuntime.h"
 #include "ClingSemanticInfoProvider.h"
-#include "CppInterOp/CppInterOp.h"
 #include "UObject/UObjectIterator.h"
 #include "Internationalization/Regex.h"
 #include "Misc/Paths.h"
@@ -304,6 +303,16 @@ TSharedRef< FCppRichTextSyntaxHighlightMarshaller > FCppRichTextSyntaxHighlightM
 	return MakeShareable(new FCppRichTextSyntaxHighlightMarshaller(FSyntaxTokenizer::Create(TokenizerRules), InSyntaxTextStyle, InProvider));
 }
 
+TSharedRef<FCppRichTextSyntaxHighlightMarshaller> FCppRichTextSyntaxHighlightMarshaller::CreateForSource()
+{
+	// Typed assets need lexical highlighting before a Worker is ready. The
+	// marshaller holds a reference, so the empty provider outlives all tabs.
+	static const FClingSemanticInfoProvider Empty;
+	auto Result = Create(FSyntaxTextStyle::GetSyntaxTextStyle(), Empty);
+	Result->bUseDefaultProvider = false;
+	return Result;
+}
+
 FCppRichTextSyntaxHighlightMarshaller::~FCppRichTextSyntaxHighlightMarshaller()
 {
 
@@ -433,7 +442,7 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 	TArray<FTextLayout::FNewLineData> LinesToAdd;
 	LinesToAdd.Reserve(TokenizedLines.Num());
 	
-	const FClingSemanticInfoProvider& SemanticInfoProviderToUse = SemanticInfoProvider.IsReady() 
+	const FClingSemanticInfoProvider& SemanticInfoProviderToUse = !bUseDefaultProvider || SemanticInfoProvider.IsReady()
 		? SemanticInfoProvider:
 		*FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider();
 
@@ -704,30 +713,21 @@ FCppRichTextSyntaxHighlightMarshaller::FCppRichTextSyntaxHighlightMarshaller(
 FString FCppRichTextSyntaxHighlightMarshaller::TryFixIncludes(const FString& InCode)
 {
 	FClingRuntimeModule* Module = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime"));
-	if (!Module || !Module->BaseInterp.IsValid()) return InCode;
-
-	CppImpl::CppInterpWrapper& Wrapper = Module->BaseInterp;
-
-	// 1. 捕获 CppInterOp 的编译错误 (Clang 错误通常输出到 stderr)
-	Wrapper.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
-	Wrapper.Declare(TCHAR_TO_UTF8(*InCode), true);
-	thread_local FString FErrors;
-	FErrors.Reset();
-	Wrapper.EndStdStreamCapture([](const char* Result)
+	if (!Module)
 	{
-		FErrors = UTF8_TO_TCHAR(Result);
-	});
+		return InCode;
+	}
+	const FString Errors = Module->DiagnoseCppSource(InCode);
 
-	// 2. 使用正则表达式提取未定义的符号
 	TArray<FString> MissingSymbols;
 	{
 		FRegexPattern Pattern(TEXT("use of undeclared identifier '([^']*)'"));
-		FRegexMatcher Matcher(Pattern, FErrors);
+		FRegexMatcher Matcher(Pattern, Errors);
 		while (Matcher.FindNext()) { MissingSymbols.AddUnique(Matcher.GetCaptureGroup(1)); }
 	}
 	{
 		FRegexPattern Pattern(TEXT("unknown type name '([^']*)'"));
-		FRegexMatcher Matcher(Pattern, FErrors);
+		FRegexMatcher Matcher(Pattern, Errors);
 		while (Matcher.FindNext()) { MissingSymbols.AddUnique(Matcher.GetCaptureGroup(1)); }
 	}
 
@@ -738,10 +738,10 @@ FString FCppRichTextSyntaxHighlightMarshaller::TryFixIncludes(const FString& InC
 	for (const FString& Symbol : MissingSymbols)
 	{
 		// 策略 A: 利用 Unreal Engine 的反射系统寻找 U 类型
-		UStruct* FoundStruct = FindObject<UStruct>(nullptr, *Symbol, true);
-		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("U") + Symbol), true);
-		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("A") + Symbol), true);
-		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("F") + Symbol), true);
+		UStruct* FoundStruct = FindObject<UStruct>(nullptr, *Symbol, EFindObjectFlags::ExactClass);
+		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("U") + Symbol), EFindObjectFlags::ExactClass);
+		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("A") + Symbol), EFindObjectFlags::ExactClass);
+		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("F") + Symbol), EFindObjectFlags::ExactClass);
 
 		if (FoundStruct)
 		{
