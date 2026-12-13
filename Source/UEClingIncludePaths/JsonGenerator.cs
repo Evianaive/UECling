@@ -33,36 +33,20 @@ class GeneratedCodeModifier
 	void Modify()
 	{
 		string PluginRoot = Path.GetFullPath(Path.Combine(Factory.PluginModule!.BaseDirectory, "..", ".."));
-		string UBTPath = Path.Combine(Unreal.EngineDirectory.ToString(), "Binaries", "DotNET", "UnrealBuildTool", "UnrealBuildTool.exe");
 		if (Factory.Session.Manifest != null)
 		{
-			// string Target = Factory.Session.Manifest.TargetName;
-			// string Platform = BuildHostPlatform.Current.Platform.ToString();
-			// string? Project = Factory.Session.ProjectFile;
-
-			// string JsonFile = Path.Combine(Factory.PluginModule!.IncludeBase,"..","ModuleBuildInfos.json");
-			string BatFile = Path.Combine(PluginRoot, "ExportModuleBuildInfos.bat");
-			
+			// Launch UBT through the engine SDK even when the parent did not set DOTNET_ROOT.
+			string ExportArgs = File.ReadAllText(Path.Combine(PluginRoot, "ExportModuleBuildInfos.bat"));
 			string Result = UnrealBuildTool.Utils.RunLocalProcessAndReturnStdOut(
-				UBTPath,
-				// Utils.FormatCommandLine(new List<string>(new string[]
-				// {
-				// 	Target,Platform,"Development","-Mode=JsonExport","-Project="+Project,"-NoMutex","-OutputFile="+JsonFile
-				// }))
-				File.ReadAllText(BatFile)
-				);
-			// Factory.Session.LogInfo(Result);
-			// BatFile = Path.Combine(Factory.PluginModule!.IncludeBase,"..", "ExportCompileCommands.bat");
-			//
-			// Result = UnrealBuildTool.Utils.RunLocalProcessAndReturnStdOut(
-			// 	UBTPath,
-			// 	// Utils.FormatCommandLine(new List<string>(new string[]
-			// 	// {
-			// 	// 	Target,Platform,"Development","-Mode=JsonExport","-Project="+Project,"-NoMutex","-OutputFile="+JsonFile
-			// 	// }))
-			// 	File.ReadAllText(BatFile)
-			// );
+				Unreal.DotnetPath.FullName, $"\"{Unreal.UnrealBuildToolDllPath.FullName}\" {ExportArgs}",
+				ExitCode: out int ExitCode, LogOutput: false);
 			Factory.Session.LogInfo(Result);
+
+			FileInfo Output = new FileInfo(Path.Combine(PluginRoot, "ModuleBuildInfos.json"));
+			if (ExitCode != 0 || !Output.Exists || Output.Length == 0)
+			{
+				Factory.Session.LogError($"UECling JsonExport failed (exit {ExitCode}). Expected {Output.FullName}. See UBT output above.");
+			}
 		}
 		
 		// Create file of Generated Header Include Paths

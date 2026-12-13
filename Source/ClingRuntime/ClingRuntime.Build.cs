@@ -4,7 +4,6 @@ using UnrealBuildTool;
 using System.Reflection;
 using System.Collections.Generic;
 using System.IO;
-using UnrealBuildBase;
 
 public class ClingRuntime : ModuleRules
 {
@@ -17,11 +16,8 @@ public class ClingRuntime : ModuleRules
 		TargetRules TargetInner = (TargetRules) Field.GetValue(Target);
 		TargetInner.ExportPublicHeader = Path.GetFullPath(Path.Combine(ModuleDirectory, "..", "BuildGlobalDefines.h"));
 		
-		// Create Bat of runt UBT JsonExport mode
+		// Defer JsonExport to UHT. Running UBT here would recursively evaluate these rules.
 		string JsonFile = Path.Combine(ModuleDirectory,"..","..","ModuleBuildInfos.json");
-		string UBTPath = Path.Combine(Unreal.EngineDirectory.ToString(), "Binaries", "DotNET", "UnrealBuildTool", "UnrealBuildTool.exe");
-		// we can not run UnrealBuildTool.Utils.RunLocalProcessAndReturnStdOut(UBTPath,..) here!
-		// it will be called recursively!
 		File.WriteAllText(Path.Combine(ModuleDirectory,"..","..","ExportModuleBuildInfos.bat"),
 		Utils.FormatCommandLine(new List<string>(new string[]
 		{
