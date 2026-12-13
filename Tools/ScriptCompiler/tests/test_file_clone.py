@@ -23,7 +23,7 @@ class FileCloneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, FileClone() as parent, \
                 patch.object(Build, "typed_clones", True, create=True):
             root = Path(tmp).resolve()
-            src = root / "Scripts"
+            src = root / "Script files"
             src.mkdir()
             (src / "module.modulemap").write_text(
                 'module Core { header "Core.h" export * }\nmodule UI { header "Widget.h" export * }\n')
@@ -38,19 +38,29 @@ class FileCloneTests(unittest.TestCase):
             nodes = [dict(id=n, source=n+".cpp", include_dirs=["."], header_module_map="module.modulemap",
                           arguments=["-std=c++20"]) for n in ("Header", "Impl")]
             plan.write_text(json.dumps(dict(
-                version=1, directory=str(src), cache=str(root / "cache"), objects=nodes,
+                version=1, directory=str(src), cache=str(root / "cache with spaces"), objects=nodes,
                 worker=os.environ["UECLING_TEST_WORKER"],
                 win64_clone=dict(worker=os.environ["UECLING_TEST_CLONE_WORKER"], header="Empty.h", objects=["Impl"]))))
             log = []
             first = build_plan(plan, None, None, log.append, parent)["objects"]
             self.assertTrue(any("building cold module UI " in line for line in log), log)
-            self.assertEqual(len(list((root / "cache/pcm").rglob("*.pcm"))), 2)
+            cache = root / "cache with spaces/pcm"
+            modules = {f: f.stat().st_mtime_ns for f in cache.rglob("*.pcm")}
+            self.assertEqual(len(modules), 2)
             body.write_text('#include "Helper.h"\nint body(){return Size + 1;}\n')
             log.clear()
             second = build_plan(plan, None, None, log.append, parent)["objects"]
             self.assertEqual(first["Header"], second["Header"])
             self.assertNotEqual(first["Impl"], second["Impl"])
             self.assertTrue(any("file clone Impl.obj" in line for line in log), log)
+            # Direct Core import followed by an indirect import from UI used
+            # to load the very same PCM under two different Win64 spellings.
+            body.write_text('#include "Core.h"\n#include "Helper.h"\nint body(){return Size + N;}\n')
+            log.clear()
+            build_plan(plan, None, None, log.append, parent)
+            self.assertTrue(any("file clone Impl.obj" in line for line in log), log)
+            self.assertFalse(any("building cold" in line or "fallback" in line for line in log), log)
+            self.assertEqual({f: f.stat().st_mtime_ns for f in cache.rglob("*.pcm")}, modules)
             body.write_text('#include "Helper.h"\nint body(){return NotDeclared;}\n')
             log.clear()
             with self.assertRaises(FileDiagnostic):

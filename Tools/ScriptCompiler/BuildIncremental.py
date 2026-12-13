@@ -60,6 +60,12 @@ def write_response(path, arguments):
     path.write_text("\n".join(map(clang_argument, arguments)) + "\n", encoding="utf-8")
 
 
+def write_clone_response(path, arguments):
+    # FileCompileCloneWorker uses LLVM's TokenizeWindowsCommandLine.
+    # GNU response escaping doubles ordinary backslashes in that parser.
+    path.write_text(subprocess.list2cmdline(arguments) + "\n", encoding="utf-8")
+
+
 def configure_dynamic_crt(plan):
     """Opt in for the entire Win64 release plan, including PCH and generated TUs."""
     if "win64_dynamic_crt" not in plan:
@@ -608,7 +614,7 @@ class Build:
                             clone_args = readonly_module_args(arguments, module_inputs)
                         discovered = self.file_parent.compile(
                             self, self.clone_worker, self.clone_header, clone_args, key["inventory"],
-                            source, output, depfile, write_response, read_dependencies)
+                            source, output, depfile, write_clone_response, read_dependencies)
                     if discovered is None:
                         ordinary = list(arguments)
                         if clone:
@@ -743,7 +749,9 @@ def readonly_module_args(arguments, inputs):
     args.append("-fno-implicit-modules")
     for pcm in sorted(p for p in inputs if p.endswith(".pcm")):
         name = Path(pcm).stem.split("-")[0]
-        args.append(f"-fmodule-file={name}={Path(pcm).as_posix()}")
+        # Match the native spelling Clang records for indirect imports. A
+        # direct import followed by a transitive one must see a single PCM.
+        args.append(f"-fmodule-file={name}={Path(pcm)}")
     return args
 
 

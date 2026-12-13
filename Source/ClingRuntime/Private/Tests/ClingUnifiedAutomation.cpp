@@ -55,7 +55,8 @@ bool FClingUnifiedNotebookTest::RunTest(const FString&)
 			}
 			return Result.bSuccess;
 		};
-		if (!Cell(TEXT("#include \"Blueprint/UserWidget.h\"\n"
+		// Import CoreUObject directly before UMG imports it transitively.
+		if (!Cell(TEXT("#include \"UObject/Object.h\"\n#include \"Blueprint/UserWidget.h\"\n"
 			"template<class T> T ClingDouble(T V) { return V + V; }\n"
 			"int ClingBase() { return GetDefault<UUserWidget>()->GetWidgetFromName(NAME_None) == nullptr ? 21 : -1; }\n")) ||
 			!Cell(TEXT("int ClingNext() { return ClingDouble(ClingBase()); }\n")))
