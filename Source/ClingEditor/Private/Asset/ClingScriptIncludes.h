@@ -1,0 +1,39 @@
+#pragma once
+
+#include "Asset/ClingTypedScriptSource.h"
+
+namespace ClingTypedScriptAssets
+{
+// Offsets refer to the editor's LF-normalized source, including hidden lines.
+struct FIncludeBlock
+{
+	int32 End = 0;
+	int32 Lines = 0;
+	int32 Count = 0;
+	int32 Insert = 0;
+	bool bSafe = true;
+	TSet<FString> Paths;
+};
+
+FIncludeBlock ReadIncludes(const FString& Text);
+struct FIncludeEdit
+{
+	int32 Offset = 0;
+	int32 Line = 0;
+	int32 Count = 0;
+	FString Insert;
+	FString Ambiguous;
+};
+
+// Only the editor reads this index. Dirty buffers override matching disk files.
+struct FScriptHeaderIndex
+{
+	void Scan(const FString& Directory);
+	void Refresh(const FString& File);
+	FString Root;
+	TMap<FString, TSet<FString>> ByFile;
+};
+
+FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FString& Before, const FString& Now,
+	const FScriptHeaderIndex* Index = nullptr);
+}

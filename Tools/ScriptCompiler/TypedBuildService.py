@@ -13,7 +13,7 @@ import traceback
 
 from BuildIncremental import write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
-from CreateTypedProfile import create, discover_sources
+from CreateTypedProfile import create, discover_package
 from FileClone import FileClone
 
 
@@ -35,10 +35,10 @@ def ensure_profile(project, job_root, fast):
     scripts = project.parent / "Scripts"
     if not scripts.is_dir():
         raise ValueError(f"Create a script header and implementation under {scripts}")
-    header, sources = discover_sources(scripts)
+    header, sources, additional = discover_package(scripts)
     tools = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo"
     worker = tools / "UEClingScriptCompiler.exe"
-    profile = create(project, worker, header, sources, fast=fast)
+    profile = create(project, worker, header, sources, fast=fast, additional_headers=additional)
     profile["directory"] = str(project.parent)
     clone = tools / "UEClingFileCompileCloneWorker.exe"
     if clone.is_file():
@@ -109,7 +109,7 @@ class EditorBuild(TypedBuild):
         print(message, file=sys.stderr, flush=True)
 
 
-def run_job(project, job_root, job, parent, fast, native_search=None, linker=None):
+def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -128,6 +128,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             # their one-shot linker unless this is a plugin-owned profile.
             if profile_path.parent == job_root:
                 build.linker = linker
+                build.uht_host = uht_host
                 build.versioned_images = True
                 build.batch_reflection = True
                 build.track_resolved_native_headers = True
@@ -167,6 +168,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
 def serve(project, session, owner, fast):
     from FileLinker import FileLinker
     from NativeSearch import NativeSearch
+    from NativeUhtHost import UhtHost
     native_search = NativeSearch()
     root = project.parent / "Saved/UECling/FileScripts"
     if session.parent != root or not re.fullmatch("service-[0-9a-fA-F]{32}", session.name):
@@ -181,7 +183,7 @@ def serve(project, session, owner, fast):
         raise ctypes.WinError(ctypes.get_last_error())
     request = session / "request"
     try:
-        with FileClone() as parent, FileLinker() as linker:
+        with FileClone() as parent, FileLinker() as linker, UhtHost() as uht_host:
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
                     time.sleep(0.015)
@@ -192,7 +194,7 @@ def serve(project, session, owner, fast):
                     raise ValueError("Invalid job ID")
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
-                run_job(project, root, job, parent, fast, native_search, linker)
+                run_job(project, root, job, parent, fast, native_search, linker, uht_host)
     finally:
         win.CloseHandle(handle)
 

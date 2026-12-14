@@ -10,10 +10,26 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BinaryUsn import BinaryUsnCache
 from BuildIncremental import Build, build_plan, configure_dynamic_crt, digest, read_dependencies
-from GenerateHeaderModules import generate
+from GenerateHeaderModules import generate, parse_includes
 
 
 class HeaderModuleTests(unittest.TestCase):
+    def test_resolve_real_relative_script_includes_without_relaxing_maps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            nested = root / "Widgets"
+            nested.mkdir()
+            parent = root / "Base.h"
+            parent.touch()
+            trace = f".. {nested / '..' / parent.name}\n"
+            self.assertEqual(list(parse_includes(trace, resolve_parents=True)), [(2, parent)])
+            with self.assertRaises(ValueError):
+                list(parse_includes(trace))
+            with self.assertRaises(ValueError):
+                list(parse_includes(". ../Unknown.h", resolve_parents=True))
+            with self.assertRaises(FileNotFoundError):
+                list(parse_includes(trace.replace("Base.h", "Missing.h"), resolve_parents=True))
+
     def test_missing_include_parent_reports_trace_and_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "missing-level.log"

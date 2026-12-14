@@ -1,6 +1,3 @@
-using System;
-using System.IO;
-using System.Linq;
 using UnrealBuildTool;
 
 public class ClingEditor : ModuleRules
@@ -9,20 +6,7 @@ public class ClingEditor : ModuleRules
     {
         PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
 
-        // Only the project-local plugin with the hosted document API is compatible.
-        // Projects without it keep the original Slate editor and no link dependency.
-        bool WithCppEditor = Target.Platform == UnrealTargetPlatform.Win64 && Target.ProjectFile != null
-            && !Target.DisablePlugins.Contains("UECppEditor", StringComparer.OrdinalIgnoreCase)
-            && File.Exists(Path.Combine(Target.ProjectFile.Directory.FullName, "Plugins", "UECppEditor",
-                "Source", "CppEditorSlate", "Public", "CppEditorHost.h"))
-            && !(ProjectDescriptor.FromFile(Target.ProjectFile).Plugins?.Any(p =>
-                p.Name.Equals("UECppEditor", StringComparison.OrdinalIgnoreCase) && !p.bEnabled) ?? false);
-        PrivateDefinitions.Add("WITH_UECLING_CPP_EDITOR=" + (WithCppEditor ? "1" : "0"));
-        if (WithCppEditor)
-        {
-            PrivateDependencyModuleNames.Add("CppEditorSlate");
-        }
-
+        // Optional code editors register a versioned feature at runtime.
         PublicDependencyModuleNames.AddRange(
             new string[]
             {
@@ -44,6 +28,7 @@ public class ClingEditor : ModuleRules
                 "Json",
                 "EngineSettings",
                 "PropertyEditor",
+                "Projects",
                 "ClingLibrary",
                 "DeveloperSettings", 
                 "ClingKismet",

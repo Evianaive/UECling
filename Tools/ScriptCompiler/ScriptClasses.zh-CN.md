@@ -1,0 +1,88 @@
+# 在 UECling 里写 C++ 脚本类
+
+本文适用于 UE 5.9 Win64 Development Editor 集成版。需要可构建的 C++ 工程、Visual Studio C++ 工具链、Windows SDK、引擎配套的 .NET SDK 和 Python 3.12 以上版本。测试用的是 CL 61469031 和引擎自带的 Python 3.13。
+
+## 编辑同一份源码
+
+1. 从 [UECling 集成预览](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-authoring-20261214) 下载 `UECling-UE5.9-Win64.zip`，解压到项目 `Plugins`，确认存在 `Plugins/UECling/UECling.uplugin`。这个包已含配套的编译器工具。使用对应标签源码时，可单独下载 `clangCppInterOp.zip` 解压到插件根目录。
+2. 启用 UECling，构建工程的 Win64 Development Editor 目标。UBT 和 UHT 导出当前目标的编译环境、公共类型和依赖关系。更换引擎、原生插件或构建目标后重新构建。
+3. 在内容浏览器创建 **Miscellaneous → UECling Typed Script** 并打开。空工程可点 **Create Script Draft**。第一次 **Save and Build** 才把草稿写进项目的 `Scripts/`。已有源码也可以先放在这个目录，再创建资产。
+4. 在 UE 内的源码页或外部 IDE 中修改相同的 UTF-8 文件。**Ctrl+S** 保存，**F7** 保存并编译，外部保存也可触发构建。源码有未保存改动时，外部修改会提示冲突。先保留自己的改动，再重新加载。编译失败时点击诊断跳到相应文件和行。
+5. 状态变为 **Active** 后，类注册到 `/Script/<项目名>Scripts`。保持包名和类名稳定。可从蓝图调用公开函数，或从其他脚本通过普通 C++ 语法访问。
+
+已有 `Config/UEClingTypedScripts.json` 的项目优先使用手动配置。自动模式无需为脚本手写这个文件、Build.cs、UMG 依赖或逐函数绑定。自动配置和每次构建记录在 `Saved/UECling/FileScripts/`，可从 **Build Log** 查到当前日志。
+
+## 最小例子
+
+在 `Scripts/ScriptGreeting.h` 中写标准 UE 反射声明。文件名、`.generated.h` 和实现文件的基本名称要一致。
+
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "UObject/Object.h"
+#include "ScriptGreeting.generated.h"
+
+UCLASS(BlueprintType, Blueprintable)
+class UScriptGreeting : public UObject
+{
+    GENERATED_BODY()
+public:
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Script")
+    FString Prefix = TEXT("Hello, ");
+
+    UFUNCTION(BlueprintCallable, Category="Script")
+    FString Greet(const FString& Name) const;
+};
+```
+
+在 `Scripts/ScriptGreeting.cpp` 中写实现。
+
+```cpp
+#include "ScriptGreeting.h"
+
+FString UScriptGreeting::Greet(const FString& Name) const
+{
+    return Prefix + Name;
+}
+```
+
+[ScriptRich.h](examples/NativeReflection/ScriptRich.h) 和 [ScriptRich.cpp](examples/NativeReflection/ScriptRich.cpp) 是包含多参数、输出参数、容器、枚举、结构、动态多播委托、静态函数和蓝图事件的实测示例。只复制这对文件即可独立使用。要测试跨文件继承，再把 [Widgets](examples/NativeReflection/Widgets) 子目录连同目录结构复制到同一项目的 `Scripts` 下。
+
+## 让 UE 编辑器处理 include
+
+- **Show includes** 展开文件头，**Fold includes** 收起安全的连续 include 区域。磁盘文件保留完整内容。编辑器中的行号跳转和诊断按原文件坐标处理。
+- **Auto include** 在 UE 内编辑时跟踪新出现的类型。输入 `UUserWidget* Widget;` 时，唯一匹配会加入 `#include "Blueprint/UserWidget.h"`。头文件内的 `.generated.h` 保持最后。可以展开检查、手动调整或关闭自动补齐。
+- 候选来自目标内的 UE 和项目公共反射类型、常用 C++ 模板、项目 `Scripts` 目录内已打开及未打开的头文件。只为确定的用法补齐。重名、宏环境、条件编译、显式前置声明、复杂文件头及未知类型需要手工处理。
+- 编译阶段按已保存的源码执行。不会在编译前偷偷补写源文件。外部 IDE 的自动 include 由该 IDE 控制。
+
+## 安装可选的增强编辑器
+
+内置编辑器可以直接编辑、保存、编译、补 include 和跳转错误。点 **Get UECppEditor** 或下载 [UECppEditor 0.2.0 源码包](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59)。关闭 Editor，把压缩包解压到工程 `Plugins`，在项目根目录运行以下命令，替换为实际引擎根目录。
+
+```powershell
+& .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
+```
+
+公开包包含源码，首次需本地构建。已有同引擎兼容二进制的用户只需安装、启用并重启。UECling 在运行时发现增强编辑器。无需为此重编本版 UECling。显式禁用 UECppEditor 或传入 `-UEClingBasicEditor` 可使用内置视图。
+
+不加 `-WithClice` 仍可用增强文本视图。语言功能依赖外部 clice 和首次成功构建生成的 `Saved/UECling/FileScripts/compile_commands.json`。可通过 `UECPPEDITOR_CLICE` 或 `-Clice="D:/Tools/clice/bin/clice.exe"` 指向已有程序。用 **F12** 跳转定义，**Alt+左/右** 往返，**Ctrl+Space** 请求补全。参考 [UECppEditor 安装与许可说明](https://github.com/Evianaive/UECppEditor/blob/v0.2.0-ue59/README.md)。
+
+## 反射生成与热更新
+
+- 单个简单的 UObject 头仍可走已有生成器，保留它支持的整数默认值更新和受限字段迁移。复杂反射签名、其他基类和多个反射头交由目标引擎的 UnrealHeaderTool（UHT）解析。手写配置的一个注册项可选择 `reflection` 为 `auto`、`uht` 或 `typed`。原生 UHT 路径需要匹配的 `win64_ue_modules` 目标导出和 UE 5.9 的 Params 生成格式。
+- 使用多文件时，至少保留一对含 UCLASS 的同名 `.h` 和 `.cpp`。每个反射头最后 include 自己的 `.generated.h`，各文件夹的反射头基本名必须唯一，各 .cpp 的基本名也要唯一。类之间写正常的 include。脚本仍属同一个包和 DLL。自动模式会重新发现这些文件，修改文件集合后在资产中重新加载。手写计划可在同一个 `typed_headers[0]` 里用 `additional_headers` 列出附加头文件，并声明对应对象和链接输入。
+- UHT 在独立的 .NET 进程使用引擎的 `UhtSession.Run`。每次生成使用新的会话，复用已加载的 UHT 程序集、类型表和配置。宿主不可用时尝试引擎自带的 UBT UHT 模式。临时清单只允许脚本模块写出生成代码，原目标模块只读。目标依赖索引失配时使用完整目标。若需强制完整目标进行对照，在启动 Editor 前设置环境变量 `UECLING_UHT_FULL_TARGET=1`。
+- 生成位置由临时清单的 `OutputDirectory` 和 `GeneratedCPPFilenameBase` 指定。按需在 `Saved/UECling/TypedActions-<包名>/generate-registration/<代次>/<core|indexed|target>/uht/` 生成每个头自己的 `.generated.h` 和 `.gen.cpp`、每个包的 `.init.gen.cpp` 等文件。稳定头文件搜索位置为同一缓存的 `typed-current/<指纹>/`。不要把生成文件复制到 Scripts，或提交构建缓存。
+- UHT 可以只写一个脚本头的结果，同时需要理解父类和属性所依赖的 UE 类型。配套依赖索引从原目标选出这些输入。多个反射头共用一次生成，注册代码作为单独的编译单元与各自的实现对象链接。只改 .cpp 通常复用整份注册和已有的原生 PCM。
+- 首次安装由 UECling 在游戏线程登记类型。兼容的方法更新会维护现有类和实例，并更新反射函数入口。已构造对象的普通 C++ 虚表、构造默认值、未反射的状态等没有通用迁移保证。布局、类集合、关键声明或原生 ABI 变化时请按提示重启。UECling 不热更原生 UE 模块。
+- 编译器、UHT 和链接器在进程外运行。通过检查的本机脚本代码最终在 UE 内执行。只运行可信脚本，避免在 DLL 静态初始化阶段创建 UObject 或做持久性操作。编译失败不会替换正在使用的上一版。插件没有为任意脚本运行错误提供隔离。
+
+## 本机计时参考
+
+在 UE 5.9 CL 61469031 的 Win64 样本中，基础类仅向 UHT 提供 72 个 CoreUObject 头和一个脚本头。常驻宿主预热后，单次 UHT 中位约 230 毫秒。给该类增加 `TObjectPtr<UUserWidget>` 后，依赖涉及 23 个原生模块，共读取 607 个头。预热 UHT 约 2 秒，全目标对照约 21.6 秒。五份 UHT 原始输出逐字节一致。这些时间单独计算反射生成，不包括编译、链接或启动 Editor。
+
+该 UMG 样本第一次创建 6 个原生 PCM 的完整脚本构建约 55 秒。加一个 FName 属性并重启时，复用了全部 6 个，脚本构建约 8.2 秒。接下来只改函数体，同一编辑器内四次构建约 1.06–1.08 秒，同一对象的输出从 15 依次变成 42、43、44、45。时间取自脚本构建服务，未计入编辑器轮询和调用。不同模块、缓存和机器会改变结果。
+
+双头文件的 [ScriptBoard](examples/NativeReflection/Widgets/ScriptBoard.cpp) 例子中，UMG 只在子类出现。新工程需要分别准备父类、子类和注册代码的原生编译环境。本机首次创建 14 个 PCM 的脚本构建为 124.2 秒。随后修改父类方法体，子类对象通过正常 C++ 调用获得新的结果。四次热编辑服务用时中位 963 毫秒，从 UE 入队到状态变为 Active 的中位数为 1,014 毫秒。重新打开同一工程复测分别为 971 和 1,021 毫秒。首次准备、脚本构建和编辑器生效分别计时，无法保证所有项目都在一秒内。
+
+更多用法见 [Win64 工作流](TypedProfile.md) 和 [生成器范围](AuthoringTypedScript.md)。

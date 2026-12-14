@@ -16,9 +16,7 @@
 #include "Misc/ScopeExit.h"
 #include "HAL/FileManager.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
-#if WITH_UECLING_CPP_EDITOR
-#include "SCppEditor.h"
-#endif
+#include "Asset/ClingCppEditorHost.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/StructOnScope.h"
@@ -141,7 +139,6 @@ struct FClingTypedEditorProbe
 			Test.AddError(TEXT("Missing Slate source tab or buffer"));
 			return Finish(Test);
 		}
-#if WITH_UECLING_CPP_EDITOR
 		if (Step == 0 && bHeaderCase && FParse::Param(FCommandLine::Get(), TEXT("UEClingTestLanguage")))
 		{
 			if (!Editor.CppEditor)
@@ -182,7 +179,7 @@ struct FClingTypedEditorProbe
 			}
 			TArray<FString> Lines;
 			Editor.Sources[0].Text.ParseIntoArrayLines(Lines, false);
-			const int32 Row = Widget->GetCursorLocation().GetLineIndex();
+			const int32 Row = Editor.FileCaret().GetLineIndex();
 			if (!Test.TestTrue(TEXT("F12 goes to the declaration in the header"),
 				bRequestedDefinition && Lines.IsValidIndex(Row) && Lines[Row].Contains(TEXT("int32 Value = 7;"))))
 			{
@@ -190,29 +187,23 @@ struct FClingTypedEditorProbe
 			}
 			Test.AddInfo(FString::Printf(TEXT("clice definition CounterTypes.cpp -> CounterTypes.h:%d"), Row + 1));
 			const FModifierKeysState Alt(false, false, false, false, true, false, false, false, false);
-			Test.TestTrue(TEXT("Handle the Alt-left chord"), Editor.CppEditor->OnPreviewKeyDown(
-				Editor.CppEditor->GetCachedGeometry(), FKeyEvent(EKeys::Left, Alt, 0, false, 0, 0)).IsEventHandled());
+			Test.TestTrue(TEXT("Handle the Alt-left chord"), Editor.CppEditor->GetWidget()->OnPreviewKeyDown(
+				Editor.CppEditor->GetWidget()->GetCachedGeometry(), FKeyEvent(EKeys::Left, Alt, 0, false, 0, 0)).IsEventHandled());
 			Test.TestEqual(TEXT("Alt-left returns to the implementation"), Editor.SelectedSource, 1);
-			Editor.CppEditor->OnPreviewKeyDown(Editor.CppEditor->GetCachedGeometry(), FKeyEvent(EKeys::Right, Alt, 0, false, 0, 0));
+			Editor.CppEditor->GetWidget()->OnPreviewKeyDown(Editor.CppEditor->GetWidget()->GetCachedGeometry(), FKeyEvent(EKeys::Right, Alt, 0, false, 0, 0));
 			Test.TestEqual(TEXT("Alt-right returns to the declaration"), Editor.SelectedSource, 0);
-			Test.TestEqual(TEXT("History restores the declaration's line"), Widget->GetCursorLocation().GetLineIndex(), Row);
+			Test.TestEqual(TEXT("History restores the declaration's line"), Editor.FileCaret().GetLineIndex(), Row);
 		}
-#endif
 		LastJob = Status.JobId;
 		if (Step == 0)
 		{
 			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestCppEditor")))
 			{
-#if WITH_UECLING_CPP_EDITOR
 				if (!Test.TestTrue(TEXT("UECppEditor controls the active widget"), Editor.CppEditor && Editor.CppEditor->GetTextWidget() == Widget))
 				{
 					return Finish(Test);
 				}
 				Test.AddInfo(TEXT("Hosted UECppEditor uses the asset's source buffers."));
-#else
-				Test.AddError(TEXT("This target does not include UECppEditor"));
-				return Finish(Test);
-#endif
 			}
 			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor")))
 			{
@@ -220,6 +211,7 @@ struct FClingTypedEditorProbe
 			}
 			Initial = Status.ActiveGeneration;
 			Editor.SelectSource(1);
+			Editor.ExpandIncludes(); // This probe replaces the whole translation unit.
 			Original = Editor.Sources[1].Text;
 			const FString Body = TEXT("return Value + Delta;");
 			const int32 Start = Original.Find(Body, ESearchCase::CaseSensitive);
@@ -232,7 +224,7 @@ struct FClingTypedEditorProbe
 			if (bHeaderCase)
 			{
 				OriginalHeader = Editor.Sources[0].Text;
-				UnsupportedHeader = OriginalHeader.Replace(TEXT("float MyInt"), TEXT("double MyInt"), ESearchCase::CaseSensitive);
+				UnsupportedHeader = OriginalHeader.Replace(TEXT("float MyInt"), TEXT("FUnknownScriptField MyInt"), ESearchCase::CaseSensitive);
 				if (UnsupportedHeader.Equals(OriginalHeader, ESearchCase::CaseSensitive) ||
 					!FFileHelper::LoadFileToArray(HeaderBytes, *Header))
 				{
@@ -241,12 +233,11 @@ struct FClingTypedEditorProbe
 				}
 				Widget->SetText(FText::FromString(Fixed));
 				Editor.SelectSource(0);
-#if WITH_UECLING_CPP_EDITOR
 				if (Editor.CppEditor)
 				{
 					Test.TestTrue(TEXT("The host sees an unsaved edit in a background tab"), Editor.CppEditor->HasUnsavedChanges());
 				}
-#endif
+				Editor.ExpandIncludes();
 				Widget->SetText(FText::FromString(UnsupportedHeader));
 				Editor.SelectSource(1);
 				if (!Test.TestTrue(TEXT("Both drafts survived switching tabs"),
@@ -255,11 +246,7 @@ struct FClingTypedEditorProbe
 				{
 					return Finish(Test);
 				}
-#if WITH_UECLING_CPP_EDITOR
 				const bool bSaved = Editor.CppEditor ? Editor.CppEditor->SaveDocument() : Editor.SaveSourceEdits();
-#else
-				const bool bSaved = Editor.SaveSourceEdits();
-#endif
 				if (!Test.TestTrue(TEXT("One save publishes the header and implementation"), bSaved && !Editor.HasSourceEdits()))
 				{
 					return Finish(Test);
@@ -278,14 +265,14 @@ struct FClingTypedEditorProbe
 			Editor.ShowFind(false, true);
 			Editor.SearchBox->SetText(FText::FromString(TEXT("5")));
 			Editor.FindNext(false);
-			Test.TestEqual(TEXT("Go to line uses one-based line numbers"), Widget->GetCursorLocation().GetLineIndex(), 4);
+			Test.TestEqual(TEXT("Go to line uses one-based line numbers"), Editor.FileCaret().GetLineIndex(), 4);
 			Editor.SelectSource(0);
 			Editor.SelectSource(1);
-			Test.TestEqual(TEXT("Caret survives a tab switch"), Widget->GetCursorLocation().GetLineIndex(), 4);
+			Test.TestEqual(TEXT("Caret survives a tab switch"), Editor.FileCaret().GetLineIndex(), 4);
 			Editor.SelectSource(0);
 			Test.TestTrue(TEXT("Return to the in-memory implementation via navigation"),
 				Editor.NavigateToSource(FPaths::ConvertRelativePathToFull(Path), 3, 0));
-			Test.TestEqual(TEXT("Navigation uses a zero-based line"), Widget->GetCursorLocation().GetLineIndex(), 3);
+			Test.TestEqual(TEXT("Navigation uses a zero-based line"), Editor.FileCaret().GetLineIndex(), 3);
 			Widget->SetText(FText::FromString(Original.Replace(TEXT("Delta"), TEXT("delta"), ESearchCase::CaseSensitive)));
 			Test.TestTrue(TEXT("Case-only C++ changes are edits"), Editor.HasSourceEdits());
 			Broken = Original.Left(Start) + TEXT("/*测试*/ return Value + MissingOne + MissingTwo;") + Original.Mid(Start + Body.Len());
@@ -304,7 +291,7 @@ struct FClingTypedEditorProbe
 			{
 				const auto* Issue = Status.Diagnostics.FindByPredicate([](const auto& Item)
 				{
-					return Item.File.EndsWith(TEXT("CounterTypes.h")) && Item.Line > 0 && Item.Message.Contains(TEXT("int32 or float"));
+					return Item.File.EndsWith(TEXT("CounterTypes.h")) && Item.Line > 0 && Item.Message.Contains(TEXT("FUnknownScriptField"));
 				});
 				if (!Test.TestTrue(TEXT("The reflected type error has its own header location"), Issue != nullptr))
 				{
@@ -312,8 +299,8 @@ struct FClingTypedEditorProbe
 				}
 				Editor.GoToDiagnostic(*Issue);
 				Test.TestEqual(TEXT("Diagnostic selects the header"), Editor.SelectedSource, 0);
-				Test.TestEqual(TEXT("Reflection diagnostic line"), Widget->GetCursorLocation().GetLineIndex(), Issue->Line - 1);
-				Test.AddInfo(FString::Printf(TEXT("Rejected double at CounterTypes.h:%d, original object still returned 12."), Issue->Line));
+				Test.TestEqual(TEXT("Reflection diagnostic line"), Editor.FileCaret().GetLineIndex(), Issue->Line - 1);
+				Test.AddInfo(FString::Printf(TEXT("Rejected unknown type at CounterTypes.h:%d, original object still returned 12."), Issue->Line));
 				Widget->SetText(FText::FromString(OriginalHeader));
 				if (!Test.TestTrue(TEXT("Correct the property to float"), Editor.SaveSourceEdits()))
 				{
@@ -334,10 +321,10 @@ struct FClingTypedEditorProbe
 			TArray<FString> Lines;
 			Broken.ParseIntoArrayLines(Lines, false);
 			Test.TestEqual(TEXT("Diagnostic activates its implementation tab"), Editor.SelectedSource, 1);
-			Test.TestEqual(TEXT("Diagnostic line"), Widget->GetCursorLocation().GetLineIndex(), Issue->Line - 1);
+			Test.TestEqual(TEXT("Diagnostic line"), Editor.FileCaret().GetLineIndex(), Issue->Line - 1);
 			if (Lines.IsValidIndex(Issue->Line - 1))
 			{
-				Test.TestEqual(TEXT("Diagnostic column after UTF-8 comment"), Widget->GetCursorLocation().GetOffset(),
+				Test.TestEqual(TEXT("Diagnostic column after UTF-8 comment"), Editor.FileCaret().GetOffset(),
 					Lines[Issue->Line - 1].Find(TEXT("MissingOne")));
 			}
 			Test.AddInfo(FString::Printf(TEXT("Retained %s, %d diagnostics, jumped to %d:%d"), *Initial.Left(8), Editor.IssueCount, Issue->Line, Issue->Column));
@@ -477,7 +464,7 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 				return Finish(Test);
 			}
 			Editor->SelectSource(1);
-			Editor->SourceEditor->SetText(FText::FromString(Editor->Sources[1].Text.Replace(
+			Editor->SourceEditor->SetText(FText::FromString(Editor->Sources[1].Text.Mid(Editor->HiddenPrefix.Len()).Replace(
 				TEXT("Value + Delta;"), TEXT("Value + Delta + 30;"))));
 			if (!Test.TestTrue(TEXT("Save the edited method"), Editor->HasSourceEdits() && Editor->SaveSourceEdits()))
 			{

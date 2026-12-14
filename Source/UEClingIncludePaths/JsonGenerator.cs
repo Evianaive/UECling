@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using EpicGames.Core;
@@ -61,7 +62,111 @@ class GeneratedCodeModifier
 			GeneratedHeaderPaths.Add(package.Module.OutputDirectory);
 		}
 		File.WriteAllLines(GeneratedHeaderPathsFile,GeneratedHeaderPaths);
+#if UE_5_5_OR_LATER
+		ExportScriptTypeHeaders(PluginRoot);
+#endif
+#if UE_5_9_OR_LATER
+		ExportScriptDependencies(PluginRoot);
+#endif
 	}
+
+#if UE_5_9_OR_LATER
+	// UHT can resolve types that never need a registered singleton in the
+	// generated C++. In particular, track object pointers, Within, nested
+	// container elements, and TInstancedStruct's argument explicitly.
+	static IEnumerable<UhtHeaderFile> TypeDependencies(UhtType type)
+	{
+		if (type is UhtClass cls && cls.ClassWithin != null) yield return cls.ClassWithin.HeaderFile;
+		if (type is UhtStruct st)
+		{
+			if (st.Super != null) yield return st.Super.HeaderFile;
+			foreach (var b in st.Bases) yield return b.HeaderFile;
+		}
+		if (type is UhtProperty p)
+		{
+			foreach (var reference in p.EnumerateReferencedTypes())
+				if (reference != null && reference is not UhtPackage) yield return reference.HeaderFile;
+			if (p is UhtTemplateStructProperty wrapper) yield return wrapper.TemplateArgumentStruct.HeaderFile;
+			if (p is UhtContainerBaseProperty container)
+				foreach (var h in TypeDependencies(container.ValueProperty)) yield return h;
+			if (p is UhtMapProperty map)
+				foreach (var h in TypeDependencies(map.KeyProperty)) yield return h;
+		}
+		foreach (var child in type.Children)
+			foreach (var h in TypeDependencies(child)) yield return h;
+	}
+
+	static IEnumerable<UhtHeaderFile> HeaderDependencies(UhtHeaderFile header)
+	{
+		const UhtSingletonTypeFlag kinds = UhtSingletonTypeFlag.Registered | UhtSingletonTypeFlag.Unregistered
+			| UhtSingletonTypeFlag.ConstInit | UhtSingletonTypeFlag.Statics;
+		foreach (var obj in header.References.InternalObjects.SortReferences(kinds)
+			.Concat(header.References.ExternalObjects.SortReferences(kinds)))
+			if (obj is not UhtPackage) yield return obj.HeaderFile;
+		foreach (var field in header.References.ForwardDeclarations) yield return field.HeaderFile;
+		foreach (var child in header.Children)
+			foreach (var dependency in TypeDependencies(child)) yield return dependency;
+	}
+
+	void ExportScriptDependencies(string pluginRoot)
+	{
+		string? manifest = Factory.Session.ManifestFile?.MessageSource?.MessageFullFilePath;
+		if (String.IsNullOrEmpty(manifest) || !File.Exists(manifest)) return;
+		var headers = Factory.Session.HeaderFiles.OrderBy(h => h.FilePath, StringComparer.Ordinal).ToArray();
+		var ids = headers.Select((h, id) => (h, id)).ToDictionary(pair => pair.h, pair => pair.id);
+		var rows = new StringBuilder();
+		string fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(manifest)));
+		rows.Append("UEClingUHT1\t").Append(fingerprint).Append('\t').Append(headers.Length).Append('\n');
+		foreach (var h in headers)
+		{
+			var references = HeaderDependencies(h).Where(r => r != h).Select(r => ids[r]).Distinct().OrderBy(id => id);
+			var names = h.Children.Select(t => t.SourceName).Distinct().OrderBy(t => t, StringComparer.Ordinal);
+			rows.Append(h.FilePath).Append('\t').Append(String.Join("|", names)).Append('\t')
+				.Append(String.Join(",", references)).Append('\n');
+		}
+		string output = Path.Combine(pluginRoot, "UEClingUhtDependencies.tsv");
+		string content = rows.ToString();
+		if (!File.Exists(output) || File.ReadAllText(output) != content)
+		{
+			File.WriteAllText(output, content, new UTF8Encoding(false));
+		}
+	}
+#endif
+
+#if UE_5_5_OR_LATER
+	// One public header may declare many types. Keep collisions for the
+	// editor to reject instead of guessing from the order of the modules.
+	void ExportScriptTypeHeaders(string pluginRoot)
+	{
+		SortedSet<string> rows = new(StringComparer.Ordinal);
+		foreach (UhtHeaderFile header in Factory.Session.HeaderFiles)
+		{
+			if (header.HeaderFileType is not (UhtHeaderFileType.Public or UhtHeaderFileType.Classes))
+			{
+				continue;
+			}
+			string include = header.IncludeFilePath.Replace('\\', '/');
+			if (String.IsNullOrEmpty(include) || include.EndsWith("NoExportTypes.h", StringComparison.OrdinalIgnoreCase)
+				|| Path.IsPathRooted(include) || include.Split('/').Contains(".."))
+			{
+				continue;
+			}
+			foreach (UhtType type in header.Children)
+			{
+				if (type is UhtClass or UhtScriptStruct or UhtEnum)
+				{
+					rows.Add($"{type.SourceName}\t{include}\t{header.Module.Module.Name}");
+				}
+			}
+		}
+		string output = Path.Combine(pluginRoot, "UEClingTypeHeaders.tsv");
+		string content = String.Join("\n", rows) + "\n";
+		if (!File.Exists(output) || File.ReadAllText(output) != content)
+		{
+			File.WriteAllText(output, content, new UTF8Encoding(false));
+		}
+	}
+#endif
 
 	void ModifyHeaderGenFile(UhtHeaderFile headerFile)
 	{

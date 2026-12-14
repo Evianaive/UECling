@@ -100,7 +100,7 @@ class ModuleIndex:
         # are compilation inputs, not necessarily script link dependencies.
         native_depth = None
         entries = []
-        for depth, path in parse_includes(data.decode("utf-8", errors="replace")):
+        for depth, path in parse_includes(data.decode("utf-8", errors="replace"), resolve_parents=True):
             if native_depth and depth > native_depth:
                 continue
             native_depth = None
@@ -125,7 +125,7 @@ class ModuleIndex:
                 selected.add(item["module"])
         return sorted(selected)
 
-    def expand(self, node, names):
+    def expand(self, node, names, *, native_search=None, cache=None):
         args = node.setdefault("arguments", [])
         defined = {arg[2:].split("=")[0] for arg in args if arg.startswith(("-D", "-U"))}
         paths = {Path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
@@ -147,8 +147,13 @@ class ModuleIndex:
             for key, values in (("include_dirs", roots),
                                 ("system_include_dirs", module.get("PublicSystemIncludePaths", []))):
                 for value in values:
-                    if Path(value) not in paths and Path(value).is_dir():
-                        paths.add(Path(value))
+                    path = Path(value)
+                    if path in paths:
+                        continue
+                    # Only skip is_dir() for a canonical root whose directory
+                    # and ancestors are covered by this build's journal delta.
+                    if ((native_search and native_search.resolved_directory(path, cache)) or path.is_dir()):
+                        paths.add(path)
                         node.setdefault(key, []).append(value)
             if name not in full:
                 continue
@@ -211,10 +216,27 @@ def plain_prefix(source):
         return match[0].decode("ascii")
 
 
+def scan_identity(source, registration_directory):
+    # Generated UHT code has interleaved directives. Only the driver's
+    # immutable registration output can opt into a full-file scan key.
+    # Its actual dependencies, flags and search order are checked below.
+    if source.parent == registration_directory:
+        return "registration:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    return plain_prefix(source)
+
+
+@lru_cache(maxsize=16)
+def unresolved_names(names):
+    # Pure lexical filtering of one Clang dependency list. Only cache the
+    # spelling, never the selected UE file or whether it still exists.
+    return tuple(dict.fromkeys(n for n in names if not Path(n).is_absolute()))
+
+
 def scan_entries(build, node, work, automatic, write_response, dependency_names):
     name = node["id"]
     source = build.path(node["source"])
-    prefix = plain_prefix(source) if automatic else None
+    registration_directory = getattr(build, "registration_directory", None)
+    prefix = scan_identity(source, registration_directory) if automatic else None
     args = scan_args(node, build.path)
     if automatic:
         args.extend(["-H", "-fshow-skipped-includes"])
@@ -242,7 +264,7 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names)
     def cached_scan(folder):
         files = scan(folder)
         paths = {Path(s) for s in dependency_names(files["dependencies"]) if Path(s).is_absolute()}
-        if source not in paths or plain_prefix(source) != prefix:
+        if source not in paths or scan_identity(source, registration_directory) != prefix:
             raise ValueError(f"Unstable discovery input: {source}")
         return files, (paths - {source}).union(build.global_inputs)
 
@@ -270,13 +292,13 @@ def resolve_modules(build, plan, write_response, dependency_names):
         # -MG keeps missing includes as written, including those in local headers.
         # Source and search paths above are absolute. A relative name here is
         # unresolved even when an unrelated file exists in the worker's cwd.
-        missing = dict.fromkeys(n for n in dependency_names(scan["dependencies"]) if not Path(n).is_absolute())
+        missing = unresolved_names(tuple(dependency_names(scan["dependencies"])))
         items = list(index.visible_entries(scan["trace"])) if automatic else []
         search = getattr(build, "native_search", None)
         items.extend(search.owner(index, n) if search else index.owner(n) for n in missing)
         items = list({Path(item["header"]): item for item in items}.values())
         selected = list(dict.fromkeys(item["module"] for item in items))
-        index.expand(node, selected)
+        index.expand(node, selected, native_search=search, cache=build.cache)
         libraries = [index.library(name) for name in selected]
         summary[key] = dict(matches=items, modules=selected, libraries=libraries)
         for item in items:

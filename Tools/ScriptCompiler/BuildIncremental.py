@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 import hashlib
 import json
 import msvcrt
@@ -22,6 +23,12 @@ GRAPH_FORMAT = 1
 CACHE_FORMAT = 1
 NAME_PATTERN = re.compile(r"[a-zA-Z0-9_-]+")
 DEP_TOKEN = re.compile(r'\s*(?:"([^"\n]+)"|([^\s"]+))(?=\s|$)')
+
+
+@lru_cache(maxsize=16384)
+def _input_path(name):
+    # Cache only pathlib's immutable parsing work, never file state or bytes.
+    return Path(name)
 
 
 def digest(path):
@@ -410,11 +417,17 @@ class Build:
         # Preamble, PCM and object inventories share many inputs. Compare the
         # saved keys directly, without rebuilding a sorted snapshot for each.
         # This digest table is private to one build_plan call.
+        if len(previous) >= 96 and self.native_search and self.header_journal:
+            self.header_journal.observe_many([
+                name for name in previous if name not in self.hashes and name in self.regular_files
+                and name not in self.header_journal.guarded and name.startswith(self.header_prefixes)
+                and name in self.header_cache.previous
+            ])
         try:
             for name, expected in previous.items():
                 current = self.hashes.get(name)
                 if current is None:
-                    current = self.file_hash(Path(name))
+                    current = self.file_hash(_input_path(name))
                 if current != expected:
                     return False
             return True

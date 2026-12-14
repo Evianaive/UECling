@@ -35,6 +35,7 @@ GENERATOR = Path(__file__).with_name("GenerateTypedReflection.py")
 DISCOVERY = GENERATOR.with_name("TypedReflectionDiscovery.py")
 CLANG_DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?: (fatal error|error|warning|note): (.+)$")
 TOOL_DIAGNOSTIC = re.compile(r"^(?:clang(?:-\d+)?|lld-link): (fatal error|error|warning|note): (.+)$")
+UHT_DIAGNOSTIC = re.compile(r"^(.+?)\((\d+)(?:,(\d+))?\)\s*:\s*(error|warning):\s*(.+)$", re.I)
 DISCOVERY_DIAGNOSTIC = re.compile(r"^Typed reflection generation failed: (.+?):(\d+): (.+)$")
 DEPENDENCY_FLAGS = {"-M", "-MM", "-MD", "-MMD", "-MG", "-MP", "-MV", "-fmodule-file-deps", "-fno-module-file-deps"}
 DEPENDENCY_PATH_FLAGS = ("-MF", "-MT", "-MQ", "-MJ")
@@ -103,7 +104,7 @@ class TypedBuild(Build):
         return super().action(name, key, execute, source=source)
 
     def preview(self, declaration, header):
-        from GenerateTypedReflection import generated_header, replace_if_changed
+        from GenerateTypedReflection import generated_header
         from TypedReflectionDiscovery import header_preview, DiscoveryError
         try:
             scans = header_preview(header)
@@ -112,19 +113,29 @@ class TypedBuild(Build):
             return None
         if not scans:
             return None
-        text = generated_header(scans, declaration["module"])
+        return self.publish_header(declaration, header, generated_header(scans, declaration["module"]))
+
+    def publish_header(self, declaration, header, text):
+        return self.publish_headers(declaration, [(header, text)])
+
+    def publish_headers(self, declaration, headers):
+        from GenerateTypedReflection import replace_if_changed
         # This single search root is updated atomically under locked_cache.
         # Moving GENERATED_BODY changes the file, not its search path. Scans
         # and objects that read it still check its digest. Each generator
         # action also retains its own copy alongside the emitted registration.
-        folder = self.cache / "typed-current" / fingerprint([str(header), declaration["module"]])
+        # A removed header must never be found via a stale generated file.
+        # Different header sets have different folders, with one stable path
+        # for every edit within a set.
+        folder = self.cache / "typed-current" / fingerprint([*(str(p) for p, _ in headers), declaration["module"]])
         folder.mkdir(parents=True, exist_ok=True)
-        include = folder / (header.stem + ".generated.h")
-        replace_if_changed(include, text)
-        if any(item != include for item in folder.iterdir()):
+        includes = [folder / (p.stem + ".generated.h") for p, _ in headers]
+        if len(set(includes)) != len(headers) or any(item not in includes for item in folder.iterdir()):
             raise ValueError(f"Unexpected file in generated include directory: {folder}")
+        for include, (_, text) in zip(includes, headers):
+            replace_if_changed(include, text)
         self.generated_include = folder
-        return include
+        return includes[0]
 
     def generate(self, declaration, implementation, pch, modules=None, preview=None):
         header = self.path(declaration["header"])
@@ -246,7 +257,7 @@ def validate_profile(profile):
     links = profile["links"]
     objects = profile["objects"]
     if len(declarations) != 1 or len(links) != 1:
-        raise ValueError("A managed profile requires exactly one typed header and one link target")
+        raise ValueError("A managed profile requires one script package and one link target")
     declaration, = declarations
     link, = links
     validate_names([*objects, declaration], "object")
@@ -266,7 +277,7 @@ def validate_profile(profile):
     return declaration, link, objects
 
 
-def read_generated_metadata(path, header, module):
+def read_generated_metadata(path, header, module, additional=()):
     metadata = json.loads(path.read_text(encoding="utf-8"))
     source = metadata["source"]
     defaults = metadata["defaults"]
@@ -285,8 +296,9 @@ def read_generated_metadata(path, header, module):
             or not SHA256.fullmatch(metadata["glue_abi_sha256"])):
         raise ValueError(f"Invalid typed reflection metadata in {path}")
     class_path = re.compile(rf"/Script/{re.escape(module)}\.[A-Za-z_][A-Za-z_0-9]*")
+    allowed = {source["path"], *(str(p) for p in additional)}
     if (not isinstance(classes, list) or not classes or classes[0]["source"] != source
-            or any(not class_path.fullmatch(entry["path"]) or entry["source"]["path"] != source["path"]
+            or any(not class_path.fullmatch(entry["path"]) or entry["source"]["path"] not in allowed
                    or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in classes)
             or len({entry['path'].casefold() for entry in classes}) != len(classes)):
         raise ValueError(f"Invalid typed class list in {path}")
@@ -309,8 +321,9 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
     generation = build.actions[f"generate-{token}"]
     registration = build.actions[f"obj-{token}"]
     for action in (generation, registration):
-        if str(header) not in action["inputs"]:
-            raise ValueError(f"Missing class declaration dependency in the registration plan: {header}")
+        for path in [header, *(build.path(p) for p in declaration.get("additional_headers", []))]:
+            if str(path) not in action["inputs"]:
+                raise ValueError(f"Missing class declaration dependency in the registration plan: {path}")
 
     # Keep the effective owner flags, ordered search roots and the actual
     # generated map contents. A different cache directory can hold the same
@@ -415,10 +428,11 @@ def database_flags(arguments):
     return flags, opaque_pch
 
 
-def compile_database(build, authored, pch_layers, *, header=None, owner=None):
+def compile_database(build, authored, pch_layers, *, header=None, owner=None, additional=()):
     layers = {layer["id"]: layer for layer in pch_layers}
     commands = []
     omitted_pch = []
+    header_owners = {build.path(n["source"]).with_suffix(".h"): n["id"] for n in authored}
     for node in authored:
         lineage = []
         parent = node.get("pch")
@@ -445,10 +459,12 @@ def compile_database(build, authored, pch_layers, *, header=None, owner=None):
         source = build.path(node["source"]).as_posix()
         commands.append({"directory": build.directory.as_posix(), "file": source,
                          "arguments": [*arguments, "-x", "c++", "-c", source]})
-        if header is not None and node["id"] == owner:
+        for p in ([header, *additional] if header is not None else []):
+            if node["id"] != (owner if p == header else header_owners.get(p, owner)):
+                continue
             # A header is often the first visible tab. Resolve its generated
             # include, macros and native types with the same consumer flags.
-            path = build.path(header).as_posix()
+            path = build.path(p).as_posix()
             commands.append({"directory": build.directory.as_posix(), "file": path,
                              "arguments": [*arguments, "-x", "c++", "-fsyntax-only", path]})
         if has_opaque_pch:
@@ -520,7 +536,13 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
     configure_dynamic_crt(profile)
     implementation = next(node for node in authored if node["id"] == declaration["objects"][0])
     header = build.path(declaration["header"])
-    tracked = [profile_path, header, *(build.path(node["source"]) for node in authored),
+    extra = declaration.get("additional_headers", [])
+    if not isinstance(extra, list) or not all(isinstance(p, str) and p for p in extra):
+        raise ValueError("additional_headers must be a list of authored header paths")
+    additional = [build.path(p) for p in extra]
+    if additional and (not modules or declaration.get("reflection", "auto") not in ("uht", "auto")):
+        raise ValueError("Multiple reflected headers require native UHT and the Editor target exports")
+    tracked = [profile_path, header, *additional, *(build.path(node["source"]) for node in authored),
                *(build.path(path) for path in profile.get("target_inputs", {}))]
     source_snapshot = build.snapshot(tracked)
     authored_ids = set(declaration["objects"])
@@ -534,9 +556,31 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         parent = layers[implementation["pch"]] if implementation.get("pch") else None
         build.stage = "generate"
         preview = None
-        if build.batch_reflection and modules and modules.get("header_modules"):
+        native_uht = False
+        if modules:
+            import NativeUht
+            native_uht = bool(additional) or NativeUht.use_uht(header, declaration.get("reflection", "auto"))
+        if native_uht:
+            result["reflection"] = "uht"
+            generated = NativeUht.generate(build, declaration, header, modules, additional)
+            # Keep the real UHT output as an immutable action artifact. A new
+            # UUID in the Clang include roots would discard every native PCM
+            # on a script declaration edit even when no UE input changed.
+            build.publish_headers(declaration, [
+                (p, generated["header" if not i else f"header{i}"].read_text(encoding="utf-8"))
+                for i, p in enumerate([header, *additional])])
+            # MinimalWindowsApi.h declares a Core wrapper to Clang, while an
+            # MSVC-built Editor only imports this no-argument DWORD API from
+            # Kernel32. Prefer the real Core wrapper whenever it is exported.
+            link.setdefault("arguments", []).append(
+                "/alternatename:__imp_?GetCurrentThreadId@Windows@@YAKXZ=__imp_GetCurrentThreadId")
+            # The script package lives inside this DLL, never import it.
+            api = declaration["module"].upper()
+            for node in authored:
+                node.setdefault("arguments", []).extend(["-D"+api+"_API=", "-D"+api+"_NON_ATTRIBUTED_API="])
+        elif build.batch_reflection and modules and modules.get("header_modules"):
             preview = build.preview(declaration, header)
-        if not preview:
+        if not preview and not native_uht:
             generated = build.generate(declaration, implementation, parent, modules)
             build.generated_include = generated["header"].parent
         authored_nodes = [
@@ -548,8 +592,18 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         # Registration is generated from the header consumed by the first TU.
         # Reuse its resolved search order, macros and module cache verbatim.
         link_inputs = [name for name in link["objects"] if name != declaration["id"]]
+        discovery = list(authored_nodes)
+        if additional:
+            # The first TU need not include all secondary headers. Discover
+            # native imports for the joined registration independently.
+            build.registration_directory = generated["source"].parent
+            registration = {**next(n for n in authored_nodes if n["id"] == implementation["id"]),
+                            "id": declaration["id"], "source": str(generated["source"])}
+            registration = deepcopy(registration)
+            discovery.append(registration)
+            link_inputs.append(registration["id"])
         resolved_link = {**link, "objects": link_inputs, "libraries": list(link.get("libraries", []))}
-        plan = {**profile, "objects": authored_nodes, "links": [resolved_link]}
+        plan = {**profile, "objects": discovery, "links": [resolved_link]}
         resolved = prepare_file_inputs(build, plan, reflection_owner=implementation["id"] if managed_profile else None)
         if resolved is not None:
             result["ue_modules"] = resolved
@@ -557,9 +611,14 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if preview:
             build.stage = "generate"
             generated = build.generate(declaration, consumer, parent, modules, preview)
-        metadata = read_generated_metadata(generated["metadata"], header, declaration["module"])
+        metadata = read_generated_metadata(generated["metadata"], header, declaration["module"], additional)
         build.registration_directory = generated["source"].parent
-        registration = {**consumer, "id": declaration["id"], "source": str(generated["source"])}
+        if additional:
+            # Use the actual registration search order and flags as ABI
+            # inputs. Its per-action output path is not part of the ABI.
+            consumer = {**registration, "id": consumer["id"], "source": consumer["source"]}
+        else:
+            registration = {**consumer, "id": declaration["id"], "source": str(generated["source"])}
 
         build.stage = "compile"
         prepare_clones(build, profile, authored_nodes)
@@ -586,7 +645,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if compile_commands is not None:
             try:
                 commands, omitted_pch = compile_database(build, authored_nodes, pch_layers,
-                                                          header=header, owner=consumer["id"])
+                                                          header=header, owner=consumer["id"], additional=additional)
                 text = json.dumps(commands, indent=2, ensure_ascii=False) + "\n"
                 if not compile_commands.is_file() or compile_commands.read_bytes() != text.encode("utf-8"):
                     compile_commands.parent.mkdir(parents=True, exist_ok=True)
@@ -618,6 +677,10 @@ def collect_diagnostics(build, result):
                 if match := CLANG_DIAGNOSTIC.match(line):
                     path, row, column, severity, message = match.groups()
                     diagnostic.update(path=path, line=int(row), column=int(column or 0))
+                elif match := UHT_DIAGNOSTIC.match(line):
+                    path, row, column, severity, message = match.groups()
+                    diagnostic.update(path=path.strip(), line=int(row), column=int(column or 0))
+                    severity = severity.lower()
                 elif match := TOOL_DIAGNOSTIC.match(line):
                     severity, message = match.groups()
                 elif match := DISCOVERY_DIAGNOSTIC.match(line):

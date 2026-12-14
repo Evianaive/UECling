@@ -4,14 +4,32 @@
 
 ## 先运行一个脚本
 
-以下步骤需要一个能正常构建的 C++ 工程和配套的 UECling 工具链。此仓库保存源码，编译器和 LLVM 运行库需单独准备。
+以下步骤需要能正常构建的 C++ 工程。[下载 UE 5.9 Win64 集成预览包](https://github.com/Evianaive/UECling/releases/download/ue59-llvm22-authoring-20261214/UECling-UE5.9-Win64.zip) 可一次取得源码和配套编译器工具。使用对应标签的 Git 源码时，可从[同一版本](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-authoring-20261214) 下载 `clangCppInterOp.zip` 解压到插件根目录。
 
-1. 将插件放在工程的 `Plugins/UECling`。如需嵌入增强编辑器，可同时安装提供 `CppEditorHost.h` 的可选 `Plugins/UECppEditor`。
+1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。
 3. 在内容浏览器的 **Miscellaneous** 中创建 **UECling Typed Script**，双击打开。若尚无脚本，点 **Create Script Draft**，检查头文件和实现文件，再点 **Save and Build**。草稿保存时才会写入项目的 `Scripts` 目录。
 4. 状态变为 **Active** 后，修改示例的 `Compute` 函数体，按 Ctrl+S 或 F7。用蓝图或反射调用同一对象，观察返回值。编译出错时可点诊断跳回源码，已有成功版本继续工作。
 
 脚本使用普通 C++ 头文件、实现文件和模板。引入 `#include "Blueprint/UserWidget.h"` 等原生头时，插件根据工程目标导出和实际包含关系查找可见模块、头文件与导入库。自动发现模式下无需单独编写脚本 Build.cs、模块列表或逐函数绑定。已有 `Config/UEClingTypedScripts.json` 的项目优先使用手写配置。
+
+## 脚本类与头文件
+
+[脚本类指南](Tools/ScriptCompiler/ScriptClasses.zh-CN.md) · [完整示例头](Tools/ScriptCompiler/examples/NativeReflection/ScriptRich.h) · [实现](Tools/ScriptCompiler/examples/NativeReflection/ScriptRich.cpp)
+
+资产内外都编辑工程 `Scripts` 里的同一批源码。**Show includes** 展开原文，**Fold includes** 折叠文件开头的 include。**Auto include** 在编辑时为唯一可定位的 UE、项目反射类型和脚本类型补全头文件。保存时写出完整源码，编译不补写用户文件。
+
+[跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM，修改类布局通常需要重启。
+
+## 可选的 UECppEditor
+
+[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor**。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
+
+```powershell
+& .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
+```
+
+安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。安装 clice、完成首次脚本构建后可用 F12、Alt+方向键与 Ctrl+Space。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。[独立插件](https://github.com/Evianaive/UECppEditor) 和[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。此说明仅涵盖该接口及独立插件。
 
 ## 怎样判断模块缓存是否正常
 

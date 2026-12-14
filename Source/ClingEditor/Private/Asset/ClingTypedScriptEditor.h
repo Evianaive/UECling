@@ -1,10 +1,11 @@
 #pragma once
 
 #include "Asset/ClingTypedScriptSource.h"
+#include "Asset/ClingScriptIncludes.h"
 #include "Framework/Text/TextLayout.h"
 #include "Toolkits/AssetEditorToolkit.h"
 
-class SCppEditor;
+class IHostedCppEditor;
 class SMultiLineEditableText;
 class SScrollBox;
 class SEditableTextBox;
@@ -27,6 +28,7 @@ public:
 private:
 #if WITH_DEV_AUTOMATION_TESTS
 	friend struct FClingTypedEditorProbe;
+	friend class FClingScriptIncludeEditorTest;
 	friend struct FClingStarterProbe;
 	friend struct FClingTypedSaveProbe;
 #endif
@@ -39,6 +41,12 @@ private:
 	FReply ReloadCurrentSource();
 	void RefreshFileTabs();
 	void SelectSource(int32 Index);
+	FTextLocation FileCaret() const;
+	FString GetHiddenPrefix() const { return HiddenPrefix; }
+	void ExpandIncludes();
+	bool ApplyPendingIncludes(float);
+	TOptional<FString> PendingBefore;
+	FReply ToggleIncludes();
 	void OnSourceTextChanged(const FText& Text);
 	void OnPathsChanged(const FPropertyChangedEvent& Event);
 	bool HasSourceEdits() const;
@@ -66,12 +74,19 @@ private:
 	UClingTypedScriptAsset* Asset = nullptr;
 	TArray<ClingTypedScriptAssets::FSource> Sources;
 	TSharedPtr<SMultiLineEditableText> SourceEditor;
-	TSharedPtr<SCppEditor> CppEditor;
+	TSharedPtr<IHostedCppEditor> CppEditor;
 	TSharedPtr<SScrollBox> FileTabs;
 	TSharedPtr<SScrollBox> Problems;
 	TSharedPtr<SEditableTextBox> SearchBox, ReplaceBox;
 	TMap<FString, FTextLocation> Carets;
 	TSet<FString> Conflicts;
+	TSet<FString> ExpandedFiles;
+	ClingTypedScriptAssets::FScriptHeaderIndex ScriptHeaders;
+	FString HiddenPrefix;
+	int32 HiddenLines = 0;
+	int32 IncludeCount = 0;
+	bool bAutoInclude = true;
+	FString IncludeHint;
 	FString LastQuery;
 	bool bShowFind = false;
 	bool bShowReplace = false;

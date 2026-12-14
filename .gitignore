@@ -5,6 +5,8 @@
 /Source/UEClingIncludePaths/UEClingIncludePathsPlugin.ubtplugin.csproj.props
 /*.bat
 /GeneratedHeaderPaths.txt
+/UEClingTypeHeaders.tsv
+/UEClingUhtDependencies.tsv
 /Source/ClingScript/LambdaScript
 /build/ScriptCompiler/
 /Source/ThirdParty/ClingLibrary/LLVM/bin/

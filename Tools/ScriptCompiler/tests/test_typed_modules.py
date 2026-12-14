@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildIncremental import affected_actions, locked_cache
 from BuildTypedScripts import TypedBuild, build_candidate, build_compatibility, database_flags, script_includes
-from CreateTypedProfile import discover_sources, sdk_paths, shared_defines
+from CreateTypedProfile import discover_package, discover_sources, sdk_paths, shared_defines
 from GenerateTypedReflection import cpp_prelude
 
 
@@ -34,6 +34,35 @@ class TypedModulesTests(unittest.TestCase):
         (self.root / "Other.h").write_text('# include "Other.generated.h"\n')
         with self.assertRaisesRegex(ValueError, "found 2"):
             discover_sources(self.root)
+
+    def test_class_owner_and_additional_headers(self):
+        self.assertEqual(discover_package(self.root), (self.header, [self.source], []))
+        other = self.root / "Common.h"
+        other.write_text('#include "Common.generated.h"\nUSTRUCT() struct FCommon {};')
+        nested = self.root / "Widgets"
+        nested.mkdir()
+        child = nested / "Board.h"
+        child.write_text('#include "Board.generated.h"\nUCLASS() class UBoard {};')
+        child.with_suffix(".cpp").touch()
+        self.header.write_text('#include "Types.generated.h"\nUCLASS() class UTypes {};')
+        self.assertEqual(discover_package(self.root),
+                         (self.header, [self.source, child.with_suffix(".cpp")], [other, child]))
+        (nested / other.name).write_text(other.read_text())
+        with self.assertRaisesRegex(ValueError, "unique"):
+            discover_package(self.root)
+
+    def test_generated_set_removal_cannot_leak_stale_includes(self):
+        build = TypedBuild(self.plan, self.data)
+        declaration = self.data["typed_headers"][0]
+        other = self.root / "B.h"
+        first = build.publish_headers(declaration, [(self.header, "current"), (other, "secondary")])
+        second = build.publish_headers(declaration, [(self.header, "edited"), (other, "secondary")])
+        self.assertEqual(first, second)
+        self.assertEqual(second.read_text(), "edited")
+        self.assertTrue((first.parent / "B.generated.h").exists())
+        single = build.publish_header(declaration, self.header, "new")
+        self.assertNotEqual(first.parent, single.parent)
+        self.assertFalse((single.parent / "B.generated.h").exists())
 
     def test_managed_local_includes_stay_out_of_native_search(self):
         build = TypedBuild(self.plan, self.data)

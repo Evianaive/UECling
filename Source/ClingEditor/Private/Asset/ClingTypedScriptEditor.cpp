@@ -6,8 +6,10 @@
 #include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Text/TextLayout.h"
+#include "HAL/FileManager.h"
 #include "IDetailsView.h"
 #include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
@@ -27,10 +29,11 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
-#if WITH_UECLING_CPP_EDITOR
-#include "CppEditorHost.h"
-#include "SCppEditor.h"
-#endif
+#include "Asset/ClingCppEditorHost.h"
+#include "Asset/ClingScriptIncludes.h"
+#include "Features/IModularFeatures.h"
+#include "HAL/PlatformProcess.h"
+#include "Containers/Ticker.h"
 
 #define LOCTEXT_NAMESPACE "ClingTypedScriptEditor"
 
@@ -104,8 +107,9 @@ void FClingTypedScriptEditor::UnregisterTabSpawners(const TSharedRef<FTabManager
 
 TSharedRef<SWidget> FClingTypedScriptEditor::CreateCodeView()
 {
-#if WITH_UECLING_CPP_EDITOR
-	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor")))
+	const auto Providers = IModularFeatures::Get().GetModularFeatureImplementations<IHostedCppEditorProvider>(
+		IHostedCppEditorProvider::FeatureName());
+	if (Providers.Num() == 1 && !FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor")))
 	{
 		TSharedRef<FCppEditorHost> Callbacks = MakeShared<FCppEditorHost>();
 		Callbacks->OnTextChanged.BindSP(this, &FClingTypedScriptEditor::OnSourceTextChanged);
@@ -113,14 +117,15 @@ TSharedRef<SWidget> FClingTypedScriptEditor::CreateCodeView()
 		Callbacks->OnSave.BindSP(this, &FClingTypedScriptEditor::SaveEditedAsset);
 		Callbacks->OnKeyDown.BindSP(this, &FClingTypedScriptEditor::OnEditorKey);
 		Callbacks->OnNavigate.BindSP(this, &FClingTypedScriptEditor::NavigateToSource);
+		Callbacks->HiddenPrefix.BindSP(this, &FClingTypedScriptEditor::GetHiddenPrefix);
+		Callbacks->ExpandIncludes.BindSP(this, &FClingTypedScriptEditor::ExpandIncludes);
 		FString Clice;
 		FParse::Value(FCommandLine::Get(), TEXT("Clice="), Clice);
 		const FString Workspace = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/FileScripts"));
-		SAssignNew(CppEditor, SCppEditor).WorkspaceRoot(Workspace).CliceExecutable(Clice).Host(Callbacks);
+		CppEditor = Providers[0]->CreateEditor(Workspace, Clice, Callbacks);
 		SourceEditor = CppEditor->GetTextWidget();
-		return CppEditor.ToSharedRef();
+		return CppEditor->GetWidget();
 	}
-#endif
 	TSharedRef<SCppMultiLineEditableTextBox> Basic = SNew(SCppMultiLineEditableTextBox)
 		.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForSource())
 		.AutoWrapText(false)
@@ -164,7 +169,17 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 			[
 				SAssignNew(FileTabs, SScrollBox).Orientation(Orient_Horizontal)
 			]
-#if WITH_UECLING_CPP_EDITOR
+			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
+			[
+				SNew(SButton).Text(LOCTEXT("GetCppEditor", "Get UECppEditor"))
+				.ToolTipText(LOCTEXT("GetCppEditorHelp", "Optional C++ editor. Install the compatible plugin, enable it and restart UE. Add clice for completion, diagnostics and F12."))
+				.Visibility_Lambda([this] { return CppEditor ? EVisibility::Collapsed : EVisibility::Visible; })
+				.OnClicked_Lambda([]
+				{
+					FPlatformProcess::LaunchURL(TEXT("https://github.com/Evianaive/UECppEditor/releases/latest"), nullptr, nullptr);
+					return FReply::Handled();
+				})
+			]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
 			[
 				SNew(SButton).Text(LOCTEXT("DefinitionButton", "Definition"))
@@ -180,7 +195,6 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 					return FReply::Handled().SetUserFocus(SourceEditor.ToSharedRef());
 				})
 			]
-#endif
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
 			[
 				SNew(SButton).Text(LOCTEXT("ReloadOne", "Reload This File"))
@@ -282,9 +296,28 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.0f, 0.0f)
 			[
+				SNew(SButton)
+				.Text_Lambda([this] { return FText::Format(HiddenLines > 0
+					? LOCTEXT("ShowIncludes", "Show includes ({0})") : LOCTEXT("HideIncludes", "Fold includes ({0})"), IncludeCount); })
+				.ToolTipText(LOCTEXT("IncludeHint", "Toggle the full source. The saved file always includes its header directives."))
+				.IsEnabled_Lambda([this] { return HiddenLines > 0 || IncludeCount > 0; })
+				.OnClicked(this, &FClingTypedScriptEditor::ToggleIncludes)
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.0f, 0.0f)
+			[
+				SNew(SCheckBox)
+				.IsChecked_Lambda([this] { return bAutoInclude ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+				.OnCheckStateChanged_Lambda([this](ECheckBoxState Value) { bAutoInclude = Value == ECheckBoxState::Checked; })
+				.ToolTipText_Lambda([this] { return IncludeHint.IsEmpty()
+					? LOCTEXT("AutoIncludeHelp", "Insert unambiguous headers as you type. Edits stay in memory until you save.")
+					: FText::FromString(IncludeHint); })
+				[ SNew(STextBlock).Text(LOCTEXT("AutoInclude", "Auto include")) ]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.0f, 0.0f)
+			[
 				SNew(STextBlock).Text_Lambda([this]
 				{
-					const auto Cursor = SourceEditor->GetCursorLocation();
+					const auto Cursor = FileCaret();
 					return FText::Format(LOCTEXT("Caret", "Ln {0}   Col {1}"), Cursor.GetLineIndex() + 1, Cursor.GetOffset() + 1);
 				})
 			]
@@ -357,13 +390,13 @@ FReply FClingTypedScriptEditor::ReloadCurrentSource()
 
 void FClingTypedScriptEditor::ReloadSources()
 {
+	ScriptHeaders.Scan(FPaths::ProjectDir() / TEXT("Scripts"));
 	const FString Previous = Sources.IsValidIndex(SelectedSource) ? Sources[SelectedSource].RelativePath : FString();
 	if (SourceEditor && !Previous.IsEmpty())
 	{
-		Carets.Add(Previous, SourceEditor->GetCursorLocation());
+		Carets.Add(Previous, FileCaret());
 	}
 	SelectedSource = INDEX_NONE;
-#if WITH_UECLING_CPP_EDITOR
 	if (CppEditor)
 	{
 		TGuardValue<bool> Syncing(bSyncingText, true);
@@ -373,7 +406,6 @@ void FClingTypedScriptEditor::ReloadSources()
 		}
 		SourceEditor = CppEditor->GetTextWidget();
 	}
-#endif
 	Sources.Reset();
 	Conflicts.Reset();
 	Notice = FText::GetEmpty();
@@ -404,6 +436,28 @@ void FClingTypedScriptEditor::ReloadSources()
 	for (const FString& Path : Asset->ImplementationPaths)
 	{
 		AddSource(Path, TEXT("cpp"));
+	}
+	// An existing asset can gain another class on disk. Keep the configured
+	// tabs first and discover the rest without mutating the saved asset.
+	if (Asset->HeaderPath.StartsWith(TEXT("Scripts/")) &&
+		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))
+	{
+		const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts"));
+		TArray<FString> Headers;
+		IFileManager::Get().FindFilesRecursive(Headers, *Directory, TEXT("*.h"), true, false);
+		Headers.Sort();
+		for (const FString& Header : Headers)
+		{
+			FString Relative, Text;
+			if (!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Header, Directory, Relative)
+				|| FindSource(Relative) != INDEX_NONE || !FFileHelper::LoadFileToString(Text, *Header)
+				|| !Text.Contains(FPaths::GetBaseFilename(Header) + TEXT(".generated.h\""))) continue;
+			AddSource(Relative, TEXT("h"));
+			if (FPaths::FileExists(FPaths::ChangeExtension(Header, TEXT("cpp"))))
+			{
+				AddSource(FPaths::ChangeExtension(Relative, TEXT("cpp")), TEXT("cpp"));
+			}
+		}
 	}
 	RefreshFileTabs();
 	const int32 PreviousIndex = FindSource(Previous);
@@ -441,13 +495,27 @@ void FClingTypedScriptEditor::SelectSource(int32 Index)
 {
 	if (SourceEditor && Sources.IsValidIndex(SelectedSource) && Index != SelectedSource)
 	{
-		Carets.Add(Sources[SelectedSource].RelativePath, SourceEditor->GetCursorLocation());
+		Carets.Add(Sources[SelectedSource].RelativePath, FileCaret());
 	}
+	PendingBefore.Reset();
 	SelectedSource = Index;
+	HiddenPrefix.Reset();
+	HiddenLines = IncludeCount = 0;
+	IncludeHint.Reset();
+	if (Sources.IsValidIndex(Index))
+	{
+		const auto& File = Sources[Index];
+		const auto Block = ClingTypedScriptAssets::ReadIncludes(File.Text);
+		IncludeCount = Block.End ? Block.Count : 0;
+		if (!ExpandedFiles.Contains(File.RelativePath))
+		{
+			HiddenPrefix = File.Text.Left(Block.End);
+			HiddenLines = Block.Lines;
+		}
+	}
 	if (SourceEditor)
 	{
 		TGuardValue<bool> Syncing(bSyncingText, true);
-#if WITH_UECLING_CPP_EDITOR
 		if (CppEditor)
 		{
 			if (Sources.IsValidIndex(SelectedSource))
@@ -462,13 +530,13 @@ void FClingTypedScriptEditor::SelectSource(int32 Index)
 			SourceEditor = CppEditor->GetTextWidget();
 		}
 		else
-#endif
 		{
-			SourceEditor->SetText(Sources.IsValidIndex(SelectedSource) ? FText::FromString(Sources[SelectedSource].Text) : FText::GetEmpty());
+			SourceEditor->SetText(Sources.IsValidIndex(SelectedSource) ? FText::FromString(Sources[SelectedSource].Text.Mid(HiddenPrefix.Len())) : FText::GetEmpty());
 		}
 		if (Sources.IsValidIndex(SelectedSource))
 		{
-			Navigate(Carets.FindRef(Sources[SelectedSource].RelativePath));
+			const auto Position = Carets.FindRef(Sources[SelectedSource].RelativePath);
+			Navigate(Position.GetLineIndex() < HiddenLines ? FTextLocation(HiddenLines, 0) : Position);
 			if (bShowFind && !bGoToLine)
 			{
 				SearchChanged(SearchBox->GetText());
@@ -477,12 +545,98 @@ void FClingTypedScriptEditor::SelectSource(int32 Index)
 	}
 }
 
+FTextLocation FClingTypedScriptEditor::FileCaret() const
+{
+	const auto Visible = SourceEditor->GetCursorLocation();
+	return FTextLocation(Visible.GetLineIndex() + HiddenLines, Visible.GetOffset());
+}
+
+void FClingTypedScriptEditor::ExpandIncludes()
+{
+	if (HiddenLines > 0) ToggleIncludes();
+}
+
+FReply FClingTypedScriptEditor::ToggleIncludes()
+{
+	if (Sources.IsValidIndex(SelectedSource))
+	{
+		const FString& Path = Sources[SelectedSource].RelativePath;
+		Carets.Add(Path, FileCaret());
+		if (HiddenLines > 0) ExpandedFiles.Add(Path);
+		else ExpandedFiles.Remove(Path);
+		SelectSource(SelectedSource);
+		return FReply::Handled().SetUserFocus(SourceEditor.ToSharedRef());
+	}
+	return FReply::Handled();
+}
+
 void FClingTypedScriptEditor::OnSourceTextChanged(const FText& Text)
 {
-	if (!bSyncingText && Sources.IsValidIndex(SelectedSource))
+	if (bSyncingText || !Sources.IsValidIndex(SelectedSource)) return;
+	auto& File = Sources[SelectedSource];
+	// A whole-file paste into a folded view can already contain the preamble.
+	// In this case expose it for editing instead of prepending a second copy.
+	const FString Visible = Text.ToString();
+	if (HiddenLines > 0 && (Visible.StartsWith(HiddenPrefix, ESearchCase::CaseSensitive) ||
+		(Visible.TrimStart().StartsWith(TEXT("#pragma once")) && HiddenPrefix.Contains(TEXT("#pragma once")))))
 	{
-		Sources[SelectedSource].Text = Text.ToString();
+		ExpandedFiles.Add(File.RelativePath);
+		HiddenLines = 0;
+		HiddenPrefix.Reset();
 	}
+	FString Now = HiddenPrefix + Visible;
+	if (File.Text.Equals(Now, ESearchCase::CaseSensitive)) return;
+
+	if (bAutoInclude)
+	{
+		const auto Edit = ClingTypedScriptAssets::FindIncludes(Sources, SelectedSource, File.Text, Now, &ScriptHeaders);
+		if (!Edit.Ambiguous.IsEmpty())
+		{
+			IncludeHint = FText::Format(LOCTEXT("AmbiguousType", "Multiple headers define {0}. Add the include manually."),
+				FText::FromString(Edit.Ambiguous)).ToString();
+		}
+		if (Edit.Count && HiddenLines > 0 && Edit.Offset <= HiddenPrefix.Len())
+		{
+			// The widget still owns the same visible text and undo history.
+			HiddenPrefix.InsertAt(Edit.Offset, Edit.Insert);
+			Now.InsertAt(Edit.Offset, Edit.Insert);
+			HiddenLines += Edit.Count;
+			IncludeCount += Edit.Count;
+			IncludeHint = Edit.Insert;
+		}
+		else if (Edit.Count && !PendingBefore.IsSet())
+		{
+			// Do not call Slate's SetText recursively during an edit. Recheck the latest
+			// draft on the next tick, dropping this request on tab change, save or reload.
+			PendingBefore = File.Text;
+			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this, &FClingTypedScriptEditor::ApplyPendingIncludes));
+		}
+	}
+	File.Text = MoveTemp(Now);
+	if (HiddenLines == 0)
+	{
+		const auto Block = ClingTypedScriptAssets::ReadIncludes(File.Text);
+		IncludeCount = Block.End ? Block.Count : 0;
+	}
+}
+
+bool FClingTypedScriptEditor::ApplyPendingIncludes(float)
+{
+	if (!PendingBefore.IsSet()) return false;
+	FString Before = MoveTemp(PendingBefore.GetValue());
+	PendingBefore.Reset();
+	if (!bAutoInclude || !Sources.IsValidIndex(SelectedSource) || !SourceEditor) return false;
+	auto& File = Sources[SelectedSource];
+	const auto Edit = ClingTypedScriptAssets::FindIncludes(Sources, SelectedSource, Before, File.Text, &ScriptHeaders);
+	if (Edit.Count && File.IsModified())
+	{
+		const auto Old = FileCaret();
+		File.Text.InsertAt(Edit.Offset, Edit.Insert);
+		Carets.Add(File.RelativePath, FTextLocation(Old.GetLineIndex() + (Old.GetLineIndex() >= Edit.Line ? Edit.Count : 0), Old.GetOffset()));
+		SelectSource(SelectedSource);
+		IncludeHint = Edit.Insert;
+	}
+	return false;
 }
 
 void FClingTypedScriptEditor::OnPathsChanged(const FPropertyChangedEvent&)
@@ -503,13 +657,13 @@ bool FClingTypedScriptEditor::HasSourceEdits() const
 
 bool FClingTypedScriptEditor::SaveSourceEdits()
 {
+	PendingBefore.Reset();
 	if (bStarterDraft && (bSourcePathsChanged || Sources.Num() != 2 ||
 		Sources[0].Text.TrimStartAndEnd().IsEmpty() || Sources[1].Text.TrimStartAndEnd().IsEmpty()))
 	{
 		Notice = LOCTEXT("IncompleteDraft", "Keep both draft files and their original paths, or reload to discard the draft.");
 		return false;
 	}
-#if WITH_UECLING_CPP_EDITOR
 	TArray<FString> Pending;
 	if (CppEditor)
 	{
@@ -521,19 +675,16 @@ bool FClingTypedScriptEditor::SaveSourceEdits()
 			}
 		}
 	}
-#endif
 	FText Error;
 	if (!ClingTypedScriptAssets::SaveSources(Sources, Error))
 	{
 		Notice = Error;
 		return false;
 	}
-#if WITH_UECLING_CPP_EDITOR
 	for (const FString& Path : Pending)
 	{
 		CppEditor->NotifyHostSaved(Path);
 	}
-#endif
 	if (bStarterDraft)
 	{
 		Asset->Modify();
@@ -611,6 +762,7 @@ int32 FClingTypedScriptEditor::FindSource(const FString& Path) const
 
 void FClingTypedScriptEditor::OnSourceChanged(const FString& Path)
 {
+	ScriptHeaders.Refresh(AssetSourcePath(Path));
 	const int32 Index = FindSource(Path);
 	if (Index == INDEX_NONE)
 	{
@@ -644,15 +796,13 @@ void FClingTypedScriptEditor::OnSourceChanged(const FString& Path)
 		Notice = FText::GetEmpty();
 	}
 	Buffer = MoveTemp(Disk);
-#if WITH_UECLING_CPP_EDITOR
 	if (CppEditor && Index != SelectedSource)
 	{
 		CppEditor->ForgetHostBuffer(AssetSourcePath(Buffer.RelativePath));
 	}
-#endif
 	if (Index == SelectedSource && SourceEditor)
 	{
-		Carets.Add(Buffer.RelativePath, SourceEditor->GetCursorLocation());
+		Carets.Add(Buffer.RelativePath, FileCaret());
 		SelectSource(Index);
 	}
 }

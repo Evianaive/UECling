@@ -21,6 +21,7 @@ void UseProjectSources(UClingTypedScriptAsset& Asset)
 		const FString Folder = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts"));
 		TArray<FString> Files;
 		IFileManager::Get().FindFilesRecursive(Files, *Folder, TEXT("*.h"), true, false);
+		Files.Sort();
 		FString Pair;
 		for (const FString& File : Files)
 		{
@@ -30,11 +31,12 @@ void UseProjectSources(UClingTypedScriptAsset& Asset)
 				FPaths::FileExists(FPaths::ChangeExtension(File, TEXT("cpp"))) &&
 				FFileHelper::LoadFileToString(Text, *File) && Text.Contains(FPaths::GetBaseFilename(File) + TEXT(".generated.h\"")))
 			{
-				if (!Pair.IsEmpty())
+				if (Text.Contains(TEXT("UCLASS")))
 				{
-					return;
+					Pair = Relative;
+					break;
 				}
-				Pair = Relative;
+				if (Pair.IsEmpty()) Pair = Relative;
 			}
 		}
 		if (!Pair.IsEmpty())

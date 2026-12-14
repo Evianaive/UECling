@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildIncremental import build_plan
 from GenerateHeaderModules import generate
-from ResolveUeModules import ModuleIndex, native_probe_headers, plain_prefix, scan_args
+from ResolveUeModules import ModuleIndex, native_probe_headers, plain_prefix, scan_args, scan_identity, unresolved_names
 
 
 class ModuleTests(unittest.TestCase):
@@ -20,6 +20,19 @@ class ModuleTests(unittest.TestCase):
         self.target = dict(Platform="Win64", Configuration="Development", Name="SampleEditor",
                            Modules={}, Binaries=[])
         self.uht = dict(TargetName="SampleEditor", Modules=[])
+
+    def test_registration_scan_needs_exact_generated_source(self):
+        directory = self.root / "registration"
+        directory.mkdir()
+        source = directory / "Widget.generated.cpp"
+        source.write_text('#include "A.h"\n#define GENERATED 1\n#include "B.h"\n')
+        self.assertIsNone(scan_identity(source, None))
+        self.assertIsNone(scan_identity(source, self.root))
+        first = scan_identity(source, directory)
+        self.assertTrue(first.startswith("registration:"))
+        source.write_text(source.read_text().replace("B.h", "C.h"))
+        self.assertNotEqual(first, scan_identity(source, directory))
+        self.assertEqual(unresolved_names((str(source), "A.h", "Z.h", "A.h")), ("A.h", "Z.h"))
 
     def module(self, name):
         folder = self.root / "Source" / name

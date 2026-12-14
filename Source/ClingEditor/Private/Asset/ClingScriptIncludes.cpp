@@ -1,0 +1,330 @@
+#include "Asset/ClingScriptIncludes.h"
+
+#include "HAL/FileManager.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+
+namespace ClingTypedScriptAssets
+{
+namespace
+{
+struct FPublicTypes
+{
+	TMap<FString, FString> Headers;
+	TSet<FString> Conflicts;
+
+	FPublicTypes()
+	{
+		TArray<FString> Rows;
+		if (const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling")))
+		{
+			FFileHelper::LoadFileToStringArray(Rows, *(Plugin->GetBaseDir() / TEXT("UEClingTypeHeaders.tsv")));
+		}
+		TMap<FString, FString> Owners;
+		TSet<FString> Duplicates;
+		for (const FString& Row : Rows)
+		{
+			FString Type, Rest, Path, Module;
+			if (!Row.Split(TEXT("\t"), &Type, &Rest) || !Rest.Split(TEXT("\t"), &Path, &Module)
+				|| Type.IsEmpty() || !Path.EndsWith(TEXT(".h")) || !FPaths::IsRelative(Path)
+				|| Path.Contains(TEXT("..")) || Path.Contains(TEXT("\"")) || Path.Contains(TEXT("\\")))
+			{
+				continue;
+			}
+			if (const FString* Owner = Owners.Find(Path); Owner && *Owner != Module)
+			{
+				Duplicates.Add(Path);
+			}
+			Owners.Add(Path, Module);
+			if (const FString* Previous = Headers.Find(Type); Previous && *Previous != Path)
+			{
+				Conflicts.Add(Type);
+			}
+			Headers.Add(Type, Path);
+		}
+		for (const auto& Pair : Headers)
+		{
+			if (Duplicates.Contains(Pair.Value)) Conflicts.Add(Pair.Key);
+		}
+		// These are C++ templates, not UHT declarations.
+		Headers.Add(TEXT("TSubclassOf"), TEXT("Templates/SubclassOf.h"));
+		Headers.Add(TEXT("TSoftClassPtr"), TEXT("UObject/SoftObjectPtr.h"));
+		Headers.Add(TEXT("TSoftObjectPtr"), TEXT("UObject/SoftObjectPtr.h"));
+		Headers.Add(TEXT("TObjectPtr"), TEXT("UObject/ObjectPtr.h"));
+		Headers.Add(TEXT("TWeakObjectPtr"), TEXT("UObject/WeakObjectPtrTemplates.h"));
+		Headers.Add(TEXT("TArray"), TEXT("Containers/Array.h"));
+		Headers.Add(TEXT("TMap"), TEXT("Containers/Map.h"));
+		Headers.Add(TEXT("TSet"), TEXT("Containers/Set.h"));
+	}
+};
+
+bool IsIdent(TCHAR C)
+{
+	return FChar::IsAlnum(C) || C == TEXT('_');
+}
+
+struct FReferences
+{
+	TSet<FString> Types;
+	TSet<FString> Declared;
+	TSet<FString> Defined;
+};
+
+// Only consider unqualified type uses in ordinary C++ text. Leave macro
+// bodies, conditional code, declarations, comments and strings to the author.
+FReferences References(const FString& Text)
+{
+	FReferences Result;
+	const int32 End = Text.Len();
+	int32 Depth = 0;
+	FString Last;
+	bool bDeclaration = false;
+	for (int32 I = 0; I < End; )
+	{
+		const TCHAR C = Text[I];
+		if (FChar::IsWhitespace(C)) { ++I; continue; }
+		if (C == TEXT('#') || (C == TEXT('/') && Text[I + 1] == TEXT('/')))
+		{
+			const int32 Start = I++;
+			while (I < End && (Text[I] != TEXT('\n') || Text[I-1] == TEXT('\\') ||
+				(I > 1 && Text[I-1] == TEXT('\r') && Text[I-2] == TEXT('\\')))) ++I;
+			if (C == TEXT('#'))
+			{
+				const FString Directive = Text.Mid(Start + 1, I - Start - 1).TrimStart();
+				if (Directive.StartsWith(TEXT("if"))) ++Depth;
+				if (Directive.StartsWith(TEXT("endif"))) Depth = FMath::Max(0, Depth - 1);
+			}
+			continue;
+		}
+		if (C == TEXT('/') && Text[I + 1] == TEXT('*'))
+		{
+			const int32 Stop = Text.Find(TEXT("*/"), ESearchCase::CaseSensitive, ESearchDir::FromStart, I+2);
+			if (Stop == INDEX_NONE) break;
+			I = Stop+2;
+			continue;
+		}
+		if (C == TEXT('"') && I > 0 && Text[I-1] == TEXT('R'))
+		{
+			const int32 Open = Text.Find(TEXT("("), ESearchCase::CaseSensitive, ESearchDir::FromStart, I+1);
+			if (Open == INDEX_NONE || Open-I > 17) break;
+			const FString Delimiter = TEXT(")") + Text.Mid(I+1, Open-I-1) + TEXT("\"");
+			const int32 Close = Text.Find(Delimiter, ESearchCase::CaseSensitive, ESearchDir::FromStart, Open+1);
+			if (Close == INDEX_NONE) break;
+			I = Close + Delimiter.Len();
+			continue;
+		}
+		if (C == TEXT('"') || C == TEXT('\''))
+		{
+			++I;
+			while (I < End)
+			{
+				if (Text[I] == TEXT('\\')) { I += 2; continue; }
+				if (Text[I++] == C) break;
+			}
+			continue;
+		}
+		if (Depth) { ++I; continue; }
+		if (!IsIdent(C))
+		{
+			bDeclaration = false;
+			const bool bPair = I + 1 < End && ((C == TEXT('-') && Text[I+1] == TEXT('>')) ||
+				(C == TEXT(':') && Text[I+1] == TEXT(':')));
+			Last = bPair ? Text.Mid(I, 2) : FString::Chr(C);
+			I += bPair ? 2 : 1;
+			continue;
+		}
+		const int32 Begin = I++;
+		while (I < End && IsIdent(Text[I])) ++I;
+		const FString Word = Text.Mid(Begin, I-Begin);
+		if (Word == TEXT("class") || Word == TEXT("struct") || Word == TEXT("enum") || Word == TEXT("union"))
+		{
+			bDeclaration = true;
+		}
+		else if (bDeclaration)
+		{
+			if (Word.EndsWith(TEXT("_API"))) continue;
+			Result.Declared.Add(Word);
+			int32 Next = I;
+			while (Next < End && FChar::IsWhitespace(Text[Next])) ++Next;
+			if (Next < End && (Text[Next] == TEXT('{') || Text[Next] == TEXT(':') || Text[Next] == TEXT('f')))
+			{
+				Result.Defined.Add(Word);
+			}
+			bDeclaration = false;
+		}
+		else if (Word.Len() > 1 && FChar::IsUpper(C) && I < End)
+		{
+			// Wait for a complete type token. Avoid inserting Widget.h
+			// halfway through typing UWidgetTree.
+			int32 Next = I;
+			while (Next < End && FChar::IsWhitespace(Text[Next])) ++Next;
+			const bool bQualifier = Next+1 < End && Text[Next] == TEXT(':') && Text[Next+1] == TEXT(':');
+			const bool bType = bQualifier || (Next < End && (IsIdent(Text[Next]) ||
+				FCString::Strchr(TEXT("*&<>{("), Text[Next]))) ||
+				Last == TEXT("public") || Last == TEXT("<");
+			if (bType && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Add(Word);
+		}
+		Last = Word;
+	}
+	return Result;
+}
+}
+
+FIncludeBlock ReadIncludes(const FString& Text)
+{
+	FIncludeBlock Block;
+	int32 At = 0, Generated = INDEX_NONE;
+	bool bInComment = false;
+	while (At < Text.Len())
+	{
+		const int32 LF = Text.Find(TEXT("\n"), ESearchCase::CaseSensitive, ESearchDir::FromStart, At);
+		const int32 Next = LF == INDEX_NONE ? Text.Len() : LF + 1;
+		const FString Line = Text.Mid(At, Next - At).TrimStartAndEnd();
+		if (!Block.Count && (bInComment || Line.StartsWith(TEXT("/*")) || Line.StartsWith(TEXT("//"))))
+		{
+			// Permit a copyright preamble, but never move code across a comment.
+			if (bInComment || Line.StartsWith(TEXT("/*")))
+			{
+				const int32 Close = Line.Find(TEXT("*/"));
+				if (Close != INDEX_NONE && !Line.Mid(Close + 2).TrimStart().IsEmpty())
+				{
+					Block.bSafe = false;
+					break;
+				}
+				bInComment = Close == INDEX_NONE;
+			}
+			if (LF == INDEX_NONE || Line.EndsWith(TEXT("\\"))) Block.bSafe = false;
+			Block.Insert = Next;
+		}
+		else if (Line.StartsWith(TEXT("#include")))
+		{
+			const FString Target = Line.Mid(8).TrimStart();
+			int32 Stop = INDEX_NONE;
+			if (Target.StartsWith(TEXT("\""))) Stop = Target.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, 1);
+			else if (Target.StartsWith(TEXT("<"))) Stop = Target.Find(TEXT(">"), ESearchCase::CaseSensitive, ESearchDir::FromStart, 1);
+			if (Stop <= 1 || Generated != INDEX_NONE || LF == INDEX_NONE ||
+				(!Target.Mid(Stop + 1).TrimStart().IsEmpty() && !Target.Mid(Stop + 1).TrimStart().StartsWith(TEXT("//"))))
+			{
+				Block.bSafe = false;
+				break;
+			}
+			FString Path = Target.Mid(1, Stop-1);
+			FPaths::NormalizeFilename(Path);
+			Block.Paths.Add(Path);
+			++Block.Count;
+			if (Path.EndsWith(TEXT(".generated.h"))) Generated = At;
+			Block.Insert = Generated == INDEX_NONE ? Next : Generated;
+		}
+		else if (Line == TEXT("#pragma once") && !Block.Count)
+		{
+			if (LF == INDEX_NONE) Block.bSafe = false;
+			Block.Insert = Next;
+		}
+		else if (!Line.IsEmpty())
+		{
+			if (Line.StartsWith(TEXT("#")) || (Line.StartsWith(TEXT("/")) && !Block.Count))
+				Block.bSafe = false;
+			break;
+		}
+		At = Next;
+		if (LF != INDEX_NONE) ++Block.Lines;
+	}
+	if (bInComment) Block.bSafe = false;
+	Block.End = At;
+	if (!Block.Count || !Block.bSafe)
+	{
+		Block.Lines = Block.End = 0;
+	}
+	return Block;
+}
+
+void FScriptHeaderIndex::Scan(const FString& Directory)
+{
+	Root = FPaths::ConvertRelativePathToFull(Directory);
+	FPaths::NormalizeDirectoryName(Root);
+	ByFile.Reset();
+	TArray<FString> Paths;
+	IFileManager::Get().FindFilesRecursive(Paths, *Root, TEXT("*.h"), true, false);
+	IFileManager::Get().FindFilesRecursive(Paths, *Root, TEXT("*.hpp"), true, false, false);
+	for (const auto& File : Paths) Refresh(File);
+}
+
+void FScriptHeaderIndex::Refresh(const FString& File)
+{
+	if (Root.IsEmpty() || (!File.EndsWith(TEXT(".h")) && !File.EndsWith(TEXT(".hpp"))) ||
+		File.EndsWith(TEXT(".generated.h"))) return;
+	FString Path = FPaths::ConvertRelativePathToFull(File);
+	FPaths::NormalizeFilename(Path);
+	if (!FPaths::IsUnderDirectory(Path, Root)) return;
+	ByFile.Remove(Path);
+	FString Text;
+	if (FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Text, *Path))
+	{
+		auto Names = References(Text).Defined;
+		if (Names.Num()) ByFile.Add(MoveTemp(Path), MoveTemp(Names));
+	}
+}
+
+FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FString& Before, const FString& Now,
+	const FScriptHeaderIndex* Index)
+{
+	FIncludeEdit Edit;
+	if (!Files.IsValidIndex(Current) || Before.Equals(Now, ESearchCase::CaseSensitive)) return Edit;
+	const FIncludeBlock Block = ReadIncludes(Now);
+	if (!Block.bSafe) return Edit;
+	const FReferences After = References(Now);
+	const FReferences Old = References(Before);
+	TSet<FString> Added = After.Types.Difference(Old.Types).Difference(After.Declared);
+	if (Added.IsEmpty()) return Edit;
+	static const FPublicTypes Public;
+	TSet<FString> Paths;
+	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	const auto Absolute = [&Project](const FString& Path) { return FPaths::ConvertRelativePathToFull(Project, Path); };
+	const FString File = Absolute(Files[Current].RelativePath);
+	const FString Folder = FPaths::GetPath(File) + TEXT("/");
+	TMap<FString, TSet<FString>> Drafts;
+	for (const auto& Other : Files)
+	{
+		if (&Other != &Files[Current] && (Other.RelativePath.EndsWith(TEXT(".h")) || Other.RelativePath.EndsWith(TEXT(".hpp"))))
+		{
+			Drafts.Add(Absolute(Other.RelativePath), References(Other.Text).Defined);
+		}
+	}
+	for (const FString& Name : Added)
+	{
+		TSet<FString> Options;
+		if (const FString* Path = Public.Headers.Find(Name)) Options.Add(*Path);
+		const auto Consider = [&](const auto& Pair)
+		{
+			if (!Pair.Value.Contains(Name) || FPaths::IsSamePath(Pair.Key, File)) return;
+			FString Relative = Pair.Key;
+			if (FPaths::MakePathRelativeTo(Relative, *Folder)) Options.Add(Relative);
+		};
+		for (const auto& Pair : Drafts) Consider(Pair);
+		if (Index)
+		{
+			for (const auto& Pair : Index->ByFile)
+				if (!Drafts.Contains(Pair.Key)) Consider(Pair);
+		}
+		if (Public.Conflicts.Contains(Name) || Options.Num() > 1)
+		{
+			Edit.Ambiguous = Name;
+			continue;
+		}
+		if (Options.Num() != 1) continue;
+		const FString& Path = *Options.CreateConstIterator();
+		if (!Block.Paths.Contains(Path)) Paths.Add(Path);
+	}
+	TArray<FString> Sorted = Paths.Array();
+	Sorted.Sort();
+	Edit.Offset = Block.Insert;
+	for (int32 I = 0; I < Block.Insert; ++I) if (Now[I] == TEXT('\n')) ++Edit.Line;
+	for (const FString& Path : Sorted)
+	{
+		Edit.Insert += TEXT("#include \"") + Path + TEXT("\"\n");
+		++Edit.Count;
+	}
+	return Edit;
+}
+}

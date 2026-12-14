@@ -1,0 +1,310 @@
+"""Use this Editor target's UnrealHeaderTool for native UE reflection signatures.
+
+Only the temporary script module can write generated code. The live target
+manifest and installed engine outputs are inputs, never UHT output directories.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from functools import lru_cache
+
+from TypedReflectionDiscovery import DiscoveryError, _tokens, scan_header
+
+
+def use_uht(header, mode="auto"):
+    if mode not in ("auto", "uht", "typed"):
+        raise ValueError("Expected reflection mode auto, uht or typed")
+    if mode != "auto":
+        return mode == "uht"
+    # Retain the typed generator's live integer default and additive layout
+    # protocols only for its original declaration subset. UHT owns everything
+    # else, including validation and diagnostics.
+    try:
+        scans = scan_header(header)
+    except DiscoveryError:
+        return True
+    text = scans[0]["_source"].decode("utf-8")
+    tokens = list(_tokens(text))
+    positions = {t.offset: i for i, t in enumerate(tokens)}
+    if any(t.kind == "identifier" and t.text.startswith("DECLARE_DYNAMIC_") for t in tokens):
+        return True
+    for scan in scans:
+        # Let UHT choose constructor, inherited flags and native glue for
+        # actors, components and other nontrivial inheritance hierarchies.
+        if scan["base_name"] != "UObject":
+            return True
+        for prop in scan["properties"]:
+            i = positions[prop["_decl_offset"]]
+            if (tokens[i].text not in ("int32", "float") or i + 2 >= len(tokens)
+                    or tokens[i+1].kind != "identifier" or tokens[i+2].text not in (";", "=")):
+                return True
+        for func in scan["functions"]:
+            i = positions[func["_decl_offset"]]
+            decl = " ".join(t.text for t in tokens[i:i+9])
+            if not re.match(r"int32 \w+ \( (?:int32 \w+ )?\) (?:const )?[;{]", decl, re.ASCII):
+                return True
+    return False
+
+
+def make_manifest(original, module, header, destination, additional=()):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", module):
+        raise ValueError("Invalid script module name")
+    if any(m["Name"].casefold() == module.casefold() for m in original["Modules"]):
+        raise ValueError(f"Script package {module} collides with a native module")
+    # Do not load exporters from the host target. In particular, running our
+    # module export again here would rewrite a live compilation input.
+    modules = [dict(m, SaveExportedHeaders=False) for m in original["Modules"]]
+    template = next((m for m in modules if m["Name"] == "ClingRuntime"), None)
+    if template is None:
+        raise ValueError("Rebuild the Editor target with UECling enabled before running UHT")
+    out = destination / "uht"
+    headers = [header, *additional]
+    if (len({p.stem.casefold() for p in headers}) != len(headers)
+            or any(p.suffix.lower() != ".h" or p.name.lower().endswith(".generated.h") for p in headers)):
+        raise ValueError("Each reflected header must have its own unique .h name")
+    root = os.path.commonpath([str(p.parent) for p in headers])
+    modules.append(dict(template, Name=module, BaseDirectory=root,
+        ModuleType="GameRuntime", IncludePaths=[root], OutputDirectory=str(out),
+        GeneratedCPPFilenameBase=str(out / (module + ".gen")), SaveExportedHeaders=True,
+        PublicHeaders=[str(p) for p in headers], ClassesHeaders=[], InternalHeaders=[], PrivateHeaders=[],
+        PublicDefines=[], ModuleDependencies=["Core", "CoreUObject", "Engine"]))
+    return dict(original, Modules=modules, UhtPlugins=[], ExternalDependenciesFile=str(destination/"script.deps"),
+                TargetSettings=dict(original["TargetSettings"], EnableInputCacheRead=False, EnableInputCacheWrite=False))
+
+
+def _defer(code, kind, suffix=""):
+    # Leave the exact UHT initializers in their original preprocessor scope.
+    # Unknown generated formats must not leave a registrar at DLL load time.
+    pattern = r"(?ms)^[ \t]*static FRegisterCompiledInInfo\s+Z_CompiledInDefer" + kind + r"_\w+\s*[{(].*?[})];"
+    matches = list(re.finditer(pattern, code))
+    if len(matches) != 1 or code.count("FRegisterCompiledInInfo") != 1:
+        raise ValueError(f"Unsupported UHT {kind} registration format")
+    m = matches[0]
+    return code[:m.start()] + f"static void UEClingRegister{kind}{suffix}()\n{{\n" + m[0] + "\n}\n" + code[m.end():]
+
+
+def _adapt(module, units, init, bridge):
+    package = "Z_Registration_Info_UPackage__Script_" + module
+    names, ordered = {}, []
+    for header, generated, cpp in units:
+        local = dict(re.findall(r"\bDECLARE_CLASS2?\(\s*(\w+)\s*,\s*(\w+)\s*,", generated))
+        order = re.findall(r"(?m)^FClassRegistrationInfo Z_Registration_Info_UClass_(\w+);", cpp)
+        if len(order) != len(local) or set(order) != local.keys() or names.keys() & local.keys():
+            raise ValueError(f"{header}:1: unable to identify all script class registrations")
+        names.update(local)
+        tokens = list(_tokens(header.read_text(encoding="utf-8-sig")))
+        ordered.extend((name, header, tokens, cpp) for name in order)
+    classes, bindings, checks = [], [], []
+    if package not in init or not ordered or ordered[0][1] != units[0][0]:
+        raise ValueError(f"{units[0][0]}:1: expected a script UCLASS and a UE 5.9 Params registration")
+    for n, (name, header, tokens, cpp) in enumerate(ordered):
+        if not re.fullmatch(r"[AU][A-Za-z0-9_]+", name):
+            raise ValueError(f"Unsupported UHT class name {name}")
+        loc = next((t.line for t in tokens if t.text == name and t.kind == "identifier"), None)
+        if not loc:
+            raise ValueError(f"{header}:1: cannot locate declaration for {name}")
+        classes.append(dict(path=f"/Script/{module}.{name[1:]}", source=dict(path=str(header), line=loc)))
+        info = f"Z_Registration_Info_UClass_{name}"
+        struct = f"Z_Construct_UClass_{name}_Statics"
+        section = cpp.partition("#define UHT_STATICS " + struct + "\n")[2].partition("#undef UHT_STATICS")[0]
+        if not section:
+            raise ValueError(f"Unsupported UHT class layout for {name}")
+        funcs = f"MakeConstArrayView({struct}::Funcs)" if "FClassNativeFunction Funcs[]" in section else "{}"
+        base = names[name]
+        parent = (f'FindObject<UClass>(Package, TEXT("{base[1:]}"))' if base in names
+                  else f"{name}::Super::StaticClass()")
+        obj = 'Existing' if not n else f'FindObject<UClass>(Package, TEXT("{name[1:]}"))'
+        checks.append(f"    UClass* C{n} = {obj};\n"
+                      f"    if (!UEClingNative::CheckClass<{name}>(C{n}, {parent}, {info}, {funcs}, Plan)) return false;")
+        bindings.append(f"    UEClingNative::Bind({info}, C{n});")
+    # Join only the generated code, keeping each original script TU separate.
+    # Each file's static registrar stays deferred until the package is accepted.
+    # UHT can repeat a parent header in the child's gen.cpp using the
+    # module-relative spelling. Only rewrite the exact script inputs in
+    # this private registration TU, never the user's include directives.
+    base = Path(os.path.commonpath([str(h.parent) for h, _, _ in units]))
+    authored = {h.relative_to(base).as_posix(): h for h, _, _ in units}
+    def absolute_includes(text):
+        def replace(match):
+            target = authored.get(match[1].replace("\\", "/"))
+            return f'#include "{target.as_posix()}"' if target else match[0]
+        return re.sub(r'(?m)^#include "([^"]+)"', replace, text)
+    parts = ['#include "UObject/GarbageCollection.h"', _defer(absolute_includes(init), "Package")]
+    calls = []
+    for i, (header, _, cpp) in enumerate(units):
+        # UHT can emit the path relative to BaseDirectory for nested headers.
+        refs = [p for p in re.findall(r'(?m)^#include "([^"]+)"', cpp) if Path(p).name == header.name]
+        if len(refs) != 1:
+            raise ValueError(f"Missing authored header {header.name} in UHT output")
+        cpp = absolute_includes(cpp.replace(f'#include "{refs[0]}"', f'#include "{header.as_posix()}"'))
+        suffix = f"_{i}" if len(units) > 1 else ""
+        parts.append(_defer(cpp, "File", suffix))
+        calls.append(f"    UEClingRegisterFile{suffix}();")
+        # Reuse installed enums and structs without re-running registration.
+        for table, ue_type in (("ScriptStructInfo", "UScriptStruct"), ("EnumInfo", "UEnum")):
+            if f" {table}[] " not in cpp:
+                continue
+            ident = re.findall(r"#define UHT_STATICS (Z_CompiledInDeferFile_\w+)", cpp)
+            if len(ident) != 1:
+                raise ValueError("Missing UHT script type table")
+            scope = ident[0] + "::" + table
+            checks.append(f'''    for (const auto& R : {scope})
+    {{
+        if (!FindObject<{ue_type}>(Package, R.Name)) return false;
+    }}''')
+            bindings.append(f'''    for (const auto& R : {scope})
+    {{
+        UEClingNative::Bind(*R.Info, FindObject<{ue_type}>(Package, R.Name));
+    }}''')
+    if len(units) > 1:
+        parts.append("static void UEClingRegisterFile()\n{\n" + "\n".join(calls) + "\n}")
+    primary = ordered[0][0]
+    for tag, value in dict(MODULE=module, PRIMARY="Z_Registration_Info_UClass_"+primary,
+                           NAME=primary[1:], PACKAGE=package, CHECKS="\n".join(checks),
+                           BINDINGS="\n".join(bindings)).items():
+        bridge = bridge.replace("@"+tag+"@", value)
+    return "\n".join([*parts, bridge]), classes
+
+
+@lru_cache(maxsize=1)
+def _manifest(data):
+    return json.loads(data)
+
+
+def _core_only(header, index):
+    # Only narrow an explicit, self-contained Core/CoreUObject include list.
+    # No includes are inferred, added to the script or reordered here.
+    roots = [Path(index.modules[name]["Directory"]) / "Public" for name in ("Core", "CoreUObject")]
+    for token in _tokens(header.read_text(encoding="utf-8-sig")):
+        if token.kind != "directive" or not re.match(r"\s*#\s*include", token.text):
+            continue
+        match = re.fullmatch(r'\s*#\s*include\s*"([^"]+)"\s*(?://.*)?', token.text)
+        if not match:
+            return False
+        name = match[1]
+        if name == header.stem + ".generated.h":
+            continue
+        if (Path(name).anchor or ".." in Path(name).parts or (header.parent/name).is_file()
+                or not any((root/name).is_file() for root in roots)):
+            return False
+    return True
+
+
+def _run(build, dotnet, ubt, project, plan, stamp):
+    from NativeUhtHost import environment
+    log = plan.with_name("generator.log")
+    host = getattr(build, "uht_host", None)
+    if host is not None:
+        try:
+            return host.run(build, dotnet, ubt, project, plan, stamp, log), log
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            host.close()
+            build.report(f"UHT host unavailable ({error}). Retrying with the engine's UBT.")
+    with log.open("w", encoding="utf8") as stream:
+        try:
+            result = subprocess.run([dotnet, ubt, "-Mode=UnrealHeaderTool", project, plan,
+                "-NoGoWide", "-Log="+str(plan.with_name("uht.log"))], cwd=plan.parent,
+                env=environment(dotnet), stdout=stream, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=180)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(f"UHT timed out. See {log}") from error
+    return result.returncode, log
+
+
+def generate(build, declaration, header, modules, additional=()):
+    from ResolveUeModules import target_index
+    import NativeUhtHost
+    import NativeUhtPlan
+    index = target_index(build, modules)
+    project = Path(index.target["ProjectFile"]).resolve(strict=True)
+    engine = Path(index.modules["Core"]["Directory"]).resolve(strict=True).parents[2]
+    ubt = engine/"Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll"
+    dotnet = engine/"Binaries/ThirdParty/DotNet/10.0/win-x64/dotnet.exe"
+    module = declaration["module"]
+    manifest = build.path(modules["uht"])
+    original = _manifest(build.target_exports[str(manifest)] if str(manifest) in build.target_exports
+                         else manifest.read_bytes())
+    if original["TargetName"] != index.target["Name"] or original["TargetSettings"].get("CompiledInObjectFormat") != "Params":
+        raise ValueError("Native script reflection requires a matching UE 5.9 Params Editor target")
+    bridge = Path(__file__).with_name("NativeUhtBridge.inl").resolve()
+    host_inputs = [project, ubt, ubt.with_name("EpicGames.UHT.dll"), dotnet, engine/"Build/Build.version",
+                   Path(NativeUhtHost.__file__).resolve(), NativeUhtHost.SOURCE]
+    for ini in [project.parent/"Config/DefaultEngine.ini", project.parent/"Config/DefaultEditor.ini",
+                engine/"Config/BaseEngine.ini", engine/"Config/BaseEditor.ini"]:
+        if ini.is_file():
+            host_inputs.append(ini)
+    stamp = hashlib.sha256(json.dumps(build.snapshot(host_inputs)).encode()).hexdigest()
+    export = build.path(modules["ubt"])
+    dependencies = export.with_name(NativeUhtPlan.INDEX)
+    headers = [header, *additional]
+    inputs = [*headers, manifest, export, Path(__file__).resolve(), bridge,
+              Path(NativeUhtPlan.__file__).resolve(), Path(__file__).with_name("TypedReflectionDiscovery.py"), *host_inputs]
+    force_full = os.environ.get("UECLING_UHT_FULL_TARGET") == "1"
+    if not force_full and dependencies.is_file():
+        inputs.append(dependencies)
+    key = dict(backend="UE5.9-UHT", module=module, full=force_full,
+               headers=list(map(str, headers)), inputs=build.snapshot(inputs))
+
+    def output(destination):
+        graph = None
+        passes = []
+        if dependencies in inputs:
+            try:
+                native = NativeUhtPlan.load(dependencies, key["inputs"][str(dependencies)],
+                                            key["inputs"][str(manifest)])
+                subset = native.select("\n".join(p.read_text(encoding="utf-8-sig") for p in headers),
+                                       original["Modules"])
+                graph = native
+                passes.append(("core" if len(subset) == 1 else "indexed", subset))
+            except (OSError, ValueError) as error:
+                build.report(f"UHT dependency index unavailable ({error}). Using the complete target.")
+        elif not force_full and all(_core_only(p, index) for p in headers):
+            passes.append(("core", [m for m in original["Modules"] if m["Name"] == "CoreUObject"]))
+        passes.append(("target", None))
+        for scope, selection in passes:
+            working = destination/scope
+            folder = working/"uht"
+            folder.mkdir(parents=True)
+            plan = working/"script.uhtmanifest"
+            data = make_manifest(original, module, header, working, additional)
+            if selection is not None:
+                # Every original entry stays read-only, including full CoreUObject.
+                data["Modules"] = [dict(m, SaveExportedHeaders=False) for m in selection] + data["Modules"][-1:]
+            build.report(f"UHT scope={scope} native_modules={len(data['Modules']) - 1}")
+            plan.write_text(json.dumps(data), encoding="utf-8")
+            status, log = _run(build, dotnet, ubt, project, plan, stamp)
+            if not status:
+                break
+            if selection is not None:
+                if graph and any(graph.missing_only(p, log) for p in headers):
+                    build.report("UHT rejected an unknown type absent from this target's reflection index.")
+                    break
+                build.report(f"Reduced UHT failed ({log}). Retrying with the complete target.")
+        build.record_log(log)
+        if status:
+            raise ValueError(f"UHT failed. See {log}")
+        for p in headers:
+            if hashlib.sha256(p.read_bytes()).hexdigest() != key["inputs"][str(p)]:
+                raise ValueError(f"Script header changed while UHT was running: {p}")
+        def read(name):
+            return (folder/name).read_text(encoding="utf-8-sig")
+        units = [(p, read(p.stem+".generated.h"), read(p.stem+".gen.cpp")) for p in headers]
+        cpp, classes = _adapt(module, units, read(module+".init.gen.cpp"), bridge.read_text(encoding="utf-8"))
+        (destination/"include").mkdir()
+        outputs = {}
+        for i, (path, generated, _) in enumerate(units):
+            inc = destination/"include"/(path.stem+".generated.h")
+            inc.write_text(generated, encoding="utf-8", newline="\n")
+            outputs["header" if not i else f"header{i}"] = inc
+        source = destination/"registration"/(header.stem+".generated.cpp")
+        source.parent.mkdir()
+        source.write_text(cpp, encoding="utf-8", newline="\n")
+        metadata = destination/"metadata.json"
+        metadata.write_text(json.dumps(dict(classes=classes, source=classes[0]["source"], defaults={},
+            fields=[], additive_base_header_sha256="", compatibility_header_sha256=key["inputs"][str(header)],
+            glue_abi_sha256=hashlib.sha256(cpp.encode("utf-8")).hexdigest())), encoding="utf-8")
+        return dict(source=source, metadata=metadata, **outputs), inputs
+    return build.action("generate-"+declaration["id"], key, output, source=header)

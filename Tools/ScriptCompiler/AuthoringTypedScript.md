@@ -39,6 +39,12 @@ int32 ReadScoreWithBonus(UObject* Outer)
 }
 ```
 
+## Native UnrealHeaderTool reflection
+
+The plugin-owned UE 5.9 profile selects the original generator for its simple UObject subset. Richer signatures, specifiers and other base classes use the engine's UHT in a separate process. A custom plan with `win64_ue_modules` can set `typed_headers[0].reflection` to `auto` (default), `uht` or `typed`. The latter retains the original restrictions described at the end of this page.
+
+See [ScriptRich.h](examples/NativeReflection/ScriptRich.h) and [ScriptRich.cpp](examples/NativeReflection/ScriptRich.cpp). Use the pair in an empty project Scripts directory. Add the matching [Widgets](examples/NativeReflection/Widgets) folder to include a subclass with its own reflection header, implementation file and UMG dependency. Never copy generated files into that directory. The service reads declarations from the saved header, writes generated code under the project Saved directory, and reuses it when only a method body changes. A changed declaration may require an editor restart. See the [script class guide](ScriptClasses.zh-CN.md).
+
 ## Configure the script source and module
 
 Use the [Win64 Editor workflow](TypedProfile.md) for a built project. The plugin derives the target environment from UBT and UHT. Include public UE headers using ordinary C++ includes and keep your script files in the project’s Scripts directory.
@@ -63,7 +69,7 @@ For maintainers inspecting a legacy [incremental build plan](README.md), the fra
 
 This fragment adds to the build plan. The plan provides the Worker, Clang flags, include roots and link libraries for the project's UE build. The Python field can use a project-relative path or an absolute executable path. Set it to Python 3.12 or newer if the first Python on `PATH` is older. Keep the authored and cache directories separate.
 
-Use `Scripts/` as a project source directory or choose another directory through the profile. The profile explicitly selects the header and implementations. The asset stores their project-relative paths, so its location under `/Game` can be organized independently. `typed_headers[].module` is a project-unique identifier. It defines the `/Script/<Module>` package and should stay stable once classes are referenced. For example, `UScoreCounter` and `UScoreRules` in the same header register as `/Script/UEClingScore.ScoreCounter` and `/Script/UEClingScore.ScoreRules`. Moving a source file requires updating the source paths while keeping the module identifier and reflected class names.
+Use `Scripts/` as a project source directory or choose another directory through the profile. The profile explicitly selects the header and implementations. The asset stores its configured project-relative paths, so its location under `/Game` can be organized independently. `typed_headers[].module` is a project-unique identifier. It defines the `/Script/<Module>` package and should stay stable once classes are referenced. For example, `UScoreCounter` and `UScoreRules` in the same header register as `/Script/UEClingScore.ScoreCounter` and `/Script/UEClingScore.ScoreRules`. Moving a source file requires updating the source paths while keeping the module identifier and reflected class names.
 
 ## Edit from the Content Browser
 
@@ -89,6 +95,8 @@ The generator bootstraps the header's macro slots and runs the script compiler W
 
 On load, the generated startup registrars enter the class and package in UE's compiled-in registry. Use a loaded module with UE's normal registration processing, or an explicit host registration probe on the game thread. The DLL must stay loaded for the lifetime of its native classes. This prototype uses a cold load. The V4 dynamic script-cache publisher has its own admission and retirement contract.
 
-The managed build plan accepts multiple public `UObject`-derived C++ classes in its typed header. Each parent must be a loaded native UE class with a C++ declaration and an accessible `FObjectInitializer` constructor. Include the parent's header and link the matching import library. Blueprint classes can derive from the script classes. The generator supports public reflected `int32` and `float` fields and non-static, non-virtual `int32` methods with zero or one named `int32` parameter. The supported marks cover `BlueprintType`, `Blueprintable`, `BlueprintCallable`, `BlueprintPure`, `EditAnywhere`, `BlueprintReadOnly`, `BlueprintReadWrite` and field or method `Category`. Declaration discovery reports unsupported reflected inputs with source locations.
+### Original typed generator limits
+
+The original typed generator accepts multiple public `UObject`-derived C++ classes in its typed header. Each parent must be a loaded native UE class with a C++ declaration and an accessible `FObjectInitializer` constructor. Include the parent's header and link the matching import library. Blueprint classes can derive from the script classes. The generator supports public reflected `int32` and `float` fields and non-static, non-virtual `int32` methods with zero or one named `int32` parameter. The supported marks cover `BlueprintType`, `Blueprintable`, `BlueprintCallable`, `BlueprintPure`, `EditAnywhere`, `BlueprintReadOnly`, `BlueprintReadWrite` and field or method `Category`. Declaration discovery reports unsupported reflected inputs with source locations.
 
 Float fields use `FFloatProperty` and retain their values across compatible method-body updates. Changing a float initializer or adding fields to a class containing reflected floats requires a restart. The live default-value and additive layout protocols cover integer fields only.

@@ -4,9 +4,7 @@
 #include "InputCoreTypes.h"
 #include "String/LexFromString.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
-#if WITH_UECLING_CPP_EDITOR
-#include "SCppEditor.h"
-#endif
+#include "Asset/ClingCppEditorHost.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/SBoxPanel.h"
@@ -76,18 +74,20 @@ void FClingTypedScriptEditor::Navigate(FTextLocation Location)
 	Sources[SelectedSource].Text.ParseIntoArrayLines(Lines, false);
 	const int32 Line = FMath::Clamp(Location.GetLineIndex(), 0, FMath::Max(0, Lines.Num() - 1));
 	const int32 Length = Lines.IsValidIndex(Line) ? Lines[Line].Len() : 0;
-	const FTextLocation Target(Line, FMath::Clamp(Location.GetOffset(), 0, Length));
+	if (Line < HiddenLines) ExpandIncludes();
+	const FTextLocation Target(Line - HiddenLines, FMath::Clamp(Location.GetOffset(), 0, Length));
 	SourceEditor->GoTo(Target);
 	SourceEditor->ScrollTo(Target);
 }
 
 FReply FClingTypedScriptEditor::ShowFind(bool bReplace, bool bLine)
 {
+	if (!bLine) ExpandIncludes();
 	bShowFind = true;
 	bShowReplace = bReplace;
 	bGoToLine = bLine;
 	const FString Selection = SourceEditor->GetSelectedText().ToString();
-	const FText Query = FText::FromString(bLine ? FString::FromInt(SourceEditor->GetCursorLocation().GetLineIndex() + 1)
+	const FText Query = FText::FromString(bLine ? FString::FromInt(FileCaret().GetLineIndex() + 1)
 		: (Selection.IsEmpty() || Selection.Contains(TEXT("\n")) ? LastQuery : Selection));
 	SearchBox->SetText(Query);
 	SearchChanged(Query);
@@ -109,7 +109,7 @@ void FClingTypedScriptEditor::SearchChanged(const FText& Text)
 	}
 	LastQuery = Text.ToString();
 	MatchCount = 0;
-	const FString& Code = Sources[SelectedSource].Text;
+	const FString Code = Sources[SelectedSource].Text.Mid(HiddenPrefix.Len());
 	for (int32 Start = 0; !LastQuery.IsEmpty() && Start < Code.Len();)
 	{
 		const int32 Match = Code.Find(LastQuery, ESearchCase::IgnoreCase, ESearchDir::FromStart, Start);
@@ -175,7 +175,6 @@ FReply FClingTypedScriptEditor::SaveAndBuild()
 FReply FClingTypedScriptEditor::OnEditorKey(const FGeometry&, const FKeyEvent& Event)
 {
 	const FKey Key = Event.GetKey();
-#if WITH_UECLING_CPP_EDITOR
 	if (CppEditor && !CppEditor->IsLanguageServerReady() &&
 		(Key == EKeys::F12 || (Event.IsControlDown() && Key == EKeys::SpaceBar)))
 	{
@@ -186,7 +185,6 @@ FReply FClingTypedScriptEditor::OnEditorKey(const FGeometry&, const FKeyEvent& E
 		}
 		return FReply::Handled();
 	}
-#endif
 	if (Event.IsControlDown() && !Event.IsAltDown())
 	{
 		if (Key == EKeys::F || Key == EKeys::H || Key == EKeys::G)

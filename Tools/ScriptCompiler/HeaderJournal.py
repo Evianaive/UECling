@@ -1,5 +1,6 @@
 """Read a bounded NTFS journal interval before reusing native header digests."""
 import ctypes as ct
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes as w
 import hashlib
 import json
@@ -122,6 +123,30 @@ class HeaderJournal:
         if (isinstance(row, list) and len(row) == 2 and isinstance(row[0], list)
                 and len(row[0]) == 6 and row[0][4:] == [stat.st_size, stat.st_mtime_ns]):
             self.guarded.add(name)
+
+    def observe_many(self, names):
+        """Fetch the same no-follow stats as the serial path, without parallel cache mutation."""
+        if len(names) < 96:
+            return
+
+        def read(part):
+            rows = []
+            for name in part:
+                try:
+                    info = os.stat(name, follow_symlinks=False)
+                except OSError:
+                    # The normal per-file path retries and decides validity.
+                    continue
+                if not info.st_reparse_tag:
+                    rows.append((name, info))
+            return rows
+
+        # Coarse chunks avoid one future per SDK header. No compiler or
+        # subprocess runs until the four metadata readers have all exited.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for rows in pool.map(read, (names[i::4] for i in range(4))):
+                for name, info in rows:
+                    self.observe(name, info)
 
     def reuse(self, path):
         """A directory swap can move 1000 files with one rename record."""

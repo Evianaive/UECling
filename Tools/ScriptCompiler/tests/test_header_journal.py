@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +23,41 @@ def page(cursor, *records):
 
 
 class JournalTests(unittest.TestCase):
+    def test_batched_stats_respect_journal_changes_and_file_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            files = [base / f"H{i}.h" for i in range(129)]
+            # The first path was modified offline with identical size and mtime.
+            # The other exceptional inputs disappeared, changed size, or became links.
+            parent = base.stat()
+            cache = SimpleNamespace(path=base / "index.json", current={}, previous={})
+            for i, path in enumerate(files):
+                cache.previous[str(path)] = [[1, 2, 100 + i, 5, 8, 9], "f" * 64]
+            cursor = [1, 2, parent.st_dev, 900]
+            with patch("HeaderJournal.volume_delta", return_value=(cursor, ({100}, set()))):
+                journal = hj.HeaderJournal(cache, [base])
+            journal.previous_parents[str(base)] = [parent.st_dev, parent.st_ino]
+
+            def metadata(name, *, follow_symlinks):
+                self.assertFalse(follow_symlinks)
+                if name == str(files[1]):
+                    raise FileNotFoundError
+                return SimpleNamespace(st_size=7 if name == str(files[2]) else 8,
+                                       st_mtime_ns=9, st_reparse_tag=int(name == str(files[3])))
+
+            names = list(map(str, files))
+            with patch("HeaderJournal.os.stat", side_effect=metadata) as stat:
+                journal.observe_many(names[:95])
+                stat.assert_not_called()
+                journal.observe_many(names)
+                self.assertCountEqual((c.args[0] for c in stat.call_args_list), names)
+            self.assertIn(names[0], journal.guarded)
+            for path in files[:4]:
+                self.assertIsNone(journal.reuse(path))
+            for path in files[4:]:
+                self.assertEqual(journal.reuse(path), "f" * 64)
+            self.assertEqual(set(cache.current), set(names[4:]))
+
     def test_multi_page_boundary_and_directory_changes(self):
         reads = [page(256, record(128, 1), record(192, 2, reason=0x2000)),
                  page(384, record(256, 3), record(320, 4))]

@@ -35,11 +35,16 @@ def trace_includes(trace):
     yield from parse_includes(trace.read_text(encoding="utf-8", errors="replace"))
 
 
-def parse_includes(text):
+def parse_includes(text, *, resolve_parents=False):
     for line in text.splitlines():
         match = re.fullmatch(r"(\.+) (.+)", line)
         if match:
             path = Path(match[2])
+            # A successful Clang script scan may retain relative includes
+            # such as Widgets/../Base.h. Resolve only real absolute inputs.
+            # Do not relax module-map traces or unresolved include lookup.
+            if resolve_parents and path.is_absolute() and ".." in path.parts:
+                path = path.resolve(strict=True)
             if not path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"Use absolute, normalized include paths: {path}")
             yield len(match[1]), path

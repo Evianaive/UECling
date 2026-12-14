@@ -11,8 +11,7 @@ from BuildIncremental import digest, write_json
 from ResolveUeModules import export_digest, load_index
 
 
-def discover_sources(directory):
-    """A single reflected header with a matching TU and optional plain C++ helpers."""
+def _reflected_headers(directory):
     headers = []
     for header in sorted(directory.rglob("*.h")):
         if header.name.endswith(".generated.h"):
@@ -20,6 +19,15 @@ def discover_sources(directory):
         pattern = r'^\s*#\s*include\s*"' + re.escape(header.stem) + r'\.generated\.h"'
         if re.search(pattern, header.read_text(encoding="utf-8-sig"), re.M):
             headers.append(header)
+    return headers
+
+
+def discover_sources(directory):
+    """Keep the legacy single-header API unambiguous."""
+    return _single_header(directory, _reflected_headers(directory))
+
+
+def _single_header(directory, headers):
     if len(headers) != 1:
         raise ValueError(f"Expected one typed header in {directory}, found {len(headers)}. Select --header explicitly")
     header, = headers
@@ -28,6 +36,28 @@ def discover_sources(directory):
         raise ValueError(f"No matching implementation for {header}. Select --header and --source explicitly")
     return header, [first, *(p for p in sorted(directory.rglob("*.cpp"))
                              if p != first and not p.name.endswith(".generated.cpp"))]
+
+
+def discover_package(directory):
+    """One DLL and registration unit, potentially several UHT headers."""
+    headers = _reflected_headers(directory)
+    if len(headers) < 2:
+        header, sources = _single_header(directory, headers)
+        return header, sources, []
+    if len({p.stem.casefold() for p in headers}) != len(headers):
+        raise ValueError("Reflected header names must be unique across Scripts for their generated.h files")
+    from TypedReflectionDiscovery import _tokens
+    # A header containing only USTRUCTs or UENUMs can precede the first
+    # class. It contributes to the package but cannot be the entry UClass.
+    owner = next((p for p in headers if p.with_suffix(".cpp").is_file() and
+                  any(t.kind == "identifier" and t.text == "UCLASS"
+                      for t in _tokens(p.read_text(encoding="utf-8-sig")))), None)
+    if owner is None:
+        raise ValueError(f"Expected a UCLASS header and matching .cpp in {directory}")
+    first = owner.with_suffix(".cpp")
+    sources = [first, *(p for p in sorted(directory.rglob("*.cpp"))
+                        if p != first and not p.name.endswith(".generated.cpp"))]
+    return owner, sources, [p for p in headers if p != owner]
 
 
 def shared_defines(path, base_modules):
@@ -67,7 +97,7 @@ def editor_target(export):
     return Path(target["ProjectFile"]), target["Name"]
 
 
-def create(project_file, worker, header, sources, *, module=None, fast=True):
+def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=()):
     project_file = project_file.resolve(strict=True)
     project = project_file.parent
     plugin = project / "Plugins/UECling"
@@ -124,12 +154,17 @@ def create(project_file, worker, header, sources, *, module=None, fast=True):
     if (len({s.lower() for s in [*ids, "registration"]}) != len(ids) + 1
             or not all(re.fullmatch(r"[A-Za-z0-9_-]+", s) for s in ids)):
         raise ValueError("Expected unique source stems suitable for object IDs")
-    watched = dict.fromkeys([header.parent, *(Path(n["source"]).parent for n in objects)])
+    additional = [(project / p).resolve(strict=True).relative_to(project) for p in additional_headers]
+    registration = dict(id="registration", module=module, header=header.as_posix(), objects=[ids[0]])
+    if additional:
+        registration["additional_headers"] = [p.as_posix() for p in additional]
+    watched = dict.fromkeys([header.parent, *(p.parent for p in additional),
+                             *(Path(n["source"]).parent for n in objects)])
     return dict(
         version=1, directory="..", python=sys.executable, worker=str(worker.resolve()),
         cache=f"Saved/UECling/TypedActions-{module}", watch=True, source_roots=[v.as_posix() for v in watched],
         inputs=[str(definitions), str(response)], objects=objects,
-        typed_headers=[dict(id="registration", module=module, header=header.as_posix(), objects=[ids[0]])],
+        typed_headers=[registration],
         links=[dict(id=module, objects=[*ids, "registration"], arguments=["/OPT:REF", "/OPT:NOICF", "/threads:1"],
                     libraries=[index.library("Core"), index.library("CoreUObject"), str(kernel)])],
         win64_dynamic_crt=crt, win64_usn_cache=True, win64_header_journal=True,
@@ -161,11 +196,13 @@ def main():
         parser.error(f"Refusing to replace {path} without --replace and a generated profile")
     if args.source and not args.header:
         parser.error("--source requires --header")
+    additional = []
     if not args.header:
         directory = (args.project.resolve().parent / args.scripts).resolve(strict=True)
         directory.relative_to(args.project.resolve().parent)
-        args.header, args.source = discover_sources(directory)
-    profile = create(args.project, args.worker, args.header, args.source, module=args.module, fast=args.fast_debug)
+        args.header, args.source, additional = discover_package(directory)
+    profile = create(args.project, args.worker, args.header, args.source, module=args.module, fast=args.fast_debug,
+                     additional_headers=additional)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, profile)
     print(path)
