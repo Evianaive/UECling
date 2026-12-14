@@ -1,9 +1,54 @@
 """Generate a candidate Clang module map for a sampled UE target."""
 import argparse
 from collections import deque
+from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 import re
+
+
+MSVC_WINDOWS = Path(__file__).resolve().with_name("Preambles") / "MsvcCoreWindows.h"
+
+
+def import_library_path(dll, name):
+    folder = dll.parents[2] / "Intermediate/Build/Win64/x64/UnrealEditor/Development" / name
+    return folder / dll.with_suffix(".lib").name
+
+
+def _core_imports_win32(contents):
+    # Use the target import library, not the compiler running this script.
+    # The two branches in MinimalWindowsApi.cpp cover the whole API family.
+    return (contents.startswith(b"!<arch>\n") and b"__IMPORT_DESCRIPTOR_" in contents
+            and b"__imp_?GetCurrentThreadId@Windows@@" not in contents)
+
+
+@lru_cache(maxsize=4)
+def _cached_win32_imports(library, digest):
+    contents = library.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != digest:
+        raise ValueError(f"Core import library changed during discovery: {library}")
+    return _core_imports_win32(contents)
+
+
+def uses_win32_imports(target, build=None):
+    """A Clang-built Core can provide the real wrappers even on Win64."""
+    core = target["Modules"].get("Core")
+    if not core or target.get("Platform") != "Win64" or target.get("Configuration") != "Development":
+        return False
+    if not (Path(core["Directory"]) / "Public/Microsoft/MinimalWindowsApi.h").is_file():
+        return False
+    dll = next((Path(b["File"]) for b in target.get("Binaries", [])
+                if b["Type"] == "DynamicLinkLibrary" and "Core" in b["Modules"]), None)
+    if not dll or dll.parent.name != "Win64" or not dll.is_file():
+        return False
+    library = import_library_path(dll, "Core")
+    if not library.is_file():
+        return False
+    if build is None:
+        return _core_imports_win32(library.read_bytes())
+    build.binary_paths.add(library)
+    return _cached_win32_imports(library, build.file_hash(library))
 
 
 def textual_reason(path):
@@ -50,7 +95,7 @@ def parse_includes(text, *, resolve_parents=False):
             yield len(match[1]), path
 
 
-def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False):
+def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None):
     """Use Clang -H -fshow-skipped-includes from a textual compile, without PCH."""
     selected = {}
     roots = {}
@@ -88,6 +133,24 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
             stack.append(owner or parent)
             if owner and (not parent or owner in deps[parent]):
                 candidates[owner].setdefault(path, set()).add(parent or "<TU>")
+
+    if win32_imports is None:
+        win32_imports = uses_win32_imports(target)
+    if win32_imports and "Core" in selected:
+        public = Path(selected["Core"]["Directory"]) / "Public"
+        # An implicit PCM has its own preprocessor. The compatibility header
+        # must come before *any* Core entry that could include Windows headers.
+        # Claim both public spellings so a later direct include imports the
+        # very same declarations instead of parsing them again as text.
+        original = public / "Microsoft/MinimalWindowsApi.h"
+        redirect = public / "Windows/MinimalWindowsApi.h"
+        ordered = [MSVC_WINDOWS, original]
+        if redirect.is_file():
+            ordered.append(redirect)
+        first = {path: {"<Win64 Core>"} for path in ordered}
+        for path, parents in candidates["Core"].items():
+            first.setdefault(path, set()).update(parents)
+        candidates["Core"] = first
 
     if with_ue_reflection is None:
         with_ue_reflection = "CoreUObject" in selected

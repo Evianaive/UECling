@@ -5,7 +5,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-from GenerateHeaderModules import generate, parse_includes, public_dependencies, textual_reason, trace_includes
+from GenerateHeaderModules import (MSVC_WINDOWS, generate, import_library_path, parse_includes,
+                                   public_dependencies, textual_reason, trace_includes, uses_win32_imports)
 
 
 class ModuleIndex:
@@ -69,8 +70,7 @@ class ModuleIndex:
         dll = self.binaries.get(name)
         if not dll or not dll.is_file() or dll.suffix.lower() != ".dll" or dll.parent.name != "Win64":
             raise ValueError(f"No Win64 module DLL for {name}: {dll}")
-        folder = dll.parents[2] / "Intermediate/Build/Win64/x64/UnrealEditor/Development" / name
-        lib = folder / dll.with_suffix(".lib").name
+        lib = import_library_path(dll, name)
         if not lib.is_file():
             raise ValueError(f"No matching import library for {name}: {lib}")
         return str(lib)
@@ -281,6 +281,7 @@ def resolve_modules(build, plan, write_response, dependency_names):
     if plan.get("pch_layers") or plan.get("win64_clone"):
         raise ValueError("Automatic UE modules currently require standalone file objects")
     index = target_index(build, config)
+    textual_win32 = not automatic and uses_win32_imports(index.target, build)
     summary = {}
     work = build.cache / "module-discovery"
     work.mkdir(exist_ok=True)
@@ -299,6 +300,9 @@ def resolve_modules(build, plan, write_response, dependency_names):
         items = list({Path(item["header"]): item for item in items}.values())
         selected = list(dict.fromkeys(item["module"] for item in items))
         index.expand(node, selected, native_search=search, cache=build.cache)
+        if textual_win32 and Path(index.modules["Core"]["Directory"]) / "Public" in {
+                build.path(p) for p in node.get("include_dirs", [])}:
+            node.setdefault("arguments", []).extend(["-include", MSVC_WINDOWS.as_posix()])
         libraries = [index.library(name) for name in selected]
         summary[key] = dict(matches=items, modules=selected, libraries=libraries)
         for item in items:
@@ -334,6 +338,10 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
     """Cache a native-only probe independently of script bodies and paths."""
     config = plan["win64_ue_modules"]
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
+    win32_imports = uses_win32_imports(index.target, build)
+    if win32_imports:
+        tools.append(MSVC_WINDOWS)
+        windows_header = Path(index.modules["Core"]["Directory"]) / "Public/Microsoft/MinimalWindowsApi.h"
     inputs = [*build.global_inputs, *tools, build.path(config["ubt"]), build.path(config["uht"])]
     for node in plan["objects"]:
         record = summary[node["id"]]
@@ -357,7 +365,12 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             if not set(headers) <= dependencies or not trace.stat().st_size:
                 raise ValueError(f"Incomplete native include trace: {trace}")
             modules = index.pcm_candidates(trace)
-            mapping, owners = generate(index.target, modules, [trace], transitive=True)
+            # A deep transitive Core include may be outside the normal
+            # two-level module promotion window. Keep the ABI in one PCM.
+            if win32_imports and windows_header in dependencies and "Core" not in modules:
+                modules.insert(0, "Core")
+            mapping, owners = generate(index.target, modules, [trace], transitive=True,
+                                       win32_imports=win32_imports)
             output = folder / "module.modulemap"
             report = folder / "module.owners.json"
             output.write_text(mapping, encoding="utf-8")
@@ -369,3 +382,5 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         record["pcm_candidates"] = list(owners["entries"])
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
+            if "Core" in record["pcm_candidates"]:
+                record["windows_api"] = "win32" if win32_imports else "core"

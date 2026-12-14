@@ -569,11 +569,6 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             build.publish_headers(declaration, [
                 (p, generated["header" if not i else f"header{i}"].read_text(encoding="utf-8"))
                 for i, p in enumerate([header, *additional])])
-            # MinimalWindowsApi.h declares a Core wrapper to Clang, while an
-            # MSVC-built Editor only imports this no-argument DWORD API from
-            # Kernel32. Prefer the real Core wrapper whenever it is exported.
-            link.setdefault("arguments", []).append(
-                "/alternatename:__imp_?GetCurrentThreadId@Windows@@YAKXZ=__imp_GetCurrentThreadId")
             # The script package lives inside this DLL, never import it.
             api = declaration["module"].upper()
             for node in authored:
