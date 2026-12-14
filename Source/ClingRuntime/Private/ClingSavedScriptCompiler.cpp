@@ -3,6 +3,7 @@
 #if WITH_EDITOR && PLATFORM_WINDOWS
 
 #include "ClingInterpreterWorker.h"
+#include "ClingAllocationProvider.h"
 #include "ClingLog/ClingLog.h"
 #include "ClingFileScriptCompiler.h"
 #include "ClingScriptCache.h"
@@ -134,6 +135,14 @@ bool Start(const FRequest& Request, const FJsonObject& Profile, FJob& Job)
 		UE_LOG(LogCling, Warning, TEXT("saved_script result=profile_or_input_invalid package=%s worker=%s"), *Request.PackageName, *Worker);
 		return false;
 	}
+
+	FString AllocationLibrary, AllocationError;
+	if (!ClingAllocation::Resolve(AllocationLibrary, AllocationError))
+	{
+		UE_LOG(LogCling, Error, TEXT("saved_script result=allocator_unavailable %s"), *AllocationError);
+		return false;
+	}
+	ClingAllocation::Prepend(Libraries, AllocationLibrary);
 
 	Job.Id = TEXT("script-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	Job.Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/ScriptBuilds") / Job.Id);

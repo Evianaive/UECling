@@ -15,6 +15,7 @@ FString FindClingCompilerWorker()
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "ClingAllocationProvider.h"
 #include "Misc/ScopeLock.h"
 #include "Serialization/JsonSerializer.h"
 #include "Windows/WindowsHWrapper.h"
@@ -233,6 +234,18 @@ void FClingInterpreterWorker::InvalidateTemplates(FName Profile)
 
 FClingWorkerReply FClingInterpreterWorker::Link(const TSharedRef<FJsonObject>& Request)
 {
+	if (!AllocationLibrary.IsEmpty())
+	{
+		TArray<FString> Arguments;
+		if (!Request->TryGetStringArrayField(TEXT("arguments"), Arguments) || Arguments.IsEmpty())
+		{
+			return {nullptr, TEXT("Missing Notebook link arguments.")};
+		}
+		// The Worker appends CRT archives ahead of normal engine imports.
+		// Supply the allocator before any archive can resolve operator new.
+		ClingAllocation::Prepend(Arguments, AllocationLibrary, 1);
+		Request->SetArrayField(TEXT("arguments"), ToJsonStrings(Arguments));
+	}
 	FScopeLock Lock(&FProcess::LinkerMutex);
 	if (!FProcess::Linker || !FProcess::Linker->IsRunning())
 	{
@@ -254,6 +267,10 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	if (!FPaths::FileExists(Worker))
 	{
 		OutError = FString::Printf(TEXT("The external interpreter Worker is missing: %s"), *Worker);
+		return false;
+	}
+	if (!ClingAllocation::Resolve(AllocationLibrary, OutError, bMemoryLink))
+	{
 		return false;
 	}
 	const auto Init = MakeShared<FJsonObject>();

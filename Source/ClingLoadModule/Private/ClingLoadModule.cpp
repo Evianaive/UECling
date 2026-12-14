@@ -14,11 +14,19 @@ extern "C" void my_nop_impl() {
 #endif
 }
 #pragma comment(linker, "/EXPORT:__nop=my_nop_impl")
+#if PLATFORM_WINDOWS && !PLATFORM_CPU_ARM_FAMILY && !FORCE_ANSI_ALLOCATOR
+// UBT already defines the replacements in this module. Export the whole
+// family so sized, aligned and nothrow calls cannot fall back to the CRT.
+#define UECLING_WIN64_OPERATOR(Name) __pragma(comment(linker, "/EXPORT:" Name))
+#include "ClingWin64Operators.inl"
+#undef UECLING_WIN64_OPERATOR
+#else
 #pragma comment(linker, "/EXPORT:??2@YAPEAX_K@Z")
 #pragma comment(linker, "/EXPORT:??3@YAXPEAX@Z")
 #pragma comment(linker, "/EXPORT:??_U@YAPEAX_K@Z")
 #pragma comment(linker, "/EXPORT:??_V@YAXPEAX@Z")
 #pragma comment(linker, "/EXPORT:??3@YAXPEAX_K@Z")
+#endif
 
 #if defined(_MSC_VER)
 #if USE_THREADSAFE_STATICS

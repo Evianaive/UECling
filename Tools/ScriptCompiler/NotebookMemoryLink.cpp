@@ -1,5 +1,6 @@
 // Optional Win64 Notebook linker. This target contains no Clang frontend.
 // The owner serializes publication and activation on the Editor game thread.
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
@@ -14,12 +15,20 @@
 #include <string>
 #include <vector>
 
+void* FindUEAllocationOperator(const char* Name);
+
 namespace
 {
 using namespace llvm;
 using namespace llvm::orc;
 
-std::string Validate(MemoryBufferRef Buffer, StringRef Digest)
+constexpr const char* AllocationOperators[] = {
+#define UECLING_WIN64_OPERATOR(Name) Name,
+#include "../../Source/ThirdParty/ClingLibrary/Public/ClingWin64Operators.inl"
+#undef UECLING_WIN64_OPERATOR
+};
+
+std::string Validate(MemoryBufferRef Buffer, StringRef Digest, bool Editor)
 {
     auto Actual = SHA256::hash(arrayRefFromStringRef(Buffer.getBuffer()));
     if (!Digest.equals_insensitive(toHex(Actual)))
@@ -30,6 +39,24 @@ std::string Validate(MemoryBufferRef Buffer, StringRef Digest)
     auto& File = **Parsed;
     if (File.getMachine() != COFF::IMAGE_FILE_MACHINE_AMD64 || File.getPE32PlusHeader() || File.getPE32Header())
         return "The memory linker requires an x64 COFF object.";
+    if (Editor)
+    {
+        // A cell is first in its own search order. Do not let it shadow
+        // one member of the global allocation family with a local definition.
+        for (auto Symbol : File.symbols())
+        {
+            auto Flags = Symbol.getFlags();
+            if (!Flags)
+                return toString(Flags.takeError());
+            if (*Flags & object::SymbolRef::SF_Undefined)
+                continue;
+            auto Name = Symbol.getName();
+            if (!Name)
+                return toString(Name.takeError());
+            if (llvm::is_contained(AllocationOperators, *Name))
+                return "Notebook cells cannot replace a UE global allocation operator: " + Name->str();
+        }
+    }
     for (auto Section : File.sections())
     {
         auto Name = Section.getName();
@@ -58,8 +85,9 @@ struct Session
     std::string Errors;
     std::unique_ptr<LLJIT> Jit;
     std::vector<JITDylib*> Published;
+    bool Editor = false;
 
-    std::string Open()
+    std::string Open(bool InEditor)
     {
         static std::once_flag Targets;
         std::call_once(Targets, [] {
@@ -77,6 +105,23 @@ struct Session
         Jit->getExecutionSession().setErrorReporter([this](Error E) { Errors += toString(std::move(E)) + "\n"; });
         if (!isa<RTDyldObjectLinkingLayer>(Jit->getObjLinkingLayer()) || !Jit->getProcessSymbolsJITDylib())
             return "This Notebook requires the tested RuntimeDyld COFF backend.";
+        Editor = InEditor;
+        if (Editor)
+        {
+            // Process-wide lookup can find a different plugin's allocator.
+            // Pin each UE entry before the first cell can run an initializer.
+            SymbolMap Symbols;
+            for (const char* Name : AllocationOperators)
+            {
+                auto Address = FindUEAllocationOperator(Name);
+                if (!Address)
+                    return std::string("Rebuild ClingLoadModule. Missing UE allocation operator: ") + Name;
+                Symbols[Jit->mangleAndIntern(Name)] = ExecutorSymbolDef(ExecutorAddr::fromPtr(Address),
+                    JITSymbolFlags::Exported | JITSymbolFlags::Callable);
+            }
+            if (auto E = Jit->getMainJITDylib().define(absoluteSymbols(std::move(Symbols))))
+                return toString(std::move(E));
+        }
         return {};
     }
 
@@ -89,6 +134,8 @@ struct Session
         if (!Cell)
             return toString(Cell.takeError());
         JITDylibSearchOrder Search;
+        if (Editor)
+            Search.push_back({&Jit->getMainJITDylib(), JITDylibLookupFlags::MatchExportedSymbolsOnly});
         for (auto It = Published.rbegin(); It != Published.rend(); ++It)
             Search.push_back({*It, JITDylibLookupFlags::MatchExportedSymbolsOnly});
         Search.push_back({Jit->getProcessSymbolsJITDylib().get(), JITDylibLookupFlags::MatchExportedSymbolsOnly});
@@ -116,7 +163,7 @@ struct Session
 
 // The only cross-module values are PODs and opaque handles. The DLL and
 // published images stay mapped: UE may keep delegates into an older cell.
-extern "C" __declspec(dllexport) int UEClingLinkObjectV1(void** Owner, unsigned Generation,
+static int LinkObject(bool Editor, void** Owner, unsigned Generation,
     const void* Data, unsigned Size, const char* Checksum, int Evaluate, void** Init, void** Value,
     char* Error, unsigned Capacity)
 {
@@ -130,7 +177,7 @@ extern "C" __declspec(dllexport) int UEClingLinkObjectV1(void** Owner, unsigned 
         return 0;
     };
     auto Buffer = llvm::MemoryBuffer::getMemBufferCopy({static_cast<const char*>(Data), Size}, "Notebook.obj");
-    auto Problem = Validate(Buffer->getMemBufferRef(), Checksum);
+    auto Problem = Validate(Buffer->getMemBufferRef(), Checksum, Editor);
     if (!Problem.empty())
         return Fail(Problem);
     std::unique_ptr<Session> First;
@@ -139,14 +186,32 @@ extern "C" __declspec(dllexport) int UEClingLinkObjectV1(void** Owner, unsigned 
     {
         First = std::make_unique<Session>();
         Current = First.get();
-        if (auto Message = Current->Open(); !Message.empty())
+        if (auto Message = Current->Open(Editor); !Message.empty())
             return Fail(Message);
     }
+    if (Current->Editor != Editor)
+        return Fail("Cannot change the allocation provider of an existing Notebook session.");
     if (auto Message = Current->Add(std::move(Buffer), Generation, Evaluate != 0, *Init, *Value); !Message.empty())
         return Fail(Message);
     if (First)
         *Owner = First.release();
     return 1;
+}
+
+// The standalone tools use V1 without an Editor. An updated Editor requires
+// V2 so that it cannot silently run with a linker that lacks UE allocation support.
+extern "C" __declspec(dllexport) int UEClingLinkObjectV1(void** Owner, unsigned Generation,
+    const void* Data, unsigned Size, const char* Checksum, int Evaluate, void** Init, void** Value,
+    char* Error, unsigned Capacity)
+{
+    return LinkObject(false, Owner, Generation, Data, Size, Checksum, Evaluate, Init, Value, Error, Capacity);
+}
+
+extern "C" __declspec(dllexport) int UEClingLinkObjectV2(void** Owner, unsigned Generation,
+    const void* Data, unsigned Size, const char* Checksum, int Evaluate, void** Init, void** Value,
+    char* Error, unsigned Capacity)
+{
+    return LinkObject(true, Owner, Generation, Data, Size, Checksum, Evaluate, Init, Value, Error, Capacity);
 }
 
 extern "C" __declspec(dllexport) void* UEClingFindObjectExportV1(void* Owner, const char* Name)

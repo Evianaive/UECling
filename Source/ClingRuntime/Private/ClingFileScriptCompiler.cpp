@@ -42,6 +42,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #if WITH_EDITOR && PLATFORM_WINDOWS
 
 #include "ClingLog/ClingLog.h"
+#include "ClingAllocationProvider.h"
 #include "ClingSavedScriptCompiler.h"
 #include "ClingSetting.h"
 #include "ClingTypedBuildService.h"
@@ -594,6 +595,21 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		FPaths::IsRelative(Dll) || !FPaths::GetExtension(Dll).Equals(TEXT("dll"), ESearchCase::IgnoreCase) || !FPaths::FileExists(Dll))
 	{
 		SetStatus(TEXT("build_failed"), TEXT("The candidate script DLL is missing."));
+		return;
+	}
+	// A mismatched Python service can produce a valid DLL that still uses
+	// the CRT. Check the contract before loading any candidate initializers.
+	FString AllocationLibrary, AllocationError, CandidateLibrary;
+	if (!ClingAllocation::Resolve(AllocationLibrary, AllocationError))
+	{
+		SetStatus(TEXT("build_failed"), MoveTemp(AllocationError));
+		return;
+	}
+	if (!AllocationLibrary.IsEmpty() &&
+		(!Result.TryGetStringField(TEXT("allocation_library"), CandidateLibrary) ||
+		 !CandidateLibrary.Equals(FPaths::GetCleanFilename(AllocationLibrary), ESearchCase::IgnoreCase)))
+	{
+		SetStatus(TEXT("build_failed"), TEXT("This script build did not select the UE allocator. Update the UECling tools and restart the Editor."));
 		return;
 	}
 	Status.CandidateGeneration = Generation;

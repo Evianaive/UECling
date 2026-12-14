@@ -4,6 +4,18 @@ For C++ script assets start with [the Editor workflow](TypedProfile.md) and [an 
 
 Build the tools with matching Win64 LLVM, Clang and LLD 22.1.1 packages and the paired `CPPINTEROP_ARTIFACT_ROOT`. For the 22.1.1 interpreter, [apply the failed-input cleanup fix](patches/llvm22-using-directive-cleanup.patch) before rebuilding clangInterpreter and these tools. Keep the import library, headers, Clang resource directory and adjacent CppInterOp DLL from the matching SDK. The script compiler, clone worker and optional in-memory linker belong to one build.
 
+## UE allocation on Win64
+
+After updating the plugin and its SDK, rebuild the project's Win64 Development Editor target with the Editor closed. UBT emits UE's allocation operators in `ClingLoadModule`. The plugin exports the 24 x64 replacements for scalar, array, sized, aligned and `nothrow` operations. File scripts and Notebook DLLs put the module's import library before CRT archives. The Editor checks the loaded exports and the DLL link paths check the import library. If the library or an overload is missing, rebuild the plugin before loading scripts.
+
+The experimental `-UEClingExperimentalMemoryLink` path requires `UEClingMemoryLink.dll` with `UEClingLinkObjectV2`. It binds these addresses in ORC before resolving symbols from previous cells or the process. V1 remains available for standalone tools. Normal DLL linking does not load the experimental linker. The standalone build driver keeps its original CRT policy for plans without an Editor allocator or a UBT target containing `ClingLoadModule`.
+
+Match each ownership convention. Pair `new[]` with `delete[]`, keep custom allocation and destruction routines together, and let UE manage `UObject` lifetimes. The replacement operators do not redirect `malloc`, third-party allocators or class-specific operators. Avoid passing STL containers or owning callbacks across incompatible runtimes or script generations.
+
+For the native regression tests, set `UECLING_TEST_WORKER`, `UECLING_TEST_CLONE_WORKER` and `UECLING_TEST_MEMORY_LINK` to the three matching tool binaries. Run `python -m unittest discover -s Tools/ScriptCompiler/tests` from the plugin root.
+
+For Win64 UE module plans, the driver checks explicit `WITH_LIVE_CODING` flags when the target's CoreUObject `Definitions.h` is available. This macro changes the offset of `UFunction::Func`. If the installed engine was built with `WITH_LIVE_CODING=1`, remove `-NoLiveCoding` from the UBT build command. Live Coding can stay disabled at runtime.
+
 ## Standalone build plans
 
 The lower-level API also supports `UEClingScriptCompiler --compile <response> [...] --link <response>`. To test explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.12 or newer and a worker built from this directory.

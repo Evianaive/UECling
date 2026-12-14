@@ -77,6 +77,16 @@ FString UScriptGreeting::Greet(const FString& Name) const
 - 首次安装由 UECling 在游戏线程登记类型。兼容的方法更新会维护现有类和实例，并更新反射函数入口。已构造对象的普通 C++ 虚表、构造默认值、未反射的状态等没有通用迁移保证。布局、类集合、关键声明或原生 ABI 变化时请按提示重启。UECling 不热更原生 UE 模块。
 - 编译器、UHT 和链接器在进程外运行。通过检查的本机脚本代码最终在 UE 内执行。只运行可信脚本，避免在 DLL 静态初始化阶段创建 UObject 或做持久性操作。编译失败不会替换正在使用的上一版。插件没有为任意脚本运行错误提供隔离。
 
+## 脚本和 UE 之间的内存所有权
+
+升级插件和配套工具后，关闭编辑器，重新构建项目的 **Win64 Development Editor** 目标，再启动编辑器。请保留 UBT 为 `ClingLoadModule` 生成的导入库。缺失或版本不匹配时，重新构建该目标。实验性的 `-UEClingExperimentalMemoryLink` 还需要配套的新版 `UEClingMemoryLink.dll`。
+
+默认的 UE 5.9 Win64 编辑器中，文件脚本和 Notebook 使用 UE 全局 `new` 和 `delete`。普通 C++ 对象可以按接口约定交给另一侧销毁。`new T` 对应 `delete`，`new T[n]` 对应 `delete[]`。跨版本保存对象还要确保原来的类型布局、析构代码和回调仍然有效。
+
+`malloc/free`、类自定义分配器和第三方库的释放函数仍按各自接口使用。`UObject` 通过 `NewObject` 等 UE 接口创建，交给引擎管理生命周期。不要对其手动 `delete`。
+
+如果报告 `UFunction layout mismatch`，按引擎 `CoreUObject` 的构建设置重新构建项目。安装版引擎使用 `WITH_LIVE_CODING=1` 时，请从 UBT 构建命令中移除 `-NoLiveCoding`。这个宏决定 `UFunction` 内部字段的布局，编辑器里的 Live Coding 功能仍可保持关闭。
+
 ## 本机计时参考
 
 在 UE 5.9 CL 61469031 的 Win64 样本中，基础类仅向 UHT 提供 72 个 CoreUObject 头和一个脚本头。常驻宿主预热后，单次 UHT 中位约 230 毫秒。给该类增加 `TObjectPtr<UUserWidget>` 后，依赖涉及 23 个原生模块，共读取 607 个头。预热 UHT 约 2 秒，全目标对照约 21.6 秒。五份 UHT 原始输出逐字节一致。这些时间单独计算反射生成，不包括编译、链接或启动 Editor。

@@ -1,6 +1,7 @@
 #include "ClingNotebookWorker.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+#include "ClingAllocationProvider.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -54,7 +55,13 @@ public:
 			return {{}, TEXT("Could not start the Notebook Worker build driver.")};
 		}
 
+		FString AllocationLibrary, AllocationError;
+		if (!ClingAllocation::Resolve(AllocationLibrary, AllocationError))
+		{
+			return {{}, MoveTemp(AllocationError)};
+		}
 		const TSharedRef<FJsonObject> Command = MakeShared<FJsonObject>();
+		Command->SetBoolField(TEXT("editor_allocator"), !AllocationLibrary.IsEmpty());
 		Command->SetStringField(TEXT("plan"), Plan);
 		Command->SetStringField(TEXT("key"), CellKey);
 		Command->SetStringField(TEXT("source"), Input);

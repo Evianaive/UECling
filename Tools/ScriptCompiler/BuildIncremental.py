@@ -846,6 +846,7 @@ def initialize_caches(build, plan):
 def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=None):
     link_nodes = plan.get("links", [])
     module_report = None
+    module_index = None
     if "win64_ue_modules" in plan:
         if notebook_link:
             raise ValueError("win64_ue_modules is for file plans only")
@@ -855,6 +856,9 @@ def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=Non
                 and plan["win64_ue_modules"].get("header_modules")):
             build.configure_header_cache(plan, before_discovery=True)
         module_report, module_index = resolve_modules(build, plan, write_response, dependency_names)
+    if module_index is not None or getattr(build, "allocation_plugin", None) is not None:
+        from Win64Allocation import prepare_allocation_library
+        prepare_allocation_library(build, link_nodes, module_index)
     if build.header_cache is None:
         build.configure_header_cache(plan)
     elif build.track_resolved_native_headers and build.header_journal:
@@ -901,12 +905,14 @@ def save_caches(build):
         report(f"header USN hits={cache.hits} tracked={len(cache.current)} fallbacks={cache.fallbacks}")
 
 
-def build_plan(plan_path, notebook, warm, report, file_parent=None):
+def build_plan(plan_path, notebook, warm, report, file_parent=None, *, editor_allocator=False):
     plan_path = Path(plan_path).resolve()
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     notebook_link = bind_notebook_cell(plan, *notebook) if notebook else None
     configure_dynamic_crt(plan)
     build = Build(plan_path, plan, warm, report)
+    if editor_allocator:
+        build.allocation_plugin = Path(__file__).resolve().parents[2]
     link_nodes = plan.get("links", [])
     validate_names(link_nodes, "link")
     if build.clone_objects and notebook_link:
@@ -952,7 +958,8 @@ def build_server(warm, file_parent=None):
         try:
             request = json.loads(line)
             notebook = None if file_parent else (request["key"], request["source"], request["cache"])
-            result = build_plan(request["plan"], notebook, warm, messages.append, file_parent)
+            result = build_plan(request["plan"], notebook, warm, messages.append, file_parent,
+                                editor_allocator=request.get("editor_allocator", False))
             result["success"] = True
         except (OSError, ValueError, KeyError, TypeError) as error:
             messages.append(str(error))

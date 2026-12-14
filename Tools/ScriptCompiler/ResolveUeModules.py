@@ -271,6 +271,36 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names)
     return build.action("include-scan-" + name, key, cached_scan)
 
 
+def check_ufunction_layout(index, nodes):
+    """Check explicit UBT macros against the CoreUObject binary's own build."""
+    dll = index.binaries.get("CoreUObject")
+    if not dll or dll.parent.name != "Win64" or len(dll.parents) < 3:
+        return
+    header = import_library_path(dll, "CoreUObject").with_name("Definitions.h")
+    if not header.is_file():
+        return
+    # In UE 5.9, WITH_LIVE_CODING adds SingletonPtr immediately before
+    # UFunction::Func. Runtime Live Coding settings do not affect this layout.
+    match = re.search(r"^#define[ \t]+WITH_LIVE_CODING[ \t]+([01])\b",
+                      header.read_text(encoding="utf-8-sig"), re.M)
+    if not match:
+        return
+    expected = match.group(1)
+    for node in nodes:
+        actual = None
+        args = iter(node.get("arguments", []))
+        for arg in args:
+            if arg in ("-D", "/D", "-U", "/U"):
+                arg += next(args, "")
+            flag = re.fullmatch(r"[-/]([DU])WITH_LIVE_CODING(?:=([01]))?", arg)
+            if flag:
+                actual = "0" if flag.group(1) == "U" else flag.group(2) or "1"
+        if actual is not None and actual != expected:
+            raise ValueError(f"UFunction layout mismatch for {node['id']}: WITH_LIVE_CODING={actual}, "
+                             f"CoreUObject requires {expected} ({header}). Rebuild the Editor target "
+                             "with matching UBT settings. Live Coding can stay disabled at runtime.")
+
+
 def resolve_modules(build, plan, write_response, dependency_names):
     config = plan["win64_ue_modules"]
     if not isinstance(config, dict) or not all(isinstance(config.get(k), str) for k in ("ubt", "uht")):
@@ -281,6 +311,7 @@ def resolve_modules(build, plan, write_response, dependency_names):
     if plan.get("pch_layers") or plan.get("win64_clone"):
         raise ValueError("Automatic UE modules currently require standalone file objects")
     index = target_index(build, config)
+    check_ufunction_layout(index, plan["objects"])
     textual_win32 = not automatic and uses_win32_imports(index.target, build)
     summary = {}
     work = build.cache / "module-discovery"

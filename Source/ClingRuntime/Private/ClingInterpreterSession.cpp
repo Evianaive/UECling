@@ -219,7 +219,11 @@ struct FNotebookObjectLinker
 		{
 			if (void* Module = FPlatformProcess::GetDllHandle(*Path))
 			{
+#if PLATFORM_CPU_ARM_FAMILY || FORCE_ANSI_ALLOCATOR
 				Link = reinterpret_cast<FLink>(FPlatformProcess::GetDllExport(Module, TEXT("UEClingLinkObjectV1")));
+#else
+				Link = reinterpret_cast<FLink>(FPlatformProcess::GetDllExport(Module, TEXT("UEClingLinkObjectV2")));
+#endif
 				Find = reinterpret_cast<FFind>(FPlatformProcess::GetDllExport(Module, TEXT("UEClingFindObjectExportV1")));
 			}
 		}
@@ -243,7 +247,7 @@ struct FClingInterpreterSession::FExternal final : FState
 			static const FNotebookObjectLinker Bridge;
 			if (!Bridge.Link || !Bridge.Find)
 			{
-				OutError = TEXT("UEClingMemoryLink.dll is unavailable. Use the normal Notebook DLL linker.");
+				OutError = TEXT("UEClingMemoryLink.dll is missing or out of date. Update the UECling SDK and restart the Editor, or use the normal Notebook DLL linker.");
 				return false;
 			}
 			ObjectLinker = &Bridge;

@@ -48,7 +48,7 @@ target_link_libraries(UEClingFileCompileCloneWorker PRIVATE clangInterpreter cla
 target_link_options(UEClingFileCompileCloneWorker PRIVATE /INCREMENTAL:NO)
 
 # Optional Notebook experiment, deliberately separate from ClingRuntime.
-add_library(UEClingMemoryLink SHARED NotebookMemoryLink.cpp)
+add_library(UEClingMemoryLink SHARED NotebookMemoryLink.cpp Win64Allocation.cpp)
 target_compile_features(UEClingMemoryLink PRIVATE cxx_std_17)
 target_compile_definitions(UEClingMemoryLink PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(UEClingMemoryLink SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})

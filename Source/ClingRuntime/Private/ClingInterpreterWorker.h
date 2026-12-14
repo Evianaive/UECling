@@ -24,10 +24,11 @@ public:
 	bool Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments, const FString& OutputDirectory,
 		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink);
 	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
-	static FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request);
+	FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request);
 	static void InvalidateTemplates(FName Profile = NAME_None);
 
 private:
+	FString AllocationLibrary;
 	struct FProcess;
 	TUniquePtr<FProcess> Process;
 	FCriticalSection Mutex;

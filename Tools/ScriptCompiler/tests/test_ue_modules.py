@@ -9,7 +9,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildIncremental import build_plan
 from GenerateHeaderModules import generate
-from ResolveUeModules import ModuleIndex, native_probe_headers, plain_prefix, scan_args, scan_identity, unresolved_names
+from ResolveUeModules import (ModuleIndex, check_ufunction_layout, native_probe_headers, plain_prefix,
+                              scan_args, scan_identity, unresolved_names)
 
 
 class ModuleTests(unittest.TestCase):
@@ -20,6 +21,24 @@ class ModuleTests(unittest.TestCase):
         self.target = dict(Platform="Win64", Configuration="Development", Name="SampleEditor",
                            Modules={}, Binaries=[])
         self.uht = dict(TargetName="SampleEditor", Modules=[])
+
+    def test_live_coding_macro_must_match_coreuobject_layout(self):
+        dll = self.root / "Binaries/Win64/UnrealEditor-CoreUObject.dll"
+        self.target["Binaries"] = [dict(Type="DynamicLinkLibrary", File=str(dll), Modules=["CoreUObject"])]
+        index = ModuleIndex(self.target, self.uht)
+        header = self.root / "Intermediate/Build/Win64/x64/UnrealEditor/Development/CoreUObject/Definitions.h"
+        header.parent.mkdir(parents=True)
+        off = dict(id="Off", arguments=["-DWITH_LIVE_CODING=0"])
+        on = dict(id="On", arguments=["/D", "WITH_LIVE_CODING=1"])
+        check_ufunction_layout(index, [off, on])  # no evidence from the engine
+        header.write_text("#define WITH_LIVE_CODING 1\n", encoding="utf-8-sig")
+        check_ufunction_layout(index, [on, dict(id="Standalone")])
+        with self.assertRaisesRegex(ValueError, "UFunction layout mismatch for Off"):
+            check_ufunction_layout(index, [on, off])
+        header.write_text("#define WITH_LIVE_CODING 0\n")
+        check_ufunction_layout(index, [off])
+        with self.assertRaisesRegex(ValueError, "UFunction layout mismatch for On"):
+            check_ufunction_layout(index, [on])
 
     def test_registration_scan_needs_exact_generated_source(self):
         directory = self.root / "registration"

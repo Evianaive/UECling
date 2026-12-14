@@ -122,6 +122,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             (directory / "profile.json").write_text(text, encoding="utf-8", newline="")
             profile = json.loads(text)
             build = EditorBuild(profile_path, profile, directory)
+            build.allocation_plugin = Path(__file__).resolve().parents[2]
             relink = directory / "relink"
             build.force_link = relink.is_file() and relink.read_text(encoding="utf-8-sig").strip() == job
             # Legacy profiles can point at earlier compiler binaries. Keep
@@ -137,6 +138,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                 build.native_search = native_search
             build_candidate(build, profile, profile_path, result, job_root / "compile_commands.json", parent,
                             managed_profile=profile_path.parent == job_root)
+            result["allocation_library"] = build.allocation_provider.name
         except Exception as error:
             result["ok"] = False
             result["stage"] = build.stage if build else "profile"
