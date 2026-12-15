@@ -71,6 +71,17 @@ class Win64AllocationTests(unittest.TestCase):
             prepare_allocation_library(self.build, plan)
         self.assertEqual(plan[0]["libraries"], ["msvcrt.lib"])
 
+    def test_dll_local_crt_symbols_never_come_from_the_allocation_archive(self):
+        for leaked in (b"_tls_index", b"__tlregdtor", b"_Init_thread_abort", b"_Init_thread_epoch",
+                       b"_Init_thread_footer", b"_Init_thread_header"):
+            self.archive((*self.names, leaked))
+            plan = [dict(libraries=["msvcrt.lib"])]
+            with self.assertRaisesRegex(ValueError, "DLL-local CRT symbol " + leaked.decode()):
+                prepare_allocation_library(self.build, plan)
+            self.assertEqual(plan[0]["libraries"], ["msvcrt.lib"])
+        self.archive((*self.names, b"_tls_index_suffix"))
+        prepare_allocation_library(self.build, [{}])
+
     def test_changed_library_and_prefix_collision_are_revalidated(self):
         self.archive(self.names)
         first_digest = self.build.file_hash(self.library)
@@ -87,19 +98,20 @@ class Win64AllocationTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt" and os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_MEMORY_LINK"),
                      "Set UECLING_TEST_WORKER and UECLING_TEST_MEMORY_LINK to run native Win64 checks")
 class NativeNotebookAllocationTests(unittest.TestCase):
-    def compile(self, code):
+    def compile(self, code, initializer=""):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             source = folder / "test.cpp"
             obj = folder / "test.obj"
             rsp = folder / "compile.rsp"
-            source.write_text('extern "C" void UEClingNotebookInitialize() {}\n' + code, encoding="utf-8")
+            source.write_text(code + '\nextern "C" void UEClingNotebookInitialize() {' + initializer + '}\n',
+                              encoding="utf-8")
             write_response(rsp, ["clang", "--no-default-config", "-nostdinc", "--target=x86_64-pc-windows-msvc",
                                  "-std=c++20", "-c", "-o", obj.as_posix(), source.as_posix()])
             subprocess.run([os.environ["UECLING_TEST_WORKER"], "--compile-only", rsp], check=True)
             return obj.read_bytes()
 
-    def link(self, version, data):
+    def link(self, version, data, evaluate=False):
         dll = ctypes.CDLL(os.environ["UECLING_TEST_MEMORY_LINK"])
         fn = getattr(dll, "UEClingLinkObjectV" + str(version))
         pointer = ctypes.c_void_p
@@ -109,11 +121,32 @@ class NativeNotebookAllocationTests(unittest.TestCase):
         fn.restype = ctypes.c_int
         handle, init, value = pointer(), pointer(), pointer()
         error = ctypes.create_string_buffer(2048)
-        ok = fn(ctypes.byref(handle), 1, data, len(data), hashlib.sha256(data).hexdigest().encode(), 0,
+        ok = fn(ctypes.byref(handle), 1, data, len(data), hashlib.sha256(data).hexdigest().encode(), int(evaluate),
                 ctypes.byref(init), ctypes.byref(value), error, len(error))
         self.assertEqual(bool(ok), bool(handle.value))
         self.assertEqual(bool(ok), bool(init.value))
+        if evaluate:
+            self.assertTrue(ok, error.value.decode())
+            self.assertTrue(value.value)
+            find = dll.UEClingFindObjectExportV1
+            find.argtypes = [pointer, ctypes.c_char_p]
+            find.restype = pointer
+            storage = find(handle, b"CellData")
+            self.assertTrue(storage)
+            # A tiny cell needs just a few pages. Separate Windows reservations
+            # would put the sections at least one allocation granule apart.
+            self.assertLess(abs(storage - init.value), 32 * 1024)
+            ctypes.CFUNCTYPE(None)(init.value)()
+            self.assertEqual(ctypes.CFUNCTYPE(ctypes.c_longlong)(value.value)(), 42)
         return bool(ok), error.value.decode()
+
+    def test_cell_initializer_and_writable_data_share_a_reservation(self):
+        dll = ctypes.CDLL(os.environ["UECLING_TEST_MEMORY_LINK"])
+        self.assertGreaterEqual(dll.UEClingMemoryLinkVersion(), 3)
+        obj = self.compile('extern "C" { int CellData[3]; }\n'
+                           'extern "C" long long UEClingNotebookValue1() { return CellData[1]; }',
+                           "CellData[1] = 42;")
+        self.assertEqual(self.link(1, obj, evaluate=True), (True, ""))
 
     def test_standalone_is_available_and_editor_requires_ue(self):
         obj = self.compile("")
@@ -121,6 +154,12 @@ class NativeNotebookAllocationTests(unittest.TestCase):
         ok, error = self.link(2, obj)
         self.assertFalse(ok)
         self.assertIn("Missing UE allocation operator", error)
+
+    def test_notebook_thread_local_requires_dll(self):
+        obj = self.compile("thread_local int Value = 59; int Read() { return Value; }")
+        ok, error = self.link(2, obj)
+        self.assertFalse(ok)
+        self.assertIn("TLS require the normal DLL linker", error)
 
     def test_cell_cannot_shadow_one_global_replacement(self):
         obj = self.compile("void* operator new(__SIZE_TYPE__) { static char storage[64]; return storage; }")

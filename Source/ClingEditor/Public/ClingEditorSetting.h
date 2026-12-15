@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Engine/DeveloperSettings.h"
 #include "UObject/Object.h"
 #include "CppHighLight/SyntaxTextStyle.h"
 #include "ClingEditorSetting.generated.h"
@@ -33,4 +34,8 @@ public:
 	virtual FName GetSectionName() const override;
 	UPROPERTY(EditAnywhere, Config)
 	FSyntaxTextStyle SyntaxTextStyle;
+
+	/** Preview and add unique public headers in the Output Log's Cling input. */
+	UPROPERTY(EditAnywhere, Config, Category="Console")
+	bool bConsoleAutoInclude = true;
 };

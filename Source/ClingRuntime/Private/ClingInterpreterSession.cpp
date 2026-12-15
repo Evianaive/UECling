@@ -219,6 +219,13 @@ struct FNotebookObjectLinker
 		{
 			if (void* Module = FPlatformProcess::GetDllHandle(*Path))
 			{
+				using FVersion = unsigned (*)();
+				const auto Version = reinterpret_cast<FVersion>(FPlatformProcess::GetDllExport(Module, TEXT("UEClingMemoryLinkVersion")));
+				if (!Version || Version() < 3)
+				{
+					// Older SDKs can place a cell's data outside its signed REL32 range.
+					return;
+				}
 #if PLATFORM_CPU_ARM_FAMILY || FORCE_ANSI_ALLOCATOR
 				Link = reinterpret_cast<FLink>(FPlatformProcess::GetDllExport(Module, TEXT("UEClingLinkObjectV1")));
 #else

@@ -29,18 +29,17 @@ extern "C" void my_nop_impl() {
 #endif
 
 #if defined(_MSC_VER)
+// Legacy JIT clients can still look these up in this DLL by name. Sharing
+// our import library for operator new/delete must not cause another DLL
+// to import our CRT's TLS index, initializer guards or destructor registry.
 #if USE_THREADSAFE_STATICS
-//
-// #pragma comment(lib, "vcruntime.lib")
-// #pragma comment(lib, "msvcrt.lib")
-//
-#pragma comment(linker, "/EXPORT:_Init_thread_abort")
-#pragma comment(linker, "/EXPORT:_Init_thread_epoch")
-#pragma comment(linker, "/EXPORT:_Init_thread_footer")
-#pragma comment(linker, "/EXPORT:_Init_thread_header")
+#pragma comment(linker, "/EXPORT:_Init_thread_abort,PRIVATE")
+#pragma comment(linker, "/EXPORT:_Init_thread_epoch,PRIVATE")
+#pragma comment(linker, "/EXPORT:_Init_thread_footer,PRIVATE")
+#pragma comment(linker, "/EXPORT:_Init_thread_header,PRIVATE")
 #endif
-#pragma comment(linker, "/EXPORT:_tls_index")
-#pragma comment(linker, "/EXPORT:__tlregdtor")
+#pragma comment(linker, "/EXPORT:_tls_index,PRIVATE")
+#pragma comment(linker, "/EXPORT:__tlregdtor,PRIVATE")
 #endif
 
 FString GetClingBinariesPath()

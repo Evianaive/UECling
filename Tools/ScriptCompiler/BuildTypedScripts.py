@@ -17,6 +17,7 @@ from BuildIncremental import (
     affected_actions,
     canonical_json,
     configure_dynamic_crt,
+    configure_ue_layout,
     dependency_names,
     digest,
     initialize_caches,
@@ -35,6 +36,7 @@ GENERATOR = Path(__file__).with_name("GenerateTypedReflection.py")
 DISCOVERY = GENERATOR.with_name("TypedReflectionDiscovery.py")
 CLANG_DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?: (fatal error|error|warning|note): (.+)$")
 TOOL_DIAGNOSTIC = re.compile(r"^(?:clang(?:-\d+)?|lld-link): (fatal error|error|warning|note): (.+)$")
+LLD_REFERENCE = re.compile(r"^>>>\s+referenced by (.+?\.(?:cpp|cc|cxx|h|hpp|inl|inc)):(\d+)(?::(\d+))?$", re.I)
 UHT_DIAGNOSTIC = re.compile(r"^(.+?)\((\d+)(?:,(\d+))?\)\s*:\s*(error|warning):\s*(.+)$", re.I)
 DISCOVERY_DIAGNOSTIC = re.compile(r"^Typed reflection generation failed: (.+?):(\d+): (.+)$")
 DEPENDENCY_FLAGS = {"-M", "-MM", "-MD", "-MMD", "-MG", "-MP", "-MV", "-fmodule-file-deps", "-fno-module-file-deps"}
@@ -139,6 +141,10 @@ class TypedBuild(Build):
 
     def generate(self, declaration, implementation, pch, modules=None, preview=None):
         header = self.path(declaration["header"])
+        if modules and not preview:
+            from ResolveUeModules import target_index
+            index = target_index(self, modules)
+            index.add_engine_source(implementation)
         user_includes = [self.path(path) for path in implementation.get("include_dirs", [])]
         system_includes = [self.path(path) for path in implementation.get("system_include_dirs", [])]
         roots = dict.fromkeys([header.parent, *user_includes, *system_includes])
@@ -181,8 +187,7 @@ class TypedBuild(Build):
             if modules and not preview:
                 # The authored declaration can itself introduce a UE header.
                 # Clang -MG sees the future generated header as missing too.
-                from ResolveUeModules import target_index, scan_entries
-                index = target_index(self, modules)
+                from ResolveUeModules import scan_entries
                 node = deepcopy(implementation)
                 node["source"] = str(header)
                 scan = scan_entries(self, node, destination, False, write_response, dependency_names)
@@ -533,6 +538,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                                           or not all(isinstance(modules.get(k), str) for k in ("ubt", "uht"))):
         raise ValueError("Automatic typed UE modules require a file profile without PCH")
     build.check_target(profile, modules)
+    configure_ue_layout(build, profile)
     configure_dynamic_crt(profile)
     implementation = next(node for node in authored if node["id"] == declaration["objects"][0])
     header = build.path(declaration["header"])
@@ -599,7 +605,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             link_inputs.append(registration["id"])
         resolved_link = {**link, "objects": link_inputs, "libraries": list(link.get("libraries", []))}
         plan = {**profile, "objects": discovery, "links": [resolved_link]}
-        resolved = prepare_file_inputs(build, plan, reflection_owner=implementation["id"] if managed_profile else None)
+        resolved, module_index = prepare_file_inputs(
+            build, plan, reflection_owner=implementation["id"] if managed_profile else None)
         if resolved is not None:
             result["ue_modules"] = resolved
         consumer = next(node for node in authored_nodes if node["id"] == implementation["id"])
@@ -623,8 +630,16 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             lifetime = FileClone()
         with lifetime as build.file_parent:
             objects = build.objects([*authored_nodes, registration], layers)
-        result["notebook"] = notebook_context(build, authored_nodes, resolved_link)
         build.stage = "link"
+        if module_index is not None:
+            from Win64UeImports import resolve_imports
+            # A single-header registration inherits the implementation's
+            # compile environment but has its own OBJ and header dependencies.
+            sources = resolved
+            if not additional:
+                sources = {**resolved, declaration["id"]: resolved[implementation["id"]]}
+            resolve_imports(build, module_index, sources, {**resolved_link, "objects": link["objects"]}, objects)
+        result["notebook"] = notebook_context(build, authored_nodes, resolved_link)
         outputs = build.link({**link, "libraries": resolved_link["libraries"]}, objects)
         links = {link["id"]: {kind: str(path) for kind, path in outputs.items()}}
         build.stage = "verify"
@@ -665,9 +680,21 @@ def collect_diagnostics(build, result):
     for stage, log in build.logs:
         if not log.is_file():
             continue
+        pending_link = None
         with log.open(encoding="utf-8", errors="replace") as contents:
             for line in contents:
                 line = line.strip()
+                # LLD prints the source on a separate line, then a COFF
+                # object and function. Use the first real source location.
+                if pending_link is not None and line.startswith(">>>"):
+                    if match := LLD_REFERENCE.match(line):
+                        path, row, column = match.groups()
+                        if int(row) > 0:
+                            pending_link.update(path=path, line=int(row), column=int(column or 0))
+                            pending_link = None
+                    continue
+                if line:
+                    pending_link = None
                 diagnostic = {"stage": stage, "log": str(log)}
                 if match := CLANG_DIAGNOSTIC.match(line):
                     path, row, column, severity, message = match.groups()
@@ -686,7 +713,10 @@ def collect_diagnostics(build, result):
                     severity, message = "error", line
                 else:
                     continue
-                result["diagnostics"].append({**diagnostic, "severity": severity, "message": message})
+                diagnostic.update(severity=severity, message=message)
+                result["diagnostics"].append(diagnostic)
+                if stage == "link" and line.startswith("lld-link:"):
+                    pending_link = diagnostic
 
 
 def replace_json(path, text):

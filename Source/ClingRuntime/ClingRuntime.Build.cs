@@ -10,6 +10,10 @@ public class ClingRuntime : ModuleRules
 	public ClingRuntime(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
+		if (Target.Platform == UnrealTargetPlatform.Win64 && Target.WindowsPlatform.StructMemberAlignment is int Alignment)
+		{
+			PrivateDefinitions.Add($"UECLING_WIN64_STRUCT_MEMBER_ALIGNMENT={Alignment}");
+		}
 	
 		// Let UBT export GlobalDefines of build
 		var Field = Target.GetType().GetField("Inner",BindingFlags.Instance|BindingFlags.NonPublic);

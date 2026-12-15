@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "Styling/SlateTypes.h"
 #include "Templates/SharedPointer.h"
 
 class ISlateStyle;

@@ -2,12 +2,13 @@
 
 import argparse
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 import re
 import sys
 
-from BuildIncremental import digest, write_json
+from BuildIncremental import digest, ue_layout_options, write_json
 from ResolveUeModules import export_digest, load_index
 
 
@@ -80,9 +81,11 @@ def shared_defines(path, base_modules):
     return args
 
 
-def sdk_paths(response):
+def sdk_paths(response, *, contents=None):
+    if contents is None:
+        contents = response.read_text(encoding="utf-8-sig")
     paths = [Path(p) for p in re.findall(r'^/external:I\s+"([^"]+)"\s*$',
-                                        response.read_text(encoding="utf-8-sig"), re.M) if Path(p).is_absolute()]
+                                        contents, re.M) if Path(p).is_absolute()]
     vc, = [p for p in paths if p.name.lower() == "include" and p.parent.parent.name.lower() == "msvc"]
     ucrt, = [p for p in paths if p.name.lower() == "ucrt" and p.parent.parent.name.lower() == "include"]
     windows = ucrt.parents[2] / "Lib" / ucrt.parent.name
@@ -116,7 +119,9 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     response = build / "x64/UnrealEditor/Development" / project_file.stem / (project_file.stem + ".Shared.rsp")
     resource, = [p for p in (plugin / "Source/ThirdParty/ClingLibrary/LLVM/lib/clang").iterdir()
                  if (p / "include").is_dir()]
-    system, crt, kernel = sdk_paths(response)
+    response_bytes = response.read_bytes()
+    settings = response_bytes.decode("utf-8-sig")
+    system, crt, kernel = sdk_paths(response, contents=settings)
     system.insert(0, resource / "include")
     # Bootstrap only what the UObject generator itself needs.
     native = ["Launch", "Core", "AutoRTFM", "TraceLog", "CoreUObject"]
@@ -139,6 +144,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
         "-resource-dir", resource.as_posix(), "-Xclang", "-fincremental-extensions",
         *shared_defines(definitions, native), "-fno-lto", "-fno-delayed-template-parsing",
     ]
+    arguments.extend(ue_layout_options(settings))
     if fast:
         arguments.append("-gmodules")
     module = module or project_file.stem + "Scripts"
@@ -171,7 +177,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
         win64_header_usn_roots=list(map(str, roots + system)),
         win64_ue_modules=dict(ubt=str(ubt), uht=str(uht), header_modules=True),
         target_inputs={str(ubt): export_digest(export), str(uht): export_digest(manifest),
-                       str(definitions): digest(definitions), str(response): digest(response)},
+                       str(definitions): digest(definitions), str(response): hashlib.sha256(response_bytes).hexdigest()},
     )
 
 

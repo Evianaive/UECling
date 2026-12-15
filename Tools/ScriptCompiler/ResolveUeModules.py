@@ -2,11 +2,16 @@
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
 from GenerateHeaderModules import (MSVC_WINDOWS, generate, import_library_path, parse_includes,
                                    public_dependencies, textual_reason, trace_includes, uses_win32_imports)
+
+
+class MissingPublicHeader(ValueError):
+    """A valid relative spelling without a C++ public header match."""
 
 
 class ModuleIndex:
@@ -17,6 +22,7 @@ class ModuleIndex:
             raise ValueError("Expected UBT and UHT exports for the same Editor target")
         self.target = target
         self.modules = target["Modules"]
+        self.scan_reports = OrderedDict()
         self.generated = {}
         self.headers = {}
         for entry in manifest["Modules"]:
@@ -59,16 +65,59 @@ class ModuleIndex:
                 if actual is None or actual == name:
                     hits[name, file] = actual is not None
         if not hits:
-            raise ValueError(f"No UE public header for {spelling} in this UBT target")
+            raise MissingPublicHeader(f"No UE public header for {spelling} in this UBT target")
         if len(hits) != 1:
             detail = ", ".join(f"{name}: {file}" for name, file in sorted(hits))
             raise ValueError(f"Ambiguous UE include {spelling}: {detail}")
         (name, file), reflected = next(iter(hits.items()))
         return dict(include=spelling.replace("\\", "/"), module=name, header=str(file), uht=reflected)
 
+    def nested_system_module(self, spelling, modules, inputs):
+        """Allow an SDK header requested by a public native header in the probe.
+
+        An engine module can consume an External module privately yet include
+        its SDK from a public header. Only look at the external module's public
+        system roots. Do not make it a script entry point or link dependency.
+        """
+        path = Path(spelling)
+        if path.anchor or ".." in path.parts or not path.name:
+            return None
+        providers = {}
+        for module in self.compile_modules(sorted(modules)):
+            # UBT can also expose an External SDK solely for header lookup.
+            # Require the same public include site for both kinds of edges.
+            owner = self.modules[module]
+            candidates = dict.fromkeys([*owner.get("PrivateDependencyModules", []),
+                                        *owner.get("PrivateIncludePathModules", [])])
+            for name in candidates:
+                sdk = self.modules.get(name)
+                if not sdk or sdk["Type"] != "External":
+                    continue
+                for value in sdk.get("PublicSystemIncludePaths", []):
+                    root = Path(value)
+                    header = root / path
+                    if root.is_absolute() and header.is_file() and header.resolve().is_relative_to(root.resolve()):
+                        providers.setdefault(module, set()).add((name, header))
+        if not providers:
+            return None
+        # Check the include site in an actual input, not just the presence
+        # of an SDK with a similarly named file somewhere in the target.
+        pattern = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
+        hits = set()
+        for item in inputs():
+            native = self.native_header(item)
+            if native and native["module"] in providers:
+                names = pattern.findall(item.read_bytes())
+                if any(Path(inc.decode("utf-8", "replace")) == path for inc in names):
+                    hits.update(providers[native["module"]])
+        if len(hits) > 1:
+            detail = ", ".join(f"{name}: {file}" for name, file in sorted(hits))
+            raise ValueError(f"Ambiguous nested UE system include {spelling}: {detail}")
+        return next(iter(hits))[0] if hits else None
+
     def library(self, name):
         dll = self.binaries.get(name)
-        if not dll or not dll.is_file() or dll.suffix.lower() != ".dll" or dll.parent.name != "Win64":
+        if not dll or not dll.is_file() or dll.suffix.lower() != ".dll":
             raise ValueError(f"No Win64 module DLL for {name}: {dll}")
         lib = import_library_path(dll, name)
         if not lib.is_file():
@@ -77,6 +126,19 @@ class ModuleIndex:
 
     def public_dependencies(self, names):
         return public_dependencies(self.modules, names)
+
+    def add_engine_source(self, node):
+        # UEBuildTarget supplies Engine/Source globally. Public headers such
+        # as UObject/CoreRedirects.h use paths starting with Runtime/. Keep
+        # this in the regular search inventory, including the initial -MG scan.
+        core = self.modules.get("Core")
+        if not core:
+            return
+        directory = Path(core["Directory"])
+        root = directory.parent.parent
+        if (root.name == "Source" and directory == root / "Runtime/Core" and
+                root not in map(Path, node.get("include_dirs", []))):
+            node.setdefault("include_dirs", []).append(str(root))
 
     def native_header(self, path):
         for root in path.parents:
@@ -94,7 +156,6 @@ class ModuleIndex:
         for entry in self.entries_for_trace(trace.read_bytes()):
             yield entry.copy()
 
-    @lru_cache(maxsize=4)
     def entries_for_trace(self, data):
         # Stop at the first native header on each branch. Its descendants
         # are compilation inputs, not necessarily script link dependencies.
@@ -109,6 +170,27 @@ class ModuleIndex:
                 native_depth = depth
                 entries.append(item)
         return tuple(entries)
+
+    def scan_report(self, build, scan, dependency_names):
+        # The action has already validated both output hashes. Retain just
+        # the short list of visible UE entries and unresolved spellings for
+        # this UBT/UHT snapshot, never entire traces or lookup results.
+        trace, depfile = scan["trace"], scan["dependencies"]
+        key = build.file_hash(trace), build.file_hash(depfile)
+        report = self.scan_reports.get(key)
+        if report is None:
+            data = trace.read_bytes()
+            missing = unresolved_names(dependency_names(depfile))
+            report = self.entries_for_trace(data), missing
+            # Parent components may traverse a different junction next time.
+            if not re.search(rb'[/\\]\.\.[/\\]', data):
+                self.scan_reports[key] = report
+                if len(self.scan_reports) > 256:
+                    self.scan_reports.popitem(last=False)
+        else:
+            self.scan_reports.move_to_end(key)
+        entries, missing = report
+        return [item.copy() for item in entries], missing
 
     def pcm_candidates(self, trace):
         # Bound automatic promotion to native entry headers and their first
@@ -125,21 +207,24 @@ class ModuleIndex:
                 selected.add(item["module"])
         return sorted(selected)
 
-    def expand(self, node, names, *, native_search=None, cache=None):
-        args = node.setdefault("arguments", [])
-        defined = {arg[2:].split("=")[0] for arg in args if arg.startswith(("-D", "-U"))}
-        paths = {Path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
-        full = dict.fromkeys(self.public_dependencies(names))
-        # UEBuildModule.FindIncludePathModulesInPublicCompileEnvironment
-        # propagates search roots without introducing a link dependency.
-        search = list(full)
-        seen = set(full)
+    def compile_modules(self, names):
+        # UBT visits PublicIncludePathModules without walking their link
+        # dependencies. AddModuleToCompileEnvironment still supplies their
+        # public definitions and API macros to every consumer.
+        search = list(self.public_dependencies(names))
+        seen = set(search)
         for name in search:
             for child in self.modules[name].get("PublicIncludePathModules", []):
                 if child not in seen:
                     seen.add(child)
                     search.append(child)
-        for name in search:
+        return search
+
+    def expand(self, node, names, *, native_search=None, cache=None):
+        args = node.setdefault("arguments", [])
+        defined = {arg[2:].split("=")[0] for arg in args if arg.startswith(("-D", "-U"))}
+        paths = {Path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
+        for name in self.compile_modules(names):
             module = self.modules[name]
             roots = list(module["PublicIncludePaths"])
             if self.generated.get(name):
@@ -155,8 +240,6 @@ class ModuleIndex:
                     if ((native_search and native_search.resolved_directory(path, cache)) or path.is_dir()):
                         paths.add(path)
                         node.setdefault(key, []).append(value)
-            if name not in full:
-                continue
             defs = list(module["PublicDefinitions"])
             if module["Type"] == "CPlusPlus":
                 defs.extend(name.upper() + end + "=DLLIMPORT" for end in ("_API", "_NON_ATTRIBUTED_API"))
@@ -206,14 +289,28 @@ def target_index(build, config):
     return load_index(read("ubt"), read("uht"))
 
 
+_PREFIX_TOKEN = re.compile(
+    rb'(?P<header>#[ \t]*include[ \t]*(?:"[\w./-]+"|<[\w./-]+>)[ \t]*(?://[^\r\n]*)?\r?\n)'
+    rb'|[ \t\r\n]+|//[^\r\n]*|/\*.*?\*/', re.S)
+
+
 def plain_prefix(source):
     """Conservative cache eligibility only. Clang still resolves every include."""
     data = source.read_bytes().removeprefix(b"\xef\xbb\xbf")
-    match = re.match(rb'(?:[ \t\r\n]*#[ \t]*include[ \t]*(?:"[\w./-]+"|<[\w./-]+>)[ \t]*\r?\n)+', data)
-    # Keep rejecting directives, line splices, %: and possible trigraphs.
-    # A ternary, modulo or printf format in a function body has no such effect.
-    if match and not re.search(rb'[#\\]|%:|\?\?', data[match.end():]):
-        return match[0].decode("ascii")
+    # Ordinary string escapes (e.g. JSON text) don't splice physical lines.
+    # Reject splices even in comments, digraphs and possible trigraphs.
+    if re.search(rb'%:|\?\?|\\[ \t\v\f]*(?:[\r\n]|\Z)', data):
+        return None
+    pos = end = 0
+    while match := _PREFIX_TOKEN.match(data, pos):
+        pos = match.end()
+        if match.lastgroup == "header":
+            end = pos
+    if end and b"#" not in data[end:]:
+        try:
+            return data[:end].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
 
 def scan_identity(source, registration_directory):
@@ -225,7 +322,6 @@ def scan_identity(source, registration_directory):
     return plain_prefix(source)
 
 
-@lru_cache(maxsize=16)
 def unresolved_names(names):
     # Pure lexical filtering of one Clang dependency list. Only cache the
     # spelling, never the selected UE file or whether it still exists.
@@ -314,18 +410,22 @@ def resolve_modules(build, plan, write_response, dependency_names):
     check_ufunction_layout(index, plan["objects"])
     textual_win32 = not automatic and uses_win32_imports(index.target, build)
     summary = {}
+    libraries = {}
     work = build.cache / "module-discovery"
     work.mkdir(exist_ok=True)
     for node in plan["objects"]:
         key = node["id"]
         if node.get("pch") or (automatic and node.get("header_module_map")):
             raise ValueError(f"Expected a standalone file object: {key}")
+        index.add_engine_source(node)
         scan = scan_entries(build, node, work, automatic, write_response, dependency_names)
         # -MG keeps missing includes as written, including those in local headers.
         # Source and search paths above are absolute. A relative name here is
         # unresolved even when an unrelated file exists in the worker's cwd.
-        missing = unresolved_names(tuple(dependency_names(scan["dependencies"])))
-        items = list(index.visible_entries(scan["trace"])) if automatic else []
+        if automatic:
+            items, missing = index.scan_report(build, scan, dependency_names)
+        else:
+            items, missing = [], unresolved_names(dependency_names(scan["dependencies"]))
         search = getattr(build, "native_search", None)
         items.extend(search.owner(index, n) if search else index.owner(n) for n in missing)
         items = list({Path(item["header"]): item for item in items}.values())
@@ -334,8 +434,10 @@ def resolve_modules(build, plan, write_response, dependency_names):
         if textual_win32 and Path(index.modules["Core"]["Directory"]) / "Public" in {
                 build.path(p) for p in node.get("include_dirs", [])}:
             node.setdefault("arguments", []).extend(["-include", MSVC_WINDOWS.as_posix()])
-        libraries = [index.library(name) for name in selected]
-        summary[key] = dict(matches=items, modules=selected, libraries=libraries)
+        for name in selected:
+            if name not in libraries:
+                libraries[name] = index.library(name)
+        summary[key] = dict(matches=items, modules=selected, libraries=[libraries[name] for name in selected])
         for item in items:
             build.report(f"UE include {item['include']} -> {item['module']} ({key})")
     for link in plan.get("links", []):
@@ -379,37 +481,77 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         headers = native_probe_headers(record, summary.get(reflection_owner))
         if not headers:
             continue
-        args = scan_args(node, build.path)
-        roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
-        key = dict(headers=list(map(str, headers)), args=args, directory=str(build.directory),
-                   inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
-        identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
-
         def probe(folder):
             source = folder / "entries.cpp"
             source.write_text("".join(f'#include "{h.as_posix()}"\n' for h in headers), encoding="utf-8")
             depfile, trace, rsp = folder / "entries.d", folder / "includes.log", folder / "entries.rsp"
-            write_response(rsp, args + ["-x", "c++", "-M", "-MV", "-H", "-fshow-skipped-includes",
+            write_response(rsp, args + ["-x", "c++", "-M", "-MG", "-MV", "-H", "-fshow-skipped-includes",
                                         "-MT", "UEClingDependencies", "-MF", depfile.as_posix(), source.as_posix()])
             build.run_worker("--compile-only", rsp, trace)
-            dependencies = read_dependencies(depfile, build.directory, build.regular_files)
+            missing = []
+            dependencies = read_dependencies(depfile, build.directory, build.regular_files, missing=missing)
             if not set(headers) <= dependencies or not trace.stat().st_size:
                 raise ValueError(f"Incomplete native include trace: {trace}")
+            if missing:
+                # Cache spellings only. Ownership can change outside the
+                # current search paths, including a newly ambiguous include.
+                unresolved = folder / "missing.json"
+                unresolved.write_text(json.dumps(list(dict.fromkeys(missing))), encoding="utf-8")
+                return {"missing": unresolved, "depfile": depfile}, dependencies
             modules = index.pcm_candidates(trace)
             # A deep transitive Core include may be outside the normal
             # two-level module promotion window. Keep the ABI in one PCM.
             if win32_imports and windows_header in dependencies and "Core" not in modules:
                 modules.insert(0, "Core")
             mapping, owners = generate(index.target, modules, [trace], transitive=True,
-                                       win32_imports=win32_imports)
-            output = folder / "module.modulemap"
+                                       win32_imports=win32_imports, automatic=True)
+            output = build.publish_generated_map(folder, mapping)
             report = folder / "module.owners.json"
-            output.write_text(mapping, encoding="utf-8")
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
             return {"map": output, "owners": report}, dependencies
 
-        result = build.action("native-map-" + identity, key, probe)
+        # Some public UE headers include other public headers outside their
+        # module's public dependency list. Expand only unambiguous owners
+        # reached by the preprocessor. Do not import private search paths or
+        # turn implementation details into direct script link dependencies.
+        expanded = set(record["modules"])
+        while True:
+            args = scan_args(node, build.path)
+            roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
+            key = dict(headers=list(map(str, headers)), args=args, directory=str(build.directory),
+                       inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
+            identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
+            result = build.action("native-map-" + identity, key, probe)
+            if "missing" not in result:
+                break
+            missing = json.loads(result["missing"].read_text(encoding="utf-8"))
+            search = getattr(build, "native_search", None)
+            @lru_cache(maxsize=1)
+            def observed_inputs():
+                return read_dependencies(result["depfile"], build.directory, build.regular_files, missing=[])
+
+            extra = []
+            for spelling in missing:
+                try:
+                    item = search.owner(index, spelling) if search else index.owner(spelling)
+                    name = item["module"]
+                except MissingPublicHeader:
+                    name = index.nested_system_module(spelling, expanded, observed_inputs)
+                    if name is None:
+                        raise
+                if name not in expanded and name not in extra:
+                    extra.append(name)
+            if not extra:
+                raise ValueError("Unresolved nested UE includes: " + ", ".join(missing))
+            index.expand(node, extra, native_search=search, cache=build.cache)
+            expanded.update(extra)
+            record.setdefault("header_dependencies", []).extend(extra)
+            build.report(f"UE header dependencies ({node['id']}): " + ", ".join(extra))
         owners = json.loads(result["owners"].read_text(encoding="utf-8"))
+        if owners.get("textual_modules"):
+            record["textual_modules"] = owners["textual_modules"]
+            for name, reason in owners["textual_modules"].items():
+                build.report(f"UE headers ({node['id']}): {name} kept textual for {reason}")
         record["pcm_candidates"] = list(owners["entries"])
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])

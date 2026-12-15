@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "CoreTypes.h"
+
 class CLINGRUNTIME_API TestStatic
 {
 public:

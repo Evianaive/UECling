@@ -13,10 +13,13 @@ struct FSource
 	bool bExists = false;
 
 	bool IsModified() const { return !Text.Equals(SavedText, ESearchCase::CaseSensitive); }
+	bool IsInlineFragment() const { return RelativePath.EndsWith(TEXT(".inl")); }
 };
 
 bool MakeProjectRelativeSourcePath(const FString& Path, const FString& BaseDirectory, FString& OutRelative);
+bool IsScriptSourceFile(const FString& Path);
+TArray<FString> FindScriptSourceFiles(const FString& Directory);
 bool LoadSource(const FString& RelativePath, FSource& OutSource, FText& OutError);
-bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& OutError);
+bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& OutError, bool bActor);
 bool SaveSources(TArray<FSource>& Sources, FText& OutError);
 }

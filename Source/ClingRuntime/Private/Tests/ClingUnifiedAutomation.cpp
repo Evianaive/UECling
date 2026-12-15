@@ -7,6 +7,30 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Registry/PtrRegistry.h"
+#include "UObject/Class.h"
+#include "UObject/UnrealType.h"
+#include "UObject/UObjectGlobals.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingTypedRegistryTest, "UECling.Integration.TypedRegistry",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingTypedRegistryTest::RunTest(const FString&)
+{
+	FName Key(TEXT("UECling.Automation.TypedRegistry"));
+	void (*RawRegister)(const FName&, void*) = &FPtrRegistry::Register;
+	void* Previous = FPtrRegistry::Get(Key);
+	static int32 First = 1;
+	static int32 Second = 2;
+	FPtrRegistry::Register(Key, &First);
+	TestTrue(TEXT("Read the name entry as a typed pointer"), FPtrRegistry::Get<int32>(Key) == &First);
+	FPtrRegistry::Register(TEXT("UECling.Automation.TypedRegistry"), &Second);
+	TestTrue(TEXT("Literal and FName access the same entry"), FPtrRegistry::Get(Key) == &Second);
+	TestTrue(TEXT("Read by literal"), FPtrRegistry::Get<int32>(TEXT("UECling.Automation.TypedRegistry")) == &Second);
+	RawRegister(Key, Previous);
+	TestTrue(TEXT("Raw registration still works"), FPtrRegistry::Get(Key) == Previous);
+	return true;
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingUnifiedNotebookTest, "UECling.Integration.AdoptedModules",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -70,6 +94,58 @@ bool FClingUnifiedNotebookTest::RunTest(const FString&)
 			return true;
 		}
 		TestEqual(TEXT("The next cell can call the first cell and a template"), Value, int64(42));
+		// A plain C++ type in an incremental cell must use the same Windows imports as a file script.
+		if (!Cell(TEXT("#include \"Windows/MinimalWindowsApi.h\"\n"
+			"#include \"HAL/CriticalSection.h\"\n"
+			"#include \"Misc/ScopeLock.h\"\n"
+			"struct FClingNativeBatch {\n"
+			"  TArray<int32> Values;\n"
+			"  int32 Add(int32 X) {\n"
+			"    FCriticalSection Mutex; FScopeLock Lock(&Mutex);\n"
+			"    if (Windows::GetCurrentThreadId() == 0) return -1;\n"
+			"    Values.Add(ClingDouble(X)); return Values.Last();\n"
+			"  }\n"
+			"};\n")) ||
+			!Cell(TEXT("int ClingNativeResult() { FClingNativeBatch Batch; return Batch.Add(21); }\n")))
+		{
+			return true;
+		}
+		int64 Native = 0;
+		if (!First.EvaluateInteger(TEXT("ClingNativeResult()"), Native, Error))
+		{
+			AddError(Error);
+			return true;
+		}
+		TestEqual(TEXT("MinimalWindowsApi and ordinary C++ types across cells"), Native, int64(42));
+		AddInfo(FString::Printf(TEXT("Notebook native batch returned %lld"), Native));
+		// Compare constants with the Editor's own reflection data. Never touch
+		// an instance using an offset that could belong to a different ABI.
+		if (!Cell(TEXT("#include \"Engine/Texture2D.h\"\n#include \"Components/StaticMeshComponent.h\"\n"
+			"#include \"Components/SkinnedMeshComponent.h\"\n")))
+			return true;
+		auto CheckMember = [this, &First, &Error](const TCHAR* TypeName, const TCHAR* MemberName)
+		{
+			const FString Path = FString(TEXT("/Script/Engine.")) + (TypeName + 1);
+			UClass* Class = FindObject<UClass>(nullptr, *Path);
+			const FProperty* Property = Class ? Class->FindPropertyByName(FName(MemberName)) : nullptr;
+			if (!TestNotNull(*Path, Property)) return false;
+			int64 Size = 0, Offset = 0;
+			if (!First.EvaluateInteger(FString::Printf(TEXT("sizeof(%s)"), TypeName), Size, Error) ||
+				!First.EvaluateInteger(FString::Printf(TEXT("__builtin_offsetof(%s, %s)"), TypeName, MemberName), Offset, Error))
+			{
+				AddError(Error);
+				return false;
+			}
+			const int64 ExpectedSize = Class->GetStructureSize();
+			const int64 ExpectedOffset = Property->GetOffset_ForInternal();
+			AddInfo(FString::Printf(TEXT("UECling ABI %s.%s size=%lld/%lld offset=%lld/%lld (script/Editor)"),
+				TypeName, MemberName, Size, ExpectedSize, Offset, ExpectedOffset));
+			return TestEqual(TypeName, Size, ExpectedSize) && TestEqual(MemberName, Offset, ExpectedOffset);
+		};
+		if (!CheckMember(TEXT("UTexture2D"), TEXT("FirstResourceMemMip")) ||
+			!CheckMember(TEXT("UStaticMeshComponent"), TEXT("ForcedLodModel")) ||
+			!CheckMember(TEXT("USkinnedMeshComponent"), TEXT("StreamingDistanceMultiplier")))
+			return true;
 		const auto Scope = First.GetScope(TEXT("UUserWidget"), Error);
 		TestTrue(TEXT("UMG scope handle"), Scope.IsValid());
 		TestEqual(TEXT("Native type name"), First.GetName(Scope, Error), FString(TEXT("UUserWidget")));

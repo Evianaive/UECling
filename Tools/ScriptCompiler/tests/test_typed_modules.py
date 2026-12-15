@@ -1,12 +1,13 @@
 """Typed profile discovery, edit compatibility and failure recovery without an Editor."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from BuildIncremental import affected_actions, locked_cache
+from BuildIncremental import affected_actions, build_plan, configure_ue_layout, locked_cache, ue_layout_options, ue_packing_option
 from BuildTypedScripts import TypedBuild, build_candidate, build_compatibility, database_flags, script_includes
 from CreateTypedProfile import discover_package, discover_sources, sdk_paths, shared_defines
 from GenerateTypedReflection import cpp_prelude
@@ -34,6 +35,54 @@ class TypedModulesTests(unittest.TestCase):
         (self.root / "Other.h").write_text('# include "Other.generated.h"\n')
         with self.assertRaisesRegex(ValueError, "found 2"):
             discover_sources(self.root)
+
+    def test_actor_with_unreflected_helpers(self):
+        files = self.root / "Scripts"
+        files.mkdir()
+        (files / "Ledger.h").write_text("class FLedger {};\n")
+        (files / "Ledger.cpp").write_text('#include "Ledger.h"\n')
+        (files / "Rules.hpp").write_text("#pragma once\n")
+        (files / "Rules.inl").write_text("#pragma once\n")
+        (files / "Rules.cpp").write_text('#include "Rules.hpp"\n#include "Rules.inl"\n')
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            discover_package(files)
+        actor = files / "Board.h"
+        actor.write_text('#include "Board.generated.h"\nUCLASS() class ABoard : public AActor {};')
+        actor.with_suffix(".cpp").write_text('#include "Board.h"\n')
+        self.assertEqual(discover_package(files),
+                         (actor, [files / "Board.cpp", files / "Ledger.cpp", files / "Rules.cpp"], []))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_template_definition_rebuilds_only_its_consumers(self):
+        scripts = self.root / "Scripts"
+        scripts.mkdir()
+        public = scripts / "Rules.hpp"
+        body = scripts / "Rules.inl"
+        impl = scripts / "Rules.cpp"
+        declaration = "#pragma once\ntemplate<class T> T Scale(T);\nextern template int Scale<int>(int);\n"
+        include = '#include "Rules.inl"\n'
+        instance = "template int Scale<int>(int);\n"
+        for name in ("A", "B"):
+            (scripts / (name + ".cpp")).write_text(
+                '#include "Rules.hpp"\n' + f"int {name}(int N) {{ return Scale(N); }}\n")
+        self.plan.write_text(json.dumps(dict(version=1, directory="Scripts", cache="../cache",
+            worker=os.environ["UECLING_TEST_WORKER"],
+            objects=[dict(id=s, source=s + ".cpp", arguments=["-std=c++20"]) for s in ("A", "B", "Rules")])))
+
+        def compile_files():
+            log = []
+            build_plan(self.plan, None, None, log.append)
+            return {line.removeprefix("built obj-") for line in log if line.startswith("built obj-")}
+
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                public.write_text(declaration + (include if shared else ""))
+                impl.write_text('#include "Rules.hpp"\n' + ("" if shared else include) + instance)
+                body.write_text("template<class T> T Scale(T N) { return N * 2; }\n")
+                self.assertEqual(compile_files(), {"A", "B", "Rules"})
+                self.assertEqual(compile_files(), set())
+                body.write_text("template<class T> T Scale(T N) { return N * 3; }\n")
+                self.assertEqual(compile_files(), {"A", "B", "Rules"} if shared else {"Rules"})
 
     def test_class_owner_and_additional_headers(self):
         self.assertEqual(discover_package(self.root), (self.header, [self.source], []))
@@ -92,6 +141,63 @@ class TypedModulesTests(unittest.TestCase):
         header.write_text("#if UE_EDITOR\n#define FLAG 1\n#endif\n")
         with self.assertRaisesRegex(ValueError, "Unsupported shared definition"):
             shared_defines(header, [])
+
+    def test_ubt_packing_options(self):
+        self.assertEqual(ue_packing_option("/Zp\n-Zp1\n"), "-fpack-struct=1")
+        for n in (1, 2, 4, 8, 16):
+            self.assertEqual(ue_packing_option(f' /MD\n "/Zp{n}"\r\n'), f"-fpack-struct={n}")
+        self.assertIsNone(ue_packing_option('/MD\n/DZp8\n/I "C:/Zp8"\n'))
+        for problem in ("/Zp3", "/Zp8\n/Zp4", "/Zp16other"):
+            with self.assertRaisesRegex(ValueError, "member packing"):
+                ue_packing_option(problem)
+
+    def test_ubt_aligned_storage_is_explicit_and_excludes_private_definitions(self):
+        disabled = "_DISABLE_EXTENDED_ALIGNED_STORAGE"
+        enabled = "_ENABLE_EXTENDED_ALIGNED_STORAGE"
+        self.assertEqual(ue_layout_options("/D_MY_PRIVATE=1\n/DMODULE_API=DLLEXPORT\n"), ())
+        self.assertEqual(ue_layout_options(f'/Zp8\n/D "{disabled}=1"\n/D{disabled}\n'),
+                         ("-fpack-struct=8", f"-D{disabled}=1"))
+        self.assertEqual(ue_layout_options(f"-D{enabled}"), (f"-D{enabled}=1",))
+        with self.assertRaisesRegex(ValueError, "aligned storage"):
+            ue_layout_options(f"/D{disabled}\n/D{enabled}")
+        rsp = self.root / "Game.Shared.rsp"
+        rsp.write_text(f"/D{disabled}\n")
+        self.data.update(win64_ue_modules={}, target_inputs={rsp.name: "x"})
+        build = TypedBuild(self.plan, self.data)
+        node, = self.data["objects"]
+        for args in ([], [f"-D{disabled}"], ["-D", f"{disabled}=1"]):
+            node["arguments"] = args.copy()
+            configure_ue_layout(build, self.data)
+            configure_ue_layout(build, self.data)
+            self.assertEqual(node["arguments"], args or [f"-D{disabled}=1"])
+        for args in ([f"-D{enabled}=1"], ["-U", disabled], [f"-U{disabled}"]):
+            node["arguments"] = args
+            with self.assertRaisesRegex(ValueError, "aligned storage"):
+                configure_ue_layout(build, self.data)
+
+    def test_existing_profile_uses_target_packing_once_and_rejects_a_conflict(self):
+        rsp = self.root / "Game.Shared.rsp"
+        rsp.write_text("/Zp8\n", encoding="utf-8-sig")
+        build = TypedBuild(self.plan, self.data)
+        node, = self.data["objects"]
+        self.data["inputs"] = [rsp.name]
+        configure_ue_layout(build, self.data)
+        self.assertNotIn("arguments", node)
+        self.data.update(win64_ue_modules=dict(ubt="target.json", uht="uht.json"), pch_layers=[dict(id="p")])
+        configure_ue_layout(build, self.data)
+        configure_ue_layout(build, self.data)
+        for record in (node, self.data["pch_layers"][0]):
+            self.assertEqual(record["arguments"], ["-fpack-struct=8"])
+            self.assertEqual(database_flags(record["arguments"])[0], record["arguments"])
+        for arg in ("-fpack-struct=16", "-fpack-struct", "-fno-pack-struct", "/Zp4"):
+            node["arguments"] = [arg]
+            with self.assertRaisesRegex(ValueError, "member packing"):
+                configure_ue_layout(build, self.data)
+        other = self.root / "Other.Shared.rsp"
+        other.write_text("/Zp4\n")
+        self.data["inputs"].append(other.name)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            configure_ue_layout(build, self.data)
 
     def test_sdk_uses_the_exported_versions(self):
         rsp = self.root / "target.rsp"

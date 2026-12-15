@@ -73,7 +73,7 @@ Use `Scripts/` as a project source directory or choose another directory through
 
 ## Edit from the Content Browser
 
-Create a **UECling Typed Script** asset under **Miscellaneous** in the Content Browser. Open it to see a discovered header and its implementations. In an empty project, choose **Create Script Draft** to preview a working class and its implementation. **Save and Build** writes both files and queues one build. The asset remains available while a build is pending or has failed. Clicking a diagnostic takes you to the relevant source. If a file changes externally, a clean tab refreshes and a modified tab shows a conflict. Copy edits you want to keep before choosing **Reload This File**.
+Create a **UECling Typed Script** asset under **Miscellaneous** in the Content Browser. Open it to see a discovered header and its implementations. In an empty project, choose **Create UObject Draft** or **Create Actor Draft** to preview a working class and its implementation. **Save and Build** writes both files and queues one build. The asset remains available while a build is pending or has failed. Clicking a diagnostic takes you to the relevant source. If a file changes externally, a clean tab refreshes and a modified tab shows a conflict. Copy edits you want to keep before choosing **Reload This File**.
 
 ## Edit from an external IDE
 

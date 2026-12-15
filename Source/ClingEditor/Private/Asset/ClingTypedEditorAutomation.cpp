@@ -5,6 +5,8 @@
 #include "Asset/ClingTypedScriptFactory.h"
 #include "ClingFileScriptWorkspace.h"
 #include "Editor.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
 #include "InputCoreTypes.h"
 #include "Misc/App.h"
@@ -18,6 +20,7 @@
 #include "Widgets/Text/SMultiLineEditableText.h"
 #include "Asset/ClingCppEditorHost.h"
 #include "Subsystems/AssetEditorSubsystem.h"
+#include "UObject/Script.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
@@ -385,6 +388,23 @@ struct FClingTypedEditorProbe
 struct FClingStarterProbe : FClingTypedEditorProbe
 {
 	bool bSawModulePreparation = false;
+	const bool bActor = FParse::Param(FCommandLine::Get(), TEXT("UEClingTestStarterActor"));
+
+	bool Finish(FAutomationTestBase& Test)
+	{
+		if (AActor* Spawned = Cast<AActor>(Receiver.Get()))
+		{
+			Test.TestTrue(TEXT("Remove the test Actor"), Spawned->GetWorld()->DestroyActor(Spawned, false, false));
+			Receiver.Reset();
+		}
+		return FClingTypedEditorProbe::Finish(Test);
+	}
+
+	bool CheckInstance(FAutomationTestBase& Test, int32 Expected)
+	{
+		FEditorScriptExecutionGuard Guard;
+		return Compute(Test, Expected);
+	}
 
 	bool PollStarter(FAutomationTestBase& Test)
 	{
@@ -428,7 +448,7 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		}
 		if (!Step)
 		{
-			Editor->CreateStarter();
+			Editor->CreateStarter(bActor);
 			const FString Draft = TEXT("Scripts/ScriptStarterSample");
 			if (!Test.TestTrue(TEXT("Both new source files stay in memory until save"),
 				Editor->HasSourceEdits() && Editor->Sources.Num() == 2 && Asset->HeaderPath.IsEmpty() &&
@@ -454,12 +474,27 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 			}
 			const FString Name = TEXT("/Script/") + FString(FApp::GetProjectName()) + TEXT("Scripts.ScriptStarterSample");
 			UClass* Class = FindObjectSafe<UClass>(nullptr, *Name);
-			if (!Test.TestNotNull(TEXT("Starter UObject"), Class))
+			if (!Test.TestNotNull(TEXT("Starter class"), Class) ||
+				!Test.TestEqual(TEXT("Base class selected in the editor"), Class->GetSuperClass(),
+					bActor ? AActor::StaticClass() : UObject::StaticClass()))
 			{
 				return Finish(Test);
 			}
-			Receiver.Reset(NewObject<UObject>(GetTransientPackage(), Class));
-			if (!Compute(Test, 12))
+			if (bActor)
+			{
+				UWorld* World = GEditor->GetEditorWorldContext().World();
+				if (!Test.TestNotNull(TEXT("Starter Editor world"), World)) return Finish(Test);
+				FActorSpawnParameters Params;
+				Params.ObjectFlags = RF_Transient;
+				Params.bHideFromSceneOutliner = true;
+				Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				Receiver.Reset(World->SpawnActor(Class, &FTransform::Identity, Params));
+			}
+			else
+			{
+				Receiver.Reset(NewObject<UObject>(GetTransientPackage(), Class));
+			}
+			if (!Test.TestNotNull(TEXT("Starter instance"), Receiver.Get()) || !CheckInstance(Test, 12))
 			{
 				return Finish(Test);
 			}
@@ -475,9 +510,10 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		{
 			Test.AddInfo(Editor->BuildStatusText().ToString());
 			Test.TestTrue(TEXT("Body edit reuses UE modules"), Status.NewPcms == 0 && Status.CachedPcms > 0);
-			if (Compute(Test, 42))
+			if (CheckInstance(Test, 42))
 			{
 				Test.AddInfo(TEXT("New draft created the first reflected class. Same receiver returned 12 and 42."));
+				Test.AddInfo(bActor ? TEXT("Starter base AActor") : TEXT("Starter base UObject"));
 			}
 			return Finish(Test);
 		}

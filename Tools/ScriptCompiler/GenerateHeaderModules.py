@@ -2,6 +2,7 @@
 import argparse
 from collections import deque
 from functools import lru_cache
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 from pathlib import Path
@@ -12,8 +13,31 @@ MSVC_WINDOWS = Path(__file__).resolve().with_name("Preambles") / "MsvcCoreWindow
 
 
 def import_library_path(dll, name):
-    folder = dll.parents[2] / "Intermediate/Build/Win64/x64/UnrealEditor/Development" / name
-    return folder / dll.with_suffix(".lib").name
+    """Use the target DLL's own engine or plugin root, including UBT's BinariesSubFolder."""
+    win64 = next((p for p in dll.parents if p.name.casefold() == "win64"
+                  and p.parent.name.casefold() == "binaries"), None)
+    if win64 is None or ".." in dll.parts or not name or name in (".", "..") or Path(name).name != name:
+        raise ValueError(f"Unexpected Win64 module DLL for {name}: {dll}")
+    base = win64.parent.parent / "Intermediate/Build/Win64/x64/UnrealEditor/Development"
+    folder = base / dll.parent.relative_to(win64)
+    filename = dll.with_suffix(".lib").name
+    normal = folder / name / filename
+    if normal.is_file() or not folder.is_dir():
+        return normal
+
+    # UBT's JSON export omits ModuleRules.ShortName. It changes just the
+    # intermediate directory. Match the exact filename and target, without
+    # interpreting Build.cs or searching other plugins and configurations.
+    candidates = sorted(p / filename for p in folder.iterdir() if (p / filename).is_file())
+    if not candidates:
+        return normal
+    if len(candidates) != 1:
+        raise ValueError(f"Ambiguous import library for {name}: " + ", ".join(map(str, candidates)))
+    library, = candidates
+    contents = library.read_bytes()
+    if not contents.startswith(b"!<arch>\n") or dll.name.encode("utf-8") + b"\0" not in contents:
+        raise ValueError(f"Import library does not identify {dll.name}: {library}")
+    return library
 
 
 def _core_imports_win32(contents):
@@ -95,7 +119,68 @@ def parse_includes(text, *, resolve_parents=False):
             yield len(match[1]), path
 
 
-def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None):
+def select_textual_modules(target, entries, includes):
+    """Select textual boundaries from the actual includes of this translation unit."""
+    omitted = {}
+    if target.get("Platform") == "Win64":
+        def observed(module, header):
+            entry = target["Modules"].get(module)
+            return entry and Path(entry["Directory"]) / "Public" / header in includes
+
+        # In the Win64 UE 5.9 / Clang 22 combination, these instantiations
+        # cannot see a definition in a third PCM. Keep the responsible
+        # boundary textual only when the affected headers are actually used.
+        if ("InputCore" in entries and "SlateCore" in entries and observed("SlateCore", "Input/Events.h")):
+            omitted["InputCore"] = "FKey in SlateCore's TSet<FKey>"
+        if "PropertyEditor" in entries and (
+                ("SlateCore" in entries and observed("Slate", "Framework/Commands/UIAction.h")) or
+                ("CoreUObject" in entries and observed("SlateCore", "Types/ReflectionMetadata.h"))):
+            omitted["PropertyEditor"] = "delegate or weak pointer instantiation in PropertyEditor"
+        for name in omitted:
+            del entries[name]
+
+    # UBT dependencies alone miss reverse includes. Find cycles among
+    # mapped headers even when a textual or generated file is in between.
+    while True:
+        owners = {Path(path): name for name, headers in entries.items() for path in headers}
+        graph = {}
+        for name, headers in entries.items():
+            imports = set()
+            pending = list(map(Path, headers))
+            seen = set(pending)
+            while pending:
+                for child in includes.get(pending.pop(), ()):
+                    if child in seen:
+                        continue
+                    seen.add(child)
+                    owner = owners.get(child)
+                    if owner is None:
+                        pending.append(child)  # follow generated or otherwise textual intermediaries
+                    elif owner != name:
+                        imports.add(owner)
+            graph[name] = sorted(imports)
+        try:
+            TopologicalSorter(graph).prepare()
+            return omitted
+        except CycleError as error:
+            # graphlib follows dependents. Report the actual include order.
+            cycle = list(reversed(error.args[1]))
+
+        def priority(name):
+            # Preserve the Core Windows linkage and CoreUObject reflection
+            # preludes, then prefer the headers the script explicitly included.
+            direct = sum("<TU>" in parents for parents in entries[name].values())
+            return name == "Core", name == "CoreUObject", direct, len(entries[name]), name
+
+        discard = min(cycle[:-1], key=priority)
+        omitted[discard] = "include cycle: " + " -> ".join(cycle)
+        del entries[discard]
+        # Re-evaluate after each removal. Its headers now transmit includes
+        # textually, possibly connecting two remaining modules.
+
+
+def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None,
+             automatic=False):
     """Use Clang -H -fshow-skipped-includes from a textual compile, without PCH."""
     selected = {}
     roots = {}
@@ -121,12 +206,19 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
                    else entry["PublicDependencyModules"])
         deps[name] = sorted((set(allowed) & selected.keys()) - {name})
     candidates = {name: {} for name in selected}
+    includes = {}
     for trace in traces:
         stack = [None]
+        files = [None]
         for depth, path in trace_includes(trace):
             if depth > len(stack):
                 raise ValueError(f"Missing include parent in {trace} at depth {depth} for {path}")
             del stack[depth:]
+            if automatic:
+                del files[depth:]
+                if files[-1] is not None:
+                    includes.setdefault(files[-1], set()).add(path)
+                files.append(path)
             parent = stack[-1]
             owner = next((roots[p] for p in path.parents if p in roots), None)
             # Keep the consumer through intermediary generated and unmapped headers.
@@ -174,12 +266,9 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
                 raise ValueError(f"Missing or ineligible UE reflection header: {header}")
             candidates["CoreUObject"].setdefault(header, set()).add("<UE reflection>")
 
-    lines = []
     entries = {}
     excluded = {}
     for name, paths in candidates.items():
-        lines.append(f"module UE{name} {{")
-        lines.extend(f"  use UE{other}" for other in deps[name])
         entries[name] = {}
         for path, parents in paths.items():
             reason = textual_reason(path)
@@ -187,13 +276,22 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
                 excluded[path.as_posix()] = reason
                 continue
             entries[name][path.as_posix()] = sorted(parents)
-            lines.append(f'  header "{path.as_posix()}"')
         if not entries[name]:
             raise ValueError(f"No eligible public includes for {name}")
+    omitted = select_textual_modules(target, entries, includes) if automatic else {}
+    for name, reason in omitted.items():
+        for path in candidates[name]:
+            excluded.setdefault(path.as_posix(), reason)
+    deps = {name: [d for d in deps[name] if d in entries] for name in entries}
+    lines = []
+    for name, headers in entries.items():
+        lines.append(f"module UE{name} {{")
+        lines.extend(f"  use UE{other}" for other in deps[name])
+        lines.extend(f'  header "{path}"' for path in headers)
         lines.extend(["  export *", "}"])
     info = dict(target=target["Name"], platform=target["Platform"],
                 configuration=target["Configuration"], public_dependencies=deps,
-                entries=entries, textual=excluded)
+                entries=entries, textual=excluded, textual_modules=omitted)
     return "\n".join(lines) + "\n", info
 
 

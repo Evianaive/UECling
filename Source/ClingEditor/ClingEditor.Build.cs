@@ -10,17 +10,19 @@ public class ClingEditor : ModuleRules
         PublicDependencyModuleNames.AddRange(
             new string[]
             {
-                "Core", "CodeEditor"
+                "Core", "CodeEditor",
+                // Public settings and syntax styles expose these UE types.
+                "CoreUObject",
+                "DeveloperSettings",
+                "Slate",
+                "SlateCore"
             }
         );
 
         PrivateDependencyModuleNames.AddRange(
             new string[]
             {
-                "CoreUObject",
                 "Engine",
-                "Slate",
-                "SlateCore",
                 "ClingRuntime",
                 "UnrealEd",
                 "AssetRegistry",
@@ -30,7 +32,6 @@ public class ClingEditor : ModuleRules
                 "PropertyEditor",
                 "Projects",
                 "ClingLibrary",
-                "DeveloperSettings", 
                 "ClingKismet",
                 "ClingScript",
                 "InputCore",

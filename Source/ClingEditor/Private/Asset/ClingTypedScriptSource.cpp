@@ -16,17 +16,48 @@
 
 namespace ClingTypedScriptAssets
 {
+bool IsScriptSourceFile(const FString& Path)
+{
+	const FString Ext = FPaths::GetExtension(Path).ToLower();
+	return (Ext == TEXT("h") || Ext == TEXT("cpp") || Ext == TEXT("hpp") || Ext == TEXT("inl"))
+		&& !Path.EndsWith(TEXT(".generated.h")) && !Path.EndsWith(TEXT(".generated.cpp")) && !Path.EndsWith(TEXT(".gen.cpp"));
+}
+
+TArray<FString> FindScriptSourceFiles(const FString& Directory)
+{
+	TArray<FString> Files;
+	IPlatformFile& Platform = FPlatformFileManager::Get().GetPlatformFile();
+	TArray<FString> Pending{FPaths::ConvertRelativePathToFull(Directory)};
+	while (!Pending.IsEmpty())
+	{
+		const FString Folder = Pending.Pop();
+		if (Platform.IsSymlink(*Folder) == ESymlinkResult::Symlink) continue;
+		IFileManager::Get().IterateDirectory(*Folder, [&](const TCHAR* Name, bool bDirectory)
+		{
+			if (bDirectory)
+			{
+				Pending.Add(Name);
+			}
+			else if (IsScriptSourceFile(Name) && Platform.IsSymlink(Name) != ESymlinkResult::Symlink)
+			{
+				Files.Add(Name);
+			}
+			return true;
+		});
+	}
+	Files.Sort();
+	return Files;
+}
+
 namespace
 {
 bool CheckSourcePath(const FString& RelativePath, FString& OutAbsolute, FText& OutError)
 {
 	FString Path = RelativePath;
 	FPaths::NormalizeFilename(Path);
-	const FString Extension = FPaths::GetExtension(Path);
-	if (!FPaths::IsRelative(Path) || Path.Contains(TEXT(":")) || !FPaths::ValidatePath(Path)
-		|| !(Extension.Equals(TEXT("h"), ESearchCase::IgnoreCase) || Extension.Equals(TEXT("cpp"), ESearchCase::IgnoreCase)))
+	if (!FPaths::IsRelative(Path) || Path.Contains(TEXT(":")) || !FPaths::ValidatePath(Path) || !IsScriptSourceFile(Path))
 	{
-		OutError = FText::Format(LOCTEXT("BadPath", "Use a project-relative .h or .cpp path. Invalid path: {0}"), FText::FromString(RelativePath));
+		OutError = FText::Format(LOCTEXT("BadPath", "Choose a project-relative .h, .cpp, .hpp or .inl source file. Invalid path: {0}"), FText::FromString(RelativePath));
 		return false;
 	}
 	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
@@ -198,7 +229,7 @@ bool LoadSource(const FString& RelativePath, FSource& OutSource, FText& OutError
 	return true;
 }
 
-bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& OutError)
+bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& OutError, bool bActor)
 {
 	// A draft belongs to the editor buffer until an explicit save.
 	if (!OutSources.IsEmpty() || FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))
@@ -238,13 +269,18 @@ bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& O
 		OutError = LOCTEXT("StarterCollision", "A script file with this name already exists. Select it in Details.");
 		return false;
 	}
-	Header.Text = FString::Printf(TEXT("#pragma once\n\n")
-		TEXT("#include \"UObject/Object.h\"\n#include \"UObject/UObjectGlobals.h\"\n#include \"%s.generated.h\"\n\n")
-		TEXT("UCLASS(BlueprintType, Blueprintable)\nclass U%s : public UObject\n{\n    GENERATED_BODY()\npublic:\n")
+	const TCHAR* Includes = bActor
+		? TEXT("#include \"CoreMinimal.h\"\n#include \"GameFramework/Actor.h\"")
+		: TEXT("#include \"UObject/Object.h\"\n#include \"UObject/UObjectGlobals.h\"");
+	const FString ClassName = (bActor ? TEXT("A") : TEXT("U")) + Stem;
+	const TCHAR* BaseClass = bActor ? TEXT("AActor") : TEXT("UObject");
+	Header.Text = FString::Printf(TEXT("#pragma once\n\n%s\n#include \"%s.generated.h\"\n\n")
+		TEXT("UCLASS(BlueprintType, Blueprintable)\nclass %s : public %s\n{\n    GENERATED_BODY()\npublic:\n")
 		TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = \"Script\")\n    int32 Value = 7;\n\n")
-		TEXT("    UFUNCTION(BlueprintCallable, Category = \"Script\")\n    int32 Compute(int32 Delta) const;\n};\n"), *Stem, *Stem);
-	Body.Text = FString::Printf(TEXT("#include \"%s.h\"\n\nint32 U%s::Compute(int32 Delta) const\n{\n    return Value + Delta;\n}\n"),
-		*Stem, *Stem);
+		TEXT("    UFUNCTION(BlueprintCallable, Category = \"Script\")\n    int32 Compute(int32 Delta) const;\n};\n"),
+		Includes, *Stem, *ClassName, BaseClass);
+	Body.Text = FString::Printf(TEXT("#include \"%s.h\"\n\nint32 %s::Compute(int32 Delta) const\n{\n    return Value + Delta;\n}\n"),
+		*Stem, *ClassName);
 	OutSources.Add(MoveTemp(Header));
 	OutSources.Add(MoveTemp(Body));
 	return true;

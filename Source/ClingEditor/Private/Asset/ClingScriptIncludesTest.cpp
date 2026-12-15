@@ -4,14 +4,113 @@
 #include "Asset/ClingCppEditorHost.h"
 #include "Asset/ClingTypedScriptAsset.h"
 #include "Asset/ClingTypedScriptEditor.h"
+#include "ClingCommandExecutor.h"
+#include "ClingEditorSetting.h"
+#include "ClingFileScriptWorkspace.h"
 #include "Editor.h"
+#include "Framework/Application/SlateApplication.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/ScopeExit.h"
 #include "Subsystems/AssetEditorSubsystem.h"
+#include "Templates/UnrealTemplate.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
+
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 5
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingConsoleTest, "UECling.Integration.ConsoleIncludes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingConsoleTest::RunTest(const FString&)
+{
+	using namespace ClingTypedScriptAssets;
+	TGuardValue<bool> AutoInclude(GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude, true);
+	FClingCommandExecutor Executor;
+	auto Suggest = [&Executor](const TCHAR* Input)
+	{
+		TArray<FConsoleSuggestion> Suggestions;
+		Executor.GetSuggestedCompletions(Input, Suggestions);
+		return Suggestions.Num() == 1 ? Suggestions[0].Name : FString();
+	};
+	const TCHAR* Query = TEXT("TArray<int> A; TArray<int> B; FPaths::ProjectDir();");
+	const FString Expanded = Suggest(Query);
+	TestEqual(TEXT("Show the exact command and deduplicate headers"), Expanded,
+		FString(TEXT("#include \"Containers/Array.h\"\n#include \"Misc/Paths.h\"\n")) + Query);
+	TestTrue(TEXT("Tab then Enter is idempotent"), Suggest(*Expanded).IsEmpty());
+	TestTrue(TEXT("Explicit includes win"), Suggest(TEXT("#include <Misc/Paths.h>\r\nFPaths::ProjectDir();")).IsEmpty());
+	TestTrue(TEXT("Reset needs no header"), Suggest(TEXT(".r")).IsEmpty());
+	TestTrue(TEXT("Ignore strings and comments"), Suggest(TEXT("TEXT(\"FPaths::ProjectDir()\"); // TArray<int> A;")).IsEmpty());
+	TestTrue(TEXT("Avoid conditional code"), Suggest(TEXT("#if X\nTArray<int> A;\n#endif\n")).IsEmpty());
+	TestTrue(TEXT("Do not guess qualified types"), Suggest(TEXT("Other::FPaths::ProjectDir();")).IsEmpty());
+	TestTrue(TEXT("C++ names are case-sensitive"), Suggest(TEXT("Fpaths::ProjectDir();")).IsEmpty());
+	TestTrue(TEXT("Ignore a forward declaration"), Suggest(TEXT("class FPaths; FPaths* Ptr;")).IsEmpty());
+	TestEqual(TEXT("Size queries are type uses"), FindConsoleIncludes(TEXT("sizeof(FPaths) + alignof(FPaths)")).Count, 1);
+	TestEqual(TEXT("Slate works without a reflected declaration"), Suggest(TEXT("FSlateApplication::IsInitialized();")),
+		FString(TEXT("#include \"Framework/Application/SlateApplication.h\"\nFSlateApplication::IsInitialized();")));
+	{
+		TGuardValue<bool> Disabled(GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude, false);
+		TestTrue(TEXT("Disable per user"), Suggest(Query).IsEmpty());
+	}
+	// This part writes the disposable project's console history and resets its session.
+	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingTestConsole"))) return true;
+	const FString Command = TEXT("int ClingConsoleAnswer() { return GetDefault<UUserWidget>()->GetWidgetFromName(NAME_None) == nullptr ? 42 : -1; }");
+	if (!TestEqual(TEXT("Public UHT header from the active target"), Suggest(*Command),
+		FString(TEXT("#include \"Blueprint/UserWidget.h\"\n")) + Command)) return false;
+	const double PreviewStart = FPlatformTime::Seconds();
+	int32 ExpandedCount = 0;
+	for (int32 N = 0; N < 100; ++N)
+	{
+		if (!Suggest(*Command).IsEmpty()) ++ExpandedCount;
+	}
+	const double PreviewMs = (FPlatformTime::Seconds() - PreviewStart) * 1000.;
+	TestEqual(TEXT("Warm previews keep finding the same header"), ExpandedCount, 100);
+	AddInfo(FString::Printf(TEXT("Cling console 100 cached-index previews in %.3f ms"), PreviewMs));
+	const double Deadline = FPlatformTime::Seconds() + 300.0;
+	AddCommand(new FFunctionLatentCommand([this, Deadline, Command]()
+	{
+		const auto Status = ClingFileScripts::GetStatus();
+		if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestUnified")) && Status.Phase != TEXT("active"))
+		{
+			if (FPlatformTime::Seconds() < Deadline && (Status.Phase == TEXT("queued") || Status.Phase == TEXT("building")))
+				return false;
+			AddError(Status.Message + TEXT(" ") + Status.LogPath);
+			return true;
+		}
+		TGuardValue<bool> Enabled(GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude, true);
+		FClingCommandExecutor Console;
+		Console.Exec(TEXT(".r"));
+		Console.Exec(TEXT("UE_LOG(LogTemp, Display, TEXT(\"Cling type %s\"), *UUserWidget::StaticClass()->GetName());"));
+		Console.Exec(*Command);
+		TArray<FString> History;
+		Console.GetExecHistory(History);
+		TestTrue(TEXT("Enter keeps the original history"), !History.IsEmpty() && History.Last() == Command);
+		Console.Exec(TEXT("UE_LOG(LogTemp, Display, TEXT(\"UECling console returned %d\"), ClingConsoleAnswer());"));
+#if WITH_EDITORONLY_DATA
+		// This ordinary class can have equal sizeof and an unequal member offset.
+		FString SlateCheck = FString::Printf(TEXT(
+			"static_assert(sizeof(FSlateApplication) == %u);\n"
+			"static_assert(__builtin_offsetof(FSlateApplication, OnDragDropCheckOverride) == %u);\n"
+			"UE_LOG(LogTemp, Display, TEXT(\"UECling Slate member offset %%d\"), "
+			"int(__builtin_offsetof(FSlateApplication, OnDragDropCheckOverride)));"),
+			uint32(sizeof(FSlateApplication)), uint32(STRUCT_OFFSET(FSlateApplication, OnDragDropCheckOverride)));
+		TestTrue(TEXT("Non-reflected Slate type is expanded before submission"),
+			FindConsoleIncludes(SlateCheck).Insert == TEXT("#include \"Framework/Application/SlateApplication.h\"\n"));
+#if defined(_DLL) && !defined(_DEBUG)
+		SlateCheck += TEXT("\n#if !defined(_MT) || !defined(_DLL)\n#error Expected the Editor DLL runtime\n#endif\n");
+#endif
+#ifdef _DISABLE_EXTENDED_ALIGNED_STORAGE
+		SlateCheck += TEXT("\n#ifndef _DISABLE_EXTENDED_ALIGNED_STORAGE\n#error Missing target aligned storage policy\n#endif\n");
+#endif
+		Console.Exec(*SlateCheck);
+#endif
+		Console.Exec(TEXT(".r"));
+		return true;
+	}));
+	return true;
+}
+#endif
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptIncludeTest, "UECling.TypedScriptAssets.IncludeRules",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -45,6 +144,10 @@ bool FClingScriptIncludeTest::RunTest(const FString&)
 	const FString Comment = TEXT("// Copyright\n/* About this file\n */\n");
 	TestEqual(TEXT("Preserve copyright before the include block"), ReadIncludes(Comment + Before).Count, 2);
 	TestFalse(TEXT("Do not edit inside an open comment"), ReadIncludes(TEXT("/* comment\n")).bSafe);
+	const FString OriginalPath = Files[0].RelativePath;
+	Files[0].RelativePath = TEXT("Scripts/Body.inl");
+	TestEqual(TEXT("Leave context-dependent .inl bodies alone"), Find(TEXT("FBarHelper Local;")).Count, 0);
+	Files[0].RelativePath = OriginalPath;
 	Files[2].Text = Files[1].Text;
 	const auto Duplicate = Find(TEXT("FBarHelper Bar;"));
 	TestTrue(TEXT("Ambiguity needs a human"), Duplicate.Count == 0 && Duplicate.Ambiguous == TEXT("FBarHelper"));
@@ -67,6 +170,98 @@ bool FClingScriptIncludeTest::RunTest(const FString&)
 	if (!IFileManager::Get().Delete(*Extra)) return false;
 	Index.Refresh(Extra);
 	TestEqual(TEXT("Drop disappeared helpers"), FromDisk().Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptHelperFilesTest, "UECling.TypedScriptAssets.HelperFiles",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptHelperFilesTest::RunTest(const FString&)
+{
+	using namespace ClingTypedScriptAssets;
+	const FString Folder = TEXT("Saved/UECling/Helpers-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / Folder);
+	const FString Header = Folder / TEXT("Rules.hpp");
+	const FString File = Folder / TEXT("Nested/Rules.inl");
+	const FString Full = Root / TEXT("Nested/Rules.inl");
+	const FString Generated = Root / TEXT("Rules.generated.h");
+	ON_SCOPE_EXIT
+	{
+		IFileManager::Get().Delete(*Full, false);
+		IFileManager::Get().Delete(*(Root / TEXT("Rules.hpp")), false);
+		IFileManager::Get().Delete(*Generated, false);
+		IFileManager::Get().DeleteDirectory(*(Root / TEXT("Nested")));
+		IFileManager::Get().DeleteDirectory(*Root);
+	};
+	FText Error;
+	TArray<FSource> Files;
+	if (!TestTrue(TEXT("New header"), LoadSource(Header, Files.AddDefaulted_GetRef(), Error)) ||
+		!TestTrue(TEXT("New template body"), LoadSource(File, Files.AddDefaulted_GetRef(), Error))) return false;
+	Files[0].Text = TEXT("#pragma once\n");
+	Files[1].Text = TEXT("template<class T> T Twice(T In) { return In + In; }\n");
+	if (!TestTrue(TEXT("Save template helpers"), SaveSources(Files, Error)) ||
+		!FFileHelper::SaveStringToFile(TEXT("// generated"), *Generated)) return false;
+	const auto Found = FindScriptSourceFiles(Root);
+	TestEqual(TEXT("Only user files"), Found.Num(), 2);
+	TestTrue(TEXT("Nested inl"), Found.Contains(Full));
+	TestFalse(TEXT("Generated code stays out"), Found.Contains(Generated));
+	FSource Loaded;
+	if (!TestTrue(TEXT("Reopen body"), LoadSource(File, Loaded, Error))) return false;
+	TestEqual(TEXT("Read back text"), Loaded.Text, Files[1].Text);
+	Files[1].Text += TEXT("// draft\n");
+	if (!FFileHelper::SaveStringToFile(TEXT("// external"), *Full)) return false;
+	TestFalse(TEXT("External edit wins"), SaveSources(Files, Error));
+	TestTrue(TEXT("External change kept"), LoadSource(File, Loaded, Error) && Loaded.Text == TEXT("// external"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptHelperEditorTest, "UECling.TypedScriptAssets.HelperEditor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptHelperEditorTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingTestActorSources")))
+	{
+		AddInfo(TEXT("Use -UEClingTestActorSources with the ActorAndNative example in Scripts."));
+		return true;
+	}
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	TStrongObjectPtr<UClingTypedScriptAsset> Asset(NewObject<UClingTypedScriptAsset>(GetTransientPackage(), NAME_None, RF_Transient));
+	Asset->HeaderPath = TEXT("Scripts/ScoreBoard.h");
+	Asset->ImplementationPaths = {TEXT("Scripts/ScoreBoard.cpp")};
+	if (!Editors->OpenEditorForAsset(Asset.Get(), EToolkitMode::Standalone, nullptr, false)) return false;
+	auto* Instance = Editors->FindEditorForAsset(Asset.Get(), false);
+	if (!Instance || Instance->GetEditorName() != TEXT("ClingTypedScriptEditor")) return false;
+	auto& Ed = *static_cast<FClingTypedScriptEditor*>(Instance);
+	ON_SCOPE_EXIT { Ed.ReloadSources(); Editors->CloseAllEditorsForAsset(Asset.Get()); };
+	if (!TestTrue(TEXT("Automatic asset"), Ed.bAutomaticSources && Ed.SourceEditor.IsValid())) return false;
+	const FString Helper = TEXT("Scripts/ScoreLedger.h");
+	const FString Rules = TEXT("Scripts/ScoreRules.hpp");
+	const FString Body = TEXT("Scripts/ScoreRules.inl");
+	Ed.MakeFileMenu();
+	TestEqual(TEXT("Menu leaves template unopened"), Ed.FindSource(Body), INDEX_NONE);
+	Ed.OpenScriptFile(Helper);
+	if (!TestTrue(TEXT("Plain C++ file"), Ed.SelectedSource != INDEX_NONE && Ed.SelectedSource == Ed.FindSource(Helper))) return false;
+	TestTrue(TEXT("Ordinary class"), Ed.Sources[Ed.SelectedSource].Text.Contains(TEXT("class FScoreLedger")));
+	Ed.OpenScriptFile(Rules);
+	TestEqual(TEXT("Template header"), Ed.SelectedSource, Ed.FindSource(Rules));
+	TestTrue(TEXT("Header accepts auto includes"), Ed.CanInsertIncludes());
+	ClingFileScripts::FDiagnostic Item;
+	Item.File = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / Body);
+	Item.Line = 6;
+	Item.Column = 5;
+	Ed.GoToDiagnostic(Item);
+	if (!TestTrue(TEXT("Open the .inl from diagnostics"), Ed.SelectedSource != INDEX_NONE && Ed.SelectedSource == Ed.FindSource(Body))) return false;
+	TestEqual(TEXT("Physical line"), Ed.FileCaret().GetLineIndex(), 5);
+	TestFalse(TEXT("Fragment skips auto includes"), Ed.CanInsertIncludes());
+	const int32 Count = Ed.Sources.Num();
+	Ed.SourceEditor->SetText(FText::FromString(Ed.SourceEditor->GetText().ToString() + TEXT("// edit\n")));
+	Ed.OpenScriptFile(Helper);
+	Ed.OpenScriptFile(Body);
+	TestEqual(TEXT("Reuse helper buffer"), Ed.Sources.Num(), Count);
+	TestTrue(TEXT("Keep unsaved work"), Ed.Sources[Ed.SelectedSource].Text.Contains(TEXT("// edit")));
+	TestEqual(TEXT("No new build inputs in the asset"), Asset->ImplementationPaths.Num(), 1);
+	TestEqual(TEXT("Other files stay external"), Ed.FindOrLoadSource(FPaths::GetProjectFilePath()), INDEX_NONE);
 	return true;
 }
 

@@ -1,6 +1,5 @@
 #include "Asset/ClingScriptIncludes.h"
 
-#include "HAL/FileManager.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -9,13 +8,42 @@ namespace ClingTypedScriptAssets
 {
 namespace
 {
+// Public C++ identifiers must match exactly, even on a case-insensitive filesystem.
+struct FClingTypeHeaderKeys : TDefaultMapHashableKeyFuncs<FString, FString, false>
+{
+	static bool Matches(const FString& A, const FString& B) { return A.Equals(B, ESearchCase::CaseSensitive); }
+};
+
 struct FPublicTypes
 {
-	TMap<FString, FString> Headers;
+	TMap<FString, FString, FDefaultSetAllocator, FClingTypeHeaderKeys> Headers;
 	TSet<FString> Conflicts;
 
 	FPublicTypes()
 	{
+		// Common Core and Slate types without public UHT declarations.
+		Headers.Add(TEXT("FPaths"), TEXT("Misc/Paths.h"));
+		Headers.Add(TEXT("FApp"), TEXT("Misc/App.h"));
+		Headers.Add(TEXT("FEngineVersion"), TEXT("Misc/EngineVersion.h"));
+		Headers.Add(TEXT("FFileHelper"), TEXT("Misc/FileHelper.h"));
+		Headers.Add(TEXT("IFileManager"), TEXT("HAL/FileManager.h"));
+		Headers.Add(TEXT("FPlatformFileManager"), TEXT("HAL/PlatformFileManager.h"));
+		Headers.Add(TEXT("FModuleManager"), TEXT("Modules/ModuleManager.h"));
+		Headers.Add(TEXT("FMath"), TEXT("Math/UnrealMathUtility.h"));
+		Headers.Add(TEXT("FPlatformTime"), TEXT("HAL/PlatformTime.h"));
+		Headers.Add(TEXT("FPlatformMisc"), TEXT("HAL/PlatformMisc.h"));
+		Headers.Add(TEXT("FPlatformProcess"), TEXT("HAL/PlatformProcess.h"));
+		Headers.Add(TEXT("FSlateApplication"), TEXT("Framework/Application/SlateApplication.h"));
+		Headers.Add(TEXT("FSlateUser"), TEXT("Framework/Application/SlateUser.h"));
+		Headers.Add(TEXT("TSubclassOf"), TEXT("Templates/SubclassOf.h"));
+		Headers.Add(TEXT("TSoftClassPtr"), TEXT("UObject/SoftObjectPtr.h"));
+		Headers.Add(TEXT("TSoftObjectPtr"), TEXT("UObject/SoftObjectPtr.h"));
+		Headers.Add(TEXT("TObjectPtr"), TEXT("UObject/ObjectPtr.h"));
+		Headers.Add(TEXT("TWeakObjectPtr"), TEXT("UObject/WeakObjectPtrTemplates.h"));
+		Headers.Add(TEXT("TArray"), TEXT("Containers/Array.h"));
+		Headers.Add(TEXT("TMap"), TEXT("Containers/Map.h"));
+		Headers.Add(TEXT("TSet"), TEXT("Containers/Set.h"));
+
 		TArray<FString> Rows;
 		if (const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling")))
 		{
@@ -47,15 +75,6 @@ struct FPublicTypes
 		{
 			if (Duplicates.Contains(Pair.Value)) Conflicts.Add(Pair.Key);
 		}
-		// These are C++ templates, not UHT declarations.
-		Headers.Add(TEXT("TSubclassOf"), TEXT("Templates/SubclassOf.h"));
-		Headers.Add(TEXT("TSoftClassPtr"), TEXT("UObject/SoftObjectPtr.h"));
-		Headers.Add(TEXT("TSoftObjectPtr"), TEXT("UObject/SoftObjectPtr.h"));
-		Headers.Add(TEXT("TObjectPtr"), TEXT("UObject/ObjectPtr.h"));
-		Headers.Add(TEXT("TWeakObjectPtr"), TEXT("UObject/WeakObjectPtrTemplates.h"));
-		Headers.Add(TEXT("TArray"), TEXT("Containers/Array.h"));
-		Headers.Add(TEXT("TMap"), TEXT("Containers/Map.h"));
-		Headers.Add(TEXT("TSet"), TEXT("Containers/Set.h"));
 	}
 };
 
@@ -80,6 +99,7 @@ FReferences References(const FString& Text)
 	int32 Depth = 0;
 	FString Last;
 	bool bDeclaration = false;
+	bool bTypeOperand = false;
 	for (int32 I = 0; I < End; )
 	{
 		const TCHAR C = Text[I];
@@ -128,6 +148,7 @@ FReferences References(const FString& Text)
 		if (!IsIdent(C))
 		{
 			bDeclaration = false;
+			bTypeOperand = C == TEXT('(') && (Last == TEXT("sizeof") || Last == TEXT("alignof"));
 			const bool bPair = I + 1 < End && ((C == TEXT('-') && Text[I+1] == TEXT('>')) ||
 				(C == TEXT(':') && Text[I+1] == TEXT(':')));
 			Last = bPair ? Text.Mid(I, 2) : FString::Chr(C);
@@ -160,11 +181,13 @@ FReferences References(const FString& Text)
 			int32 Next = I;
 			while (Next < End && FChar::IsWhitespace(Text[Next])) ++Next;
 			const bool bQualifier = Next+1 < End && Text[Next] == TEXT(':') && Text[Next+1] == TEXT(':');
-			const bool bType = bQualifier || (Next < End && (IsIdent(Text[Next]) ||
+			const bool bType = bQualifier || (bTypeOperand && Next < End && Text[Next] == TEXT(')')) ||
+				(Next < End && (IsIdent(Text[Next]) ||
 				FCString::Strchr(TEXT("*&<>{("), Text[Next]))) ||
 				Last == TEXT("public") || Last == TEXT("<");
 			if (bType && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Add(Word);
 		}
+		bTypeOperand = false;
 		Last = Word;
 	}
 	return Result;
@@ -239,15 +262,14 @@ FIncludeBlock ReadIncludes(const FString& Text)
 	return Block;
 }
 
-void FScriptHeaderIndex::Scan(const FString& Directory)
+TArray<FString> FScriptHeaderIndex::Scan(const FString& Directory)
 {
 	Root = FPaths::ConvertRelativePathToFull(Directory);
 	FPaths::NormalizeDirectoryName(Root);
 	ByFile.Reset();
-	TArray<FString> Paths;
-	IFileManager::Get().FindFilesRecursive(Paths, *Root, TEXT("*.h"), true, false);
-	IFileManager::Get().FindFilesRecursive(Paths, *Root, TEXT("*.hpp"), true, false, false);
+	TArray<FString> Paths = FindScriptSourceFiles(Root);
 	for (const auto& File : Paths) Refresh(File);
+	return Paths;
 }
 
 void FScriptHeaderIndex::Refresh(const FString& File)
@@ -266,11 +288,13 @@ void FScriptHeaderIndex::Refresh(const FString& File)
 	}
 }
 
-FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FString& Before, const FString& Now,
+static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource* Current, const FString& Before, const FString& Now,
 	const FScriptHeaderIndex* Index)
 {
 	FIncludeEdit Edit;
-	if (!Files.IsValidIndex(Current) || Before.Equals(Now, ESearchCase::CaseSensitive)) return Edit;
+	if (Before.Equals(Now, ESearchCase::CaseSensitive)) return Edit;
+	// An .inl can be included inside a class, function or namespace.
+	if (Current && Current->IsInlineFragment()) return Edit;
 	const FIncludeBlock Block = ReadIncludes(Now);
 	if (!Block.bSafe) return Edit;
 	const FReferences After = References(Now);
@@ -279,14 +303,14 @@ FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FSt
 	if (Added.IsEmpty()) return Edit;
 	static const FPublicTypes Public;
 	TSet<FString> Paths;
-	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	const FString Project = Current ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()) : FString();
 	const auto Absolute = [&Project](const FString& Path) { return FPaths::ConvertRelativePathToFull(Project, Path); };
-	const FString File = Absolute(Files[Current].RelativePath);
+	const FString File = Current ? Absolute(Current->RelativePath) : FString();
 	const FString Folder = FPaths::GetPath(File) + TEXT("/");
 	TMap<FString, TSet<FString>> Drafts;
 	for (const auto& Other : Files)
 	{
-		if (&Other != &Files[Current] && (Other.RelativePath.EndsWith(TEXT(".h")) || Other.RelativePath.EndsWith(TEXT(".hpp"))))
+		if (&Other != Current && (Other.RelativePath.EndsWith(TEXT(".h")) || Other.RelativePath.EndsWith(TEXT(".hpp"))))
 		{
 			Drafts.Add(Absolute(Other.RelativePath), References(Other.Text).Defined);
 		}
@@ -326,5 +350,18 @@ FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FSt
 		++Edit.Count;
 	}
 	return Edit;
+}
+
+FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FString& Before, const FString& Now,
+	const FScriptHeaderIndex* Index)
+{
+	if (!Files.IsValidIndex(Current)) return {};
+	return FindIncludesImpl(Files, &Files[Current], Before, Now, Index);
+}
+
+FIncludeEdit FindConsoleIncludes(const FString& Input)
+{
+	if (Input.StartsWith(TEXT("."))) return {};
+	return FindIncludesImpl({}, nullptr, FString(), Input, nullptr);
 }
 }

@@ -4,13 +4,21 @@
 
 ## 编辑同一份源码
 
-1. 从 [UECling 集成预览](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-authoring-20261214) 下载 `UECling-UE5.9-Win64.zip`，解压到项目 `Plugins`，确认存在 `Plugins/UECling/UECling.uplugin`。这个包已含配套的编译器工具。使用对应标签源码时，可单独下载 `clangCppInterOp.zip` 解压到插件根目录。
+1. 从[配套预览版本](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-api-20261215) 下载 `UECling-UE5.9-Win64.zip`，解压到项目的 `Plugins` 目录，检查 `Plugins/UECling/UECling.uplugin` 是否存在。已经检出同版源码时只需下载工具包 `clangCppInterOp.zip`，解压到 `UECling.uplugin` 所在目录。
 2. 启用 UECling，构建工程的 Win64 Development Editor 目标。UBT 和 UHT 导出当前目标的编译环境、公共类型和依赖关系。更换引擎、原生插件或构建目标后重新构建。
-3. 在内容浏览器创建 **Miscellaneous → UECling Typed Script** 并打开。空工程可点 **Create Script Draft**。第一次 **Save and Build** 才把草稿写进项目的 `Scripts/`。已有源码也可以先放在这个目录，再创建资产。
+3. 在内容浏览器创建 **Miscellaneous → UECling Typed Script** 并打开。使用本分支的空项目可点 **Create UObject Draft** 或 **Create Actor Draft**。旧版的 **Create Script Draft** 生成 UObject。第一次 **Save and Build** 才把草稿写进项目的 `Scripts/`。已有源码也可以先放在这个目录，再创建资产。
 4. 在 UE 内的源码页或外部 IDE 中修改相同的 UTF-8 文件。**Ctrl+S** 保存，**F7** 保存并编译，外部保存也可触发构建。源码有未保存改动时，外部修改会提示冲突。先保留自己的改动，再重新加载。编译失败时点击诊断跳到相应文件和行。
 5. 状态变为 **Active** 后，类注册到 `/Script/<项目名>Scripts`。保持包名和类名稳定。可从蓝图调用公开函数，或从其他脚本通过普通 C++ 语法访问。
 
 已有 `Config/UEClingTypedScripts.json` 的项目优先使用手动配置。自动模式无需为脚本手写这个文件、Build.cs、UMG 依赖或逐函数绑定。自动配置和每次构建记录在 `Saved/UECling/FileScripts/`，可从 **Build Log** 查到当前日志。
+
+## Actor、组件和普通 C++ 文件
+
+[完整的计分板示例](examples/ActorAndNative/README.zh-CN.md) 在同一个脚本包里组合了 `AActor`、`UActorComponent`、反射结构体、普通 `F` 类和模板。要生成 Actor，给 `AActor` 的派生类写 `UCLASS()` 和 `GENERATED_BODY()`，保留 A 前缀。自动模式会调用引擎的 UHT。
+
+**UECling Typed Script** 是管理脚本源码的编辑器资产。普通 `FScoreLedger` 随包编译，组件可像使用其他 C++ 成员一样持有它。需要反射的值类型可以单独声明为 `USTRUCT`。目前纯普通类目录不能独自成为自动注册包，至少保留一个有配对实现的反射类。
+
+在本分支构建的自动模式编辑器里，用 **Files** 搜索并打开 `Scripts/` 下的 `.h`、`.cpp`、`.hpp` 和 `.inl`。打开辅助文件不会改变资产中保存的实现文件列表。脚本编译器只把 `.cpp` 当作独立编译单元。修改模板定义的影响范围取决于谁包含了定义。有限类型可以采用示例里的显式实例化方式。
 
 ## 最小例子
 
@@ -55,6 +63,10 @@ FString UScriptGreeting::Greet(const FString& Name) const
 - 候选来自目标内的 UE 和项目公共反射类型、常用 C++ 模板、项目 `Scripts` 目录内已打开及未打开的头文件。只为确定的用法补齐。重名、宏环境、条件编译、显式前置声明、复杂文件头及未知类型需要手工处理。
 - 编译阶段按已保存的源码执行。不会在编译前偷偷补写源文件。外部 IDE 的自动 include 由该 IDE 控制。
 
+**只想试一条命令时**，可以在输出日志底部选择 **Cling**。输入 `UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->GetName());`，建议列表会显示补齐的 `#include "Blueprint/UserWidget.h"`。按 Tab 可以展开，按 Enter 直接提交。输入 `.r` 可以重置会话。编辑器设置中的 **Console Auto Include** 只控制这个输入框。
+
+命令使用工程导出的公开反射类型和部分常用 Core、Slate 类型。普通 C++ 类也有一组内置映射，例如输入 `FSlateApplication::IsInitialized();` 可补齐 `Framework/Application/SlateApplication.h`。控制台没有当前脚本的相对目录，不会猜测相邻脚本头的位置。遇到重名、未收录的普通类或宏控制的声明，仍需手写 include。控制台与 Notebook 分开保存变量和函数，采用已就绪的文件脚本环境时可以共享原生 PCM。
+
 ## 安装可选的增强编辑器
 
 内置编辑器可以直接编辑、保存、编译、补 include 和跳转错误。点 **Get UECppEditor** 或下载 [UECppEditor 0.2.0 源码包](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59)。关闭 Editor，把压缩包解压到工程 `Plugins`，在项目根目录运行以下命令，替换为实际引擎根目录。
@@ -77,6 +89,20 @@ FString UScriptGreeting::Greet(const FString& Name) const
 - 首次安装由 UECling 在游戏线程登记类型。兼容的方法更新会维护现有类和实例，并更新反射函数入口。已构造对象的普通 C++ 虚表、构造默认值、未反射的状态等没有通用迁移保证。布局、类集合、关键声明或原生 ABI 变化时请按提示重启。UECling 不热更原生 UE 模块。
 - 编译器、UHT 和链接器在进程外运行。通过检查的本机脚本代码最终在 UE 内执行。只运行可信脚本，避免在 DLL 静态初始化阶段创建 UObject 或做持久性操作。编译失败不会替换正在使用的上一版。插件没有为任意脚本运行错误提供隔离。
 
+### 同一个对象会调到哪一版
+
+用一个脚本 Actor 在同一 Editor 连续编译三个版本，令各版分别返回 1、2、3。在这个测试里，函数体可以更新，保存的地址有独立的生命周期。
+
+| 调用方式 | 在三个版本中观测到的值 |
+|---|---|
+| 通过刷新后的 UFUNCTION 进入新版，调用普通函数或显式限定的成员 | 1 → 2 → 3 |
+| 通过 Actor 旧虚表调用覆盖函数 | 1 → 1 → 1 |
+| 热更后再生成 Actor，观察其构造初始化和虚调用 | 1 → 1 → 1 |
+| 由新版代码创建临时 F 对象，调用它的虚函数 | 1 → 2 → 3 |
+| 每一代先读取持久 F 对象的虚调用、委托和函数指针，随后显式重建对象、重新绑定 | 重建前 1 → 1 → 2，重建后 1 → 2 → 3 |
+
+当注册入口仍绑定原始类构造器时，重新生成一个 Actor 也不保证切到新虚表。将常改的逻辑放到可刷新反射入口下的普通函数中。自己注册的委托、定制面板等要对称注销并重新建立，新对象可以用新版实现重新创建。修改虚函数、持久对象布局或构造规则后请重启 Editor。即使类的大小没有变化，交换两个同类型字段也会改变原数据含义。
+
 ## 脚本和 UE 之间的内存所有权
 
 升级插件和配套工具后，关闭编辑器，重新构建项目的 **Win64 Development Editor** 目标，再启动编辑器。请保留 UBT 为 `ClingLoadModule` 生成的导入库。缺失或版本不匹配时，重新构建该目标。实验性的 `-UEClingExperimentalMemoryLink` 还需要配套的新版 `UEClingMemoryLink.dll`。
@@ -94,5 +120,7 @@ FString UScriptGreeting::Greet(const FString& Name) const
 该 UMG 样本第一次创建 6 个原生 PCM 的完整脚本构建约 55 秒。加一个 FName 属性并重启时，复用了全部 6 个，脚本构建约 8.2 秒。接下来只改函数体，同一编辑器内四次构建约 1.06–1.08 秒，同一对象的输出从 15 依次变成 42、43、44、45。时间取自脚本构建服务，未计入编辑器轮询和调用。不同模块、缓存和机器会改变结果。
 
 双头文件的 [ScriptBoard](examples/NativeReflection/Widgets/ScriptBoard.cpp) 例子中，UMG 只在子类出现。新工程需要分别准备父类、子类和注册代码的原生编译环境。本机首次创建 14 个 PCM 的脚本构建为 124.2 秒。随后修改父类方法体，子类对象通过正常 C++ 调用获得新的结果。四次热编辑服务用时中位 963 毫秒，从 UE 入队到状态变为 Active 的中位数为 1,014 毫秒。重新打开同一工程复测分别为 971 和 1,021 毫秒。首次准备、脚本构建和编辑器生效分别计时，无法保证所有项目都在一秒内。
+
+关于脚本为什么沿用 MSVC 头和库、UE 的分配器和 DLL 自己的线程局部变量如何共存，见 [Win64 链接学习笔记](Win64Linking.zh-CN.md)。
 
 更多用法见 [Win64 工作流](TypedProfile.md) 和 [生成器范围](AuthoringTypedScript.md)。

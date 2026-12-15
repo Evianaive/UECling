@@ -4,11 +4,13 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/SectionMemoryManager.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/TargetSelect.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -80,6 +82,16 @@ std::string Validate(MemoryBufferRef Buffer, StringRef Digest, bool Editor)
     return {};
 }
 
+// AMD64 REL32 uses a signed displacement from the end of the instruction.
+// Bound the entire cell, including references that point back into its code.
+// RuntimeDyld's overflow assertions are disabled in release builds.
+constexpr bool FitsCellSpan(uint64_t First, uint64_t End)
+{
+    return End >= First && End - First <= INT32_MAX;
+}
+static_assert(FitsCellSpan(0, INT32_MAX));
+static_assert(!FitsCellSpan(0, uint64_t(INT32_MAX) + 1));
+
 struct Session
 {
     std::string Errors;
@@ -98,6 +110,34 @@ struct Session
         LLJITBuilder Builder;
         Builder.setNumCompileThreads(0);
         Builder.setPlatformSetUp(setUpInactivePlatform);
+        Builder.setObjectLinkingLayerCreator([this](ExecutionSession& ES) -> Expected<std::unique_ptr<ObjectLayer>> {
+            // One reservation per OBJ for code, read-only data and writable
+            // data. Independent near-address hints can fail in a busy Editor.
+            auto Layer = std::make_unique<RTDyldObjectLinkingLayer>(ES, [](const MemoryBuffer&) {
+                return std::make_unique<SectionMemoryManager>(nullptr, /*ReserveAlloc=*/true);
+            });
+            // Preserve LLJIT's default COFF symbol handling.
+            Layer->setOverrideObjectFlagsWithResponsibilityFlags(true);
+            Layer->setAutoClaimResponsibilityForObjectSymbols(true);
+            Layer->setNotifyLoaded([this](MaterializationResponsibility&, const object::ObjectFile& File,
+                                         const RuntimeDyld::LoadedObjectInfo& Info) {
+                // Check the actual layout in case preallocation was insufficient.
+                // Add() will refuse to publish or hand out either entry point.
+                uint64_t First = UINT64_MAX;
+                uint64_t End = 0;
+                for (auto S : File.sections())
+                {
+                    const uint64_t Base = Info.getSectionLoadAddress(S);
+                    if (!Base || !S.getSize())
+                        continue;
+                    First = std::min(First, Base);
+                    End = std::max(End, Base + S.getSize());
+                }
+                if (!FitsCellSpan(First, End))
+                    Errors += "Notebook COFF sections exceed the AMD64 REL32 range. Use the normal DLL linker.\n";
+            });
+            return std::unique_ptr<ObjectLayer>(std::move(Layer));
+        });
         auto Created = Builder.create();
         if (!Created)
             return toString(Created.takeError());
@@ -145,15 +185,17 @@ struct Session
         auto Entry = Jit->lookup(*Cell, "UEClingNotebookInitialize");
         if (!Entry)
             return Errors + toString(Entry.takeError());
+        if (!Errors.empty())
+            return Errors;
         if (Evaluate)
         {
             auto Eval = Jit->lookup(*Cell, "UEClingNotebookValue" + Suffix);
             if (!Eval)
                 return Errors + toString(Eval.takeError());
+            if (!Errors.empty())
+                return Errors;
             Value = Eval->toPtr<void*>();
         }
-        if (!Errors.empty())
-            return Errors;
         Init = Entry->toPtr<void*>();
         Published.push_back(&*Cell);
         return {};
@@ -198,8 +240,13 @@ static int LinkObject(bool Editor, void** Owner, unsigned Generation,
     return 1;
 }
 
-// The standalone tools use V1 without an Editor. An updated Editor requires
-// V2 so that it cannot silently run with a linker that lacks UE allocation support.
+// Both linking entry points retain their ABI. The Editor checks for the
+// per-object reservation and range check before accepting either entry point.
+extern "C" __declspec(dllexport) unsigned UEClingMemoryLinkVersion()
+{
+    return 3;
+}
+
 extern "C" __declspec(dllexport) int UEClingLinkObjectV1(void** Owner, unsigned Generation,
     const void* Data, unsigned Size, const char* Checksum, int Evaluate, void** Init, void** Value,
     char* Error, unsigned Capacity)

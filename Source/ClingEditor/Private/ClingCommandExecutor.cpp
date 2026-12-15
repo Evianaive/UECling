@@ -1,9 +1,25 @@
 ﻿
 #include "ClingCommandExecutor.h"
+#include "Asset/ClingScriptIncludes.h"
+#include "ClingEditorSetting.h"
 #include "ClingRuntime.h"
 #include "Toolkits/GlobalEditorCommonCommands.h"
 
 #define LOCTEXT_NAMESPACE "ClingCommandExecutor"
+
+namespace
+{
+// The Output Log can submit text without accepting a suggestion. Use the same
+// expansion for Enter, pasted text and Tab, before the Worker receives a cell.
+bool ExpandClingInput(FString& Source)
+{
+	if (!GetDefault<UClingEditorSetting>()->bConsoleAutoInclude) return false;
+	const auto Edit = ClingTypedScriptAssets::FindConsoleIncludes(Source);
+	if (!Edit.Count) return false;
+	Source.InsertAt(Edit.Offset, Edit.Insert);
+	return true;
+}
+}
 
 FName FClingCommandExecutor::StaticName()
 {
@@ -23,17 +39,21 @@ FText FClingCommandExecutor::GetDisplayName() const
 
 FText FClingCommandExecutor::GetDescription() const
 {
-	return LOCTEXT("ClingCommandExecutorDescription", "Execute Cpp scripts");
+	return LOCTEXT("ClingCommandExecutorDescription", "Compile C++ in a Worker and run it in this Editor");
 }
 
 FText FClingCommandExecutor::GetHintText() const
 {
-	return LOCTEXT("ClingCommandExecutorHintText", "Enter Cpp Script");
+	return GetDefault<UClingEditorSetting>()->bConsoleAutoInclude
+		? LOCTEXT("ClingCommandAutoIncludeHint", "C++ with auto include  |  Tab to expand  |  .r to reset")
+		: LOCTEXT("ClingCommandHint", "Enter C++  |  .r to reset");
 }
 
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 void FClingCommandExecutor::GetAutoCompleteSuggestions(const TCHAR* Input, TArray<FString>& Out)
 {
+	FString Source(Input);
+	if (ExpandClingInput(Source)) Out.Add(MoveTemp(Source));
 }
 #endif
 
@@ -46,14 +66,16 @@ bool FClingCommandExecutor::Exec(const TCHAR* Input)
 {
 	SCOPED_NAMED_EVENT(Cling_EXEC, FColor::Red);
 	IConsoleManager::Get().AddConsoleHistoryEntry(TEXT("Cling"), Input);
-	UE_LOG(LogTemp, Log, TEXT("%s"), Input);
 	FClingRuntimeModule& Runtime = FClingRuntimeModule::Get();
-	const FString Source(Input);
+	FString Source(Input);
 	if (Source.StartsWith(TEXT(".r")))
 	{
+		UE_LOG(LogTemp, Log, TEXT("%s"), Input);
 		Runtime.RestartConsoleInterpreter();
 		return true;
 	}
+	ExpandClingInput(Source);
+	UE_LOG(LogTemp, Log, TEXT("%s"), *Source);
 	const FClingInterpreterExecutionResult Result = Runtime.ProcessConsoleInput(Source);
 	if (!Result.bSuccess)
 	{
@@ -96,6 +118,12 @@ FInputChord FClingCommandExecutor::GetIterateExecutorHotKey() const
 #if ENGINE_MAJOR_VERSION==5 && ENGINE_MINOR_VERSION>=5
 void FClingCommandExecutor::GetSuggestedCompletions(const TCHAR* Input, TArray<FConsoleSuggestion>& Out)
 {
+	FString Source(Input);
+	if (ExpandClingInput(Source))
+	{
+		Out.Emplace(MoveTemp(Source), LOCTEXT("ClingIncludePreview",
+			"Tab inserts the headers. Enter runs the expanded command and keeps your input in the history.").ToString());
+	}
 }
 #endif
 #undef LOCTEXT_NAMESPACE

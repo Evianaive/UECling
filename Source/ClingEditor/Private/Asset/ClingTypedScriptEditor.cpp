@@ -5,8 +5,8 @@
 #include "ClingSourceAccess.h"
 #include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Framework/Text/TextLayout.h"
-#include "HAL/FileManager.h"
 #include "IDetailsView.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
@@ -21,6 +21,7 @@
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SBorder.h"
@@ -140,7 +141,7 @@ TSharedRef<SWidget> FClingTypedScriptEditor::CreateCodeView()
 
 bool FClingTypedScriptEditor::NavigateToSource(const FString& Path, int32 Line, int32 Column)
 {
-	const int32 Index = FindSource(Path);
+	const int32 Index = FindOrLoadSource(Path);
 	if (Index != INDEX_NONE && SourceEditor)
 	{
 		SelectSource(Index);
@@ -165,6 +166,14 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 		+ SVerticalBox::Slot().AutoHeight().Padding(6.0f, 4.0f)
 		[
 			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
+			[
+				SNew(SComboButton)
+				.Visibility_Lambda([this] { return bAutomaticSources ? EVisibility::Visible : EVisibility::Collapsed; })
+				.ToolTipText(LOCTEXT("OpenScriptFileHint", "Search Scripts for C++ files, headers and template implementations."))
+				.OnGetMenuContent(this, &FClingTypedScriptEditor::MakeFileMenu)
+				.ButtonContent()[ SNew(STextBlock).Text(LOCTEXT("ScriptFiles", "Files")) ]
+			]
 			+ SHorizontalBox::Slot().FillWidth(1.0f)
 			[
 				SAssignNew(FileTabs, SScrollBox).Orientation(Orient_Horizontal)
@@ -244,13 +253,23 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 10)
 				[
 					SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("StarterInfo",
-						"Create a UObject with an editable value and a Blueprint-callable method. Review both files before saving to Scripts, or choose existing files in Details."))
+						"Choose a UObject or an Actor. Both drafts have an editable value and a Blueprint-callable method. Review the files before saving to Scripts, or select existing files in Details."))
 				]
 				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left)
 				[
-					SNew(SButton).ButtonStyle(FAppStyle::Get(), "PrimaryButton")
-					.Text(LOCTEXT("CreateStarter", "Create Script Draft"))
-					.OnClicked(this, &FClingTypedScriptEditor::CreateStarter)
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth()
+					[
+						SNew(SButton).ButtonStyle(FAppStyle::Get(), "PrimaryButton")
+						.Text(LOCTEXT("CreateObjectStarter", "Create UObject Draft"))
+						.OnClicked(this, &FClingTypedScriptEditor::CreateStarter, false)
+					]
+					+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+					[
+						SNew(SButton)
+						.Text(LOCTEXT("CreateActorStarter", "Create Actor Draft"))
+						.OnClicked(this, &FClingTypedScriptEditor::CreateStarter, true)
+					]
 				]
 			]
 		]
@@ -306,11 +325,16 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.0f, 0.0f)
 			[
 				SNew(SCheckBox)
-				.IsChecked_Lambda([this] { return bAutoInclude ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+				.IsEnabled_Lambda([this] { return CanInsertIncludes(); })
+				.IsChecked_Lambda([this] { return bAutoInclude && CanInsertIncludes() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
 				.OnCheckStateChanged_Lambda([this](ECheckBoxState Value) { bAutoInclude = Value == ECheckBoxState::Checked; })
-				.ToolTipText_Lambda([this] { return IncludeHint.IsEmpty()
-					? LOCTEXT("AutoIncludeHelp", "Insert unambiguous headers as you type. Edits stay in memory until you save.")
-					: FText::FromString(IncludeHint); })
+				.ToolTipText_Lambda([this]
+				{
+					if (!CanInsertIncludes()) return LOCTEXT("InlineIncludeHint", "Add includes in the .h, .hpp or .cpp file that includes this fragment.");
+					return IncludeHint.IsEmpty()
+						? LOCTEXT("AutoIncludeHelp", "Insert unambiguous headers as you type. Edits stay in memory until you save.")
+						: FText::FromString(IncludeHint);
+				})
 				[ SNew(STextBlock).Text(LOCTEXT("AutoInclude", "Auto include")) ]
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.0f, 0.0f)
@@ -350,10 +374,10 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnDetails(const FSpawnTabArgs&)
 	return SNew(SDockTab)[Details];
 }
 
-FReply FClingTypedScriptEditor::CreateStarter()
+FReply FClingTypedScriptEditor::CreateStarter(bool bActor)
 {
 	if (Sources.IsEmpty() && Asset && Asset->HeaderPath.IsEmpty() && Asset->ImplementationPaths.IsEmpty() &&
-		ClingTypedScriptAssets::MakeStarter(Asset->GetName(), Sources, Notice))
+		ClingTypedScriptAssets::MakeStarter(Asset->GetName(), Sources, Notice, bActor))
 	{
 		bStarterDraft = true;
 		Notice = LOCTEXT("ReviewDraft", "Draft only. Save and Build writes both files to Scripts and compiles them.");
@@ -390,7 +414,8 @@ FReply FClingTypedScriptEditor::ReloadCurrentSource()
 
 void FClingTypedScriptEditor::ReloadSources()
 {
-	ScriptHeaders.Scan(FPaths::ProjectDir() / TEXT("Scripts"));
+	const FString Directory = AssetSourcePath(TEXT("Scripts"));
+	const TArray<FString> Paths = ScriptHeaders.Scan(Directory);
 	const FString Previous = Sources.IsValidIndex(SelectedSource) ? Sources[SelectedSource].RelativePath : FString();
 	if (SourceEditor && !Previous.IsEmpty())
 	{
@@ -439,15 +464,13 @@ void FClingTypedScriptEditor::ReloadSources()
 	}
 	// An existing asset can gain another class on disk. Keep the configured
 	// tabs first and discover the rest without mutating the saved asset.
-	if (Asset->HeaderPath.StartsWith(TEXT("Scripts/")) &&
-		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))
+	bAutomaticSources = Asset->HeaderPath.StartsWith(TEXT("Scripts/")) &&
+		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
+	if (bAutomaticSources)
 	{
-		const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts"));
-		TArray<FString> Headers;
-		IFileManager::Get().FindFilesRecursive(Headers, *Directory, TEXT("*.h"), true, false);
-		Headers.Sort();
-		for (const FString& Header : Headers)
+		for (const FString& Header : Paths)
 		{
+			if (!Header.EndsWith(TEXT(".h"))) continue;
 			FString Relative, Text;
 			if (!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Header, Directory, Relative)
 				|| FindSource(Relative) != INDEX_NONE || !FFileHelper::LoadFileToString(Text, *Header)
@@ -460,8 +483,56 @@ void FClingTypedScriptEditor::ReloadSources()
 		}
 	}
 	RefreshFileTabs();
-	const int32 PreviousIndex = FindSource(Previous);
+	const int32 PreviousIndex = FindOrLoadSource(Previous);
 	SelectSource(PreviousIndex != INDEX_NONE ? PreviousIndex : Sources.IsEmpty() ? INDEX_NONE : 0);
+}
+
+TSharedRef<SWidget> FClingTypedScriptEditor::MakeFileMenu()
+{
+	FMenuBuilder Menu(true, nullptr);
+	const FString Directory = AssetSourcePath(TEXT("Scripts"));
+	for (const FString& Path : ClingTypedScriptAssets::FindScriptSourceFiles(Directory))
+	{
+		FString Relative;
+		if (!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Path, Directory, Relative)) continue;
+		FString Label = Relative;
+		Label.RemoveFromStart(TEXT("Scripts/"));
+		Menu.AddMenuEntry(FText::FromString(Label), FText::FromString(Relative), FSlateIcon(),
+			FUIAction(FExecuteAction::CreateSP(this, &FClingTypedScriptEditor::OpenScriptFile, Relative)));
+	}
+	return Menu.MakeWidget(nullptr, 480);
+}
+
+void FClingTypedScriptEditor::OpenScriptFile(FString Path)
+{
+	const int32 Index = FindOrLoadSource(Path);
+	if (Index != INDEX_NONE) SelectSource(Index);
+}
+
+int32 FClingTypedScriptEditor::FindOrLoadSource(const FString& Path)
+{
+	const int32 Index = FindSource(Path);
+	if (!bAutomaticSources || Path.IsEmpty() || Index != INDEX_NONE) return Index;
+	const FString Full = AssetSourcePath(Path);
+	FString Relative;
+	if (!FPaths::IsUnderDirectory(Full, AssetSourcePath(TEXT("Scripts"))) || !FPaths::FileExists(Full) ||
+		!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Full, FPaths::ProjectDir(), Relative))
+	{
+		return INDEX_NONE;
+	}
+	// Keep helper tabs local to this editor. The package compiler discovers
+	// .cpp files on disk and obtains the header dependencies from Clang.
+	ClingTypedScriptAssets::FSource Source;
+	FText Error;
+	if (!ClingTypedScriptAssets::LoadSource(Relative, Source, Error) || !Source.bExists)
+	{
+		Notice = Error;
+		return INDEX_NONE;
+	}
+	const int32 Added = Sources.Add(MoveTemp(Source));
+	RefreshFileTabs();
+	if (FileTabs) FileTabs->ScrollToEnd();
+	return Added;
 }
 
 void FClingTypedScriptEditor::RefreshFileTabs()
@@ -691,6 +762,7 @@ bool FClingTypedScriptEditor::SaveSourceEdits()
 		Asset->HeaderPath = Sources[0].RelativePath;
 		Asset->ImplementationPaths = {Sources[1].RelativePath};
 		bStarterDraft = false;
+		bAutomaticSources = !FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
 	}
 	if (bSourcePathsChanged)
 	{
@@ -849,7 +921,7 @@ void FClingTypedScriptEditor::RefreshDiagnostics()
 
 FReply FClingTypedScriptEditor::GoToDiagnostic(const ClingFileScripts::FDiagnostic& Item)
 {
-	const int32 Index = FindSource(Item.File);
+	const int32 Index = FindOrLoadSource(Item.File);
 	if (SourceEditor && Index != INDEX_NONE && Item.Line > 0)
 	{
 		SelectSource(Index);

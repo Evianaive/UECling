@@ -28,7 +28,8 @@ struct FIncludeEdit
 // Only the editor reads this index. Dirty buffers override matching disk files.
 struct FScriptHeaderIndex
 {
-	void Scan(const FString& Directory);
+	// Return the discovered source paths so the asset can reuse this walk.
+	TArray<FString> Scan(const FString& Directory);
 	void Refresh(const FString& File);
 	FString Root;
 	TMap<FString, TSet<FString>> ByFile;
@@ -36,4 +37,7 @@ struct FScriptHeaderIndex
 
 FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FString& Before, const FString& Now,
 	const FScriptHeaderIndex* Index = nullptr);
+
+// The Output Log has no script directory. Only use unambiguous public headers.
+FIncludeEdit FindConsoleIncludes(const FString& Input);
 }

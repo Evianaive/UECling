@@ -12,6 +12,7 @@
 #include "HAL/FileManagerGeneric.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "HAL/PreprocessorHelpers.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ScopeExit.h"
 #include "PluginDescriptor.h"
@@ -193,6 +194,20 @@ void AppendCompileArgs(T& InOutCompileArgs)
 #endif
 		
 		"-fms-compatibility", "-fms-extensions",
+#if PLATFORM_WINDOWS && defined(_DLL) && !defined(_DEBUG)
+		// Native cells link the release DLL runtime. Its headers must see _MT
+		// and _DLL when building the PCH as well as when consuming it.
+		"-fms-runtime-lib=dll",
+#endif
+#if defined(UECLING_WIN64_STRUCT_MEMBER_ALIGNMENT)
+		// Keep the legacy PCH and its consumers on the same ABI as this Editor.
+		"-fpack-struct=" UE_STRINGIZE(UECLING_WIN64_STRUCT_MEMBER_ALIGNMENT),
+#endif
+#if PLATFORM_WINDOWS && defined(_DISABLE_EXTENDED_ALIGNED_STORAGE)
+		"-D_DISABLE_EXTENDED_ALIGNED_STORAGE=" UE_STRINGIZE(_DISABLE_EXTENDED_ALIGNED_STORAGE),
+#elif PLATFORM_WINDOWS && defined(_ENABLE_EXTENDED_ALIGNED_STORAGE)
+		"-D_ENABLE_EXTENDED_ALIGNED_STORAGE=" UE_STRINGIZE(_ENABLE_EXTENDED_ALIGNED_STORAGE),
+#endif
 #if !USE_THREADSAFE_STATICS
 		"-fno-threadsafe-statics",
 #endif

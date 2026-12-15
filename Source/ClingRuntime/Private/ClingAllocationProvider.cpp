@@ -48,6 +48,19 @@ bool Resolve(FString& Library, FString& OutError, bool bMemoryLink)
 			OutError = TEXT("Rebuild UECling. Missing or invalid allocation import library: ") + Library;
 			return false;
 		}
+		// Keep the JIT exports, but reject old import libraries that can
+		// supply another DLL's thread-local initialization state.
+		for (const ANSICHAR* Import : { "__imp__tls_index", "__imp___tlregdtor", "__imp__Init_thread_abort",
+			"__imp__Init_thread_epoch", "__imp__Init_thread_footer", "__imp__Init_thread_header" })
+		{
+			if (Contains(Import, FCStringAnsi::Strlen(Import) + 1))
+			{
+				OutError = FString::Printf(
+					TEXT("Rebuild UECling and restart the Editor. The allocation library must not supply DLL-local CRT symbol %s."),
+					ANSI_TO_TCHAR(Import));
+				return false;
+			}
+		}
 	}
 	struct FOperatorName
 	{

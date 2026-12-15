@@ -188,7 +188,8 @@ bool Start(const FRequest& Request, const FJsonObject& Profile, FJob& Job)
 	Common.Append({ TEXT("-include-pch ") + Quote(Pch), TEXT("-x c++"), TEXT("-c"), TEXT("-o ") + Quote(Object), Quote(Source) });
 
 	TArray<FString> LinkArgs{ TEXT("/NOLOGO"), TEXT("/DLL"), TEXT("/MACHINE:X64"), TEXT("/DEBUG:FULL"),
-		TEXT("/LLDIGNOREENV"), TEXT("/INCREMENTAL:NO"), TEXT("/OPT:REF"), TEXT("/OPT:NOICF"), TEXT("/MANIFEST:NO"),
+		// This one-shot linker cannot retry LNK4217. Keep local dllimport definitions alive in LLD.
+		TEXT("/LLDIGNOREENV"), TEXT("/INCREMENTAL:NO"), TEXT("/OPT:NOREF"), TEXT("/OPT:NOICF"), TEXT("/MANIFEST:NO"),
 		TEXT("/PDBALTPATH:%_PDB%"), TEXT("/OUT:") + Quote(Job.Directory / TEXT("Script.dll")),
 		TEXT("/PDB:") + Quote(Job.Directory / TEXT("Script.pdb")) };
 	for (const FString& Directory : LibraryDirectories)

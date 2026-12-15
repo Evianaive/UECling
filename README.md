@@ -1,21 +1,37 @@
 # UECling
 
-在 UE Editor 中编写、编译和调试 C++ 脚本。这个集成分支面向 **UE 5.9 Win64 Development Editor**，在 CL 61469031 上验证。提供脚本资产和增量 Notebook 两个入口。只热更新项目的脚本，保留引擎和项目原生模块的构建流程。
+在 UE Editor 中编写、编译和调试 C++ 脚本。这个集成分支面向 **UE 5.9 Win64 Development Editor**，在 CL 61469031 上验证。可从脚本资产、增量 Notebook 或输出日志的 Cling 输入框运行 C++。只热更新项目的脚本，保留引擎和项目原生模块的构建流程。
 
 ## 先运行一个脚本
 
-以下步骤需要能正常构建的 C++ 工程。[下载 UE 5.9 Win64 集成预览包](https://github.com/Evianaive/UECling/releases/download/ue59-llvm22-authoring-20261214/UECling-UE5.9-Win64.zip) 可一次取得源码和配套编译器工具。使用对应标签的 Git 源码时，可从[同一版本](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-authoring-20261214) 下载 `clangCppInterOp.zip` 解压到插件根目录。
+准备能正常构建的 C++ 工程。从[预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-api-20261215) 下载 `UECling-UE5.9-Win64.zip`，其中包含插件源码和编译工具。如果已经检出[对应版本的源码](https://github.com/Evianaive/UECling/tree/ue59-llvm22-script-api-20261215)，只需将同一版本的 `clangCppInterOp.zip` 解压到插件根目录。两个包任选一种。
 
 1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。
-3. 在内容浏览器的 **Miscellaneous** 中创建 **UECling Typed Script**，双击打开。若尚无脚本，点 **Create Script Draft**，检查头文件和实现文件，再点 **Save and Build**。草稿保存时才会写入项目的 `Scripts` 目录。
+3. 在内容浏览器的 **Miscellaneous** 中创建 **UECling Typed Script**，双击打开。若尚无脚本，选 **Create UObject Draft** 或 **Create Actor Draft**，检查头文件和实现文件，再点 **Save and Build**。草稿保存时才会写入项目的 `Scripts` 目录。
 4. 状态变为 **Active** 后，修改示例的 `Compute` 函数体，按 Ctrl+S 或 F7。用蓝图或反射调用同一对象，观察返回值。编译出错时可点诊断跳回源码，已有成功版本继续工作。
 
 脚本使用普通 C++ 头文件、实现文件和模板。引入 `#include "Blueprint/UserWidget.h"` 等原生头时，插件根据工程目标导出和实际包含关系查找可见模块、头文件与导入库。自动发现模式下无需单独编写脚本 Build.cs、模块列表或逐函数绑定。已有 `Config/UEClingTypedScripts.json` 的项目优先使用手写配置。
 
+[从一行 C++ 到脚本 DLL](Tools/ScriptCompiler/Win64Linking.zh-CN.md) 解释了 Clang、MSVC 工具链、UE 导入库、全局分配器和 TLS 的关系。从上一版升级时请关闭 UE，同步更新插件源码和配套工具，再重建工程的 Editor 目标并重启，以刷新 `ClingLoadModule.lib`。本次更新了实验性 Notebook 内存链接器 `UEClingMemoryLink.dll`，修复静态数据初始化时可能发生的写入异常。默认 DLL 路径无需加载该组件。LLVM、CppInterOp 和两个 Worker 沿用上一版。
+
+## 在输出日志里快速试一行 C++
+
+打开 **Output Log**，将输入框左侧的命令执行器切换为 **Cling**。输入下面一行，按 Enter 查看日志。
+
+```cpp
+UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->GetName());
+```
+
+插件从工程生成的公共类型索引中找到 `Blueprint/UserWidget.h`。按 Tab 可以先展开 `#include`，直接按 Enter 会把完整代码提交给 Worker，历史记录保留当时的输入。用 `.r` 重置这个会话。Notebook 有自己的变量和函数。该功能无需 UECppEditor。
+
+编辑器设置中的 **Console Auto Include** 默认开启。它识别公开的 UHT 类型和部分常用的 Core、Slate 类型，例如 `FPaths` 和 `FSlateApplication`。没有唯一匹配、没有索引或涉及条件编译时，请手动指定头文件。头文件可见与当前会话能够链接对应模块是两个条件。使用当前脚本环境或默认 PCH 时，可用的模块可能不同。
+
 ## 脚本类与头文件
 
 [脚本类指南](Tools/ScriptCompiler/ScriptClasses.zh-CN.md) · [完整示例头](Tools/ScriptCompiler/examples/NativeReflection/ScriptRich.h) · [实现](Tools/ScriptCompiler/examples/NativeReflection/ScriptRich.cpp)
+
+[Actor 与普通 C++ 的计分板示例](Tools/ScriptCompiler/examples/ActorAndNative/README.zh-CN.md) 组合了 Actor、组件、`USTRUCT`、普通 `F` 类和模板。通过 **Files** 打开自动模式 `Scripts/` 下的辅助文件。
 
 资产内外都编辑工程 `Scripts` 里的同一批源码。**Show includes** 展开原文，**Fold includes** 折叠文件开头的 include。**Auto include** 在编辑时为唯一可定位的 UE、项目反射类型和脚本类型补全头文件。保存时写出完整源码，编译不补写用户文件。
 

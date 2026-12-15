@@ -29,6 +29,7 @@ private:
 #if WITH_DEV_AUTOMATION_TESTS
 	friend struct FClingTypedEditorProbe;
 	friend class FClingScriptIncludeEditorTest;
+	friend class FClingScriptHelperEditorTest;
 	friend struct FClingStarterProbe;
 	friend struct FClingTypedSaveProbe;
 #endif
@@ -37,9 +38,13 @@ private:
 	TSharedRef<SDockTab> SpawnSources(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnDetails(const FSpawnTabArgs& Args);
 	void ReloadSources();
-	FReply CreateStarter();
+	bool CanInsertIncludes() const { return Sources.IsValidIndex(SelectedSource) && !Sources[SelectedSource].IsInlineFragment(); }
+	FReply CreateStarter(bool bActor);
 	FReply ReloadCurrentSource();
 	void RefreshFileTabs();
+	TSharedRef<SWidget> MakeFileMenu();
+	void OpenScriptFile(FString Path);
+	int32 FindOrLoadSource(const FString& Path);
 	void SelectSource(int32 Index);
 	FTextLocation FileCaret() const;
 	FString GetHiddenPrefix() const { return HiddenPrefix; }
@@ -97,5 +102,6 @@ private:
 	int32 SelectedSource = INDEX_NONE;
 	bool bSyncingText = false;
 	bool bStarterDraft = false;
+	bool bAutomaticSources = false;
 	bool bSourcePathsChanged = false;
 };

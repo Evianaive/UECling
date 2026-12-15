@@ -73,6 +73,71 @@ def write_clone_response(path, arguments):
     path.write_text(subprocess.list2cmdline(arguments) + "\n", encoding="utf-8")
 
 
+def ue_packing_option(text):
+    """Translate only UBT's explicit MSVC member packing option for the Clang driver."""
+    values = set()
+    for line in text.splitlines():
+        flag = line.strip().strip('"')
+        if flag.startswith(("/Zp", "-Zp")):
+            values.add(flag[3:] or "1")  # The bare /Zp switch means /Zp1.
+    if len(values) > 1 or not values.issubset({"1", "2", "4", "8", "16"}):
+        raise ValueError(f"Invalid or conflicting UBT member packing options: {sorted(values)}")
+    return "-fpack-struct=" + values.pop() if values else None
+
+
+def _storage_option(arg):
+    flag = re.fullmatch(r'[-/]([DU])\s*"?(_(?:ENABLE|DISABLE)_EXTENDED_ALIGNED_STORAGE)(?:=(\w+))?"?',
+                        arg.strip().strip('"'))
+    if flag:
+        return f"-{flag[1]}{flag[2]}={flag[3] or '1'}"
+    return None
+
+
+def ue_layout_options(text):
+    """Only forward known layout settings. UBT also has module-private /D flags."""
+    packing = ue_packing_option(text)
+    storage = {flag for line in text.splitlines() if (flag := _storage_option(line)) and flag.startswith("-D")}
+    if len(storage) > 1:
+        raise ValueError(f"Conflicting UBT aligned storage definitions: {sorted(storage)}")
+    return tuple(filter(None, (packing, *storage)))
+
+
+def configure_ue_layout(build, plan):
+    # Also handle profiles generated before packing was part of the arguments.
+    # Do not infer an ABI from the machine running the compiler.
+    if "win64_ue_modules" not in plan:
+        return
+    responses = {build.path(p) for p in [*plan.get("inputs", ()), *plan.get("target_inputs", ())]
+                 if p.lower().endswith(".shared.rsp")}
+    if not responses:
+        return
+    layouts = {ue_layout_options(path.read_text(encoding="utf-8-sig")) for path in responses}
+    if len(layouts) != 1:
+        raise ValueError("UBT response files disagree on member packing or aligned storage")
+    options = layouts.pop()
+    if not options:
+        return
+    packing = next((v for v in options if v.startswith("-fpack-struct=")), None)
+    storage = next((v for v in options if v.startswith("-D")), None)
+    for node in [*plan.get("pch_layers", ()), *plan.get("objects", ())]:
+        args = node.setdefault("arguments", [])
+        pending = list(options)
+        flags = iter(args)
+        for arg in flags:
+            if arg in ("-D", "-U", "/D", "/U"):
+                arg += next(flags, "")
+            if packing and arg.startswith(("-fpack-struct", "-fno-pack-struct", "-Zp", "/Zp")):
+                if arg != packing:
+                    raise ValueError(f'Conflicting member packing option for {node["id"]}: {arg}. Expected {packing}')
+            elif storage and (definition := _storage_option(arg)):
+                if definition != storage:
+                    raise ValueError(f'Conflicting aligned storage option for {node["id"]}: {arg}. Expected {storage}')
+                arg = definition
+            if arg in pending:
+                pending.remove(arg)
+        args.extend(pending)
+
+
 def configure_dynamic_crt(plan):
     """Opt in for the entire Win64 release plan, including PCH and generated TUs."""
     if "win64_dynamic_crt" not in plan:
@@ -109,9 +174,14 @@ def dependency_names(path):
         position = match.end()
 
 
-def read_dependencies(path, directory, regular_files=()):
+def read_dependencies(path, directory, regular_files=(), *, missing=None):
     paths = set()
     for name in dependency_names(path):
+        # Only the -MG probe uses absolute source and include paths and
+        # explicitly asks for the remaining relative spellings.
+        if missing is not None and not Path(name).is_absolute():
+            missing.append(name)
+            continue
         # Exact matches came from this build's scan below a resolved root.
         # Relative paths, aliases and reparse points still need resolution.
         paths.add(Path(name) if name in regular_files else (directory / name).resolve())
@@ -496,6 +566,26 @@ class Build:
         self.report(f"built {name}")
         return outputs
 
+    def publish_generated_map(self, folder, text):
+        # Clang records the map path in the PCM. Native probes get a fresh
+        # directory even when only unrelated UBT/UHT metadata changed. Give
+        # identical generated maps a stable path and keep their timestamps.
+        # User-supplied maps may use relative headers and never come here.
+        # Preserve the previous write_text() representation on Windows.
+        data = text.replace("\n", os.linesep).encode("utf-8")
+        digest_name = hashlib.sha256(data).hexdigest()
+        path = self.cache / "ue-maps" / digest_name / "module.modulemap"
+        if path.is_file() and self.file_hash(path) == digest_name:
+            return path
+        # Runs under locked_cache. Publish only complete data, including
+        # when repairing a corrupt output from a previous action.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = folder / "module.modulemap.tmp"
+        temporary.write_bytes(data)
+        replace_file(temporary, path)
+        self.hashes.pop(str(path), None)
+        return path
+
     @contextmanager
     def header_modules(self, module_map, key, arguments):
         # Verify PCM inputs separately from ordinary TU inputs. Clang can
@@ -708,6 +798,7 @@ class Build:
             "directory": str(self.directory), "arguments": arguments,
             "members": list(map(str, members)), "libraries": list(map(str, libraries)),
             "inputs": self.snapshot(dependencies),
+            "retain_local_imports": 1,
         }
         if self.versioned_images:
             key["versioned_images"] = True
@@ -725,8 +816,24 @@ class Build:
                 f"/OUT:{dll.as_posix()}", f"/PDB:{pdb.as_posix()}",
                 *(path.as_posix() for path in [*members, *libraries]),
             ]
+            # In LLD 22/23, /OPT:REF can discard the only definition of
+            # a locally satisfied dllimport. LNK4217 is only a warning, but
+            # the import slot can then point at the image header. Never hand
+            # that first link to UE. Keep the common case at one link.
+            suppressed = any(arg.lower().lstrip("-/").startswith("ignore:") and
+                             "4217" in arg.split(":", 1)[1].split(",") for arg in arguments)
+            if suppressed:
+                flags.append("/OPT:NOREF")
+            log = destination / "worker.log"
             response.write_text(subprocess.list2cmdline(flags) + "\n", encoding="utf-8")
-            self.run_worker("--link", response, destination / "worker.log")
+            self.run_worker("--link", response, log)
+            gc = [option for arg in arguments if arg.lower().lstrip("-/").startswith("opt:")
+                  for option in arg.lower().split(":", 1)[1].split(",") if option in ("ref", "noref")]
+            if not suppressed and gc[-1:] != ["noref"] and b"[LNK4217]" in log.read_bytes():
+                self.report(f"Retaining local dllimport definitions for {node['id']} (LNK4217)")
+                retry = destination / "link-noref.rsp"
+                retry.write_text(subprocess.list2cmdline([*flags, "/OPT:NOREF"]) + "\n", encoding="utf-8")
+                self.run_worker("--link", retry, destination / "worker-noref.log")
             return {"dll": dll, "pdb": pdb}, dependencies
 
         return self.action(f'link-{node["id"]}', key, link_action)
@@ -884,7 +991,7 @@ def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=Non
         from ResolveUeModules import prepare_header_modules
         prepare_header_modules(build, plan, module_index, module_report, write_response, read_dependencies,
                                reflection_owner=reflection_owner)
-    return module_report
+    return module_report, module_index
 
 
 def save_caches(build):
@@ -911,6 +1018,7 @@ def build_plan(plan_path, notebook, warm, report, file_parent=None, *, editor_al
     notebook_link = bind_notebook_cell(plan, *notebook) if notebook else None
     configure_dynamic_crt(plan)
     build = Build(plan_path, plan, warm, report)
+    configure_ue_layout(build, plan)
     if editor_allocator:
         build.allocation_plugin = Path(__file__).resolve().parents[2]
     link_nodes = plan.get("links", [])
@@ -923,7 +1031,7 @@ def build_plan(plan_path, notebook, warm, report, file_parent=None, *, editor_al
         lifetime = FileClone()
     with locked_cache(build.cache), lifetime as build.file_parent:
         initialize_caches(build, plan)
-        module_report = prepare_file_inputs(build, plan, notebook_link)
+        module_report, module_index = prepare_file_inputs(build, plan, notebook_link)
         pch_nodes = plan.get("pch_layers", [])
         layers = build.pch_layers(pch_nodes)
         if notebook_link and plan.get("notebook_warm"):
@@ -933,6 +1041,10 @@ def build_plan(plan_path, notebook, warm, report, file_parent=None, *, editor_al
             except (OSError, ValueError, KeyError, TypeError) as error:
                 build.report(f"warm checkpoint unavailable: {error}")
         objects = build.objects(plan.get("objects", []), layers)
+        if module_index is not None:
+            from Win64UeImports import resolve_imports
+            for node in link_nodes:
+                resolve_imports(build, module_index, module_report, node, objects)
         links = {node["id"]: build.link(node, objects) for node in link_nodes}
         save_caches(build)
         if not notebook_link:

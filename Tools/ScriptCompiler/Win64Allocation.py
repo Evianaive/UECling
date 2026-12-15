@@ -7,6 +7,8 @@ import re
 MODULE = "ClingLoadModule"
 BINARY = "UnrealEditor-" + MODULE
 TABLE = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/Public/ClingWin64Operators.inl"
+LOCAL_CRT = (b"_tls_index", b"__tlregdtor", b"_Init_thread_abort", b"_Init_thread_epoch",
+             b"_Init_thread_footer", b"_Init_thread_header")
 
 
 def operator_names():
@@ -24,6 +26,10 @@ def validate_library(path, digest, names):
         raise ValueError(f"Allocation library changed while reading it: {path}")
     if not data.startswith(b"!<arch>\n") or (BINARY + ".dll\0").encode() not in data:
         raise ValueError(f"Rebuild UECling. Invalid Win64 allocation library: {path}")
+    for name in LOCAL_CRT:
+        if b"__imp_" + name + b"\0" in data:
+            raise ValueError(f"Rebuild UECling and restart the Editor. The allocation import library "
+                             f"must not supply DLL-local CRT symbol {name.decode()}: {path}")
     for name in names:
         if b"__imp_" + name + b"\0" not in data:
             raise ValueError(f"Rebuild UECling and restart the Editor. Missing UE allocation operator "
