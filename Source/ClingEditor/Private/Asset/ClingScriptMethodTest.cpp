@@ -120,6 +120,27 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	AActor* Second = World->SpawnActor<AActor>(BP->GeneratedClass, Spawn);
 	ON_SCOPE_EXIT { if (First) First->Destroy(); if (Second) Second->Destroy(); };
 	if (!TestTrue(TEXT("Two instances"), First && Second)) return false;
+	// Keep the exact handles acquired before either compile. Rebinding here
+	// would hide a stale target. This contract covers method-body edits only.
+	const auto OriginalExec = Bridge->GetNativeFunc();
+	// Force the call through the pointer captured here, even in optimized builds.
+	int32 (*volatile OriginalEntry)(UObject*, int32) = &UClingBlueprintFunctionLibrary::InvokeClingMethod;
+	auto SavedCallback = TDelegate<int32(int32)>::CreateUFunction(First, Method->GetFName());
+	const auto CheckSavedEntry = [&](const TCHAR* Phase, int32 Input, int32 Expected)
+	{
+		const bool bSameMethod = First->FindFunction(TEXT("Evaluate")) == Method;
+		const bool bSameExec = OriginalExec && OriginalExec == Bridge->GetNativeFunc();
+		if (!TestTrue(TEXT("Same Blueprint method"), bSameMethod) ||
+			!TestTrue(TEXT("Same native exec"), bSameExec) ||
+			!TestTrue(TEXT("Original callback still bound"), SavedCallback.IsBound())) return false;
+		FEditorScriptExecutionGuard ScriptGuard;
+		const int32 FromCallback = SavedCallback.Execute(Input);
+		const int32 FromEntry = OriginalEntry(First, Input);
+		UE_LOG(LogTemp, Display, TEXT("ClingStable phase=%s same_method=%d same_exec=%d input=%d delegate=%d native=%d"),
+			Phase, bSameMethod, bSameExec, Input, FromCallback, FromEntry);
+		return TestEqual(TEXT("Saved delegate"), FromCallback, Expected) &&
+			TestEqual(TEXT("Saved native entry"), FromEntry, Expected);
+	};
 	const auto Call = [=](AActor* Object, int32 Value)
 	{
 		FStructOnScope Params(Method);
@@ -135,13 +156,18 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	TestEqual(TEXT("Independent result"), B, 4);
 	TestEqual(TEXT("Mutated integer"), Score->GetPropertyValue_InContainer(First), 13);
 	TestEqual(TEXT("Mutated FVector"), Offset->ContainerPtrToValuePtr<FVector>(First)->X, 3.0);
+	// Zero is a read-only call for the initial body. It preserves the state
+	// used by the original actor-isolation and compiler-failure checks.
+	if (!CheckSavedEntry(TEXT("initial"), 0, 16)) return false;
 	BP->SourceCode = TEXT("return MissingMethodSymbol + ;");
 	TestFalse(TEXT("Broken body rejected"), Build(*BP, Error));
 	TestFalse(TEXT("Diagnostic supplied"), Error.IsEmpty());
+	if (!CheckSavedEntry(TEXT("rejected"), 0, 16)) return false;
 	const int32 Previous = Call(First, 1);
 	TestEqual(TEXT("Old entry remains active"), Previous, 18);
 	BP->SourceCode = TEXT("return Score * Value;");
 	if (!Build(*BP, Error)) { AddError(Error); return false; }
+	if (!CheckSavedEntry(TEXT("updated"), 3, 42)) return false;
 	const int32 Updated = Call(First, 3);
 	TestEqual(TEXT("Revised code, original object"), Updated, 42);
 	// A second asset publishes the same named method and export with a
@@ -156,7 +182,14 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	if (!Build(*Other.Get(), Error)) { AddError(Error); return false; }
 	const int32 Distinct = UClingBlueprintFunctionLibrary::InvokeClingMethod(Other->GeneratedClass->GetDefaultObject(), 3);
 	TestEqual(TEXT("Other asset has independent method"), Distinct, 1003);
+	if (!CheckSavedEntry(TEXT("other_asset"), 3, 42)) return false;
 	TestEqual(TEXT("Original implementation stays bound"), Call(First, 3), 42);
+	// Same actor, same state and input, only the body changes.
+	BP->SourceCode = TEXT("return Score * Value + 100;");
+	if (!Build(*BP, Error)) { AddError(Error); return false; }
+	if (!CheckSavedEntry(TEXT("updated_again"), 3, 142)) return false;
+	TestEqual(TEXT("Unchanged state across both body edits"), Score->GetPropertyValue_InContainer(First), 14);
+	TestEqual(TEXT("Original graph invokes the latest body"), Call(First, 3), 142);
 	if (!AddField(*Other.Get(), TEXT("NewScore"), TEXT("int32"), Error)) { AddError(Error); return false; }
 	int32 Unused = 0;
 	const bool bStale = Other->InvokeMethod(Other->GeneratedClass->GetDefaultObject(), 3, Unused);
