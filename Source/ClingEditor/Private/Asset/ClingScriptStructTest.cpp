@@ -1,0 +1,463 @@
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+
+#include "Asset/ClingScriptStruct.h"
+#include "ClingFileScriptWorkspace.h"
+#include "EdGraphSchema_K2.h"
+#include "Editor.h"
+#include "Engine/Blueprint.h"
+#include "Factories/DataAssetFactory.h"
+#include "GameFramework/Actor.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#include "Misc/App.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
+#include "PropertyCustomizationHelpers.h"
+#include "StructUtils/UserDefinedStruct.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "UObject/SavePackage.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/UObjectIterator.h"
+#include "UObject/UnrealType.h"
+
+namespace ClingStructTest
+{
+static UClingScriptStruct* Make(const TCHAR* Package)
+{
+	if (FPackageName::DoesPackageExist(Package)) return nullptr;
+	UDataAssetFactory* Factory = NewObject<UDataAssetFactory>();
+	Factory->DataAssetClass = UClingScriptStruct::StaticClass();
+	return Cast<UClingScriptStruct>(Factory->FactoryCreateNew(UClingScriptStruct::StaticClass(), CreatePackage(Package),
+		FName(*FPackageName::GetLongPackageAssetName(Package)), RF_Public | RF_Standalone | RF_Transactional, nullptr, nullptr));
+}
+
+static FClingStructField& Add(UClingScriptStruct& Asset, const TCHAR* Name, EClingStructField Kind)
+{
+	auto& Member = Asset.Fields.AddDefaulted_GetRef();
+	Member.Name = Name;
+	Member.Type = Kind;
+	return Member;
+}
+
+static bool Save(UObject* Asset)
+{
+	FSavePackageArgs Args;
+	Args.TopLevelFlags = RF_Public | RF_Standalone;
+	const FString Path = FPackageName::LongPackageNameToFilename(Asset->GetPackage()->GetName(), FPackageName::GetAssetPackageExtension());
+	return UPackage::SavePackage(Asset->GetPackage(), Asset, *Path, Args);
+}
+
+static bool TestMove(FAutomationTestBase& T)
+{
+	auto* Original = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Combat/Damage.Damage"));
+	if (!T.TestNotNull(TEXT("Load previous definition"), Original)) return false;
+	FText Error;
+	auto* Copy = DuplicateObject<UClingScriptStruct>(Original, CreatePackage(TEXT("/Game/Inventory/Damage")), TEXT("Damage"));
+	if (!T.TestTrue(TEXT("A duplicate gets independent authoring metadata"), Copy && Copy->CppType.IsEmpty()
+		&& Copy->IncludePath.IsEmpty() && Copy->Fields.Num() == 2)) return false;
+	Copy->CppType = Original->CppType;
+	if (!T.TestFalse(TEXT("A copied asset cannot overwrite the original type"), Copy->GenerateHeaders(Error))) return false;
+	Copy->CppType.Reset();
+	Add(*Copy, TEXT("Wide"), EClingStructField::Int64);
+	Add(*Copy, TEXT("Ratio"), EClingStructField::Float);
+	Add(*Copy, TEXT("Weight"), EClingStructField::Double);
+	Add(*Copy, TEXT("bSelected"), EClingStructField::Bool);
+	Add(*Copy, TEXT("Item"), EClingStructField::Name);
+	Add(*Copy, TEXT("Hint"), EClingStructField::Text);
+	Add(*Copy, TEXT("Offset"), EClingStructField::Vector);
+	Add(*Copy, TEXT("Orientation"), EClingStructField::Rotator);
+	Add(*Copy, TEXT("Tint"), EClingStructField::LinearColor);
+	if (!Copy->GenerateHeaders(Error)) { T.AddError(Error.ToString()); return false; }
+	const FString Before = Copy->CppType;
+	if (!T.TestEqual(TEXT("Duplicate type"), Before, FString(TEXT("FInventoryDamage")))) return false;
+	if (!T.TestTrue(TEXT("Move in memory before saving"), Copy->Rename(TEXT("Hit"), CreatePackage(TEXT("/Game/Items/Hit")),
+		REN_DontCreateRedirectors | REN_NonTransactional))) return false;
+	if (!Copy->GenerateHeaders(Error)) { T.AddError(Error.ToString()); return false; }
+	T.TestEqual(TEXT("Native name survives an asset move"), Copy->CppType, Before);
+	T.TestEqual(TEXT("Public include follows the new path"), Copy->IncludePath, FString(TEXT("Game/Items/Hit.h")));
+	const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+	FString Old, New;
+	T.TestTrue(TEXT("Both public includes point to one native header"),
+		FFileHelper::LoadFileToString(Old, *(Scripts / TEXT("Game/Inventory/Damage.h"))) &&
+		FFileHelper::LoadFileToString(New, *(Scripts / TEXT("Game/Items/Hit.h"))) && Old == New &&
+		New.Contains(TEXT("UEClingStructs/Cling_FInventoryDamage.h")));
+	if (!T.TestTrue(TEXT("Save moved definition"), Save(Copy))) return false;
+	T.AddInfo(TEXT("Moved /Game/Inventory/Damage to /Game/Items/Hit. FInventoryDamage kept both includes."));
+	return true;
+}
+
+static bool TestBlocked(FAutomationTestBase& T)
+{
+	const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+	const FString Occupied = Scripts / TEXT("Game/Blocked/Clash.h");
+	FString Text;
+	if (!T.TestTrue(TEXT("Handwritten fixture exists"), FFileHelper::LoadFileToString(Text, *Occupied)
+		&& Text == TEXT("// UECling manual test file\n"))) return false;
+	auto* Asset = Make(TEXT("/Game/Blocked/Clash"));
+	if (!T.TestNotNull(TEXT("New conflicting asset"), Asset)) return false;
+	Add(*Asset, TEXT("Number"), EClingStructField::Int32);
+	FText Error;
+	T.TestFalse(TEXT("Preserve the manual file"), Asset->GenerateHeaders(Error));
+	FString After;
+	T.TestTrue(TEXT("No partial output after a collision"), FFileHelper::LoadFileToString(After, *Occupied) && Text == After &&
+		!FPaths::FileExists(Scripts / TEXT("UEClingStructs/Cling_FBlockedClash.h")));
+	T.AddInfo(Error.ToString());
+	auto* Published = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Combat/Damage.Damage"));
+	if (!T.TestTrue(TEXT("Original field for protection tests"), Published && Published->Fields.Num() == 2 &&
+		Published->Fields[1].Name == TEXT("Label"))) return false;
+	const FString Native = Scripts / TEXT("UEClingStructs/Cling_FCombatDamage.h");
+	if (!T.TestTrue(TEXT("Original native header is readable"), FFileHelper::LoadFileToString(Text, *Native))) return false;
+	const auto Original = Published->Fields;
+	Published->Fields[1].Name = TEXT("Description");
+	T.TestFalse(TEXT("Block unredirected rename"), Published->GenerateHeaders(Error));
+	T.TestTrue(TEXT("Identify the missing redirect"), Error.ToString().Contains(TEXT("PropertyRedirects")));
+	T.AddInfo(Error.ToString());
+	Published->Fields = Original;
+	Published->Fields[1].bArray = true;
+	T.TestFalse(TEXT("Block incompatible property type"), Published->GenerateHeaders(Error));
+	Published->Fields.Pop();
+	T.TestFalse(TEXT("Block silent deletion"), Published->GenerateHeaders(Error));
+	Published->Fields = Original;
+	T.TestTrue(TEXT("No saved data or header changes on rejection"), FFileHelper::LoadFileToString(After, *Native) && Text == After);
+	T.AddInfo(TEXT("Rejected missing redirect, array conversion and deletion before replacing the header."));
+	return true;
+}
+
+// A disposable Editor makes one change at a time. Never install a session type on a saved asset.
+static UScriptStruct* FindSessionType(FName Name)
+{
+	for (TObjectIterator<UScriptStruct> It; It; ++It)
+	{
+		if (It->GetFName() == Name && It->GetPackage()->GetName().StartsWith(TEXT("/Script/UEClingSession_"))) return *It;
+	}
+	return nullptr;
+}
+
+static bool ChangeLayout(FAutomationTestBase& T, bool bRestore)
+{
+	auto* A = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Combat/Damage.Damage"));
+	if (!T.TestTrue(TEXT("Only change the dedicated two-field fixture"), A && A->CppType == TEXT("FCombatDamage")
+		&& A->Fields.Num() == (bRestore ? 3 : 2) && A->Fields[0].Name == TEXT("Amount") && A->Fields[1].Name == TEXT("Label"))) return false;
+	if (!bRestore && FParse::Param(FCommandLine::Get(), TEXT("ClingStructRename")))
+	{
+		A->Fields[1].Name = TEXT("Description");
+	}
+	else if (bRestore)
+	{
+		if (!T.TestEqual(TEXT("Restore only the field we added"), A->Fields.Last().Name, FString(TEXT("Revision")))) return false;
+		A->Fields.Pop();
+	}
+	else
+	{
+		Add(*A, TEXT("Revision"), EClingStructField::String).InitialString = TEXT("new layout");
+	}
+	FText Error;
+	if (!A->GenerateHeaders(Error)) { T.AddError(Error.ToString()); return false; }
+	return true;
+}
+
+static void TestOldValue(FAutomationTestBase& T)
+{
+	auto* BP = FindObject<UBlueprint>(nullptr, TEXT("/Game/Proof/BP_StructHolder.BP_StructHolder"));
+	const auto* Prop = BP && BP->GeneratedClass ? FindFProperty<FStructProperty>(BP->GeneratedClass, TEXT("Payload")) : nullptr;
+	UScriptStruct* Old = Prop ? Prop->Struct.Get() : nullptr;
+	UScriptStruct* Candidate = FindSessionType(TEXT("CombatDamage"));
+	const bool bRename = FParse::Param(FCommandLine::Get(), TEXT("ClingStructRename"));
+	if (!T.TestTrue(TEXT("Blueprint still uses its old layout"), Old && Candidate && Candidate != Old
+		&& Old->GetPackage()->GetName() == FString::Printf(TEXT("/Script/%sScripts"), FApp::GetProjectName())
+		&& (bRename ? Candidate->GetStructureSize() == Old->GetStructureSize() : Candidate->GetStructureSize() > Old->GetStructureSize())
+		&& !FindFProperty<FStrProperty>(Old, TEXT("Revision")))) return;
+	const auto* Amount = FindFProperty<FIntProperty>(Old, TEXT("Amount"));
+	const auto* Label = FindFProperty<FStrProperty>(Old, TEXT("Label"));
+	const auto* Revision = FindFProperty<FStrProperty>(Candidate, bRename ? TEXT("Description") : TEXT("Revision"));
+	if (!T.TestTrue(TEXT("Old and new fields found"), Amount && Label && Revision)) return;
+	const uint8* OldValue = Prop->ContainerPtrToValuePtr<uint8>(BP->GeneratedClass->GetDefaultObject());
+	T.TestEqual(TEXT("Old Blueprint still has its override"), Amount->GetPropertyValue_InContainer(OldValue), 91);
+	T.TestEqual(TEXT("Old Blueprint string intact"), Label->GetPropertyValue_InContainer(OldValue), FString(TEXT("saved override")));
+	FStructOnScope Updated(Candidate);
+	if (bRename)
+	{
+		T.AddInfo(FString::Printf(TEXT("Renamed Label to Description in a session type, both %d bytes. Old Blueprint keeps its override."),
+			Candidate->GetStructureSize()));
+		return;
+	}
+	T.TestEqual(TEXT("New instance has new default"), Revision->GetPropertyValue_InContainer(Updated.GetStructMemory()), FString(TEXT("new layout")));
+	T.AddInfo(FString::Printf(TEXT("Layout edit: %d -> %d bytes. Old Blueprint=91, saved override. New Revision=new layout."),
+		Old->GetStructureSize(), Candidate->GetStructureSize()));
+}
+
+static bool TestRegistered(FAutomationTestBase& T, bool bConsumer, bool bReload)
+{
+	const FString Root = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
+	auto* Combat = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("CombatDamage")));
+	auto* UI = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("UIDamage")));
+	auto* Packet = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("SharedPacket")));
+	if (!T.TestNotNull(TEXT("Combat struct"), Combat) || !T.TestNotNull(TEXT("UI struct"), UI)
+		|| !T.TestNotNull(TEXT("Nested struct"), Packet)) return false;
+	auto* Ordinary = LoadObject<UUserDefinedStruct>(nullptr, TEXT("/UECling/TestBPStruct.TestBPStruct"));
+	if (!T.TestNotNull(TEXT("Ordinary Blueprint struct"), Ordinary)) return false;
+	T.TestNull(TEXT("Standard Blueprint struct has no C++ ops"), Ordinary->GetCppStructOps());
+	T.TestTrue(TEXT("Distinct native types with C++ ops"), Combat != UI && Combat->GetCppStructOps() && UI->GetCppStructOps()
+		&& Packet->GetCppStructOps() && !Combat->IsA<UUserDefinedStruct>());
+	T.TestTrue(TEXT("Can select native type as a Blueprint variable"), UEdGraphSchema_K2::IsAllowableBlueprintVariableType(Combat));
+	auto* Hit = FindFProperty<FStructProperty>(Packet, TEXT("Hit"));
+	auto* Items = FindFProperty<FArrayProperty>(Packet, TEXT("Items"));
+	auto* Element = Items ? CastField<FStructProperty>(Items->Inner) : nullptr;
+	auto* Amount = FindFProperty<FIntProperty>(Combat, TEXT("Amount"));
+	const bool bReadRename = FParse::Param(FCommandLine::Get(), TEXT("ClingStructReadRenamed"));
+	auto* Label = FindFProperty<FStrProperty>(Combat, bReadRename ? TEXT("Description") : TEXT("Label"));
+	if (!T.TestTrue(TEXT("Nested by value and array use the same reflected types"), Hit && Hit->Struct == Combat
+		&& Element && Element->Struct == UI && Amount && Label)) return false;
+	FStructOnScope Original(Combat);
+	FStructOnScope Copy(Combat);
+	auto* Src = Original.GetStructMemory();
+	auto* Dst = Copy.GetStructMemory();
+	T.TestEqual(TEXT("Integer default"), Amount->GetPropertyValue_InContainer(Src), 37);
+	T.TestEqual(TEXT("Escaped default"), Label->GetPropertyValue_InContainer(Src), FString(TEXT("A\"B\\C\nD")));
+	Combat->CopyScriptStruct(Dst, Src);
+	Label->SetPropertyValue_InContainer(Src, TEXT("changed"));
+	T.TestEqual(TEXT("Independent copy of string"), Label->GetPropertyValue_InContainer(Dst), FString(TEXT("A\"B\\C\nD")));
+	T.AddInfo(FString::Printf(TEXT("Ordinary=%s ops=0, native=%s ops=1, bytes=%d, array=%s"),
+		*Ordinary->GetPathName(), *Combat->GetPathName(), Combat->GetStructureSize(), *UI->GetPathName()));
+	if (FPackageName::DoesPackageExist(TEXT("/Game/Items/Hit")))
+	{
+		auto* Moved = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("InventoryDamage")));
+		if (!Moved && FParse::Param(FCommandLine::Get(), TEXT("ClingStructMove"))) Moved = FindSessionType(TEXT("InventoryDamage"));
+		auto* Definition = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Items/Hit.Hit"));
+		if (!T.TestTrue(TEXT("Moved asset keeps stable native path and all supported scalar fields"), Moved &&
+			Moved->GetCppStructOps() && Definition && Definition->CppType == TEXT("FInventoryDamage") &&
+			FindFProperty<FInt64Property>(Moved, TEXT("Wide")) && FindFProperty<FFloatProperty>(Moved, TEXT("Ratio")) &&
+			FindFProperty<FDoubleProperty>(Moved, TEXT("Weight")) && FindFProperty<FBoolProperty>(Moved, TEXT("bSelected")) &&
+			FindFProperty<FNameProperty>(Moved, TEXT("Item")) && FindFProperty<FTextProperty>(Moved, TEXT("Hint")) &&
+			FindFProperty<FStructProperty>(Moved, TEXT("Offset")) && FindFProperty<FStructProperty>(Moved, TEXT("Orientation")) &&
+			FindFProperty<FStructProperty>(Moved, TEXT("Tint")))) return false;
+	}
+
+	if (bConsumer)
+	{
+		auto* User = FindObject<UClass>(nullptr, *(Root + TEXT("StructMirrorProbe")));
+		if (!T.TestNotNull(TEXT("Consumer script"), User)) return false;
+		UFunction* Func = User->FindFunctionByName(TEXT("Evaluate"));
+		UFunction* Pass = User->FindFunctionByName(TEXT("EchoDamage"));
+		if (!T.TestTrue(TEXT("Test functions are reflected"), Func && Pass)) return false;
+		const auto* Input = FindFProperty<FStructProperty>(Pass, TEXT("Value"));
+		const auto* Output = CastField<FStructProperty>(Pass->GetReturnProperty());
+		if (!T.TestTrue(TEXT("Script argument and return type match the native struct"), Input && Output
+			&& Input->Struct == Combat && Output->Struct == Combat)) return false;
+		UObject* Obj = NewObject<UObject>(GetTransientPackage(), User);
+		FStructOnScope Params(Func);
+		Obj->ProcessEvent(Func, Params.GetStructMemory());
+		const auto* Return = CastField<FIntProperty>(Func->GetReturnProperty());
+		if (!T.TestNotNull(TEXT("Evaluate returns int32"), Return)) return false;
+		T.TestEqual(TEXT("Direct call between .cpp files"), Return->GetPropertyValue_InContainer(Params.GetStructMemory()), 84);
+		FStructOnScope Call(Pass);
+		uint8* InputValue = Input->ContainerPtrToValuePtr<uint8>(Call.GetStructMemory());
+		Amount->SetPropertyValue_InContainer(InputValue, 83);
+		Label->SetPropertyValue_InContainer(InputValue, TEXT("from Blueprint"));
+		Obj->ProcessEvent(Pass, Call.GetStructMemory());
+		uint8* OutputValue = Output->ContainerPtrToValuePtr<uint8>(Call.GetStructMemory());
+		T.TestEqual(TEXT("Reflected call returns a modified copy"), Amount->GetPropertyValue_InContainer(OutputValue), 84);
+		T.TestEqual(TEXT("Reflected call preserves the input"), Amount->GetPropertyValue_InContainer(InputValue), 83);
+		T.TestEqual(TEXT("String crosses the reflection boundary"), Label->GetPropertyValue_InContainer(OutputValue), FString(TEXT("from Blueprint")));
+		T.AddInfo(TEXT("Cross-file native call and ProcessEvent both returned 84."));
+	}
+
+	const TCHAR* BPPath = TEXT("/Game/Proof/BP_StructHolder");
+	UBlueprint* BP = nullptr;
+	if (bReload)
+	{
+		BP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/Proof/BP_StructHolder.BP_StructHolder"));
+	}
+	else if (!FPackageName::DoesPackageExist(BPPath))
+	{
+		BP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), CreatePackage(BPPath), TEXT("BP_StructHolder"), BPTYPE_Normal);
+		if (!T.TestNotNull(TEXT("Create Blueprint"), BP)) return false;
+		FEdGraphPinType Pin;
+		Pin.PinCategory = UEdGraphSchema_K2::PC_Struct;
+		Pin.PinSubCategoryObject = Combat;
+		if (!T.TestTrue(TEXT("Add native struct variable to Blueprint"), FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("Payload"), Pin))) return false;
+	}
+	if (!T.TestNotNull(TEXT("Blueprint asset"), BP)) return false;
+	if (bReadRename)
+	{
+		const auto* Saved = BP->GeneratedClass ? FindFProperty<FStructProperty>(BP->GeneratedClass, TEXT("Payload")) : nullptr;
+		if (!T.TestTrue(TEXT("Load against the renamed field"), Saved && Saved->Struct == Combat && !FindFProperty<FStrProperty>(Combat, TEXT("Label")))) return false;
+		const uint8* Stored = Saved->ContainerPtrToValuePtr<uint8>(BP->GeneratedClass->GetDefaultObject());
+		const FString Loaded = Label->GetPropertyValue_InContainer(Stored);
+		T.TestEqual(TEXT("Unchanged int after rename"), Amount->GetPropertyValue_InContainer(Stored), 91);
+		T.AddInfo(FString::Printf(TEXT("Rename on restart: bytes=%d Amount=91 kept_override=%d used_default=%d native_property_guids=%d"),
+			Combat->GetStructureSize(), Loaded == TEXT("saved override"), Loaded == TEXT("A\"B\\C\nD"), Combat->ArePropertyGuidsAvailable()));
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructReadExtended")))
+	{
+		const auto* Saved = BP->GeneratedClass ? FindFProperty<FStructProperty>(BP->GeneratedClass, TEXT("Payload")) : nullptr;
+		const auto* Revision = FindFProperty<FStrProperty>(Combat, TEXT("Revision"));
+		if (!T.TestTrue(TEXT("Load the old Blueprint against the extended canonical type"), Saved && Saved->Struct == Combat
+			&& Revision && !Combat->GetPackage()->GetName().Contains(TEXT("UEClingSession_")))) return false;
+		const uint8* Stored = Saved->ContainerPtrToValuePtr<uint8>(BP->GeneratedClass->GetDefaultObject());
+		T.TestEqual(TEXT("Saved int after additive change"), Amount->GetPropertyValue_InContainer(Stored), 91);
+		T.TestEqual(TEXT("Saved string after additive change"), Label->GetPropertyValue_InContainer(Stored), FString(TEXT("saved override")));
+		T.AddInfo(FString::Printf(TEXT("After restart before explicit BP compilation: bytes=%d Amount=%d Label='%s' Revision='%s'"),
+			Combat->GetStructureSize(), Amount->GetPropertyValue_InContainer(Stored), *Label->GetPropertyValue_InContainer(Stored),
+			*Revision->GetPropertyValue_InContainer(Stored)));
+	}
+	FKismetEditorUtilities::CompileBlueprint(BP);
+	if (!T.TestTrue(TEXT("Blueprint compiles"), BP->GeneratedClass && BP->Status != BS_Error)) return false;
+	const auto* Prop = FindFProperty<FStructProperty>(BP->GeneratedClass, TEXT("Payload"));
+	if (!T.TestTrue(TEXT("Blueprint and native function share a single type"), Prop && Prop->Struct == Combat)) return false;
+	UObject* CDO = BP->GeneratedClass->GetDefaultObject();
+	uint8* Value = Prop->ContainerPtrToValuePtr<uint8>(CDO);
+	if (bReload)
+	{
+		T.TestEqual(TEXT("Blueprint saved override"), Amount->GetPropertyValue_InContainer(Value), 91);
+		if (bReadRename)
+		{
+			const FString Loaded = Label->GetPropertyValue_InContainer(Value);
+			T.AddInfo(FString::Printf(TEXT("Rename after explicit Blueprint compilation: kept_override=%d used_default=%d"),
+				Loaded == TEXT("saved override"), Loaded == TEXT("A\"B\\C\nD")));
+		}
+		else T.TestEqual(TEXT("Blueprint saved string"), Label->GetPropertyValue_InContainer(Value), FString(TEXT("saved override")));
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructReadExtended")))
+		{
+			const auto* Revision = FindFProperty<FStrProperty>(Combat, TEXT("Revision"));
+			if (!T.TestNotNull(TEXT("Extended field after Blueprint compilation"), Revision)) return false;
+			T.AddInfo(TEXT("After explicit Blueprint compilation, Revision='") + Revision->GetPropertyValue_InContainer(Value) + TEXT("'"));
+		}
+	}
+	else
+	{
+		CDO->Modify();
+		Amount->SetPropertyValue_InContainer(Value, 91);
+		Label->SetPropertyValue_InContainer(Value, TEXT("saved override"));
+		T.TestTrue(TEXT("Save Blueprint using the native script struct"), Save(BP));
+	}
+	if (!bReadRename) T.AddInfo(FString::Printf(TEXT("Blueprint %s, Amount=%d, Label=%s"), bReload ? TEXT("reloaded") : TEXT("saved"),
+		Amount->GetPropertyValue_InContainer(Value), *Label->GetPropertyValue_InContainer(Value)));
+	return true;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructMirrorTest, "UECling.ScriptStruct.Mirror",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructMirrorTest::RunTest(const FString&)
+{
+	using namespace ClingStructTest;
+	const bool bReload = FParse::Param(FCommandLine::Get(), TEXT("ClingStructReload"));
+	const bool bConsumer = FParse::Param(FCommandLine::Get(), TEXT("ClingStructConsumer"));
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingStructMirrorTest")))
+	{
+		AddInfo(TEXT("Requires -ClingStructMirrorTest and an isolated project. This test creates assets and script headers."));
+		return true;
+	}
+	FText Error;
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructNegative")) && !TestBlocked(*this)) return false;
+	const bool bMove = FParse::Param(FCommandLine::Get(), TEXT("ClingStructMove"));
+	const bool bLayout = FParse::Param(FCommandLine::Get(), TEXT("ClingStructLayout"));
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructRename")) &&
+		(!bLayout || !FParse::Param(FCommandLine::Get(), TEXT("ClingStructSaveExtended"))))
+	{
+		AddError(TEXT("The rename trial requires the disposable save/restart harness."));
+		return false;
+	}
+	if (bMove && bLayout) { AddError(TEXT("Use a separate process for each change.")); return false; }
+	if (!bReload)
+	{
+		auto* A = Make(TEXT("/Game/Combat/Damage"));
+		auto* B = Make(TEXT("/Game/UI/Damage"));
+		auto* C = Make(TEXT("/Game/Shared/Packet"));
+		if (!TestTrue(TEXT("Fresh fixture paths"), A && B && C)) return false;
+		Add(*A, TEXT("Amount"), EClingStructField::Int32).InitialInteger = 37;
+		Add(*A, TEXT("Label"), EClingStructField::String).InitialString = TEXT("A\"B\\C\nD");
+		Add(*B, TEXT("Count"), EClingStructField::Int32).InitialInteger = 5;
+		Add(*C, TEXT("Hit"), EClingStructField::ScriptStruct).Struct = A;
+		auto& Items = Add(*C, TEXT("Items"), EClingStructField::ScriptStruct);
+		Items.Struct = B;
+		Items.bArray = true;
+		Add(*B, TEXT("count"), EClingStructField::Float);
+		TestFalse(TEXT("Reject duplicate fields before writing"), C->GenerateHeaders(Error));
+		B->Fields.Pop();
+		Add(*A, TEXT("Recursive"), EClingStructField::ScriptStruct).Struct = C;
+		TestFalse(TEXT("Reject a cycle before writing"), C->GenerateHeaders(Error));
+		A->Fields.Pop();
+		B->CppType = TEXT("FCombatDamage");
+		TestFalse(TEXT("Different paths cannot reuse the same native name"), C->GenerateHeaders(Error));
+		B->CppType.Reset();
+		TestFalse(TEXT("No partial header on validation failure"), FPaths::FileExists(FPaths::ProjectDir() / TEXT("Scripts/UEClingStructs/Cling_FCombatDamage.h")));
+		UFunction* Button = C->FindFunction(TEXT("CompileScriptStruct"));
+		if (!TestTrue(TEXT("Editor command exists"), Button && Button->HasMetaData(TEXT("CallInEditor")))) return false;
+		C->ProcessEvent(Button, nullptr);
+		if (!TestEqual(TEXT("Stable native name"), A->CppType, FString(TEXT("FCombatDamage"))))
+		{
+			AddError(C->LastRequest);
+			return false;
+		}
+		TestEqual(TEXT("Combat header"), A->IncludePath, FString(TEXT("Game/Combat/Damage.h")));
+		TestEqual(TEXT("UI header"), B->IncludePath, FString(TEXT("Game/UI/Damage.h")));
+		if (!TestTrue(TEXT("Save three definition assets"), Save(A) && Save(B) && Save(C))) return false;
+	}
+	else
+	{
+		auto* C = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Shared/Packet.Packet"));
+		if (!TestTrue(TEXT("Reopen definition with its references"), C && C->Fields.Num() == 2 && C->Fields[0].Struct.LoadSynchronous())) return false;
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructEditor")))
+		{
+			TArray<UFunction*> Buttons;
+			PropertyCustomizationHelpers::GetCallInEditorFunctionsForClass(C->GetClass(), Buttons);
+			TestTrue(TEXT("Details panel exposes the compile button"), Buttons.Contains(C->FindFunction(TEXT("CompileScriptStruct"))));
+			auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+			if (!TestTrue(TEXT("Open the script struct data asset"), Editors->OpenEditorForAsset(C))) return false;
+			Editors->CloseAllEditorsForAsset(C);
+			AddInfo(TEXT("Opened and closed the Data Asset editor and enumerated the compile button."));
+		}
+		if (!C->GenerateHeaders(Error))
+		{
+			AddError(Error.ToString());
+			return false;
+		}
+	}
+	const double Deadline = FPlatformTime::Seconds() + 300.;
+	AddCommand(new FFunctionLatentCommand([this, Deadline, bConsumer, bReload, bMove, bLayout, Step = 0]() mutable
+	{
+		const auto State = ClingFileScripts::GetStatus();
+		const bool bSeparate = State.Phase == TEXT("migration_required");
+		if (Step == 1 && bLayout && (bSeparate || State.Phase == TEXT("active")))
+		{
+			TestTrue(TEXT("Layout change requires migration"), bSeparate);
+			if (bSeparate) ClingStructTest::TestOldValue(*this);
+			if (bSeparate && FParse::Param(FCommandLine::Get(), TEXT("ClingStructSaveExtended")))
+			{
+				auto* A = FindObject<UClingScriptStruct>(nullptr, TEXT("/Game/Combat/Damage.Damage"));
+				TestTrue(TEXT("Save the extended definition without resaving the Blueprint"), A && ClingStructTest::Save(A));
+				return true;
+			}
+			Step = 2;
+			return !ClingStructTest::ChangeLayout(*this, true);
+		}
+		if (State.Phase == TEXT("active") || (bSeparate && Step == 1 && bMove))
+		{
+			if (!ClingStructTest::TestRegistered(*this, bConsumer, bReload))
+			{
+				AddError(TEXT("Script struct validation failed."));
+				return true;
+			}
+			if (!Step && (bMove || bLayout))
+			{
+				Step = 1;
+				return bMove ? !ClingStructTest::TestMove(*this) : !ClingStructTest::ChangeLayout(*this, false);
+			}
+			return true;
+		}
+		if (bSeparate || State.Phase.EndsWith(TEXT("_failed")) || State.Phase == TEXT("configuration_required")
+			|| FPlatformTime::Seconds() >= Deadline)
+		{
+			AddError(State.Phase + TEXT(" ") + State.Message);
+			return true;
+		}
+		return false;
+	}));
+	return true;
+}
+#endif

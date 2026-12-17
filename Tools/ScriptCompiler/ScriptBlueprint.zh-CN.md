@@ -2,6 +2,8 @@
 
 实验分支面向 UE 5.9 Win64 Editor。每个新建的 **Cling Script Blueprint** 都有自己的属性、方法体和蓝图生成类。已有的旧资产保留原来的整段源码及保存行为。这个实验不会读取或改写项目 `Scripts/` 中的脚本。
 
+另见 [Script Struct 独立实验](examples/StructMirror/README.zh-CN.md)。它使用 Content 里的定义资产生成文件脚本和普通蓝图共用的原生结构体。下述固定签名的方法编辑器仍使用自己的字段白名单。
+
 ## 创建和调用
 
 1. 在内容浏览器的 **Miscellaneous → Cling Script Blueprint** 新建资产。默认父类为 Actor。

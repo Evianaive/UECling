@@ -145,6 +145,10 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
         *shared_defines(definitions, native), "-fno-lto", "-fno-delayed-template-parsing",
     ]
     arguments.extend(ue_layout_options(settings))
+    # Content-backed Script Structs expose "Game/Folder/Name.h" from any TU.
+    # Quoted includes only. Do not add every asset directory to the UE search path.
+    if (project / "Scripts/UEClingStructs").is_dir():
+        arguments.extend(["-iquote", (project / "Scripts").as_posix()])
     if fast:
         arguments.append("-gmodules")
     module = module or project_file.stem + "Scripts"
