@@ -24,6 +24,14 @@ private:
 	virtual void SaveAsset_Execute() override;
 	TSharedRef<SDockTab> SpawnTab_Source(const FSpawnTabArgs& Args);
 	void HandleSourceChanged(const FText& NewText);
+	TSharedRef<SWidget> MakeMethodPanel();
+	FReply AddField();
+	FReply CompileMethod();
+
+	TArray<TSharedPtr<FString>> PropertyTypes;
+	TSharedPtr<FString> SelectedType;
+	TSharedPtr<class SEditableTextBox> FieldName;
+	FText MethodStatus;
 
 	UClingScriptBlueprint* BlueprintAsset = nullptr;
 	TSharedPtr<SCppMultiLineEditableTextBox> SourceEditor;

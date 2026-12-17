@@ -1,0 +1,170 @@
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+
+#include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptMethodEditor.h"
+#include "ClingBlueprintFunctionLibrary.h"
+#include "ClingScriptBlueprint.h"
+#include "Editor.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#include "Misc/PackageName.h"
+#include "Misc/ScopeExit.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "UObject/SavePackage.h"
+#include "UObject/Script.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/UnrealType.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptMethodTest, "UECling.ScriptBlueprint.NativeMethod",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptMethodTest::RunTest(const FString&)
+{
+	using namespace ClingScriptMethodEditor;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		AddInfo(TEXT("Run with -ClingScriptMethodTest to compile the fixture in the external worker."));
+		return true;
+	}
+	FString Reload;
+	const bool bReload = FParse::Value(FCommandLine::Get(), TEXT("ClingMethodReload="), Reload);
+	const bool bSave = !bReload && FParse::Param(FCommandLine::Get(), TEXT("ClingMethodSave"));
+	const FString Name = TEXT("BP_ScriptMethod_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString PackageName = TEXT("/Game/") + Name;
+	UClingScriptBlueprint* BP = nullptr;
+	if (bReload)
+	{
+		BP = LoadObject<UClingScriptBlueprint>(nullptr, *Reload);
+	}
+	else
+	{
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			bSave ? CreatePackage(*PackageName) : GetTransientPackage(), FName(*Name),
+			bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient, nullptr, GWarn));
+	}
+	if (!TestNotNull(TEXT("Script Blueprint"), BP)) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Hold(BP);
+	TestTrue(TEXT("Native method mode persisted"), BP->bNativeMethod);
+	TestFalse(TEXT("No saved code address"), BP->HasCompiledMethod());
+	FString Error;
+	const FString Body = TEXT("Score += FMath::Max<int32>(Value, 0);\nOffset.X += Value;\nreturn Score + static_cast<int32>(Offset.X);");
+	if (!bReload)
+	{
+		TestFalse(TEXT("Reject raw pointers"), AddField(*BP, TEXT("Raw"), TEXT("void*"), Error));
+		TestFalse(TEXT("Reject reserved name"), AddField(*BP, TEXT("Value"), TEXT("int32"), Error));
+		TestFalse(TEXT("Reject invalid C++ name"), AddField(*BP, TEXT("Bad-Name"), TEXT("int32"), Error));
+		if (!AddField(*BP, TEXT("Score"), TEXT("int32"), Error) || !AddField(*BP, TEXT("Offset"), TEXT("FVector"), Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		TestFalse(TEXT("Reject duplicate"), AddField(*BP, TEXT("Score"), TEXT("float"), Error));
+		for (const FString& Type : Types())
+		{
+			if (Type == TEXT("int32") || Type == TEXT("FVector")) continue;
+			if (!AddField(*BP, TEXT("TestField_") + Type, Type, Error))
+			{
+				AddError(Type + TEXT(" property: ") + Error);
+				return false;
+			}
+		}
+		BP->SourceCode = Body;
+	}
+	TestEqual(TEXT("Source body"), BP->SourceCode, Body);
+	TestEqual(TEXT("Blueprint fields"), BP->NewVariables.Num(), Types().Num());
+	if (!Build(*BP, Error))
+	{
+		AddError(TEXT("Build: ") + Error);
+		return false;
+	}
+	if (bSave)
+	{
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		const FString File = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+		if (!TestTrue(TEXT("Save test Blueprint"), UPackage::SavePackage(BP->GetOutermost(), BP, *File, Args))) return false;
+		UE_LOG(LogTemp, Display, TEXT("ClingMethod fixture=%s"), *BP->GetPathName());
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingMethodUI")))
+	{
+		auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+		TestTrue(TEXT("Open asset editor"), Editors->OpenEditorForAsset(BP));
+		IAssetEditorInstance* Instance = Editors->FindEditorForAsset(BP, false);
+		if (!TestNotNull(TEXT("Editor instance"), Instance)) return false;
+		TestEqual(TEXT("Script toolkit"), Instance->GetEditorName(), FName(TEXT("ClingScriptBlueprintEditor")));
+		UE_LOG(LogTemp, Display, TEXT("ClingMethod toolkit=%s"), *Instance->GetEditorName().ToString());
+		Editors->CloseAllEditorsForAsset(BP);
+	}
+	UFunction* Method = BP->GeneratedClass->FindFunctionByName(TEXT("Evaluate"));
+	UFunction* Bridge = UClingBlueprintFunctionLibrary::StaticClass()->FindFunctionByName(TEXT("InvokeClingMethod"));
+	if (!TestTrue(TEXT("VM forwarder"), Method && !Method->Script.IsEmpty()) ||
+		!TestTrue(TEXT("Native UHT bridge"), Bridge && Bridge->HasAnyFunctionFlags(FUNC_Native))) return false;
+	auto* In = FindFProperty<FIntProperty>(Method, TEXT("Value"));
+	auto* Out = FindFProperty<FIntProperty>(Method, TEXT("ReturnValue"));
+	auto* Score = FindFProperty<FIntProperty>(BP->GeneratedClass, TEXT("Score"));
+	auto* Offset = FindFProperty<FStructProperty>(BP->GeneratedClass, TEXT("Offset"));
+	if (!TestTrue(TEXT("Reflected ABI"), In && Out && Score && Offset && Offset->Struct == TBaseStructure<FVector>::Get()))
+		return false;
+	TestTrue(TEXT("Instance editable"), !Score->HasAnyPropertyFlags(CPF_DisableEditOnInstance));
+	UE_LOG(LogTemp, Display, TEXT("ClingMethod schema fields=%d"), BP->NewVariables.Num());
+	UWorld* World = GEditor->GetEditorWorldContext().World();
+	if (!TestNotNull(TEXT("Test world"), World)) return false;
+	FActorSpawnParameters Spawn;
+	Spawn.ObjectFlags = RF_Transient;
+	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	AActor* First = World->SpawnActor<AActor>(BP->GeneratedClass, Spawn);
+	AActor* Second = World->SpawnActor<AActor>(BP->GeneratedClass, Spawn);
+	ON_SCOPE_EXIT { if (First) First->Destroy(); if (Second) Second->Destroy(); };
+	if (!TestTrue(TEXT("Two instances"), First && Second)) return false;
+	const auto Call = [=](AActor* Object, int32 Value)
+	{
+		FStructOnScope Params(Method);
+		In->SetPropertyValue_InContainer(Params.GetStructMemory(), Value);
+		FEditorScriptExecutionGuard ScriptGuard;
+		Object->ProcessEvent(Method, Params.GetStructMemory());
+		return Out->GetPropertyValue_InContainer(Params.GetStructMemory());
+	};
+	Score->SetPropertyValue_InContainer(First, 10);
+	const int32 A = Call(First, 3);
+	const int32 B = Call(Second, 2);
+	TestEqual(TEXT("First result"), A, 16);
+	TestEqual(TEXT("Independent result"), B, 4);
+	TestEqual(TEXT("Mutated integer"), Score->GetPropertyValue_InContainer(First), 13);
+	TestEqual(TEXT("Mutated FVector"), Offset->ContainerPtrToValuePtr<FVector>(First)->X, 3.0);
+	BP->SourceCode = TEXT("return MissingMethodSymbol + ;");
+	TestFalse(TEXT("Broken body rejected"), Build(*BP, Error));
+	TestFalse(TEXT("Diagnostic supplied"), Error.IsEmpty());
+	const int32 Previous = Call(First, 1);
+	TestEqual(TEXT("Old entry remains active"), Previous, 18);
+	BP->SourceCode = TEXT("return Score * Value;");
+	if (!Build(*BP, Error)) { AddError(Error); return false; }
+	const int32 Updated = Call(First, 3);
+	TestEqual(TEXT("Revised code, original object"), Updated, 42);
+	// A second asset publishes the same named method and export with a
+	// different body. Neither the DLL nor the receiver can be selected by name alone.
+	const FString OtherName = TEXT("BP_Other_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	TStrongObjectPtr<UClingScriptBlueprint> Other(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
+		UClingScriptBlueprint::StaticClass(), CreatePackage(*(TEXT("/Temp/") + OtherName)), FName(*OtherName),
+		RF_Transient, nullptr, GWarn)));
+	if (!TestNotNull(TEXT("Other asset"), Other.Get())) return false;
+	Other->SourceCode = TEXT("return 1000 + Value;");
+	if (!Build(*Other.Get(), Error)) { AddError(Error); return false; }
+	const int32 Distinct = UClingBlueprintFunctionLibrary::InvokeClingMethod(Other->GeneratedClass->GetDefaultObject(), 3);
+	TestEqual(TEXT("Other asset has independent method"), Distinct, 1003);
+	TestEqual(TEXT("Original implementation stays bound"), Call(First, 3), 42);
+	if (!AddField(*Other.Get(), TEXT("NewScore"), TEXT("int32"), Error)) { AddError(Error); return false; }
+	int32 Unused = 0;
+	const bool bStale = Other->InvokeMethod(Other->GeneratedClass->GetDefaultObject(), 3, Unused);
+	TestFalse(TEXT("Old implementation refuses changed schema"), bStale);
+	UE_LOG(LogTemp, Display, TEXT("ClingMethod other=%d stale_invoked=%d"), Distinct, bStale);
+	UE_LOG(LogTemp, Display, TEXT("ClingMethod reload=%d graph_bytes=%d native=%d results=%d,%d fallback=%d updated=%d"),
+		bReload, Method->Script.Num(), Bridge->HasAnyFunctionFlags(FUNC_Native), A, B, Previous, Updated);
+	BP->SourceCode = Body;
+	return true;
+}
+#endif

@@ -135,6 +135,8 @@ bool FClingSavedScriptCompilerTest::RunTest(const FString&)
 	{
 		return false;
 	}
+	// This fixture exercises the legacy full-source profile, not Evaluate.
+	State->Asset->bNativeMethod = false;
 	State->Editor = MakeShared<FClingScriptBlueprintEditor>();
 	State->Editor->InitEditor(EToolkitMode::Standalone, nullptr, State->Asset);
 	State->Deadline = FPlatformTime::Seconds() + 600.0;

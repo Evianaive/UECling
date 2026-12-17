@@ -25,7 +25,8 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 
 	if (UClingScriptBlueprint* ClingBP = Cast<UClingScriptBlueprint>(Created))
 	{
-		ClingBP->SourceCode = TEXT("");
+		ClingBP->bNativeMethod = true;
+		ClingBP->SourceCode = TEXT("return Value * 2;");
 		return ClingBP;
 	}
 
