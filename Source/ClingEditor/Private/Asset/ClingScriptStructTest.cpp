@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptStruct.h"
+#include "Asset/ClingScriptIncludes.h"
 #include "ClingFileScriptWorkspace.h"
 #include "EdGraphSchema_K2.h"
 #include "Editor.h"
@@ -12,6 +13,7 @@
 #include "Misc/App.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
+#include "Misc/DataValidation.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "PropertyCustomizationHelpers.h"
@@ -54,7 +56,7 @@ static bool TestMove(FAutomationTestBase& T)
 	auto* Original = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Combat/Damage.Damage"));
 	if (!T.TestNotNull(TEXT("Load previous definition"), Original)) return false;
 	FText Error;
-	auto* Copy = DuplicateObject<UClingScriptStruct>(Original, CreatePackage(TEXT("/Game/Inventory/Damage")), TEXT("Damage"));
+	auto* Copy = DuplicateObject<UClingScriptStruct>(Original, CreatePackage(TEXT("/Game/Inventory/ItemDamage")), TEXT("ItemDamage"));
 	if (!T.TestTrue(TEXT("A duplicate gets independent authoring metadata"), Copy && Copy->CppType.IsEmpty()
 		&& Copy->IncludePath.IsEmpty() && Copy->Fields.Num() == 2)) return false;
 	Copy->CppType = Original->CppType;
@@ -71,7 +73,7 @@ static bool TestMove(FAutomationTestBase& T)
 	Add(*Copy, TEXT("Tint"), EClingStructField::LinearColor);
 	if (!Copy->GenerateHeaders(Error)) { T.AddError(Error.ToString()); return false; }
 	const FString Before = Copy->CppType;
-	if (!T.TestEqual(TEXT("Duplicate type"), Before, FString(TEXT("FInventoryDamage")))) return false;
+	if (!T.TestEqual(TEXT("Duplicate type"), Before, FString(TEXT("FInventoryItemDamage")))) return false;
 	if (!T.TestTrue(TEXT("Move in memory before saving"), Copy->Rename(TEXT("Hit"), CreatePackage(TEXT("/Game/Items/Hit")),
 		REN_DontCreateRedirectors | REN_NonTransactional))) return false;
 	if (!Copy->GenerateHeaders(Error)) { T.AddError(Error.ToString()); return false; }
@@ -79,13 +81,45 @@ static bool TestMove(FAutomationTestBase& T)
 	T.TestEqual(TEXT("Public include follows the new path"), Copy->IncludePath, FString(TEXT("Game/Items/Hit.h")));
 	const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
 	FString Old, New;
-	T.TestTrue(TEXT("Both public includes point to one native header"),
-		FFileHelper::LoadFileToString(Old, *(Scripts / TEXT("Game/Inventory/Damage.h"))) &&
-		FFileHelper::LoadFileToString(New, *(Scripts / TEXT("Game/Items/Hit.h"))) && Old == New &&
-		New.Contains(TEXT("UEClingStructs/Cling_FInventoryDamage.h")));
+	T.TestTrue(TEXT("The previous include only forwards to the new declaration"),
+		FFileHelper::LoadFileToString(Old, *(Scripts / TEXT("Game/Inventory/ItemDamage.h"))) &&
+		FFileHelper::LoadFileToString(New, *(Scripts / TEXT("Game/Items/Hit.h"))) &&
+		Old.Contains(TEXT("#include \"Game/Items/Hit.h\"")) && !Old.Contains(TEXT(".generated.h")) &&
+		New.Contains(TEXT("#include \"Hit.generated.h\"")) && New.Contains(TEXT("struct FInventoryItemDamage")));
 	if (!T.TestTrue(TEXT("Save moved definition"), Save(Copy))) return false;
-	T.AddInfo(TEXT("Moved /Game/Inventory/Damage to /Game/Items/Hit. FInventoryDamage kept both includes."));
+	T.AddInfo(TEXT("Moved /Game/Inventory/ItemDamage to /Game/Items/Hit. FInventoryItemDamage kept both includes."));
 	return true;
+}
+
+static bool TestConflict(FAutomationTestBase& T, UClingScriptStruct* Asset, const TCHAR* Expected)
+{
+	if (!T.TestNotNull(TEXT("Conflicting definition"), Asset)) return false;
+	FText Error;
+	FDataValidationContext Context;
+	T.TestTrue(TEXT("UE asset validation reports the conflict"),
+		Asset->IsDataValid(Context) == EDataValidationResult::Invalid && Context.GetNumErrors() > 0);
+	if (!T.TestFalse(TEXT("Cannot compile a conflicting definition"), Asset->GenerateHeaders(Error))) return false;
+	T.AddInfo(Error.ToString());
+	return T.TestTrue(TEXT("Diagnostic identifies the existing owner"), Error.ToString().Contains(Expected));
+}
+
+static void TestAutoInclude(FAutomationTestBase& T)
+{
+	using namespace ClingTypedScriptAssets;
+	FScriptHeaderIndex Index;
+	Index.Scan(FPaths::ProjectDir() / TEXT("Scripts"));
+	TArray<FSource> Files;
+	Files.AddDefaulted_GetRef().RelativePath = TEXT("Scripts/Rules/Deep/Extra.cpp");
+	const FString Use = TEXT("FCombatDamage Value;");
+	const FString Expected = TEXT("#include \"Game/Combat/Damage.h\"\n");
+	T.TestEqual(TEXT("An unopened Script Struct suggests its mirrored include"), FindIncludes(Files, 0, TEXT(""), Use, &Index).Insert, Expected);
+	const FString Existing = TEXT("#include \"../../Game/Combat/Damage.h\"\n");
+	T.TestEqual(TEXT("An existing relative include is not duplicated"), FindIncludes(Files, 0, Existing, Existing + Use, &Index).Count, 0);
+	FText Error;
+	if (!T.TestTrue(TEXT("Open the generated header"), LoadSource(TEXT("Scripts/Game/Combat/Damage.h"), Files.AddDefaulted_GetRef(), Error))) return;
+	T.TestEqual(TEXT("The open editor buffer suggests the same include"), FindIncludes(Files, 0, TEXT(""), Use).Insert, Expected);
+	T.TestEqual(TEXT("The canonical include is not duplicated"), FindIncludes(Files, 0, Expected, Expected + Use, &Index).Count, 0);
+	T.AddInfo(TEXT("Script editor auto-include uses Game/Combat/Damage.h for both disk and open buffers."));
 }
 
 static bool TestBlocked(FAutomationTestBase& T)
@@ -101,13 +135,30 @@ static bool TestBlocked(FAutomationTestBase& T)
 	FText Error;
 	T.TestFalse(TEXT("Preserve the manual file"), Asset->GenerateHeaders(Error));
 	FString After;
-	T.TestTrue(TEXT("No partial output after a collision"), FFileHelper::LoadFileToString(After, *Occupied) && Text == After &&
-		!FPaths::FileExists(Scripts / TEXT("UEClingStructs/Cling_FBlockedClash.h")));
+	T.TestTrue(TEXT("No partial output after a collision"), FFileHelper::LoadFileToString(After, *Occupied) && Text == After);
 	T.AddInfo(Error.ToString());
+	auto Check = [&](const TCHAR* Package, const TCHAR* Owner, const TCHAR* Type = TEXT(""))
+	{
+		auto* Other = Make(Package);
+		if (!Other) return false;
+		Other->CppType = Type;
+		Add(*Other, TEXT("TestNumber"), EClingStructField::Int32);
+		return TestConflict(T, Other, Owner);
+	};
+	if (!Check(TEXT("/Game/Blocked/Actor"), TEXT("GameFramework/Actor.h")) ||
+		!Check(TEXT("/Game/Blocked/StructMirrorProbe"), TEXT("Probe/StructMirrorProbe.h"))) return false;
+	if (FPackageName::DoesPackageExist(TEXT("/Game/Reserved/SkillCost")))
+	{
+		T.TestNull(TEXT("The reserved asset is not loaded"), FindObject<UClingScriptStruct>(nullptr, TEXT("/Game/Reserved/SkillCost.SkillCost")));
+		if (!Check(TEXT("/Game/Blocked/SkillCost"), TEXT("/Game/Reserved/SkillCost")) ||
+			!Check(TEXT("/Game/Blocked/OtherCost"), TEXT("/Game/Reserved/SkillCost"), TEXT("FReservedSkillPrice"))) return false;
+		T.TestNull(TEXT("Name lookup did not load the reserved asset"), FindObject<UClingScriptStruct>(nullptr, TEXT("/Game/Reserved/SkillCost.SkillCost")));
+		T.AddInfo(TEXT("Unloaded asset reserved both the filename and its explicit C++ type without any generated header."));
+	}
 	auto* Published = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Combat/Damage.Damage"));
 	if (!T.TestTrue(TEXT("Original field for protection tests"), Published && Published->Fields.Num() == 2 &&
 		Published->Fields[1].Name == TEXT("Label"))) return false;
-	const FString Native = Scripts / TEXT("UEClingStructs/Cling_FCombatDamage.h");
+	const FString Native = Scripts / TEXT("Game/Combat/Damage.h");
 	if (!T.TestTrue(TEXT("Original native header is readable"), FFileHelper::LoadFileToString(Text, *Native))) return false;
 	const auto Original = Published->Fields;
 	Published->Fields[1].Name = TEXT("Description");
@@ -192,7 +243,7 @@ static bool TestRegistered(FAutomationTestBase& T, bool bConsumer, bool bReload)
 {
 	const FString Root = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
 	auto* Combat = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("CombatDamage")));
-	auto* UI = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("UIDamage")));
+	auto* UI = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("UIDamageView")));
 	auto* Packet = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("SharedPacket")));
 	if (!T.TestNotNull(TEXT("Combat struct"), Combat) || !T.TestNotNull(TEXT("UI struct"), UI)
 		|| !T.TestNotNull(TEXT("Nested struct"), Packet)) return false;
@@ -223,11 +274,11 @@ static bool TestRegistered(FAutomationTestBase& T, bool bConsumer, bool bReload)
 		*Ordinary->GetPathName(), *Combat->GetPathName(), Combat->GetStructureSize(), *UI->GetPathName()));
 	if (FPackageName::DoesPackageExist(TEXT("/Game/Items/Hit")))
 	{
-		auto* Moved = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("InventoryDamage")));
-		if (!Moved && FParse::Param(FCommandLine::Get(), TEXT("ClingStructMove"))) Moved = FindSessionType(TEXT("InventoryDamage"));
+		auto* Moved = FindObject<UScriptStruct>(nullptr, *(Root + TEXT("InventoryItemDamage")));
+		if (!Moved && FParse::Param(FCommandLine::Get(), TEXT("ClingStructMove"))) Moved = FindSessionType(TEXT("InventoryItemDamage"));
 		auto* Definition = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Items/Hit.Hit"));
 		if (!T.TestTrue(TEXT("Moved asset keeps stable native path and all supported scalar fields"), Moved &&
-			Moved->GetCppStructOps() && Definition && Definition->CppType == TEXT("FInventoryDamage") &&
+			Moved->GetCppStructOps() && Definition && Definition->CppType == TEXT("FInventoryItemDamage") &&
 			FindFProperty<FInt64Property>(Moved, TEXT("Wide")) && FindFProperty<FFloatProperty>(Moved, TEXT("Ratio")) &&
 			FindFProperty<FDoubleProperty>(Moved, TEXT("Weight")) && FindFProperty<FBoolProperty>(Moved, TEXT("bSelected")) &&
 			FindFProperty<FNameProperty>(Moved, TEXT("Item")) && FindFProperty<FTextProperty>(Moved, TEXT("Hint")) &&
@@ -353,6 +404,50 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		return true;
 	}
 	FText Error;
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructLegacy")))
+	{
+		auto* Old = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Shared/Packet.Packet"));
+		return TestConflict(*this, Old, TEXT("/Game/Combat/Damage"));
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructUpgrade")))
+	{
+		auto* Old = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Items/Hit.Hit"));
+		if (!TestTrue(TEXT("Old two-layer definition"), Old && Old->CppType == TEXT("FInventoryDamage"))) return false;
+		if (!Old->GenerateHeaders(Error)) { AddError(Error.ToString()); return false; }
+		const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+		FString Alias, Native;
+		if (!TestTrue(TEXT("An owned legacy declaration now forwards to one mirrored UHT input"),
+			FFileHelper::LoadFileToString(Alias, *(Scripts / TEXT("UEClingStructs/Cling_FInventoryDamage.h"))) &&
+			FFileHelper::LoadFileToString(Native, *(Scripts / TEXT("Game/Items/Hit.h"))) &&
+			!Alias.Contains(TEXT(".generated.h")) && Alias.Contains(TEXT("Game/Items/Hit.h")) &&
+			Native.Contains(TEXT("Hit.generated.h")) && Native.Contains(TEXT("struct FInventoryDamage")))) return false;
+		const double End = FPlatformTime::Seconds() + 300.;
+		AddCommand(new FFunctionLatentCommand([this, End]()
+		{
+			const auto State = ClingFileScripts::GetStatus();
+			if (State.Phase == TEXT("active") || State.Phase == TEXT("migration_required"))
+			{
+				const FString Path = FString::Printf(TEXT("/Script/%sScripts.InventoryDamage"), FApp::GetProjectName());
+				auto* Registered = FindObject<UScriptStruct>(nullptr, *Path);
+				TestTrue(TEXT("Legacy type has native operations after upgrading"), Registered && Registered->GetCppStructOps()
+					&& FindFProperty<FIntProperty>(Registered, TEXT("Amount")) && FindFProperty<FStrProperty>(Registered, TEXT("Label")));
+				AddInfo(TEXT("Legacy mirror now uses Hit.h. Retained ") + Path);
+				return true;
+			}
+			if (FPlatformTime::Seconds() < End && !State.Phase.EndsWith(TEXT("_failed")) && State.Phase != TEXT("configuration_required")) return false;
+			AddError(State.Phase + TEXT(" ") + State.Message);
+			return true;
+		}));
+		return true;
+	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructReserve")))
+	{
+		auto* Reserved = Make(TEXT("/Game/Reserved/SkillCost"));
+		if (!TestNotNull(TEXT("Create an uncompiled asset"), Reserved)) return false;
+		Add(*Reserved, TEXT("Count"), EClingStructField::Int32);
+		Reserved->CppType = TEXT("FReservedSkillPrice");
+		return TestTrue(TEXT("Reserve a name without compiling or opening dependencies"), Save(Reserved));
+	}
 	if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructNegative")) && !TestBlocked(*this)) return false;
 	const bool bMove = FParse::Param(FCommandLine::Get(), TEXT("ClingStructMove"));
 	const bool bLayout = FParse::Param(FCommandLine::Get(), TEXT("ClingStructLayout"));
@@ -366,12 +461,15 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 	if (!bReload)
 	{
 		auto* A = Make(TEXT("/Game/Combat/Damage"));
-		auto* B = Make(TEXT("/Game/UI/Damage"));
+		auto* B = Make(TEXT("/Game/UI/damage"));
 		auto* C = Make(TEXT("/Game/Shared/Packet"));
 		if (!TestTrue(TEXT("Fresh fixture paths"), A && B && C)) return false;
 		Add(*A, TEXT("Amount"), EClingStructField::Int32).InitialInteger = 37;
 		Add(*A, TEXT("Label"), EClingStructField::String).InitialString = TEXT("A\"B\\C\nD");
 		Add(*B, TEXT("Count"), EClingStructField::Int32).InitialInteger = 5;
+		if (!TestConflict(*this, B, TEXT("/Game/Combat/Damage"))) return false;
+		if (!TestTrue(TEXT("Choose a distinct asset name"), B->Rename(TEXT("DamageView"), CreatePackage(TEXT("/Game/UI/DamageView")),
+			REN_DontCreateRedirectors | REN_NonTransactional))) return false;
 		Add(*C, TEXT("Hit"), EClingStructField::ScriptStruct).Struct = A;
 		auto& Items = Add(*C, TEXT("Items"), EClingStructField::ScriptStruct);
 		Items.Struct = B;
@@ -385,7 +483,7 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		B->CppType = TEXT("FCombatDamage");
 		TestFalse(TEXT("Different paths cannot reuse the same native name"), C->GenerateHeaders(Error));
 		B->CppType.Reset();
-		TestFalse(TEXT("No partial header on validation failure"), FPaths::FileExists(FPaths::ProjectDir() / TEXT("Scripts/UEClingStructs/Cling_FCombatDamage.h")));
+		TestFalse(TEXT("No partial header on validation failure"), FPaths::FileExists(FPaths::ProjectDir() / TEXT("Scripts/Game/Combat/Damage.h")));
 		UFunction* Button = C->FindFunction(TEXT("CompileScriptStruct"));
 		if (!TestTrue(TEXT("Editor command exists"), Button && Button->HasMetaData(TEXT("CallInEditor")))) return false;
 		C->ProcessEvent(Button, nullptr);
@@ -395,7 +493,16 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 			return false;
 		}
 		TestEqual(TEXT("Combat header"), A->IncludePath, FString(TEXT("Game/Combat/Damage.h")));
-		TestEqual(TEXT("UI header"), B->IncludePath, FString(TEXT("Game/UI/Damage.h")));
+		TestEqual(TEXT("UI header"), B->IncludePath, FString(TEXT("Game/UI/DamageView.h")));
+		const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+		FString Packet, Damage;
+		TestTrue(TEXT("Mirrored headers contain the real declarations and use project-relative includes"),
+			FFileHelper::LoadFileToString(Packet, *(Scripts / C->IncludePath)) &&
+			FFileHelper::LoadFileToString(Damage, *(Scripts / A->IncludePath)) &&
+			Packet.Contains(TEXT("#include \"Game/Combat/Damage.h\"")) && Packet.Contains(TEXT("#include \"Game/UI/DamageView.h\"")) &&
+			Packet.Contains(TEXT("#include \"Packet.generated.h\"")) && Damage.Contains(TEXT("#include \"Damage.generated.h\"")) &&
+			Damage.Contains(TEXT("struct FCombatDamage")) && !FPaths::DirectoryExists(Scripts / TEXT("UEClingStructs")));
+		AddInfo(TEXT("Three mirrored UHT inputs, no generated forwarding directory."));
 		if (!TestTrue(TEXT("Save three definition assets"), Save(A) && Save(B) && Save(C))) return false;
 	}
 	else
@@ -404,6 +511,7 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		if (!TestTrue(TEXT("Reopen definition with its references"), C && C->Fields.Num() == 2 && C->Fields[0].Struct.LoadSynchronous())) return false;
 		if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructEditor")))
 		{
+			TestAutoInclude(*this);
 			TArray<UFunction*> Buttons;
 			PropertyCustomizationHelpers::GetCallInEditorFunctionsForClass(C->GetClass(), Buttons);
 			TestTrue(TEXT("Details panel exposes the compile button"), Buttons.Contains(C->FindFunction(TEXT("CompileScriptStruct"))));

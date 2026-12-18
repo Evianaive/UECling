@@ -28,11 +28,17 @@ struct FIncludeEdit
 // Only the editor reads this index. Dirty buffers override matching disk files.
 struct FScriptHeaderIndex
 {
+	struct FHeader
+	{
+		TSet<FString> Names;
+		bool bScriptStruct = false;
+	};
+
 	// Return the discovered source paths so the asset can reuse this walk.
 	TArray<FString> Scan(const FString& Directory);
 	void Refresh(const FString& File);
 	FString Root;
-	TMap<FString, TSet<FString>> ByFile;
+	TMap<FString, FHeader> ByFile;
 };
 
 FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FString& Before, const FString& Now,

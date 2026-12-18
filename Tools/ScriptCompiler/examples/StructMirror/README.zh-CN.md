@@ -13,28 +13,34 @@
 | Content 资产 | 字段 | 脚本中使用的头 | C++ 类型 |
 | --- | --- | --- | --- |
 | `Combat/Damage` | Amount 为 Int32，初值 37。Label 为 String | `Game/Combat/Damage.h` | `FCombatDamage` |
-| `UI/Damage` | Count 为 Int32，初值 5 | `Game/UI/Damage.h` | `FUIDamage` |
-| `Shared/Packet` | Hit 引用 Combat 的 Damage，Items 是 UI 的 Damage 数组 | `Game/Shared/Packet.h` | `FSharedPacket` |
+| `UI/DamageView` | Count 为 Int32，初值 5 | `Game/UI/DamageView.h` | `FUIDamageView` |
+| `Shared/Packet` | Hit 引用 Combat 的 Damage，Items 是 UI 的 DamageView 数组 | `Game/Shared/Packet.h` | `FSharedPacket` |
 
 ## 文件与类型
 
 ```cpp
 #include "Game/Combat/Damage.h"
-#include "Game/UI/Damage.h"
+#include "Game/UI/DamageView.h"
 
 FCombatDamage Hit;
-FUIDamage Display;
+FUIDamageView Display;
 Hit.Amount += Display.Count;
 ```
 
-以长包名为准，去掉开头的斜杠并加上 `.h`，得到相对于 `Scripts/` 的公开路径。例如 `/Game/Combat/Damage.Damage` 的包名为 `/Game/Combat/Damage`。文件脚本的自动配置将 `Scripts/` 加入引号搜索路径。手工配置使用等效的 `-iquote`。不参与镜像的工程无需修改。
+以长包名为准，去掉开头的斜杠并加上 `.h`，得到相对于 `Scripts/` 的公开路径。例如 `/Game/Combat/Damage.Damage` 的包名为 `/Game/Combat/Damage`。文件脚本的自动配置将 `Scripts/` 加入引号搜索路径。手工配置使用等效的 `-iquote`。脚本编辑器为这些生成头补全同一条 `Game/...` 路径，保留已经存在的相对包含。
 
-- `Content/Combat/Damage.uasset` 保存可编辑定义、身份和已确定的原生类型名。
-- `Scripts/Game/Combat/Damage.h` 是允许同名的公开入口。它包含 `UEClingStructs/Cling_FCombatDamage.h`，后者声明带 `BlueprintType` 的原生结构体。
-- `Cling_FCombatDamage.generated.h` 和注册代码由当前引擎的 UHT 生成，属于编译缓存。所有参与 UHT 的头文件必须具有不同的基本文件名。
+- `Content/Combat/Damage.uasset` 是编辑器里的 `UClingScriptStruct` 数据资产，保存成员、身份和固定的原生类型名。编辑界面复用 UE 的 Data Asset 详情面板。
+- `Scripts/Game/Combat/Damage.h` 直接声明 `USTRUCT(BlueprintType) struct FCombatDamage`。脚本引用的头文件也是 UHT 的输入。嵌套字段通过 `#include "Game/Combat/Damage.h"` 引用依赖。
+- 该头最后包含的 `Damage.generated.h` 以及注册代码由当前引擎的 UHT 生成，放在编译缓存。定义资产和镜像头一起提交，编译缓存不用提交。
 - 在示例工程中，正式反射路径为 `/Script/PlainGameScripts.CombatDamage`。C++ 参数、返回值、数组元素和蓝图变量使用同一个原生反射对象。
-- 多个资产可以叫 Damage。若文件夹拼接后仍有重名，或名称不能构成 C++ 标识符，在首次生成前填写唯一英文类型名。移动后再点编译会生成新的公开入口，保留旧入口。复制资产会获得新的身份并清空派生名称。
-- 定义资产和生成的两层头文件应一起提交。现阶段要显式点击编译。未保存定义时，磁盘上的头文件可能比资产更新。生成器拒绝覆盖手写文件、其他定义拥有的文件和内容被修改过的生成头。删除资产或清理旧入口前要确认所有调用方都已迁移。
+
+## 项目命名和移动
+
+- 项目内 Script Struct 的资产名必须唯一，比较时忽略大小写。即使位于不同目录，`Combat/Damage` 和 `UI/damage` 也会冲突。给其中一个改名，例如 `UI/DamageView`。仅仅修改 `CppType` 仍会产生两个名为 `Damage.generated.h` 的输出。
+- 同名限制还覆盖 Scripts 中手写的反射头和当前 Editor 目标里已启用的原生 UHT 头，包括引擎、项目及插件。例如 `Actor.h` 已由 Engine 使用。普通蓝图结构体、材质以及其他目录中的非反射头不占这个名字。已有人维护的同路径文件不能被覆盖。
+- 可以在内容浏览器中执行资产校验。点击编译会再次检查所选定义及其依赖，发现冲突会在写文件之前报告两个路径。通用 Data Asset 创建窗口仍允许先建立有冲突的草稿。直接从磁盘同步的反射头也会在脚本发现和原生 UHT 清单生成时检查。
+- 类型名也必须唯一。自动推导名发生冲突时，在第一次编译前填写明确的 C++ 名。复制资产会清空派生名并分配新身份。移动后再点编译，类型名保持不变，旧位置保留仅转发的头。先迁移所有引用，再清理旧入口。
+- 早期实验的 `UEClingStructs/Cling_F*.h` 只在现有定义通过身份和内容校验后才会改成转发头。新项目不生成这一层。旧工程中的同名定义需先消除冲突。建议等启动编译结束再升级。若旧类型已在正式包注册，即使只换声明头路径，也可能提示 `migration_required`。保存定义后重启编辑器，在正式类型注册完成后再打开依赖的蓝图。若生成文件被手工改过，请先备份和对比修改。定义保存、镜像写出与编译是不同步骤，多个文件遇到磁盘写入错误时不保证整体回滚。
 
 ## 追加字段与改名
 

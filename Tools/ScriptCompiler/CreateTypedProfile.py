@@ -15,9 +15,11 @@ from ResolveUeModules import export_digest, load_index
 def _reflected_headers(directory):
     headers = []
     for header in sorted(directory.rglob("*.h")):
-        if header.name.endswith(".generated.h"):
+        if header.name.casefold().endswith(".generated.h"):
             continue
-        pattern = r'^\s*#\s*include\s*"' + re.escape(header.stem) + r'\.generated\.h"'
+        # UHT accepts both include delimiters and compares the generated filename ignoring case.
+        generated = re.escape(header.stem) + r'\.generated\.h'
+        pattern = rf'^[ \t]*#[ \t]*include[ \t]*(?i:"{generated}"|<[ \t]*{generated}[ \t]*>)'
         if re.search(pattern, header.read_text(encoding="utf-8-sig"), re.M):
             headers.append(header)
     return headers
@@ -45,8 +47,8 @@ def discover_package(directory):
     if len(headers) < 2:
         header, sources = _single_header(directory, headers)
         return header, sources, []
-    if len({p.stem.casefold() for p in headers}) != len(headers):
-        raise ValueError("Reflected header names must be unique across Scripts for their generated.h files")
+    from NativeUht import validate_header_names
+    validate_header_names(headers)
     from TypedReflectionDiscovery import _tokens
     # A header containing only USTRUCTs or UENUMs can precede the first
     # class. It contributes to the package but cannot be the entry UClass.
@@ -147,7 +149,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     arguments.extend(ue_layout_options(settings))
     # Content-backed Script Structs expose "Game/Folder/Name.h" from any TU.
     # Quoted includes only. Do not add every asset directory to the UE search path.
-    if (project / "Scripts/UEClingStructs").is_dir():
+    if (project / "Scripts/Game").is_dir() or (project / "Scripts/UEClingStructs").is_dir():
         arguments.extend(["-iquote", (project / "Scripts").as_posix()])
     if fast:
         arguments.append("-gmodules")
