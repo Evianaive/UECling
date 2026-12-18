@@ -289,6 +289,8 @@ void FClingEditorModule::StartupModule()
 	FClingCodeEditorStyle::Initialize();
 	
 	FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
+	PropertyModule.RegisterCustomClassLayout("MyTestInterpreter", FOnGetDetailCustomizationInstance::CreateStatic(&FClingSnippetDetails::MakeInstance));
+	PropertyModule.RegisterCustomClassLayout("K2Node_ExecuteCppScript", FOnGetDetailCustomizationInstance::CreateStatic(&FClingSnippetDetails::MakeInstance));
 	PropertyModule.RegisterCustomPropertyTypeLayout("CodeString", FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FCodeStringCustomization::MakeInstance));
 	PropertyModule.RegisterCustomPropertyTypeLayout("ClingFunctionSignature", FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FClingFunctionSignatureCustomization::MakeInstance));
 
@@ -311,6 +313,8 @@ void FClingEditorModule::ShutdownModule()
 	FPropertyEditorModule* PropertyModule = FModuleManager::GetModulePtr<FPropertyEditorModule>("PropertyEditor");
 	if (PropertyModule)
 	{
+		PropertyModule->UnregisterCustomClassLayout("MyTestInterpreter");
+		PropertyModule->UnregisterCustomClassLayout("K2Node_ExecuteCppScript");
 		PropertyModule->UnregisterCustomPropertyTypeLayout("CodeString");
 		PropertyModule->UnregisterCustomPropertyTypeLayout("ClingFunctionSignature");
 	}

@@ -29,6 +29,7 @@ private:
 #if WITH_DEV_AUTOMATION_TESTS
 	friend struct FClingTypedEditorProbe;
 	friend class FClingScriptIncludeEditorTest;
+	friend class FClingFileCodeTest;
 	friend class FClingScriptHelperEditorTest;
 	friend struct FClingStarterProbe;
 	friend struct FClingTypedSaveProbe;

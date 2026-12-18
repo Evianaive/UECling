@@ -4,7 +4,7 @@
 #include "Toolkits/AssetEditorToolkit.h"
 
 class UClingScriptBlueprint;
-class SCppMultiLineEditableTextBox;
+class SClingCodeEditor;
 class SDockTab;
 class FSpawnTabArgs;
 
@@ -25,8 +25,9 @@ private:
 	TSharedRef<SDockTab> SpawnTab_Source(const FSpawnTabArgs& Args);
 	void HandleSourceChanged(const FText& NewText);
 	friend class FClingScriptViewsTest;
+	friend class FClingLegacyCodeTest;
 	TSharedPtr<class SClingScriptViews> MethodViews;
 
 	UClingScriptBlueprint* BlueprintAsset = nullptr;
-	TSharedPtr<SCppMultiLineEditableTextBox> SourceEditor;
+	TSharedPtr<SClingCodeEditor> SourceEditor;
 };

@@ -1,7 +1,6 @@
 #include "Asset/ClingStructEditor.h"
 
 #include "Asset/ClingStructDocument.h"
-#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "DetailWidgetRow.h"
 #include "Editor.h"
 #include "IDetailChildrenBuilder.h"
@@ -11,7 +10,7 @@
 #include "PropertyHandle.h"
 #include "PropertyPath.h"
 #include "ScopedTransaction.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Styling/AppStyle.h"
 #include "Styling/CoreStyle.h"
 #include "UObject/UnrealType.h"
@@ -240,10 +239,24 @@ void FClingStructEditor::Refresh()
 		FString Text;
 		if (FClingStructDocument::Read(*Asset, Text, Error))
 		{
-			Content->SetContent(SAssignNew(Code, SCppMultiLineEditableTextBox)
-				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
+			Content->SetContent(SAssignNew(Code, SClingCodeEditor)
+				.DocumentKey(Asset->GetPathName())
+				.BuildContext_Lambda([Weak = TWeakObjectPtr<UClingScriptStruct>(Asset.Get())](FString& Before, FString&)
+				{
+					Before = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/ObjectMacros.h\"\n");
+					if (!Weak.IsValid()) return;
+					TSet<FString> Included;
+					for (const auto& Field : Weak->Fields)
+					{
+						if (Field.Type != EClingStructField::ScriptStruct) continue;
+						const auto* Child = Field.Struct.Get();
+						if (!Child || Child->IncludePath.IsEmpty() || Included.Contains(Child->IncludePath)) continue;
+						Included.Add(Child->IncludePath);
+						Before += FString::Printf(TEXT("#include \"%s\"\n"), *Child->IncludePath);
+					}
+					Before += TEXT("#undef GENERATED_BODY\n#define GENERATED_BODY(...)\n");
+				})
 				.OnKeyDownHandler(this, &FClingStructEditor::OnKey)
-				.AutoWrapText(false).ClearKeyboardFocusOnCommit(false)
 				.Text(FText::FromString(Text)).OnTextChanged(this, &FClingStructEditor::Edit));
 			return;
 		}
@@ -288,7 +301,7 @@ FReply FClingStructEditor::OnKey(const FGeometry&, const FKeyEvent& Event)
 	if (Key == EKeys::Escape && (Search->HasFocusedDescendants() || !Search->GetText().IsEmpty()))
 	{
 		Search->SetText(FText::GetEmpty());
-		return FReply::Handled().SetUserFocus(Code.ToSharedRef(), EFocusCause::SetDirectly);
+		return FReply::Handled().SetUserFocus(Code->GetTextWidget().ToSharedRef(), EFocusCause::SetDirectly);
 	}
 	if (Key == EKeys::F3 && !Search->GetText().IsEmpty())
 	{

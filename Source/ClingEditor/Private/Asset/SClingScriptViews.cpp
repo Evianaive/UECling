@@ -2,7 +2,6 @@
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "ClingScriptBlueprint.h"
-#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "Editor.h"
 #include "EdGraphSchema_K2.h"
 #include "Framework/Application/SlateApplication.h"
@@ -12,7 +11,9 @@
 #include "PropertyHandle.h"
 #include "SGraphActionMenu.h"
 #include "ScopedTransaction.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
+#include "Async/Async.h"
+
 #include "Styling/AppStyle.h"
 #include "StructUtils/PropertyBag.h"
 #include "UObject/StrongObjectPtr.h"
@@ -191,7 +192,7 @@ FReply SClingScriptViews::GoToError()
 	if (ErrorLine <= 0 || !Asset.IsValid()) return FReply::Handled();
 	if (View != EView::Text) ShowText();
 	JumpTo(ErrorLine - 1, ErrorColumn - 1);
-	return FReply::Handled().SetUserFocus(Code.ToSharedRef(), EFocusCause::SetDirectly);
+	return FReply::Handled().SetUserFocus(Code->GetTextWidget().ToSharedRef(), EFocusCause::SetDirectly);
 }
 
 bool SClingScriptViews::ReadDraft()
@@ -248,7 +249,7 @@ FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Ev
 	{
 		bFinding = false;
 		Code->GetTextWidget()->SetSearchText(FText::GetEmpty());
-		return FReply::Handled().SetUserFocus(Code.ToSharedRef(), EFocusCause::SetDirectly);
+		return FReply::Handled().SetUserFocus(Code->GetTextWidget().ToSharedRef(), EFocusCause::SetDirectly);
 	}
 	if (bFinding && (Event.GetKey() == EKeys::F3 || (Event.GetKey() == EKeys::Enter && Search->HasFocusedDescendants())))
 	{
@@ -295,6 +296,79 @@ void SClingScriptViews::SwitchTo(EView Target)
 	}
 }
 
+namespace
+{
+	// The asset has no generated.h. These lines are private to the language
+	// server. Self has the same type as in the method compiler.
+	FString ScriptAnalysisPrelude(const UClingScriptBlueprint& Asset)
+	{
+		FString Include;
+		if (const UClass* Parent = Asset.ParentClass) Include = Parent->GetMetaData(TEXT("IncludePath"));
+		if (Include.IsEmpty()) Include = TEXT("GameFramework/Actor.h");
+		return FString::Printf(TEXT("#include \"%s\"\n#undef UCLASS\n#define UCLASS(...)\n")
+			TEXT("#undef GENERATED_BODY\n#define GENERATED_BODY(...) UObject* Self;\n"), *Include);
+	}
+
+	int32 SourceRows(const FString& Text)
+	{
+		int32 Count = 0;
+		for (TCHAR C : Text) if (C == '\n') ++Count;
+		return Count;
+	}
+}
+
+void SClingScriptViews::BuildContext(FString& Before, FString& After) const
+{
+	if (!Asset.IsValid()) return;
+	Before = ScriptAnalysisPrelude(*Asset);
+	if (View == EView::Members)
+	{
+		const auto* M = Doc.Find(Selected);
+		if (!M || !M->bMethod) return;
+		Before += Doc.Text.Left(M->Begin);
+		After = Doc.Text.Mid(M->End);
+	}
+}
+
+bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
+{
+	if (!Asset.IsValid() || !Code || View != EView::Members) return false;
+	const auto* M = Doc.Find(Selected);
+	if (!M || !M->bMethod) return false;
+	Line -= SourceRows(ScriptAnalysisPrelude(*Asset));
+	if (Line < 0) return false;
+	// A one-line declaration may have acquired virtual line breaks on either
+	// side. Translate the suffix position back to the original document.
+	const bool bSplitStart = M->Begin && Doc.Text[M->Begin - 1] != '\n';
+	const bool bSplitEnd = M->End < Doc.Text.Len() && Doc.Text[M->End] != '\n' && Doc.Text[M->End] != '\r';
+	const SMultiLineEditableText& VisibleText = *Code->GetTextWidget();
+	const int32 EndLine = M->Line - 1 + VisibleText.GetTextLineCount() - 1;
+	if (Line > EndLine + int32(bSplitStart))
+	{
+		Line -= int32(bSplitStart) + int32(bSplitEnd);
+		if (bSplitEnd && Line == EndLine)
+		{
+			const FString Text = FClingScriptDocument::Read(*Asset).Left(M->Begin + Code->GetText().ToString().Len());
+			int32 LastBreak = INDEX_NONE;
+			Text.FindLastChar('\n', LastBreak);
+			Column += Text.Len() - LastBreak - 1;
+		}
+	}
+	// Do not destroy the active widget inside its own language-service tick.
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<SClingScriptViews>(SharedThis(this)), From = TWeakPtr<SClingCodeEditor>(Code), Line, Column]
+	{
+		const auto Pinned = Weak.Pin();
+		if (!Pinned) return;
+		auto& Owner = *Pinned;
+		if (!Owner.Asset.IsValid() || !Owner.Code || Owner.Code != From.Pin()) return;
+		Owner.ReadDraft();
+		Owner.ShowText();
+		Owner.JumpTo(Line, Column);
+		FSlateApplication::Get().SetKeyboardFocus(Owner.Code->GetTextWidget());
+	});
+	return true;
+}
+
 void SClingScriptViews::ShowText()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
@@ -316,11 +390,11 @@ void SClingScriptViews::ShowText()
 		]
 		+ SVerticalBox::Slot().FillHeight(1)
 		[
-			SAssignNew(Code, SCppMultiLineEditableTextBox)
-			.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
-			.ClearKeyboardFocusOnCommit(false)
+			SAssignNew(Code, SClingCodeEditor)
+			.DocumentKey(Asset->GetPathName())
+			.BuildContext(this, &SClingScriptViews::BuildContext)
+			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
 			.Text(FText::FromString(FClingScriptDocument::Read(*Asset)))
-			.AutoWrapText(false)
 			.OnTextChanged(this, &SClingScriptViews::OnCodeChanged)
 		]);
 	if (const auto* M = Doc.Find(Selected); M && Doc.Text == FClingScriptDocument::Read(*Asset))
@@ -443,10 +517,11 @@ void SClingScriptViews::ShowSelection()
 	TSharedPtr<SWidget> Editor;
 	if (M->bMethod)
 	{
-		Editor = SAssignNew(Code, SCppMultiLineEditableTextBox)
-			.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
-			.ClearKeyboardFocusOnCommit(false)
-			.Text(Value).AutoWrapText(false).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
+		Editor = SAssignNew(Code, SClingCodeEditor)
+			.DocumentKey(Asset->GetPathName())
+			.BuildContext(this, &SClingScriptViews::BuildContext)
+			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
+			.Text(Value).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
 	}
 	else
 	{

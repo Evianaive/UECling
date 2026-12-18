@@ -39,13 +39,27 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 ## 可选的 UECppEditor
 
-[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor**。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
+本实验分支通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingCodeEditor.cpp) 统一创建 C++ 编辑区。文件脚本沿用已发布的文件接口。双视图中的函数体和全文、旧版脚本类、结构体源码、Notebook 行内与详情、蓝图执行节点的头文件和代码都通过片段接口接入。左侧成员列表、属性表和编译按钮仍归 UECling 管理。
+
+| 启用的插件 | 文件脚本 | 资产内的 C++ 代码 |
+| --- | --- | --- |
+| 仅 UECling 或加 `-UEClingBasicEditor` | 内置编辑器 | 内置编辑器 |
+| UECppEditor 0.2.0，仅提供 `Hosted.v1` | SCppEditor | 内置编辑器 |
+| UECppEditor 0.3.0-dev，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
+
+嵌入编辑时只将可见文本写回资产。`Ctrl+S` 仍由资产工具包处理。函数前后的内容只供语言服务分析。跨出可见范围的补全修改会整次拒绝。Notebook 中已锁定的 Cell 保持只读，独立执行的 Cell 不继承前序代码。UE 的 Output Log 命令栏使用引擎提供的单行输入控件。
+
+[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor** 可取得文件编辑功能。要体验所有嵌入编辑区，需要构建支持 `UECppEditor.Fragment.v1` 的配套源码。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
 
 ```powershell
 & .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
 ```
 
-安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。安装 clice、完成首次脚本构建后可用 F12、Alt+方向键与 Ctrl+Space。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。[独立插件](https://github.com/Evianaive/UECppEditor) 和[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。此说明仅涵盖该接口及独立插件。
+安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。装好 clice 后，按 `Ctrl+Space` 请求补全、`F12` 跳转定义。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。[独立插件](https://github.com/Evianaive/UECppEditor) 和[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。此说明仅涵盖该接口及独立插件。
+
+文件脚本继续使用 `Saved/UECling/FileScripts/compile_commands.json` 和自己的多文件草稿。文件编译后会更新这份数据库。资产代码在首次获得焦点或查询时使用项目的 UECling 模块导出、全局宏和头文件目录，不必先编译文件脚本。生成的分析配置在 `Saved/UECling/EditorDocuments`，其中的 `UEClingEnvironment.h` 仅包含公共编译环境。虚拟文档的正文通过 LSP 发送，不生成供编译的脚本文件。更换 UE 或更新原生模块导出后重启编辑器，便可重建分析配置。
+
+同一工程的片段共用一个 clice 客户端。切换焦点会关闭上一个片段的文档。首次打开较大的 UE 头时，分析需要预热。C++ 函数体中跳到同类的其他方法会打开全文。单行 Cell 和节点使用浮动补全列表。片段诊断只覆盖当前可见代码，最终编译结果仍以 UECling 为准。
 
 ## 怎样判断模块缓存是否正常
 

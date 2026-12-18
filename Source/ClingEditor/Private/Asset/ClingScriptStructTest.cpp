@@ -4,7 +4,7 @@
 #include "Asset/ClingStructDocument.h"
 #include "Asset/ClingStructEditor.h"
 #include "Asset/ClingViewTestUtils.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
@@ -637,6 +637,13 @@ bool FClingStructViewsTest::RunTest(const FString&)
 	if (!Check(TEXT("Original Details view"), Editor->Details && !Editor->bText)) return false;
 	Editor->Switch(true);
 	if (!Check(TEXT("Switch to USTRUCT source"), Editor->bText && Editor->Code)) return false;
+	FString ExpectedView;
+	if (FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCodeView="), ExpectedView) && Editor->Code)
+	{
+		const bool bHosted = Editor->Code->GetHosted().IsValid();
+		AddInfo(bHosted ? TEXT("Structure text editor uses UECppEditor.Fragment.v1") : TEXT("Structure text editor uses basic Slate"));
+		if (!TestEqual(TEXT("Structure text editor provider"), bHosted, ExpectedView == TEXT("hosted"))) return false;
+	}
 	const FString Initial = Editor->Code->GetText().ToString();
 	if (!Check(TEXT("Mirrored type and dependency names"), Initial.Contains(TEXT("USTRUCT(BlueprintType)")) &&
 		Initial.Contains(TEXT("TArray<FCombatHit_")) && Initial.Contains(TEXT("> Hits;")))) return false;

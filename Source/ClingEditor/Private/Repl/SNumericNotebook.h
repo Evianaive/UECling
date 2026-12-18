@@ -16,6 +16,7 @@
 #include "ClingNotebook.h"
 
 class FCppRichTextSyntaxHighlightMarshaller;
+class SClingCodeEditor;
 class SNumericNotebook;
 
 /**
@@ -49,7 +50,7 @@ private:
 	TAttribute<bool> IsSelected;
 
 	// Cell UI
-	TSharedPtr<SMultiLineEditableTextBox> CodeTextBox;
+	TSharedPtr<SClingCodeEditor> CodeTextBox;
 	TSharedPtr<FCppRichTextSyntaxHighlightMarshaller> CodeMarshaller;
 	TSharedPtr<class IStructureDetailsView> SignaturesDetailsView;
 
@@ -74,7 +75,7 @@ private:
 	FReply OnToggleExpandClicked();
 
 	// Content Change Event
-	void OnCodeTextChanged(const FText& InText);
+	void OnCodeTextChanged(const FText& InText, FGuid ExpectedId);
 };
 
 /**
@@ -96,7 +97,7 @@ private:
 	void InvalidateHighlighting();
 	void Refresh();
 
-	TSharedPtr<SMultiLineEditableTextBox> DetailCodeTextBox;
+	TSharedPtr<SClingCodeEditor> DetailCodeTextBox;
 	TSharedPtr<FCppRichTextSyntaxHighlightMarshaller> DetailCodeMarshaller;
 
 	// Search

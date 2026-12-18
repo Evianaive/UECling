@@ -6,7 +6,7 @@
 
 class SBox;
 class SEditableTextBox;
-class SCppMultiLineEditableTextBox;
+class SClingCodeEditor;
 class SGraphActionMenu;
 class UClingScriptBlueprint;
 struct FCreateWidgetForActionData;
@@ -29,6 +29,7 @@ public:
 
 private:
 	friend class FClingScriptViewsTest;
+	friend class FClingFragmentNavigation;
 	friend class FClingScriptFieldsTest;
 	enum class EView { Members, Text };
 	enum { Variables = 1, Functions = 2 };
@@ -36,6 +37,8 @@ private:
 	void OpenDocument();
 	void SwitchTo(EView Target);
 	bool ReadDraft();
+	void BuildContext(FString& Before, FString& After) const;
+	bool OnContextLocation(int32 Line, int32 Column);
 	void ShowText();
 	void ShowMembers();
 	void ShowSelection();
@@ -79,5 +82,5 @@ private:
 	TSharedPtr<class ISinglePropertyView> PropertyView;
 	FString DefaultLiteral;
 	TSharedPtr<SEditableTextBox> DefaultEditor;
-	TSharedPtr<SCppMultiLineEditableTextBox> Code;
+	TSharedPtr<SClingCodeEditor> Code;
 };

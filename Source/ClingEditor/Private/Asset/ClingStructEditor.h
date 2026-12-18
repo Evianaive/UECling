@@ -7,7 +7,7 @@
 
 class IDetailsView;
 class SBox;
-class SCppMultiLineEditableTextBox;
+class SClingCodeEditor;
 class SSearchBox;
 class UClingScriptStruct;
 
@@ -51,7 +51,7 @@ private:
 	TWeakObjectPtr<UClingScriptStruct> Asset;
 	TWeakPtr<SDockTab> ActiveTab;
 	TSharedPtr<IDetailsView> Details;
-	TSharedPtr<SCppMultiLineEditableTextBox> Code;
+	TSharedPtr<SClingCodeEditor> Code;
 	TSharedPtr<SSearchBox> Search;
 	TSharedPtr<SBox> Content;
 	bool bText = false;

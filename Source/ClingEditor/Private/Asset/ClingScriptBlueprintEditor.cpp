@@ -3,7 +3,7 @@
 #include "ClingRuntime.h"
 #include "ClingScriptBlueprint.h"
 #include "Asset/SClingScriptViews.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "UObject/ObjectSaveContext.h"
 #include "UObject/Package.h"
 #include "Widgets/Docking/SDockTab.h"
@@ -74,7 +74,9 @@ TSharedRef<SDockTab> FClingScriptBlueprintEditor::SpawnTab_Source(const FSpawnTa
 	}
 	return SNew(SDockTab)
 	[
-		SAssignNew(SourceEditor, SCppMultiLineEditableTextBox)
+		SAssignNew(SourceEditor, SClingCodeEditor)
+		.DocumentKey(GetPathNameSafe(BlueprintAsset))
+		.BuildContext_Lambda([](FString& Before, FString&) { Before = TEXT("#include \"CoreMinimal.h\"\n"); })
 		.Text(BlueprintAsset ? FText::FromString(BlueprintAsset->SourceCode) : FText::GetEmpty())
 		.OnTextChanged(this, &FClingScriptBlueprintEditor::HandleSourceChanged)
 	];

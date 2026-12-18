@@ -16,7 +16,7 @@
 #include "Misc/ScopeExit.h"
 #include "PropertyHandle.h"
 #include "SGraphActionMenu.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/SavePackage.h"
 #include "UObject/Script.h"
@@ -60,6 +60,13 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Script toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingScriptBlueprintEditor"))) return false;
 	auto Views = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
 	if (!TestTrue(TEXT("Slate two-view panel"), Views.IsValid())) return false;
+	FString ExpectedView;
+	if (FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCodeView="), ExpectedView) && Views->Code)
+	{
+		const bool bHosted = Views->Code->GetHosted().IsValid();
+		AddInfo(bHosted ? TEXT("Member or document editor uses UECppEditor.Fragment.v1") : TEXT("Member or document editor uses basic Slate"));
+		if (!TestEqual(TEXT("Member or document editor provider"), bHosted, ExpectedView == TEXT("hosted"))) return false;
+	}
 	const auto Check = [&](const TCHAR* Label, bool bOk)
 	{
 		if (TestTrue(Label, bOk)) return true;
@@ -118,6 +125,8 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 		if (!Select(TEXT("Evaluate")) || !Views->Code) return false;
 		Views->Code->SetText(FText::FromString(FirstBody));
 		Views->SwitchTo(EView::Text);
+		if (!ExpectedView.IsEmpty() && !TestEqual(TEXT("Full source editor provider"), Views->Code->GetHosted().IsValid(),
+			ExpectedView == TEXT("hosted"))) return false;
 		const FString Text = Views->Code->GetText().ToString();
 		if (!Check(TEXT("Exact in-place body and default"), Text.Contains(FirstBody) && Text.Contains(Bonus) && Text.Contains(TEXT("int32 Score = 7;")))) return false;
 		const FString Extra = TEXT("\t// 命中提示和击飞偏移\n")
