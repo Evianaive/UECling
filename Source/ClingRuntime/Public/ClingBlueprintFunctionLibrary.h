@@ -24,4 +24,7 @@ public:
 	// UHT generates execInvokeClingMethod, including the VM argument/return marshalling.
 	UFUNCTION(BlueprintCallable, Category="Cling|Execution", meta=(BlueprintInternalUseOnly="true", DefaultToSelf="Receiver"))
 	static int32 InvokeClingMethod(UObject* Receiver, int32 Value);
+
+	UFUNCTION(BlueprintCallable, Category="Cling|Execution", meta=(BlueprintInternalUseOnly="true", DefaultToSelf="Receiver"))
+	static int32 InvokeClingNamedMethod(UObject* Receiver, FName MethodName, int32 Value);
 };

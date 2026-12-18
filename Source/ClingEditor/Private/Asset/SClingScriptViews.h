@@ -1,0 +1,83 @@
+#pragma once
+
+#include "Asset/ClingScriptDocument.h"
+#include "EditorUndoClient.h"
+#include "Widgets/SCompoundWidget.h"
+
+class SBox;
+class SEditableTextBox;
+class SCppMultiLineEditableTextBox;
+class SGraphActionMenu;
+class UClingScriptBlueprint;
+struct FCreateWidgetForActionData;
+struct FEdGraphSchemaAction;
+struct FGraphActionListBuilderBase;
+
+/** Member and text editors are two selections into a single saved document. */
+class SClingScriptViews : public SCompoundWidget, public FEditorUndoClient
+{
+public:
+	SLATE_BEGIN_ARGS(SClingScriptViews) {}
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& Args, UClingScriptBlueprint* InAsset);
+	virtual ~SClingScriptViews() override;
+	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const override;
+	virtual void PostUndo(bool bSuccess) override;
+	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }
+	virtual FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
+
+private:
+	friend class FClingScriptViewsTest;
+	friend class FClingScriptFieldsTest;
+	enum class EView { Members, Text };
+	enum { Variables = 1, Functions = 2 };
+
+	void OpenDocument();
+	void SwitchTo(EView Target);
+	bool ReadDraft();
+	void ShowText();
+	void ShowMembers();
+	void ShowSelection();
+	TSharedRef<SWidget> MakeDefaultValue(const FClingScriptDocument::FMember& Field);
+	void OnCodeChanged(const FText& Text);
+	void UpdateSearch(const FText& Text);
+	void JumpTo(int32 LineIndex, int32 Column);
+	void Collect(FGraphActionListBuilderBase& Actions);
+	TSharedRef<SWidget> MakeRow(FCreateWidgetForActionData* const Data);
+	TSharedRef<SWidget> MakeSection(TSharedRef<SWidget> Row, int32 Section);
+	void OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& Actions, ESelectInfo::Type Cause);
+	FReply BeginAdd(int32 Section);
+	FReply AddMember();
+	FReply Compile();
+	FReply GoToError();
+	FReply Revert();
+	void SetStatus(const FText& Message, bool bFailure = false);
+	bool CanEdit() const;
+	void SelectInTree();
+
+	TWeakObjectPtr<UClingScriptBlueprint> Asset;
+	FClingScriptDocument Doc;
+	FString Selected = TEXT("Evaluate");
+	EView View = EView::Members;
+	FText Status;
+	bool bError = false;
+	int32 ErrorLine = 0;
+	int32 ErrorColumn = 0;
+	bool bUpdating = false;
+	bool bEditing = false;
+	bool bFinding = false;
+	TSharedPtr<class SSearchBox> Search;
+	int32 Adding = 0;
+	TArray<TSharedPtr<FString>> Types;
+	TSharedPtr<FString> SelectedType;
+	TSharedPtr<SBox> Content;
+	TSharedPtr<SBox> Right;
+	TSharedPtr<SBox> AddForm;
+	TSharedPtr<SGraphActionMenu> Tree;
+	TSharedPtr<SEditableTextBox> NewName;
+	TSharedPtr<class ISinglePropertyView> PropertyView;
+	FString DefaultLiteral;
+	TSharedPtr<SEditableTextBox> DefaultEditor;
+	TSharedPtr<SCppMultiLineEditableTextBox> Code;
+};

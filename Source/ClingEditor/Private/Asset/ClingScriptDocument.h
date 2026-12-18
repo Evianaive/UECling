@@ -1,0 +1,46 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+class UClingScriptBlueprint;
+struct FBPVariableDescription;
+
+/**
+ * The text is authoritative. A member is a range into that exact text, not a
+ * pretty-printed replacement. Only the declaration envelope is restricted.
+ * Function bodies are opaque C++ and are checked by the external compiler.
+ */
+struct FClingScriptDocument
+{
+	struct FMember
+	{
+		FString Name;
+		FString Type;
+		bool bMethod = false;
+		int32 Begin = 0;
+		int32 End = 0;
+		int32 Line = 1;
+		int32 DeclarationLine = 1;
+		int32 DeclarationOffset = 0;
+		bool bHasInitializer = false;
+
+		FString Signature() const;
+	};
+
+	FString Text;
+	FString Includes;
+	TArray<FMember> Members;
+	int32 InsertAt = 0;
+
+	const FMember* Find(const FString& Name) const;
+	const FMember* AtLine(int32 Line) const;
+	FString Content(const FMember& Member) const;
+	FString Replace(const FMember& Member, const FString& NewContent) const;
+	FString Append(const FString& Type, const FString& Name, bool bMethod) const;
+
+	static FString Read(const UClingScriptBlueprint& Asset);
+	static void SetDraft(UClingScriptBlueprint& Asset, const FString& Text);
+	static void DiscardDraft(UClingScriptBlueprint& Asset);
+	static bool Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error);
+	static bool Compile(UClingScriptBlueprint& Asset, FString& Error);
+};

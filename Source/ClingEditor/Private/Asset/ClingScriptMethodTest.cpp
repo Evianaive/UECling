@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "ClingScriptBlueprint.h"
@@ -76,6 +77,15 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	}
 	TestEqual(TEXT("Source body"), BP->SourceCode, Body);
 	TestEqual(TEXT("Blueprint fields"), BP->NewVariables.Num(), Types().Num());
+	FClingScriptDocument Original;
+	if (!FClingScriptDocument::Parse(*BP, FClingScriptDocument::Read(*BP), Original, Error))
+	{
+		AddError(TEXT("Original asset projection: ") + Error);
+		return false;
+	}
+	TestEqual(TEXT("All original fields and the original method"), Original.Members.Num(), BP->NewVariables.Num() + 1);
+	TestEqual(TEXT("Project legacy body without rewriting it"), Original.Content(*Original.Find(TEXT("Evaluate"))), Body);
+	TestTrue(TEXT("Reading an old asset is a no-op"), !BP->bHasMethodDraft && BP->MethodDocument.IsEmpty());
 	if (!Build(*BP, Error))
 	{
 		AddError(TEXT("Build: ") + Error);

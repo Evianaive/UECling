@@ -5,6 +5,31 @@
 #include "ClingScriptBlueprintGeneratedClass.h"
 #include "ClingScriptBlueprint.generated.h"
 
+#if WITH_EDITOR
+// A candidate is prepared by the external compiler before changing the asset.
+// Keep the previous generation callable while the user is typing or fixing errors.
+struct FClingMethodProgram
+{
+	struct FMethod
+	{
+		FString Name;
+		FString Body;
+		int32 Line = 1;
+	};
+	FString Includes;
+	TArray<TPair<FString, FString>> Fields;
+	TArray<FMethod> Methods;
+};
+
+struct FClingMethodBinding
+{
+	using FEntry = int32 (*)(UObject*, int32, void**);
+	FGuid Revision;
+	TMap<FName, FEntry> Entries;
+	TArray<TPair<FName, FString>> Fields;
+};
+#endif
+
 UCLASS(BlueprintType)
 class CLINGRUNTIME_API UClingScriptBlueprint : public UBlueprint
 {
@@ -18,10 +43,30 @@ public:
 	UPROPERTY()
 	bool bNativeMethod = false;
 
+#if WITH_EDITORONLY_DATA
+	/** Exact user text including comments. Empty for the original Evaluate-only assets. */
+	UPROPERTY()
+	FString MethodDocument;
+
+	/** Participates in UE undo/redo. A revision never contains a native address. */
+	UPROPERTY()
+	FGuid MethodRevision;
+
+	/** Saving unfinished work must not overwrite the last accepted declaration or its graphs. */
+	UPROPERTY()
+	FString MethodDraft;
+
+	UPROPERTY()
+	bool bHasMethodDraft = false;
+#endif
+
 #if WITH_EDITOR
 	bool CompileMethod(FString& Error);
+	bool PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const;
+	bool PublishMethods(FClingMethodBinding&& Candidate, FString& Error);
 	bool InvokeMethod(UObject* Instance, int32 Value, int32& Result) const;
-	bool HasCompiledMethod() const { return EntryPoint != nullptr; }
+	bool InvokeNamedMethod(UObject* Instance, FName Name, int32 Value, int32& Result) const;
+	bool HasCompiledMethod() const { return ActiveBinding() != nullptr; }
 
 	virtual UClass* GetBlueprintClass() const override;
 
@@ -34,8 +79,8 @@ public:
 
 private:
 	// Session-only. Never persist a code address or property offsets in an asset.
-	using FEntry = int32 (*)(UObject*, int32, void**);
-	FEntry EntryPoint = nullptr;
-	TArray<TPair<FName, FString>> BoundFields;
+	const FClingMethodBinding* ActiveBinding() const;
+	FClingMethodBinding Binding;
+	FClingMethodBinding PreviousBinding;
 #endif
 };

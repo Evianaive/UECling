@@ -1,5 +1,6 @@
 #include "Asset/ClingScriptMethodEditor.h"
 #include "ClingScriptBlueprint.h"
+#include "Asset/ClingScriptDocument.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "EdGraphSchema_K2.h"
 #include "K2Node_CallFunction.h"
@@ -14,7 +15,7 @@ namespace ClingScriptMethodEditor
 {
 using K2 = UEdGraphSchema_K2;
 
-static bool MakePin(const FString& Type, FEdGraphPinType& Pin)
+bool MakePin(const FString& Type, FEdGraphPinType& Pin)
 {
 	if (Type == TEXT("int32")) Pin.PinCategory = K2::PC_Int;
 	else if (Type == TEXT("bool")) Pin.PinCategory = K2::PC_Boolean;
@@ -50,6 +51,21 @@ TArray<FString> Types()
 	return Names;
 }
 
+bool IsMemberName(const FString& Name)
+{
+	bool bIdentifier = !Name.IsEmpty() && FChar::IsAlpha(Name[0]) && !Name.Contains(TEXT("__"));
+	for (TCHAR C : Name)
+	{
+		if (C > 127 || (!FChar::IsAlnum(C) && C != '_')) bIdentifier = false;
+	}
+	const FString Keywords = TEXT(" alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq ");
+	return bIdentifier && Name.Len() < FKismetNameValidator::GetMaximumNameLength() &&
+		!Keywords.Contains(TEXT(" ") + Name + TEXT(" "), ESearchCase::CaseSensitive) &&
+		!Name.Equals(TEXT("Value"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) &&
+		!Name.Equals(TEXT("None"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("FClingMethodView"), ESearchCase::IgnoreCase) &&
+		!Types().Contains(Name);
+}
+
 bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error)
 {
 	FEdGraphPinType Pin;
@@ -58,15 +74,7 @@ bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& 
 		Error = TEXT("Select a supported Blueprint property type.");
 		return false;
 	}
-	bool bIdentifier = !Name.IsEmpty() && FChar::IsAlpha(Name[0]) && !Name.Contains(TEXT("__"));
-	for (TCHAR C : Name)
-	{
-		if (C > 127 || (!FChar::IsAlnum(C) && C != '_')) bIdentifier = false;
-	}
-	const FString Keywords = TEXT(" alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq ");
-	if (!bIdentifier || Keywords.Contains(TEXT(" ") + Name + TEXT(" "), ESearchCase::CaseSensitive) ||
-		Name.Equals(TEXT("Value"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) ||
-		Name.Equals(TEXT("Evaluate"), ESearchCase::IgnoreCase) || Types().Contains(Name) ||
+	if (!IsMemberName(Name) || Name.Equals(TEXT("Evaluate"), ESearchCase::IgnoreCase) ||
 		FKismetNameValidator(&Asset).IsValid(Name) != EValidatorResult::Ok)
 	{
 		Error = TEXT("Use a new C++ field name. Self, Value and Evaluate are reserved.");
@@ -87,13 +95,14 @@ bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& 
 
 // Persist a normal K2 function graph. Its only call goes through UHT's real
 // native thunk. No function pointer is stored in a graph pin or bytecode.
-static bool CreateForwarder(UClingScriptBlueprint& Asset)
+static bool CreateForwarder(UClingScriptBlueprint& Asset, FName Name)
 {
-	const FName Name(TEXT("Evaluate"));
+	const bool bEvaluate = Name == TEXT("Evaluate");
 	if (!FBlueprintEditorUtils::IsGraphNameUnique(&Asset, Name) ||
 		(Asset.ParentClass && Asset.ParentClass->FindFunctionByName(Name))) return false;
 	UFunction* Bridge = UClingBlueprintFunctionLibrary::StaticClass()->FindFunctionByName(
-		GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingMethod));
+		bEvaluate ? GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingMethod)
+		          : GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingNamedMethod));
 	if (!Bridge) return false;
 	Asset.Modify();
 	UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(&Asset, Name, UEdGraph::StaticClass(), K2::StaticClass());
@@ -121,6 +130,13 @@ static bool CreateForwarder(UClingScriptBlueprint& Asset)
 	UEdGraphPin* Arg = Call->FindPin(TEXT("Value"));
 	UEdGraphPin* Ret = Call->GetReturnValuePin();
 	if (!Input || !Output || !Start || !Finish || !Exec || !Then || !Arg || !Ret) return false;
+	if (!bEvaluate)
+	{
+		UEdGraphPin* MethodName = Call->FindPin(TEXT("MethodName"));
+		if (!MethodName) return false;
+		GetDefault<K2>()->TrySetDefaultValue(*MethodName, Name.ToString());
+		if (FName(*MethodName->DefaultValue) != Name) return false;
+	}
 	Start->BreakLinkTo(Finish);
 	Start->MakeLinkTo(Exec);
 	Then->MakeLinkTo(Finish);
@@ -131,25 +147,38 @@ static bool CreateForwarder(UClingScriptBlueprint& Asset)
 	return true;
 }
 
-bool Build(UClingScriptBlueprint& Asset, FString& Error)
+bool EnsureGraphs(UClingScriptBlueprint& Asset, const TArray<FName>& Names, FString& Error)
 {
-	const bool bInstalled = Asset.FunctionGraphs.ContainsByPredicate([](const UEdGraph* G)
+	for (FName Name : Names)
 	{
-		return G && G->GetFName() == TEXT("Evaluate");
-	});
-	if (!Asset.bNativeMethod || (!bInstalled && !CreateForwarder(Asset)))
-	{
-		Error = TEXT("Could not create the Evaluate graph. Check the parent class for name conflicts.");
-		return false;
+		const bool bInstalled = Asset.FunctionGraphs.ContainsByPredicate([Name](const UEdGraph* G)
+		{
+			return G && G->GetFName() == Name;
+		});
+		if (!Asset.bNativeMethod || (!bInstalled && !CreateForwarder(Asset, Name)))
+		{
+			Error = TEXT("Could not create the Blueprint function graph for ") + Name.ToString();
+			return false;
+		}
 	}
 	if (Asset.Status != BS_UpToDate && Asset.Status != BS_UpToDateWithWarnings)
 		FKismetEditorUtilities::CompileBlueprint(&Asset);
-	UFunction* Method = Asset.GeneratedClass ? Asset.GeneratedClass->FindFunctionByName(TEXT("Evaluate")) : nullptr;
-	if (Asset.Status == BS_Error || !Method || !Method->HasAnyFunctionFlags(FUNC_BlueprintCallable))
+	for (FName Name : Names)
 	{
-		Error = TEXT("Blueprint compilation failed. See the compiler log.");
-		return false;
+		UFunction* Method = Asset.GeneratedClass ? Asset.GeneratedClass->FindFunctionByName(Name) : nullptr;
+		if (Asset.Status == BS_Error || !Method || !Method->HasAnyFunctionFlags(FUNC_BlueprintCallable))
+		{
+			Error = TEXT("Blueprint compilation failed for ") + Name.ToString() + TEXT(". See the compiler log.");
+			return false;
+		}
 	}
-	return Asset.CompileMethod(Error);
+	return true;
+}
+
+bool Build(UClingScriptBlueprint& Asset, FString& Error)
+{
+	if (Asset.bHasMethodDraft || !Asset.MethodDocument.IsEmpty())
+		return FClingScriptDocument::Compile(Asset, Error);
+	return EnsureGraphs(Asset, {FName(TEXT("Evaluate"))}, Error) && Asset.CompileMethod(Error);
 }
 }
