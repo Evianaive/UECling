@@ -1,0 +1,330 @@
+#include "Asset/ClingStructEditor.h"
+
+#include "Asset/ClingStructDocument.h"
+#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
+#include "DetailWidgetRow.h"
+#include "Editor.h"
+#include "IDetailChildrenBuilder.h"
+#include "IDetailsView.h"
+#include "IPropertyTypeCustomization.h"
+#include "PropertyEditorModule.h"
+#include "PropertyHandle.h"
+#include "PropertyPath.h"
+#include "ScopedTransaction.h"
+#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "Styling/AppStyle.h"
+#include "Styling/CoreStyle.h"
+#include "UObject/UnrealType.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SSearchBox.h"
+#include "Widgets/Input/SSegmentedControl.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Text/STextBlock.h"
+#include "Widgets/Text/SMultiLineEditableText.h"
+
+#define LOCTEXT_NAMESPACE "ClingStructEditor"
+
+static const FName ClingStructTab(TEXT("ClingScriptStruct_Declaration"));
+
+// Only this editor customizes the summary. All expanded rows use UE property
+// handles, including the asset picker, array checkbox and default value editors.
+class FClingStructFieldDetails final : public IPropertyTypeCustomization
+{
+public:
+	static TSharedRef<IPropertyTypeCustomization> Make() { return MakeShared<FClingStructFieldDetails>(); }
+
+	virtual void CustomizeHeader(TSharedRef<IPropertyHandle> Handle, FDetailWidgetRow& Row, IPropertyTypeCustomizationUtils&) override
+	{
+		const auto Name = Handle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FClingStructField, Name));
+		Row.NameContent()
+		[
+			SNew(STextBlock).Font(IPropertyTypeCustomizationUtils::GetRegularFont())
+			.Text_Lambda([Name]
+			{
+				FString Value;
+				if (Name && Name->GetValue(Value) == FPropertyAccess::Success && !Value.IsEmpty())
+					return FText::FromString(Value);
+				return LOCTEXT("NewField", "New field");
+			})
+		]
+		.ValueContent().MinDesiredWidth(200)
+		[
+			SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Mono", 9))
+			.Text_Lambda([Handle]
+			{
+				void* Data = nullptr;
+				const auto* Struct = Handle->IsValidHandle() ? CastField<FStructProperty>(Handle->GetProperty()) : nullptr;
+				if (!Struct || Struct->Struct != FClingStructField::StaticStruct() ||
+					Handle->GetValueData(Data) != FPropertyAccess::Success || !Data)
+					return FText::GetEmpty();
+				return FText::FromString(ClingScriptStructPrivate::DisplayType(*static_cast<const FClingStructField*>(Data)));
+			})
+		];
+	}
+
+	virtual void CustomizeChildren(TSharedRef<IPropertyHandle> Handle, IDetailChildrenBuilder& Children, IPropertyTypeCustomizationUtils&) override
+	{
+		uint32 Count = 0;
+		Handle->GetNumChildren(Count);
+		for (uint32 Index = 0; Index < Count; ++Index)
+		{
+			if (const auto Child = Handle->GetChildHandle(Index)) Children.AddProperty(Child.ToSharedRef());
+		}
+	}
+};
+
+UClass* FClingStructActions::GetSupportedClass() const
+{
+	return UClingScriptStruct::StaticClass();
+}
+
+void FClingStructActions::OpenAssetEditor(const TArray<UObject*>& Objects, TSharedPtr<IToolkitHost> Host)
+{
+	for (UObject* Object : Objects)
+		if (auto* Definition = Cast<UClingScriptStruct>(Object))
+			MakeShared<FClingStructEditor>()->Init(Definition, Host);
+}
+
+void FClingStructEditor::Init(UClingScriptStruct* InAsset, TSharedPtr<IToolkitHost> Host)
+{
+	Asset = InAsset;
+	bText = FClingStructDocument::HasDraft(*InAsset);
+	if (GEditor) GEditor->RegisterForUndo(this);
+	const auto Layout = FTabManager::NewLayout("ClingScriptStruct_Layout_v2")->AddArea(
+		FTabManager::NewPrimaryArea()->SetOrientation(Orient_Vertical)->Split(
+			FTabManager::NewStack()->AddTab(ClingStructTab, ETabState::OpenedTab)));
+	InitAssetEditor(Host ? EToolkitMode::WorldCentric : EToolkitMode::Standalone, Host, GetToolkitFName(), Layout, true, true, InAsset);
+}
+
+FClingStructEditor::~FClingStructEditor()
+{
+	if (GEditor) GEditor->UnregisterForUndo(this);
+}
+
+void FClingStructEditor::RegisterTabSpawners(const TSharedRef<FTabManager>& Manager)
+{
+	WorkspaceMenuCategory = Manager->AddLocalWorkspaceMenuCategory(GetBaseToolkitName());
+	FAssetEditorToolkit::RegisterTabSpawners(Manager);
+	Manager->RegisterTabSpawner(ClingStructTab, FOnSpawnTab::CreateSP(this, &FClingStructEditor::Spawn))
+		.SetDisplayName(LOCTEXT("Tab", "Structure")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
+}
+
+void FClingStructEditor::UnregisterTabSpawners(const TSharedRef<FTabManager>& Manager)
+{
+	Manager->UnregisterTabSpawner(ClingStructTab);
+	FAssetEditorToolkit::UnregisterTabSpawners(Manager);
+}
+
+bool FClingStructEditor::MatchesContext(const FTransactionContext&, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const
+{
+	return Objects.ContainsByPredicate([this](const auto& Item) { return Item.Key == Asset.Get(); });
+}
+
+void FClingStructEditor::PostUndo(bool bSuccess)
+{
+	if (!bSuccess || !Asset.IsValid() || !Content) return;
+	bText = FClingStructDocument::HasDraft(*Asset);
+	Refresh();
+}
+
+bool FClingStructEditor::CanEdit() const
+{
+	return Asset.IsValid() && GEditor && !GEditor->PlayWorld;
+}
+
+TSharedRef<SDockTab> FClingStructEditor::Spawn(const FSpawnTabArgs&)
+{
+	FDetailsViewArgs Args;
+	Args.bUpdatesFromSelection = false;
+	Args.bHideSelectionTip = true;
+	Args.bShowPropertyMatrixButton = false;
+	Args.NameAreaSettings = FDetailsViewArgs::HideNameArea;
+	Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(Args);
+	Details->RegisterInstancedCustomPropertyTypeLayout(FClingStructField::StaticStruct()->GetFName(),
+		FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FClingStructFieldDetails::Make));
+	const auto Tab = SNew(SDockTab)
+	[
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(10, 7)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(SSegmentedControl<bool>)
+					.Value_Lambda([this] { return bText; })
+					.OnValueChanged(this, &FClingStructEditor::Switch)
+					.UniformPadding(FMargin(14, 4))
+					+ SSegmentedControl<bool>::Slot(false).Text(LOCTEXT("Fields", "Fields"))
+					+ SSegmentedControl<bool>::Slot(true).Text(LOCTEXT("Source", "C++ Source"))
+				]
+				+ SHorizontalBox::Slot().FillWidth(1).Padding(15, 0).VAlign(VAlign_Center)
+				[
+					SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
+					.Text_Lambda([this]
+					{
+						if (!Asset.IsValid()) return FText::GetEmpty();
+						const FString Package = Asset->GetPackage()->GetName();
+						return FText::FromString(TEXT("#include \"") + Package.Mid(1) + TEXT(".h\""));
+					})
+				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(5, 0).VAlign(VAlign_Center)
+				[
+					SNew(SBox).WidthOverride(190)
+					.Visibility_Lambda([this] { return bText ? EVisibility::Visible : EVisibility::Collapsed; })
+					[
+						SAssignNew(Search, SSearchBox)
+						.HintText(LOCTEXT("Find", "Find (Ctrl+F)"))
+						.DelayChangeNotificationsWhileTyping(false)
+						.OnKeyDownHandler(this, &FClingStructEditor::OnKey)
+						.OnTextChanged_Lambda([this](const FText& Query)
+						{
+							if (Code) Code->GetTextWidget()->BeginSearch(Query);
+						})
+						.OnSearch_Lambda([this](SSearchBox::SearchDirection Direction)
+						{
+							if (Code) Code->GetTextWidget()->AdvanceSearch(Direction == SSearchBox::Previous);
+						})
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(5, 0)
+				[
+					SNew(SButton).Text(LOCTEXT("Discard", "Discard draft"))
+					.Visibility_Lambda([this] { return Asset.IsValid() && FClingStructDocument::HasDraft(*Asset)
+						? EVisibility::Visible : EVisibility::Collapsed; })
+					.OnClicked(this, &FClingStructEditor::Discard).IsEnabled(this, &FClingStructEditor::CanEdit)
+				]
+				+ SHorizontalBox::Slot().AutoWidth()
+				[
+					SNew(SButton).Text(LOCTEXT("Compile", "Compile Script Struct"))
+					.ToolTipText(LOCTEXT("CompileHint", "Generate headers and request compilation (F7)"))
+					.ButtonStyle(FAppStyle::Get(), "PrimaryButton").ContentPadding(FMargin(14, 5))
+					.Visibility_Lambda([this] { return bText ? EVisibility::Visible : EVisibility::Collapsed; })
+					.OnClicked(this, &FClingStructEditor::Compile).IsEnabled(this, &FClingStructEditor::CanEdit)
+				]
+			]
+		]
+		+ SVerticalBox::Slot().FillHeight(1).Padding(0, 2)
+		[SAssignNew(Content, SBox)]
+		+ SVerticalBox::Slot().AutoHeight().Padding(10, 6)
+		[
+			SNew(STextBlock).AutoWrapText(true)
+			.ColorAndOpacity_Lambda([this] { return Error.IsEmpty() ? FSlateColor::UseForeground() : FSlateColor(FStyleColors::Error); })
+			.Text_Lambda([this]
+			{
+				if (!Error.IsEmpty()) return FText::FromString(Error);
+				if (Asset.IsValid() && FClingStructDocument::HasDraft(*Asset))
+					return LOCTEXT("Draft", "Save keeps the draft. Switch to Fields to apply, or compile to update the generated header.");
+				if (!RequestStatus.IsEmpty()) return RequestStatus;
+				return LOCTEXT("Hint", "The declaration belongs to this asset. Includes and generated.h are managed on compile.");
+			})
+		]
+	];
+	Refresh();
+	ActiveTab = Tab;
+	return Tab;
+}
+
+void FClingStructEditor::Refresh()
+{
+	TGuardValue<bool> Guard(bUpdating, true);
+	bEditing = false;
+	Error.Reset();
+	RequestStatus = FText::GetEmpty();
+	Search->SetText(FText::GetEmpty());
+	if (bText)
+	{
+		FString Text;
+		if (FClingStructDocument::Read(*Asset, Text, Error))
+		{
+			Content->SetContent(SAssignNew(Code, SCppMultiLineEditableTextBox)
+				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
+				.OnKeyDownHandler(this, &FClingStructEditor::OnKey)
+				.AutoWrapText(false).ClearKeyboardFocusOnCommit(false)
+				.Text(FText::FromString(Text)).OnTextChanged(this, &FClingStructEditor::Edit));
+			return;
+		}
+		bText = false;
+	}
+	Code.Reset();
+	Details->SetObject(Asset.Get(), true);
+	Content->SetContent(Details.ToSharedRef());
+	const auto* Class = UClingScriptStruct::StaticClass();
+	FProperty* Array = FindFProperty<FArrayProperty>(Class, GET_MEMBER_NAME_CHECKED(UClingScriptStruct, Fields));
+	Details->ScrollPropertyIntoView(*FPropertyPath::Create(Array), true);
+}
+
+void FClingStructEditor::Switch(bool bSource)
+{
+	if (!Asset.IsValid() || bSource == bText) return;
+	if (!bSource && !FClingStructDocument::Apply(*Asset, Error)) return;
+	bText = bSource;
+	Refresh();
+}
+
+void FClingStructEditor::Edit(const FText& Text)
+{
+	if (!bText || bUpdating || !Asset.IsValid()) return;
+	FScopedTransaction EditText(LOCTEXT("Edit", "Edit Script Struct declaration"), !bEditing);
+	bEditing = true;
+	Error.Reset();
+	FClingStructDocument::Edit(*Asset, Text.ToString());
+}
+
+FReply FClingStructEditor::OnKey(const FGeometry&, const FKeyEvent& Event)
+{
+	if (!Code || !bText) return FReply::Unhandled();
+	const FKey Key = Event.GetKey();
+	if (Key == EKeys::F7 && CanEdit()) return Compile();
+	if (Key == EKeys::F && Event.IsControlDown())
+	{
+		const FText Selected = Code->GetSelectedText();
+		if (!Selected.IsEmpty()) Search->SetText(Selected);
+		return FReply::Handled().SetUserFocus(Search.ToSharedRef(), EFocusCause::SetDirectly);
+	}
+	if (Key == EKeys::Escape && (Search->HasFocusedDescendants() || !Search->GetText().IsEmpty()))
+	{
+		Search->SetText(FText::GetEmpty());
+		return FReply::Handled().SetUserFocus(Code.ToSharedRef(), EFocusCause::SetDirectly);
+	}
+	if (Key == EKeys::F3 && !Search->GetText().IsEmpty())
+	{
+		Code->GetTextWidget()->AdvanceSearch(Event.IsShiftDown());
+		return FReply::Handled();
+	}
+	return FReply::Unhandled();
+}
+
+FReply FClingStructEditor::Discard()
+{
+	if (CanEdit())
+	{
+		FScopedTransaction DiscardText(LOCTEXT("Revert", "Discard Script Struct draft"));
+		FClingStructDocument::Discard(*Asset);
+		Refresh();
+	}
+	return FReply::Handled();
+}
+
+FReply FClingStructEditor::Compile()
+{
+	if (CanEdit() && FClingStructDocument::Apply(*Asset, Error))
+	{
+		bEditing = false;
+		FText Reason;
+		if (!Asset->GenerateHeaders(Reason)) Error = Reason.ToString();
+		else
+		{
+			// Compilation is asynchronous. Keep this exact text widget (selection,
+			// undo stack and scroll position) until the user switches views.
+			RequestStatus = LOCTEXT("Queued", "Headers ready. Check Script Build Status for compilation. Save the changed definition assets.");
+			Asset->LastRequest = RequestStatus.ToString();
+		}
+	}
+	return FReply::Handled();
+}
+
+#undef LOCTEXT_NAMESPACE

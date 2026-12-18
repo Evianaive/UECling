@@ -18,6 +18,7 @@ public:
 	static TSharedRef< FCppRichTextSyntaxHighlightMarshaller > Create(
 		const FSyntaxTextStyle& InSyntaxTextStyle, const struct FClingSemanticInfoProvider& InProvider);
 	static TSharedRef<FCppRichTextSyntaxHighlightMarshaller> CreateForSource();
+	static TSharedRef<FCppRichTextSyntaxHighlightMarshaller> CreateForScriptDocument();
 
 	virtual ~FCppRichTextSyntaxHighlightMarshaller();
 
@@ -40,6 +41,7 @@ protected:
 
 private:
 	bool bUseDefaultProvider = true;
+	bool bScriptDocument = false;
 	/** Callback when include hyperlink is clicked */
 	static void OnIncludeClicked(const FSlateHyperlinkRun::FMetadata& Metadata, FString FullPath);
 	

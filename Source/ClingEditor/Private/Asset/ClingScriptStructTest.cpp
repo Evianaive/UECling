@@ -1,6 +1,14 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptStruct.h"
+#include "Asset/ClingStructDocument.h"
+#include "Asset/ClingStructEditor.h"
+#include "Asset/ClingViewTestUtils.h"
+#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "Widgets/Input/SSearchBox.h"
+#include "Widgets/Text/SMultiLineEditableText.h"
+#include "Misc/ScopeExit.h"
 #include "Asset/ClingScriptIncludes.h"
 #include "ClingFileScriptWorkspace.h"
 #include "EdGraphSchema_K2.h"
@@ -566,6 +574,235 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		}
 		return false;
 	}));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructViewsTest, "UECling.ScriptStruct.Views",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructViewsTest::RunTest(const FString&)
+{
+	using namespace ClingStructTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		AddInfo(TEXT("Requires an isolated editor and -ClingScriptMethodTest."));
+		return true;
+	}
+	FString Reload, ScreenshotDir;
+	const bool bReload = FParse::Value(FCommandLine::Get(), TEXT("ClingStructViewReload="), Reload);
+	const bool bExample = !bReload && FParse::Param(FCommandLine::Get(), TEXT("ClingStructViewExample"));
+	const bool bScreenshot = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), ScreenshotDir);
+	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(10);
+	const FString Package = TEXT("/Game/Combat/Damage_") + Id;
+	UClingScriptStruct* Asset = bReload ? LoadObject<UClingScriptStruct>(nullptr, *Reload) : Make(*Package);
+	if (!TestNotNull(TEXT("Script Struct asset"), Asset)) return false;
+	UClingScriptStruct* Child = nullptr;
+	if (!bReload)
+	{
+		Child = Make(*(TEXT("/Game/Combat/Hit_") + Id));
+		if (!TestNotNull(TEXT("Script Struct dependency"), Child)) return false;
+		Add(*Child, TEXT("Position"), EClingStructField::Vector);
+		Add(*Asset, TEXT("Amount"), EClingStructField::Int32).InitialInteger = 5;
+		Add(*Asset, TEXT("Label"), EClingStructField::String).InitialString = TEXT("Hit");
+		auto& Hits = Add(*Asset, TEXT("Hits"), EClingStructField::ScriptStruct);
+		Hits.Struct = Child;
+		Hits.bArray = true;
+	}
+	else
+	{
+		if (!TestEqual(TEXT("Reload added property"), Asset->Fields.Num(), 4)) return false;
+		Child = Asset->Fields[2].Struct.LoadSynchronous();
+		if (!TestNotNull(TEXT("Restored child asset"), Child)) return false;
+	}
+	const FString File = FPaths::ProjectDir() / TEXT("Scripts") / (Asset->GetPackage()->GetName().Mid(1) + TEXT(".h"));
+	const FDateTime OriginalStamp = IFileManager::Get().GetTimeStamp(*File);
+	const FString InitialType = Asset->CppType;
+	const auto* Registry = Asset->GetClass();
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	if (!TestTrue(TEXT("Open existing struct asset type"), Editors->OpenEditorForAsset(Asset))) return false;
+	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Asset); };
+	auto* Instance = Editors->FindEditorForAsset(Asset, false);
+	if (!TestTrue(TEXT("Open specialized editor"), Instance && Instance->GetEditorName() == TEXT("ClingScriptStructEditor"))) return false;
+	auto* Editor = static_cast<FClingStructEditor*>(Instance);
+	const auto Check = [&](const TCHAR* Label, bool bCondition)
+	{
+		if (TestTrue(Label, bCondition)) return true;
+		if (!Editor->Error.IsEmpty()) AddError(Editor->Error);
+		return false;
+	};
+	auto Capture = [&](const TCHAR* Name)
+	{
+		return !bScreenshot || ClingViewTest::Capture(Editor->ActiveTab.Pin()->GetContent(), ScreenshotDir, Name);
+	};
+	if (!Check(TEXT("Original Details view"), Editor->Details && !Editor->bText)) return false;
+	Editor->Switch(true);
+	if (!Check(TEXT("Switch to USTRUCT source"), Editor->bText && Editor->Code)) return false;
+	const FString Initial = Editor->Code->GetText().ToString();
+	if (!Check(TEXT("Mirrored type and dependency names"), Initial.Contains(TEXT("USTRUCT(BlueprintType)")) &&
+		Initial.Contains(TEXT("TArray<FCombatHit_")) && Initial.Contains(TEXT("> Hits;")))) return false;
+	Editor->Search->SetText(FText::FromString(TEXT("FCombatHit_")));
+	if (!Check(TEXT("Find the nested type in source"), Editor->Code->GetTextWidget()->GetNumSearchResults() == 1)) return false;
+	Editor->Switch(false);
+	if (!Check(TEXT("Inspecting does not change generated type or create a draft"),
+		!FClingStructDocument::HasDraft(*Asset) && Asset->CppType == InitialType && !Editor->bText)) return false;
+	if (bReload)
+	{
+		TestTrue(TEXT("Restore field formatting and comments"), Initial.Contains(TEXT("/* damage */")) && Initial.Contains(TEXT("// 命中信息")));
+		TestEqual(TEXT("Restored numeric default"), Asset->Fields[0].InitialInteger, 23);
+		TestTrue(TEXT("Restore array kind and typed reference"), Asset->Fields[2].bArray && Asset->Fields[2].Struct.Get() == Child);
+		if (!InitialType.IsEmpty() && !Asset->IncludePath.IsEmpty())
+		{
+			Editor->Switch(true);
+			const auto Protected = [&](const FString& Candidate, const TCHAR* Expected)
+			{
+				Editor->Code->SetText(FText::FromString(Candidate));
+				Editor->Switch(false);
+				return Check(Expected, Editor->bText && Editor->Error.Contains(Expected) &&
+					Editor->Code->GetText().ToString() == Candidate && Asset->CppType == InitialType &&
+					Asset->Fields.Num() == 4 && Asset->Fields[0].Name == TEXT("Amount") &&
+					Asset->Fields[0].InitialInteger == 23 && Asset->Fields[2].Struct.Get() == Child);
+			};
+			if (!Protected(Initial.Replace(*InitialType, TEXT("FNewIdentity")), TEXT("Keep the published type")) ||
+				!Protected(Initial.Replace(TEXT(" Amount ="), TEXT(" Total =")), TEXT("Saved Blueprints may lose")) ||
+				!Protected(Initial.Replace(TEXT("FString> Tags"), TEXT("int32> Tags")), TEXT("requires a data migration"))) return false;
+			Editor->Discard();
+			if (!Check(TEXT("Discard unsafe edit restores original declaration"), Editor->Code->GetText().ToString() == Initial)) return false;
+			Editor->Switch(false);
+			UE_LOG(LogTemp, Display, TEXT("ClingStructViews protected=identity,rename,type_change restored=1"));
+		}
+	}
+	else
+	{
+		Editor->Switch(true);
+		const FString Source = Initial.Replace(TEXT("int32 Amount = 5;"), TEXT("int32   Amount = 17 /* damage */;"))
+			.Replace(TEXT("TArray<"), TEXT("// 命中信息\n    TArray<"))
+			.Replace(TEXT("};"), TEXT("\n    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    TArray<FString> Tags;\n};"));
+		Editor->Code->SetText(FText::FromString(Source));
+		Editor->Switch(false);
+		if (!Check(TEXT("Apply text to the same definition"), !Editor->bText && Asset->GetClass() == Registry &&
+			Asset->Fields.Num() == 4 && Asset->Fields[0].InitialInteger == 17 &&
+			Asset->Fields[2].Struct.Get() == Child && Asset->Fields[2].bArray &&
+			Asset->Fields[3].Type == EClingStructField::String && Asset->Fields[3].bArray)) return false;
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingViewTestUndo")) && !bExample && FApp::IsUnattended())
+		{
+			if (!Check(TEXT("Undo conversion restores the exact draft"), GEditor->UndoTransaction() &&
+				Editor->bText && Editor->Code && Editor->Code->GetText().ToString() == Source &&
+				Asset->Fields.Num() == 3 && Asset->Fields[0].InitialInteger == 5)) return false;
+			if (!Check(TEXT("Redo conversion restores Details and nested reference"), GEditor->RedoTransaction() &&
+				!Editor->bText && !FClingStructDocument::HasDraft(*Asset) && Asset->Fields.Num() == 4 &&
+				Asset->Fields[0].InitialInteger == 17 && Asset->Fields[2].Struct.Get() == Child)) return false;
+			UE_LOG(LogTemp, Display, TEXT("ClingStructViews undo=5 redo=17 child=restored"));
+		}
+		Editor->Switch(true);
+		TestEqual(TEXT("Lossless field round trip"), Editor->Code->GetText().ToString(), Source);
+		Editor->Switch(false);
+		Asset->Modify();
+		Asset->Fields[0].InitialInteger = 23;
+		Asset->PostEditChange();
+		Editor->Switch(true);
+		const FString Updated = Source.Replace(TEXT("17 /* damage */"), TEXT("23 /* damage */"));
+		if (!Check(TEXT("Changing a field patches its literal only"), Editor->Code->GetText().ToString() == Updated)) return false;
+		auto Reject = [&](const TCHAR* Why, const FString& Invalid)
+		{
+			Editor->Code->SetText(FText::FromString(Invalid));
+			Editor->Switch(false);
+			return Check(Why, Editor->bText && !Editor->Error.IsEmpty() && Editor->Code->GetText().ToString() == Invalid &&
+				Asset->Fields.Num() == 4 && Asset->Fields[0].InitialInteger == 23 && Asset->Fields[2].Struct.Get() == Child);
+		};
+		if (!Reject(TEXT("No unknown dependency"), Updated.Replace(TEXT("FCombatHit_"), TEXT("FUnknown_"))) ||
+			!Reject(TEXT("No duplicate fields"), Updated.Replace(TEXT(" Tags;"), TEXT(" Amount;"))) ||
+			!Reject(TEXT("No C++ keyword as a field"), Updated.Replace(TEXT(" Tags;"), TEXT(" for;"))) ||
+			!Reject(TEXT("Do not run C++ expressions as defaults"), Updated.Replace(TEXT("23 /* damage */"), TEXT("Compute()"))) ||
+			!Reject(TEXT("No dropped declarations"), Updated.Replace(TEXT("};"), TEXT("void Run();\n};")))) return false;
+		FText Message;
+		TArray<FString> Headers;
+		if (!Check(TEXT("No stale export while an edit is unfinished"),
+			!Asset->PreviewHeadersForTest(Headers, Message) && Message.ToString().Contains(TEXT("draft")))) return false;
+		Editor->Discard();
+		TestEqual(TEXT("Restore latest field projection"), Editor->Code->GetText().ToString(), Updated);
+		Editor->Switch(false);
+		FClingStructDocument::Edit(*Child, TEXT("/* editing dependency */"));
+		if (!Check(TEXT("A dependent export sees a pending child edit"),
+			!Asset->PreviewHeadersForTest(Headers, Message) && Message.ToString().Contains(Child->GetName()))) return false;
+		FClingStructDocument::Discard(*Child);
+	}
+	FText Reason;
+	TArray<FString> Headers;
+	if (!Check(TEXT("Collapsed field summaries match C++ types"),
+		ClingScriptStructPrivate::DisplayType(Asset->Fields[3]) == TEXT("TArray<FString>") &&
+		ClingScriptStructPrivate::DisplayType(Asset->Fields[2]).StartsWith(TEXT("TArray<FCombatHit_")))) return false;
+	if (!Asset->PreviewHeadersForTest(Headers, Reason)) { AddError(Reason.ToString()); return false; }
+	if (!Check(TEXT("Two native UHT inputs, in dependency order"), Headers.Num() == 2 &&
+		Headers[0].Contains(Child->GetName() + TEXT(".generated.h")) &&
+		Headers[1].Contains(Child->GetPackage()->GetName().Mid(1) + TEXT(".h")) &&
+		Headers[1].Contains(Asset->GetName() + TEXT(".generated.h")) &&
+		Headers[1].Contains(TEXT("int32 Amount = 23;")) && Headers[1].Contains(TEXT("TArray<FString> Tags;")))) return false;
+	TestTrue(TEXT("Fields screenshot"), Capture(TEXT("struct-fields.png")));
+	Editor->Switch(true);
+	TestTrue(TEXT("Structure screenshot"), Capture(TEXT("struct-source.png")));
+	Editor->Switch(false);
+	TestEqual(TEXT("View changes never write the mirrored header"), IFileManager::Get().GetTimeStamp(*File), OriginalStamp);
+	if (bExample)
+	{
+		if (!Check(TEXT("Save both assets"), Save(Child) && Save(Asset))) return false;
+		UE_LOG(LogTemp, Display, TEXT("ClingStructViews fixture=%s"), *Asset->GetPathName());
+	}
+	UE_LOG(LogTemp, Display, TEXT("ClingStructViews reload=%d data_asset=%s child=%s fields=%d headers=%d"),
+		bReload, *Asset->GetName(), *Child->GetName(), Asset->Fields.Num(), Headers.Num());
+	if (bReload && FParse::Param(FCommandLine::Get(), TEXT("ClingStructViewCompile")))
+	{
+		Editor->Switch(true);
+		const auto OriginalWidget = Editor->Code;
+		const FTextLocation Cursor(6, 5);
+		Editor->Code->GoTo(Cursor);
+		Editor->OnKey(FGeometry(), FKeyEvent(EKeys::F7, FModifierKeysState(), 0, false, 0, 0));
+		if (!Check(TEXT("Export mirrored headers from the text view"), Editor->Error.IsEmpty() &&
+			Editor->bText && Editor->Code == OriginalWidget && Editor->Code->GetCursorLocation() == Cursor &&
+			!Editor->RequestStatus.IsEmpty() && FPaths::FileExists(File) && !Asset->CppType.IsEmpty() && !Child->CppType.IsEmpty())) return false;
+		const FString Root = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
+		const FString Owner = Root + Asset->CppType.Mid(1);
+		const FString Nested = Root + Child->CppType.Mid(1);
+		const double Deadline = FPlatformTime::Seconds() + 300.;
+		const FString ChildPath = Child->GetPathName();
+		AddCommand(new FFunctionLatentCommand([this, Deadline, Owner, Nested, Reload, ChildPath]()
+		{
+			const auto State = ClingFileScripts::GetStatus();
+			if (State.Phase == TEXT("active"))
+			{
+				auto* Native = FindObject<UScriptStruct>(nullptr, *Owner);
+				auto* Element = FindObject<UScriptStruct>(nullptr, *Nested);
+				if (!TestTrue(TEXT("Two Blueprint usable native script structs"), Native && Element &&
+					!Native->IsA<UUserDefinedStruct>() && UEdGraphSchema_K2::IsAllowableBlueprintVariableType(Native))) return true;
+				auto* Values = FindFProperty<FArrayProperty>(Native, TEXT("Hits"));
+				auto* Inner = Values ? CastField<FStructProperty>(Values->Inner) : nullptr;
+				auto* Tags = FindFProperty<FArrayProperty>(Native, TEXT("Tags"));
+				auto* Amount = FindFProperty<FIntProperty>(Native, TEXT("Amount"));
+				auto* Label = FindFProperty<FStrProperty>(Native, TEXT("Label"));
+				if (!TestTrue(TEXT("Text-authored array and original dependency"), Inner && Inner->Struct == Element &&
+					Tags && CastField<FStrProperty>(Tags->Inner) && Amount && Label)) return true;
+				FStructOnScope Value(Native);
+				const int32 Default = Amount->GetPropertyValue_InContainer(Value.GetStructMemory());
+				if (!TestEqual(TEXT("Text and Details default survived UHT"), Default, 23) ||
+					!TestEqual(TEXT("String default survived UHT"), Label->GetPropertyValue_InContainer(Value.GetStructMemory()), FString(TEXT("Hit")))) return true;
+				UE_LOG(LogTemp, Display, TEXT("ClingStructViews native=%s generation=%s Amount=%d array=%s"),
+					*Owner, *State.ActiveGeneration, Default, *Inner->Struct->GetPathName());
+				if (FParse::Param(FCommandLine::Get(), TEXT("ClingStructViewSaveCompiled")))
+				{
+					auto* ParentAsset = LoadObject<UClingScriptStruct>(nullptr, *Reload);
+					auto* ChildAsset = LoadObject<UClingScriptStruct>(nullptr, *ChildPath);
+					TestTrue(TEXT("Save compiled struct fixtures"), ParentAsset && ChildAsset && Save(ChildAsset) && Save(ParentAsset));
+				}
+				return true;
+			}
+			if (State.Phase.EndsWith(TEXT("_failed")) || State.Phase == TEXT("migration_required") ||
+				State.Phase == TEXT("configuration_required") || FPlatformTime::Seconds() >= Deadline)
+			{
+				AddError(State.Phase + TEXT(" ") + State.Message);
+				return true;
+			}
+			return false;
+		}));
+	}
 	return true;
 }
 #endif

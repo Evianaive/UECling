@@ -317,7 +317,7 @@ void SClingScriptViews::ShowText()
 		+ SVerticalBox::Slot().FillHeight(1)
 		[
 			SAssignNew(Code, SCppMultiLineEditableTextBox)
-			.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForSource())
+			.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
 			.ClearKeyboardFocusOnCommit(false)
 			.Text(FText::FromString(FClingScriptDocument::Read(*Asset)))
 			.AutoWrapText(false)
@@ -444,7 +444,7 @@ void SClingScriptViews::ShowSelection()
 	if (M->bMethod)
 	{
 		Editor = SAssignNew(Code, SCppMultiLineEditableTextBox)
-			.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForSource())
+			.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
 			.ClearKeyboardFocusOnCommit(false)
 			.Text(Value).AutoWrapText(false).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
 	}

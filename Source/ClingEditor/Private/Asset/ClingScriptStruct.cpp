@@ -1,4 +1,6 @@
 #include "Asset/ClingScriptStruct.h"
+#include "Asset/ClingStructDocument.h"
+#include "CppHighLight/ClingScriptKeywords.h"
 
 #include "Asset/ClingTypedScriptSource.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -21,7 +23,7 @@ namespace ClingScriptStructPrivate
 {
 bool IsIdentifier(const FString& Value)
 {
-	if (Value.IsEmpty() || Value.Len() > 96 || Value.Contains(TEXT("__"))) return false;
+	if (Value.IsEmpty() || Value.Len() > 96 || Value.Contains(TEXT("__")) || ClingScriptSyntax::IsKeyword(Value)) return false;
 	for (int32 Index = 0; Index < Value.Len(); ++Index)
 	{
 		const TCHAR C = Value[Index];
@@ -143,6 +145,7 @@ FString FieldDeclaration(const FClingStructField& Field, FString& Type)
 // Each definition owns a single UHT input. Keep previous include paths as non-reflected aliases on moves.
 struct FClingStructExport
 {
+	bool bRequireAppliedText = false;
 	struct FOutput
 	{
 		FString Type;
@@ -288,6 +291,8 @@ struct FClingStructExport
 	{
 		using namespace ClingScriptStructPrivate;
 		const FString Package = Asset.GetPackage()->GetName();
+		if (bRequireAppliedText && Asset.bHasDeclarationDraft)
+			return Fail(TEXT("Apply or discard the C++ draft before exporting ") + Package);
 		if (Visiting.Contains(&Asset)) return Fail(TEXT("Circular struct dependency at ") + Package);
 		Visiting.Add(&Asset);
 		if (!Asset.DefinitionId.IsValid() || !Asset.IsAsset() || !Package.StartsWith(TEXT("/Game/"), ESearchCase::CaseSensitive)
@@ -420,9 +425,38 @@ EDataValidationResult UClingScriptStruct::IsDataValid(FDataValidationContext& Co
 	return Parent == EDataValidationResult::Invalid ? Parent : EDataValidationResult::Valid;
 }
 
+bool UClingScriptStruct::ValidateDeclaration(const FString& Type, const TMap<FName, FString>& ProposedFields, FString& Error) const
+{
+	if (bPublished && Type != PublishedType)
+	{
+		Error = TEXT("Keep the published type ") + PublishedType;
+		return false;
+	}
+	FClingStructExport Plan;
+	if (Plan.CheckSavedFields(*this, Type, ProposedFields)) return true;
+	Error = Plan.Error.ToString();
+	return false;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+bool UClingScriptStruct::PreviewHeadersForTest(TArray<FString>& Text, FText& Error) const
+{
+	FClingStructExport Plan;
+	Plan.bRequireAppliedText = true;
+	if (!Plan.Visit(*this) || !Plan.CheckProject())
+	{
+		Error = Plan.Error;
+		return false;
+	}
+	for (const auto& Header : Plan.Sources) Text.Add(Header.Text);
+	return true;
+}
+#endif
+
 bool UClingScriptStruct::GenerateHeaders(FText& Error)
 {
 	FClingStructExport Plan;
+	Plan.bRequireAppliedText = true;
 	if (!Plan.Visit(*this) || !Plan.CheckProject())
 	{
 		Error = Plan.Error;

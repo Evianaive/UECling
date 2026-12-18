@@ -10,6 +10,35 @@
 4. 将本目录的 `Probe/` 和 `Rules/` 复制到项目 `Scripts/` 下。编译成功后可在 C++ 中调用 `UStructMirrorProbe::Evaluate()`。按下表的初始值，结果为 `(37 + 5) * 2 = 84`。示例类只用于验证两种调用方式。
 5. 脚本类型在正式包注册后，普通蓝图可以使用对应的原生结构体变量。启动早于脚本注册的地图不在本次验证范围内。
 
+### 字段面板与 C++ 声明
+
+双击现有的 **Cling Script Struct**，可以在 **Fields** 和 **C++ Source** 之间切换。前者沿用 UE 的 Details 面板，后者显示资产的 `USTRUCT` 声明。普通 UE Structure 资产仍由引擎原来的编辑器处理。
+
+- 从 **Fields** 进入源码时，编辑器将字段投影为可编辑的声明，保留此前写在资产里的注释和格式。已有定义保持原来的字段、类型名与依赖引用。
+- 从源码回到 **Fields** 时应用有效的声明。未结束的注释、未知嵌套类型、重复字段和无法映射的成员会留在源码视图。可以保存草稿，也可以点 **Discard draft** 返回已有字段。
+- 只切换视图不会生成磁盘文件。点 **Compile Script Struct** 才会走原来的项目查重、镜像头导出、UHT 和 Worker 流程。自身或依赖资产存在待应用的草稿时会停止导出，并标明具体资产。
+- 头文件路径、依赖 include 和 `generated.h` 由导出器管理。源码视图只编辑结构体定义，资产中的注释无需写进生成文件。不要手动编辑 `Scripts/Game` 下由插件生成的头。
+- 在源码里按 **Ctrl+F** 查找，**F3** 或 **Shift+F3** 跳转，**Esc** 清空查找，**F7** 编译。编译请求发出后保留当前文本和光标，构建结果见 **Script Build Status**。
+- 已经保存的类型和字段有保护。直接修改类型名、删除或重命名原字段、更改数组元素类型等操作会在应用文本时失败，原始输入保留在草稿里。字段改名需要已有的重定向规则。
+
+例如一个含命中数组的定义可以写成下面这样。项目中需先存在对应的 `FCombatHit` 定义。编辑器据此找回软引用，类型不唯一时拒绝猜测。
+
+```cpp
+USTRUCT(BlueprintType)
+struct FCombatDamage
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Script")
+    int32 Amount = 23;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Script")
+    TArray<FCombatHit> Hits;
+};
+```
+
+目前结构体视图接受原字段面板能表达的单值和一层 `TArray`，可自定义的初值为标量 `int32` 与 `FString`。脚本函数在 [Script Blueprint](../../ScriptBlueprint.zh-CN.md) 中编辑。已保存且生成过的字段继续执行原有迁移检查。
+
 | Content 资产 | 字段 | 脚本中使用的头 | C++ 类型 |
 | --- | --- | --- | --- |
 | `Combat/Damage` | Amount 为 Int32，初值 37。Label 为 String | `Game/Combat/Damage.h` | `FCombatDamage` |
@@ -62,4 +91,17 @@ Hit.Amount += Display.Count;
 - 编译期间仍由现有 Worker 和 UHT 处理。编译失败时请看构建诊断。定义的保存、头文件写出与类型注册是不同步骤。新增或修改结构体可能进入 `migration_required`，此时旧资产仍使用原类型，临时包不应用作持久引用。
 - 不支持直接替换已加载蓝图的数据布局、自动迁移字段改名或删除、自动清理重定向头、打包和启动期资产加载保护。旧的 Cling Script Blueprint 方法面板仍保留原先的字段白名单。本实验对接文件脚本和普通 UE 蓝图。
 
-自动化入口为 `UECling.ScriptStruct.Mirror`。仅在专用空白工程中传入 `-ClingStructMirrorTest`，测试会创建上述资产及 `/Game/Proof/BP_StructHolder`。第二次加 `-ClingStructReload` 复验持久化。放入示例源码后再加 `-ClingStructConsumer` 检查跨文件调用和反射调用。使用 `-ClingStructEditor` 还会打开和关闭资产编辑器并检查编译按钮。涉及改名和保存新布局的实验使用独立工程快照。
+## 复测
+
+在独立测试工程中使用 `-Unattended -NullRHI -NoSound -ClingScriptMethodTest -ExecCmds="Automation RunTests UECling.ScriptStruct.Views" -TestExit="Automation Test Queue Empty"`。默认只验证编辑、字段与文本的往返、草稿保护和头文件预览。不要用已有的业务资产作为测试输入。
+
+| 附加参数 | 用途 |
+| --- | --- |
+| `-ClingViewTestUndo` | 在临时定义上验证跨视图撤销与重做 |
+| `-ClingStructViewExample` | 在项目的 `/Game/Combat` 保存两份有依赖关系的示例，日志输出主资产路径 |
+| `-ClingStructViewReload=<主资产对象路径>` | 在新进程打开上一步生成的示例并核对软引用和注释 |
+| 再加 `-ClingStructViewCompile` | 在源码编辑器内用 F7 生成真实头文件，检查 UHT 注册的类型、数组及默认值 |
+| 再加 `-ClingStructViewSaveCompiled` | 注册成功后保存两份已编译示例。下次重新打开时自动验证已发布字段保护 |
+| `-ClingViewScreenshots=<目录>` | 将 `-NullRHI` 替换为 `-RenderOffscreen -d3d11`，保存两个 Slate 视图 |
+
+原有镜像自动化入口为 `UECling.ScriptStruct.Mirror`。仅在专用空白工程中传入 `-ClingStructMirrorTest`，测试会创建上述资产及 `/Game/Proof/BP_StructHolder`。第二次加 `-ClingStructReload` 复验持久化。放入示例源码后再加 `-ClingStructConsumer` 检查跨文件调用和反射调用。使用 `-ClingStructEditor` 还会打开和关闭资产编辑器并检查编译按钮。涉及改名和保存新布局的实验使用独立工程快照。

@@ -12,6 +12,7 @@
 
 #include "Asset/ClingNotebookAssetTypeActions.h"
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
+#include "Asset/ClingStructEditor.h"
 #include "Asset/ClingTypedScriptAssetTypeActions.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "AssetToolsModule.h"
@@ -345,6 +346,10 @@ void FClingEditorModule::RegisterAssetActions()
 	TSharedPtr<IAssetTypeActions> ScriptBlueprintAction = MakeShareable(new FClingScriptBlueprintAssetTypeActions);
 	AssetTools.RegisterAssetTypeActions(ScriptBlueprintAction.ToSharedRef());
 	RegisteredAssetActions.Add(ScriptBlueprintAction);
+
+	TSharedRef<IAssetTypeActions> StructAction = MakeShared<FClingStructActions>();
+	AssetTools.RegisterAssetTypeActions(StructAction);
+	RegisteredAssetActions.Add(StructAction);
 
 	TSharedRef<IAssetTypeActions> TypedScriptAction = MakeShared<FClingTypedScriptAssetTypeActions>();
 	AssetTools.RegisterAssetTypeActions(TypedScriptAction);

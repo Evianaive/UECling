@@ -7,13 +7,11 @@
 #include "ClingScriptBlueprint.h"
 #include "Editor.h"
 #include "Engine/World.h"
-#include "Framework/Application/SlateApplication.h"
+#include "Asset/ClingViewTestUtils.h"
 #include "GameFramework/Actor.h"
-#include "ImageUtils.h"
 #include "ISinglePropertyView.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
-#include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/ScopeExit.h"
 #include "PropertyHandle.h"
@@ -25,7 +23,6 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Widgets/Input/SEditableTextBox.h"
-#include "Widgets/SWindow.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptViewsTest, "UECling.ScriptBlueprint.TwoViews",
@@ -71,19 +68,7 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 	};
 	const auto Capture = [&](const TCHAR* File)
 	{
-		if (!bScreenshot) return true;
-		auto& Slate = FSlateApplication::Get();
-		auto Window = Slate.FindWidgetWindow(Views.ToSharedRef());
-		if (!Window) return false;
-		Window->Resize(FVector2D(1340, 850));
-		Slate.ForceRedrawWindow(Window.ToSharedRef());
-		Slate.ForceRedrawWindow(Window.ToSharedRef());
-		TArray<FColor> Pixels;
-		FIntVector Size(0, 0, 0);
-		if (!Slate.TakeScreenshot(Views.ToSharedRef(), Pixels, Size)) return false;
-		TArray64<uint8> PNG;
-		FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, PNG);
-		return FFileHelper::SaveArrayToFile(PNG, *(ScreenshotDir / File));
+		return !bScreenshot || ClingViewTest::Capture(Views.ToSharedRef(), ScreenshotDir, File);
 	};
 	const auto Select = [&](const TCHAR* Member)
 	{
