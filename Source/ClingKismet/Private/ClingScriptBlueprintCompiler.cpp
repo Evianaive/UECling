@@ -35,9 +35,6 @@ void FClingScriptBlueprintCompiler::CreateClassVariablesFromBlueprint()
 void FClingScriptBlueprintCompiler::CreateFunctionList()
 {
 	Super::CreateFunctionList();
-
-	// Test case: Add a function "foo()" returning int32
-	UClingScriptBlueprint* ScriptBP = ClingScriptBlueprint();
 }
 
 void FClingScriptBlueprintCompiler::FinishCompilingClass(UClass* Class)

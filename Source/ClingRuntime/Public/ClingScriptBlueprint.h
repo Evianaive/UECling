@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/Blueprint.h"
+#include "ClingMethodSignature.h"
 #include "ClingScriptBlueprintGeneratedClass.h"
 #include "ClingScriptBlueprint.generated.h"
 
@@ -10,22 +11,34 @@
 // Keep the previous generation callable while the user is typing or fixing errors.
 struct FClingMethodProgram
 {
-	struct FMethod
+	struct FMethod : FClingMethodSignature
 	{
-		FString Name;
+		FMethod(const FClingMethodSignature& Signature, FString InBody, int32 InLine)
+			: FClingMethodSignature(Signature), Body(MoveTemp(InBody)), Line(InLine) {}
 		FString Body;
 		int32 Line = 1;
 	};
 	FString Includes;
 	TArray<TPair<FString, FString>> Fields;
 	TArray<FMethod> Methods;
+	TMap<FString, FClingMethodInterface> Interfaces;
 };
 
 struct FClingMethodBinding
 {
-	using FEntry = int32 (*)(UObject*, int32, void**);
+	// Only pointers to live, initialized values cross the DLL boundary.
+	using FInvoke = void (*)(UObject*, void**, void**, void*);
+	struct FEntry
+	{
+		FClingMethodSignature Signature;
+		FInvoke Invoke = nullptr;
+	};
+	bool bReady = false;
 	FGuid Revision;
 	TMap<FName, FEntry> Entries;
+	// Size and alignment from the actual C++ compiler for every transmitted type.
+	TMap<FString, FIntPoint> Layouts;
+	TMap<FString, FClingMethodInterface> Interfaces;
 	TArray<TPair<FName, FString>> Fields;
 };
 #endif
@@ -61,6 +74,8 @@ public:
 #endif
 
 #if WITH_EDITOR
+	// A Worker result must not replace code or property storage still borrowed by an active native call.
+	static bool CanCompileMethods(FString& Error);
 	bool CompileMethod(FString& Error);
 	bool PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const;
 	bool PublishMethods(FClingMethodBinding&& Candidate, FString& Error);
@@ -78,6 +93,14 @@ public:
 	static bool ValidateGeneratedClass(const UClass* InClass);
 
 private:
+	friend class UClingBlueprintFunctionLibrary;
+	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
+		TArray<void*>& Fields, TArray<const FClingMethodBinding::FEntry*>& Functions, FString& Error) const;
+	static bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
+		void** Fields, void** Inputs, void* Result, FString& Error);
+	bool InvokeMethodFrame(UObject* Instance, UFunction* Function, TConstArrayView<FProperty*> Properties,
+		TArrayView<void*> Values, FString& Error) const;
+
 	// Session-only. Never persist a code address or property offsets in an asset.
 	const FClingMethodBinding* ActiveBinding() const;
 	FClingMethodBinding Binding;

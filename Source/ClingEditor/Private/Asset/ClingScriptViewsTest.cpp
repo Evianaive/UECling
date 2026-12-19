@@ -4,6 +4,8 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/SClingScriptViews.h"
+#include "Asset/SClingMethodForm.h"
+#include "Widgets/Input/SEditableTextBox.h"
 #include "ClingScriptBlueprint.h"
 #include "Editor.h"
 #include "Engine/World.h"
@@ -53,6 +55,12 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 			bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn));
 	}
 	if (!TestNotNull(TEXT("Blueprint fixture"), BP)) return false;
+	if (!bReload)
+	{
+		// Exercise the original Evaluate-only asset projection and its undo history.
+		BP->MethodDocument.Reset();
+		BP->SourceCode = TEXT("return Value * 2;");
+	}
 	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
 	if (!TestTrue(TEXT("Open Script Blueprint"), Editors->OpenEditorForAsset(BP))) return false;
 	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
@@ -86,6 +94,12 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 	{
 		Views->BeginAdd(Section);
 		if (!Views->NewName) return false;
+		if (Section == SClingScriptViews::Functions)
+		{
+			if (!Views->MethodForm) return false;
+			Views->MethodForm->SetReturn(TEXT("int32"));
+			Views->MethodForm->AddParameter({TEXT("int32"), TEXT("Value")});
+		}
 		Views->NewName->SetText(FText::FromString(Member));
 		Views->AddMember();
 		return Check(Member, Views->Selected == Member && Views->Doc.Find(Member));
@@ -301,6 +315,9 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));
 	if (!TestNotNull(TEXT("Blueprint fixture"), BP.Get())) return false;
 	const TMap<FString, FString> Values = {
+		{ TEXT("uint8"), TEXT("255") }, { TEXT("int64"), TEXT("9007199254740995") },
+		{ TEXT("FText"), TEXT("FText::FromString(TEXT(\"Combat\"))") },
+		{ TEXT("FColor"), TEXT("FColor(255, 1, 2, 128)") }, { TEXT("FVector2D"), TEXT("FVector2D(4, 6)") },
 		{ TEXT("int32"), TEXT("-42") }, { TEXT("bool"), TEXT("true") },
 		{ TEXT("float"), TEXT("0.75") }, { TEXT("double"), TEXT("-1.25") },
 		{ TEXT("FName"), TEXT("FName(TEXT(\"Boss\"))") }, { TEXT("FString"), TEXT("TEXT(\"击中\\nHit\")") },
@@ -319,8 +336,13 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 	for (const auto& Pair : Values)
 	{
 		const FString Key = TEXT("Draft_") + Pair.Key;
-		if (!Parse(Doc.Append(Pair.Key, Key, false)) || !Parse(Doc.Replace(*Doc.Find(Key), Pair.Value))) return false;
+		if (!Parse(Doc.AppendField(Pair.Key, Key)) || !Parse(Doc.Replace(*Doc.Find(Key), Pair.Value))) return false;
 	}
+	if (!Parse(Doc.Text.Left(Doc.InsertAt) + TEXT(
+		"\tUFUNCTION(BlueprintPure)\n"
+		"\tint32 ReadDefaults(int32 Value) const { return Draft_bool && Draft_int64 == 9007199254740995LL\n"
+		"\t\t&& Draft_FText.ToString() == TEXT(\"Combat\") && Draft_FVector2D.Y == 6\n"
+		"\t\t? Value + Draft_FColor.A + Draft_uint8 : -1; }\n};\n"))) return false;
 	FClingScriptDocument::SetDraft(*BP, Doc.Text);
 	auto Views = SNew(SClingScriptViews, BP.Get());
 	for (const auto& Pair : Values)
@@ -332,7 +354,7 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 	TestTrue(TEXT("Inspecting widgets leaves text and Blueprint alone"), BP->MethodDraft == Doc.Text && BP->NewVariables.IsEmpty());
 	Views->Compile();
 	if (Views->bError) { AddError(Views->Status.ToString()); return false; }
-	TestEqual(TEXT("All nine properties installed"), BP->NewVariables.Num(), Values.Num());
+	TestEqual(TEXT("All literal properties installed"), BP->NewVariables.Num(), Values.Num());
 	for (const auto& Pair : Values)
 	{
 		const FName Key(*(TEXT("Draft_") + Pair.Key));
@@ -353,7 +375,96 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 	if (Views->bError) { AddError(Views->Status.ToString()); return false; }
 	for (int32 I = 0; I < VarGuids.Num(); ++I)
 		TestTrue(TEXT("Reordering source preserves GUID and field index"), VarGuids[I].VarGuid == BP->NewVariables[I].VarGuid);
+	int32 Result = 0;
+	TestTrue(TEXT("Worker reads reflected defaults through reordered members"),
+		BP->InvokeNamedMethod(BP->GeneratedClass->GetDefaultObject(), TEXT("ReadDefaults"), 1, Result) && Result == 384);
 	UE_LOG(LogTemp, Display, TEXT("ClingViews defaults=%d native property controls, CDO values and reordered fields verified"), Values.Num());
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptSignatureViewTest, "UECling.ScriptBlueprint.SignatureEditor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptSignatureViewTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		AddInfo(TEXT("Use -ClingScriptMethodTest for Slate and Worker tests."));
+		return true;
+	}
+	using EView = SClingScriptViews::EView;
+	const FString Name = TEXT("BP_Ability_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8);
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+		GetTransientPackage(), FName(*Name), RF_Transient | RF_Transactional, nullptr, GWarn));
+	if (!TestNotNull(TEXT("Script Blueprint"), BP)) return false;
+	TestFalse(TEXT("Factory starts with a clean empty class"), BP->bHasMethodDraft || BP->MethodDocument.Contains(TEXT("Evaluate")));
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	if (!TestTrue(TEXT("Open Script Blueprint"), Editors->OpenEditorForAsset(BP))) return false;
+	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
+	auto* Instance = Editors->FindEditorForAsset(BP, false);
+	if (!TestTrue(TEXT("Script toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingScriptBlueprintEditor"))) return false;
+	auto Views = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
+	if (!TestTrue(TEXT("Usable empty class"), Views && Views->Tree && !Views->Code && Views->Selected.IsEmpty())) return false;
+	Views->BeginAdd(SClingScriptViews::Functions);
+	if (!TestTrue(TEXT("New function form"), Views->MethodForm.IsValid())) return false;
+	auto Form = Views->MethodForm;
+	TestEqual(TEXT("No artificial input or result"), Form->Read().Declaration(), FString(TEXT("void ()")));
+	Form->NameBox->SetText(INVTEXT("CalculateDamage"));
+	Form->SetReturn(TEXT("double"));
+	Form->AddParameter({TEXT("float"), TEXT("Multiplier"), EClingParameterMode::Value, TEXT("1.5f")});
+	Form->AddParameter({TEXT("double"), TEXT("Base")});
+	Views->AddMember();
+	if (!TestTrue(TEXT("Bad default order leaves form open"), Views->bError && Views->MethodForm == Form &&
+		!BP->MethodDraft.Contains(TEXT("CalculateDamage")))) return false;
+	Form->MoveParameter(1, -1);
+	Form->AddParameter({TEXT("bool"), TEXT("Discarded")});
+	Form->RemoveParameter(2);
+	Views->AddMember();
+	if (!TestTrue(TEXT("Applied function to draft"), !Views->MethodForm && Views->Code && Views->Selected == TEXT("CalculateDamage"))) return false;
+	const FString Body = TEXT("\t\t// Damage uses the active multiplier.\n\t\treturn Base * Multiplier;");
+	Views->Code->SetText(FText::FromString(Body));
+	Views->SwitchTo(EView::Text);
+	const FString Original = BP->MethodDraft;
+	TestTrue(TEXT("Source matches preview"), Original.Contains(TEXT("double CalculateDamage(double Base, float Multiplier = 1.5f)")));
+	Views->SwitchTo(EView::Members);
+	Views->EditSignature(false);
+	if (!TestTrue(TEXT("Edit existing function"), Views->MethodForm.IsValid())) return false;
+	Views->MethodForm->AddParameter({TEXT("int32"), TEXT("Bonus"), EClingParameterMode::Value, TEXT("0")});
+	FString Screens;
+	const bool bScreen = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens);
+	if (bScreen) TestTrue(TEXT("Signature editor screenshot"), ClingViewTest::Capture(Views.ToSharedRef(), Screens, TEXT("EditSignature.png")));
+	Views->CancelSignature();
+	TestEqual(TEXT("Cancel made no edits"), BP->MethodDraft, Original);
+	Views->EditSignature(false);
+	Views->MethodForm->AddParameter({TEXT("int32"), TEXT("Bonus"), EClingParameterMode::Value, TEXT("0")});
+	Views->AddMember();
+	if (!TestTrue(TEXT("Body preserved by signature edit"), Views->Code && Views->Code->GetText().ToString() == Body)) return false;
+	Views->Code->SetText(FText::FromString(Body.Replace(TEXT("Multiplier;"), TEXT("Multiplier + Bonus;"))));
+	Views->Compile();
+	if (Views->bError)
+	{
+		AddError(Views->Status.ToString());
+		return false;
+	}
+	TestTrue(TEXT("Typed graph published"), BP->HasCompiledMethod() && BP->GeneratedClass->FindFunctionByName(TEXT("CalculateDamage")) &&
+		!BP->GeneratedClass->FindFunctionByName(TEXT("Evaluate")));
+	if (bScreen) TestTrue(TEXT("Method editor screenshot"), ClingViewTest::Capture(Views.ToSharedRef(), Screens, TEXT("TypedBody.png")));
+	Views->SwitchTo(EView::Text);
+	if (bScreen) TestTrue(TEXT("Full document screenshot"), ClingViewTest::Capture(Views.ToSharedRef(), Screens, TEXT("TypedSource.png")));
+	Views->SwitchTo(EView::Members);
+	Views->EditSignature(false);
+	if (!TestTrue(TEXT("Published name locked"), Views->MethodForm.IsValid() && Views->MethodForm->NameBox->IsReadOnly()))
+		return false;
+	Views->CancelSignature();
+	Views->BeginAdd(SClingScriptViews::Variables);
+	Views->NewName->SetText(INVTEXT("History"));
+	Views->FieldType->Type = TEXT("TArray<FVector>");
+	Views->AddMember();
+	if (!TestTrue(TEXT("Type outside the preset menu"), Views->Selected == TEXT("History") &&
+		Views->Doc.Find(TEXT("History")) && Views->Doc.Find(TEXT("History"))->Type == TEXT("TArray<FVector>"))) return false;
+	Views->Compile();
+	if (Views->bError) { AddError(Views->Status.ToString()); return false; }
+	return TestNotNull(TEXT("Published container property"), FindFProperty<FArrayProperty>(BP->GeneratedClass, TEXT("History")));
 }
 #endif

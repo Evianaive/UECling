@@ -12,6 +12,7 @@
 
 #include "Asset/ClingNotebookAssetTypeActions.h"
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
+#include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingStructEditor.h"
 #include "Asset/ClingTypedScriptAssetTypeActions.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -46,6 +47,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogClingStartupMap, Log, All);
 DEFINE_LOG_CATEGORY_STATIC(LogClingScriptReinstance, Log, All);
 
 FDelegateHandle StartupMapLoadHandle;
+FDelegateHandle BeforeScriptPlayHandle;
 TUniquePtr<FAutoConsoleCommand> ScriptCacheReinstanceCommand;
 const FName CachedScriptPackage(TEXT("/Script/UEClingCachedScripts"));
 
@@ -285,6 +287,7 @@ void FClingEditorModule::StartupModule()
 			TEXT("Apply a staged UECling script class layout by generation ID. Without an ID, use the published index."),
 			FConsoleCommandWithArgsDelegate::CreateStatic(&ReinstanceScriptCache));
 	}
+	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddStatic(&FClingScriptDocument::BeforePlay);
 	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
 	FClingCodeEditorStyle::Initialize();
 	
@@ -308,6 +311,8 @@ void FClingEditorModule::ShutdownModule()
 	ScriptCacheReinstanceCommand.Reset();
 	FEditorDelegates::OnEditorLoadDefaultStartupMap.Remove(StartupMapLoadHandle);
 	StartupMapLoadHandle.Reset();
+	FEditorDelegates::PreBeginPIE.Remove(BeforeScriptPlayHandle);
+	BeforeScriptPlayHandle.Reset();
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
 	UnregisterAssetActions();
 	FPropertyEditorModule* PropertyModule = FModuleManager::GetModulePtr<FPropertyEditorModule>("PropertyEditor");

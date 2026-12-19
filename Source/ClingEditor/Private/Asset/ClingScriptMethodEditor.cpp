@@ -4,6 +4,8 @@
 #include "Asset/ClingScriptDocument.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "EdGraphSchema_K2.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "K2Node_ClingMethodCall.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
@@ -11,6 +13,7 @@
 #include "Kismet2/Kismet2NameValidators.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "ScopedTransaction.h"
+#include "UObject/UObjectIterator.h"
 
 namespace ClingScriptMethodEditor
 {
@@ -40,7 +43,7 @@ bool MakePin(const FString& Type, FEdGraphPinType& Pin)
 	return true;
 }
 
-TArray<FString> Types()
+TArray<FString> LegacyFieldTypes()
 {
 	TArray<FString> Names;
 	for (const TCHAR* Type : { TEXT("int32"), TEXT("float"), TEXT("double"), TEXT("bool"), TEXT("FName"),
@@ -52,6 +55,32 @@ TArray<FString> Types()
 	return Names;
 }
 
+TArray<FString> FieldPresets()
+{
+	TArray<FString> Types = LegacyFieldTypes();
+	for (const TCHAR* Type : { TEXT("uint8"), TEXT("int64"), TEXT("FText"), TEXT("FVector2D"), TEXT("FColor"),
+		TEXT("FTransform"), TEXT("TObjectPtr<UObject>"), TEXT("TObjectPtr<AActor>"),
+		TEXT("TArray<FString>"), TEXT("TSet<FName>"), TEXT("TMap<FName, int32>") })
+	{
+		FEdGraphPinType Pin;
+		FString Error;
+		if (MakeFieldPin(Type, Pin, Error)) Types.Add(Type);
+	}
+	return Types;
+}
+
+bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
+{
+	if (Type.StartsWith(TEXT("TObjectPtr<"), ESearchCase::CaseSensitive) && Type.EndsWith(TEXT(">")))
+		return MakeMethodPin(Type.Mid(11, Type.Len() - 12) + TEXT("*"), Pin, Reason);
+	if (Type.Contains(TEXT("*")))
+	{
+		Reason = TEXT("Use TObjectPtr<T> for reflected object fields. Raw pointers are not allowed in stored data.");
+		return false;
+	}
+	return MakeMethodPin(Type, Pin, Reason);
+}
+
 bool IsMemberName(const FString& Name)
 {
 	bool bIdentifier = !Name.IsEmpty() && FChar::IsAlpha(Name[0]) && !Name.Contains(TEXT("__"));
@@ -61,23 +90,26 @@ bool IsMemberName(const FString& Name)
 	}
 	return bIdentifier && Name.Len() < FKismetNameValidator::GetMaximumNameLength() &&
 		!ClingScriptSyntax::IsKeyword(Name) &&
-		!Name.Equals(TEXT("Value"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) &&
+		!Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) &&
 		!Name.Equals(TEXT("None"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("FClingMethodView"), ESearchCase::IgnoreCase) &&
-		!Types().Contains(Name);
+		!Name.Equals(TEXT("FClingReadView"), ESearchCase::IgnoreCase) && Name != TEXT("ClingTarget") &&
+		!LegacyFieldTypes().Contains(Name);
 }
 
 bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error)
 {
 	FEdGraphPinType Pin;
-	if (!Asset.bNativeMethod || !MakePin(Type, Pin))
+	if (!Asset.bNativeMethod || !MakeFieldPin(Type, Pin, Error))
 	{
 		Error = TEXT("Select a supported Blueprint property type.");
 		return false;
 	}
-	if (!IsMemberName(Name) || Name.Equals(TEXT("Evaluate"), ESearchCase::IgnoreCase) ||
-		FKismetNameValidator(&Asset).IsValid(Name) != EValidatorResult::Ok)
+	const bool bLegacyConflict = Asset.MethodDocument.IsEmpty() && !Asset.bHasMethodDraft &&
+		(Name.Equals(TEXT("Value"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("Evaluate"), ESearchCase::IgnoreCase));
+	if (!IsMemberName(Name) || bLegacyConflict || FKismetNameValidator(&Asset).IsValid(Name) != EValidatorResult::Ok)
 	{
-		Error = TEXT("Use a new C++ field name. Self, Value and Evaluate are reserved.");
+		Error = bLegacyConflict ? TEXT("Value and Evaluate belong to the legacy entry point.") :
+			TEXT("Use a unique, non-reserved C++ member name.");
 		return false;
 	}
 	FScopedTransaction Edit(INVTEXT("Add Script Blueprint property"));
@@ -93,82 +125,223 @@ bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& 
 	return true;
 }
 
-// Persist a normal K2 function graph. Its only call goes through UHT's real
-// native thunk. No function pointer is stored in a graph pin or bytecode.
-static bool CreateForwarder(UClingScriptBlueprint& Asset, FName Name)
+static UEdGraph* FindGraph(const UClingScriptBlueprint& Asset, FName Name)
 {
-	const bool bEvaluate = Name == TEXT("Evaluate");
-	if (!FBlueprintEditorUtils::IsGraphNameUnique(&Asset, Name) ||
-		(Asset.ParentClass && Asset.ParentClass->FindFunctionByName(Name))) return false;
+	for (UEdGraph* Graph : Asset.FunctionGraphs)
+		if (Graph && Graph->GetFName() == Name) return Graph;
+	return nullptr;
+}
+
+static FString GraphDeclaration(const FClingMethodSignature& Method)
+{
+	return FString(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration() + TEXT(" | ") + Method.Category;
+}
+
+static bool Matches(UEdGraph& Graph, const FClingMethodSignature& Method, bool& bOwned)
+{
+	bOwned = false;
+	TArray<UK2Node_CallFunction*> Calls;
+	Graph.GetNodesOfClass(Calls);
+	if (Calls.Num() != 1 || Graph.Nodes.Num() != 3) return false;
+	UK2Node_CallFunction* Call = Calls[0];
+	UFunction* Target = Call->GetTargetFunction();
+	if (!Target || Target->GetOuterUClass() != UClingBlueprintFunctionLibrary::StaticClass()) return false;
+	if (auto* Typed = Cast<UK2Node_ClingMethodCall>(Call))
+	{
+		bOwned = Target->GetFName() == GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingFrame);
+		return bOwned && Typed->Declaration.Equals(GraphDeclaration(Method), ESearchCase::CaseSensitive);
+	}
+	bOwned = Target->GetFName() == GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingMethod) ||
+		Target->GetFName() == GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingNamedMethod);
+	return bOwned && Method.IsLegacy() && Method.Parameters[0].Name == TEXT("Value") &&
+		Method.Parameters[0].Default.IsEmpty() && Method.Category.IsEmpty() && !Method.bConst && !Method.bPure;
+}
+
+bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FString& Error)
+{
+	for (const auto& Method : Methods)
+	{
+		const FName Name(*Method.Name);
+		UEdGraph* Graph = FindGraph(Asset, Name);
+		if (!Graph)
+		{
+			if (FBlueprintEditorUtils::IsGraphNameUnique(&Asset, Name) &&
+				(!Asset.ParentClass || !Asset.ParentClass->FindFunctionByName(Name))) continue;
+			Error = TEXT("This function name is already in use: ") + Method.Name;
+			return false;
+		}
+		bool bOwned = false;
+		if (Matches(*Graph, Method, bOwned)) continue;
+		if (!bOwned)
+		{
+			Error = TEXT("Cannot replace a graph with custom nodes: ") + Method.Name;
+			return false;
+		}
+		// Recompiling a dependency must not silently disconnect a caller's pins.
+		// Look for both in-memory dependencies and packages not loaded here.
+		TArray<UBlueprint*> Dependents;
+		FBlueprintEditorUtils::GetDependentBlueprints(&Asset, Dependents);
+		TArray<FName> Users;
+		auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		const FName Package = Asset.GetOutermost()->GetFName();
+		const bool bPersistent = Asset.GetOutermost() != GetTransientPackage() && !Asset.HasAnyFlags(RF_Transient) && Asset.IsAsset();
+		if (bPersistent)
+		{
+			Registry.GetReferencers(Package, Users);
+			Users.Remove(Package);
+		}
+		// Newly wired, unsaved nodes need not be in CachedDependents yet.
+		for (TObjectIterator<UK2Node_CallFunction> It; It; ++It)
+		{
+			if (It->IsTemplate() || It->FunctionReference.GetMemberName() != Name) continue;
+			const UFunction* Target = It->GetTargetFunction();
+			if (Target && Target->GetOuterUClass()->ClassGeneratedBy == &Asset)
+			{
+				Users.AddUnique(It->GetOutermost()->GetFName());
+				break;
+			}
+		}
+		if (!Dependents.IsEmpty() || !Users.IsEmpty() || (bPersistent && Registry.IsLoadingAssets() && Asset.GetOutermost()->GetFileSize() > 0))
+		{
+			const FString Reason = !Dependents.IsEmpty() ? GetNameSafe(Dependents[0]) :
+				!Users.IsEmpty() ? Users[0].ToString() : TEXT("asset discovery is still in progress");
+			Error = TEXT("Cannot safely change the published signature of ") + Method.Name + TEXT(" (") +
+				Reason + TEXT("). Keep the existing function and add a new one, or migrate callers first.");
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClingMethodSignature& Method, FString& Error)
+{
 	UFunction* Bridge = UClingBlueprintFunctionLibrary::StaticClass()->FindFunctionByName(
-		bEvaluate ? GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingMethod)
-		          : GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingNamedMethod));
+		GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingFrame));
 	if (!Bridge) return false;
-	Asset.Modify();
-	UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(&Asset, Name, UEdGraph::StaticClass(), K2::StaticClass());
-	FBlueprintEditorUtils::CreateFunctionGraph<UClass>(&Asset, Graph, true, nullptr);
+	FBlueprintEditorUtils::CreateFunctionGraph<UClass>(&Asset, &Graph, true, nullptr);
 	TArray<UK2Node_FunctionEntry*> Entries;
-	Graph->GetNodesOfClass(Entries);
+	Graph.GetNodesOfClass(Entries);
 	if (Entries.Num() != 1) return false;
 	UK2Node_FunctionEntry* Entry = Entries[0];
+	if (Method.bPure) Entry->AddExtraFlags(FUNC_BlueprintPure);
+	if (Method.bConst) Entry->AddExtraFlags(FUNC_Const);
+	Entry->MetaData.Category = FText::FromString(Method.Category);
 	UK2Node_FunctionResult* Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entry);
 	if (!Result) return false;
-	FEdGraphPinType Int;
-	Int.PinCategory = K2::PC_Int;
-	UEdGraphPin* Input = Entry->CreateUserDefinedPin(TEXT("Value"), Int, EGPD_Output);
-	UEdGraphPin* Output = Result->CreateUserDefinedPin(K2::PN_ReturnValue, Int, EGPD_Input);
-	FGraphNodeCreator<UK2Node_CallFunction> Creator(*Graph);
-	UK2Node_CallFunction* Call = Creator.CreateNode();
+
+	TArray<UEdGraphPin*> FunctionPins;
+	TArray<FEdGraphPinType> TypesForCall;
+	TArray<bool> Outputs;
+	auto Add = [&](FName Name, const FString& Type, bool bOut, const FClingMethodParameter* Param)
+	{
+		FEdGraphPinType Pin;
+		if (Param && !Param->ScriptPath.IsEmpty())
+		{
+			const auto* Other = FindObject<UClingScriptBlueprint>(nullptr, *Param->ScriptPath);
+			if (!Other || !Other->GeneratedClass) return false;
+			Pin.PinCategory = K2::PC_Object;
+			Pin.PinSubCategoryObject = Other->GeneratedClass;
+		}
+		else if (!MakeMethodPin(Type, Pin, Error)) return false;
+		TypesForCall.Add(Pin);
+		Outputs.Add(bOut);
+		if (Param && !bOut)
+		{
+			Pin.bIsReference = Param->Mode != EClingParameterMode::Value || Pin.IsContainer();
+			Pin.bIsConst = Pin.bIsReference && Param->Mode != EClingParameterMode::InOut;
+		}
+		UEdGraphPin* Port = bOut ? Result->CreateUserDefinedPin(Name, Pin, EGPD_Input, false)
+			: Entry->CreateUserDefinedPin(Name, Pin, EGPD_Output, false);
+		if (!Port || Port->PinName != Name) return false;
+		if (Param && !Param->Default.IsEmpty())
+		{
+			Port->DefaultValue = Param->PinDefault;
+			Entry->UserDefinedPins.Last()->PinDefaultValue = Param->PinDefault;
+		}
+		FunctionPins.Add(Port);
+		return true;
+	};
+	for (const FClingMethodParameter& Param : Method.Parameters)
+		if (!Add(FName(*Param.Name), Param.Type, Param.IsOutput(), &Param)) return false;
+	if (Method.HasReturn() && !Add(K2::PN_ReturnValue, Method.Type, true, nullptr)) return false;
+
+	FGraphNodeCreator<UK2Node_ClingMethodCall> Creator(Graph);
+	UK2Node_ClingMethodCall* Call = Creator.CreateNode();
 	Call->SetFromFunction(Bridge);
-	Call->NodePosX = Entry->NodePosX + 300;
-	Result->NodePosX = Call->NodePosX + 400;
+	Call->Declaration = GraphDeclaration(Method);
+	Call->ArgumentTypes = MoveTemp(TypesForCall);
+	Call->OutputFlags = MoveTemp(Outputs);
+	Call->NodePosX = Entry->NodePosX + 350;
+	Result->NodePosX = Call->NodePosX + 450;
 	Creator.Finalize();
+
 	UEdGraphPin* Start = Entry->FindPin(K2::PN_Then);
 	UEdGraphPin* Finish = Result->FindPin(K2::PN_Execute);
 	UEdGraphPin* Exec = Call->FindPin(K2::PN_Execute);
 	UEdGraphPin* Then = Call->FindPin(K2::PN_Then);
-	UEdGraphPin* Arg = Call->FindPin(TEXT("Value"));
-	UEdGraphPin* Ret = Call->GetReturnValuePin();
-	if (!Input || !Output || !Start || !Finish || !Exec || !Then || !Arg || !Ret) return false;
-	if (!bEvaluate)
-	{
-		UEdGraphPin* MethodName = Call->FindPin(TEXT("MethodName"));
-		if (!MethodName) return false;
-		GetDefault<K2>()->TrySetDefaultValue(*MethodName, Name.ToString());
-		if (FName(*MethodName->DefaultValue) != Name) return false;
-	}
+	if (!Start || !Finish || !Exec || !Then) return false;
 	Start->BreakLinkTo(Finish);
 	Start->MakeLinkTo(Exec);
 	Then->MakeLinkTo(Finish);
-	Input->MakeLinkTo(Arg);
-	Ret->MakeLinkTo(Output);
-	Asset.FunctionGraphs.Add(Graph);
-	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+	for (int32 I = 0; I < FunctionPins.Num(); ++I)
+	{
+		UEdGraphPin* Arg = Call->FindPin(UK2Node_ClingMethodCall::ArgumentName(I));
+		if (!Arg) return false;
+		FunctionPins[I]->MakeLinkTo(Arg);
+	}
 	return true;
 }
 
-bool EnsureGraphs(UClingScriptBlueprint& Asset, const TArray<FName>& Names, FString& Error)
+void FGraphEdits::Restore(UClingScriptBlueprint& Asset)
 {
-	for (FName Name : Names)
+	for (auto& Pair : Replaced) Pair.Key->Nodes = MoveTemp(Pair.Value);
+	if (!Added.IsEmpty()) FBlueprintEditorUtils::RemoveGraphs(&Asset, Added);
+	if (!Replaced.IsEmpty()) FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+}
+
+bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FGraphEdits& Edits, FString& Error)
+{
+	for (const auto& Method : Methods)
 	{
-		const bool bInstalled = Asset.FunctionGraphs.ContainsByPredicate([Name](const UEdGraph* G)
+		const FName Name(*Method.Name);
+		UEdGraph* Graph = FindGraph(Asset, Name);
+		bool bOwned = false;
+		if (Graph && Matches(*Graph, Method, bOwned)) continue;
+		Asset.Modify();
+		if (Graph)
 		{
-			return G && G->GetFName() == Name;
-		});
-		if (!Asset.bNativeMethod || (!bInstalled && !CreateForwarder(Asset, Name)))
+			if (!bOwned) return false;
+			Graph->Modify();
+			Edits.Replaced.Add(Graph, MoveTemp(Graph->Nodes));
+		}
+		else
 		{
-			Error = TEXT("Could not create the Blueprint function graph for ") + Name.ToString();
+			Graph = FBlueprintEditorUtils::CreateNewGraph(&Asset, Name, UEdGraph::StaticClass(), K2::StaticClass());
+			if (!Graph) return false;
+			Edits.Added.Add(Graph);
+			Asset.FunctionGraphs.Add(Graph);
+		}
+		if (!FillGraph(*Graph, Asset, Method, Error))
+		{
+			if (Error.IsEmpty()) Error = TEXT("Could not create the Blueprint function graph for ") + Method.Name;
 			return false;
 		}
 	}
+	if (!Edits.Added.IsEmpty() || !Edits.Replaced.IsEmpty())
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
 	if (Asset.Status != BS_UpToDate && Asset.Status != BS_UpToDateWithWarnings)
 		FKismetEditorUtilities::CompileBlueprint(&Asset);
-	for (FName Name : Names)
+	if (!Asset.GeneratedClass || Asset.Status == BS_Error)
 	{
-		UFunction* Method = Asset.GeneratedClass ? Asset.GeneratedClass->FindFunctionByName(Name) : nullptr;
-		if (Asset.Status == BS_Error || !Method || !Method->HasAnyFunctionFlags(FUNC_BlueprintCallable))
+		Error = TEXT("Blueprint compilation failed. See the Blueprint compiler log.");
+		return false;
+	}
+	for (const auto& Signature : Methods)
+	{
+		UFunction* Method = Asset.GeneratedClass->FindFunctionByName(FName(*Signature.Name));
+		if (!Method || !Method->HasAnyFunctionFlags(FUNC_BlueprintCallable))
 		{
-			Error = TEXT("Blueprint compilation failed for ") + Name.ToString() + TEXT(". See the compiler log.");
+			Error = TEXT("Missing Blueprint function ") + Signature.Name;
 			return false;
 		}
 	}
@@ -177,8 +350,15 @@ bool EnsureGraphs(UClingScriptBlueprint& Asset, const TArray<FName>& Names, FStr
 
 bool Build(UClingScriptBlueprint& Asset, FString& Error)
 {
+	if (!Asset.CanCompileMethods(Error)) return false;
 	if (Asset.bHasMethodDraft || !Asset.MethodDocument.IsEmpty())
 		return FClingScriptDocument::Compile(Asset, Error);
-	return EnsureGraphs(Asset, {FName(TEXT("Evaluate"))}, Error) && Asset.CompileMethod(Error);
+	const FClingMethodSignature Legacy = FClingMethodSignature::Legacy(TEXT("Evaluate"));
+	const TConstArrayView<FClingMethodSignature> Methods(&Legacy, 1);
+	if (!Asset.bNativeMethod || !CheckGraphs(Asset, Methods, Error)) return false;
+	FGraphEdits Edits;
+	if (EnsureGraphs(Asset, Methods, Edits, Error) && Asset.CompileMethod(Error)) return true;
+	Edits.Restore(Asset);
+	return false;
 }
 }

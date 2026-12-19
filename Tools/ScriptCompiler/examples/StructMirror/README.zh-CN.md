@@ -89,7 +89,7 @@ Hit.Amount += Display.Count;
 - 定义继承自编辑器的 `UDataAsset`。现有蓝图结构体 `UUserDefinedStruct` 不会被转换。已有资产要继续使用原来的类型，除非有明确的迁移方案。
 - 字段支持 int32、int64、float、double、bool、FName、FString、FText、FVector、FRotator、FLinearColor、其他脚本结构体与一层数组。面板提供 int32 和 FString 自定义初值。循环依赖会在写出前报告。当前只处理项目 `/Game`。
 - 编译期间仍由现有 Worker 和 UHT 处理。编译失败时请看构建诊断。定义的保存、头文件写出与类型注册是不同步骤。新增或修改结构体可能进入 `migration_required`，此时旧资产仍使用原类型，临时包不应用作持久引用。
-- 不支持直接替换已加载蓝图的数据布局、自动迁移字段改名或删除、自动清理重定向头、打包和启动期资产加载保护。旧的 Cling Script Blueprint 方法面板仍保留原先的字段白名单。本实验对接文件脚本和普通 UE 蓝图。
+- 不支持直接替换已加载蓝图的数据布局、自动迁移字段改名或删除、自动清理重定向头、打包和启动期资产加载保护。[Script Blueprint](../../ScriptBlueprint.zh-CN.md) 现在可解析已加载、具备 C++ 类型信息且允许用于蓝图的原生结构体。这里的文件脚本镜像另有头文件、注册和迁移流程，使用前还须确认类型在脚本 Worker 中可见。
 
 ## 复测
 

@@ -1,5 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
-#include "Asset/ClingScriptDeclarationReader.h"
+#include "Asset/ClingMethodDeclarationReader.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "ClingScriptBlueprint.h"
@@ -7,6 +7,7 @@
 #include "EdGraphSchema_K2.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/Kismet2NameValidators.h"
+#include "Misc/PackageName.h"
 
 namespace ClingScriptDeclaration
 {
@@ -25,17 +26,18 @@ static FString ClassName(const UClingScriptBlueprint& Asset)
 
 static FString FieldType(const FBPVariableDescription& Variable)
 {
-	for (const FString& Type : ClingScriptMethodEditor::Types())
+	for (const FString& Type : ClingScriptMethodEditor::FieldPresets())
 	{
 		FEdGraphPinType Pin;
-		if (ClingScriptMethodEditor::MakePin(Type, Pin) && Variable.VarType == Pin) return Type;
+		FString Reason;
+		if (ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason) && Variable.VarType == Pin) return Type;
 	}
 	return {};
 }
 
-static FString MethodText(const FString& Name, const FString& Body)
+static FString MethodText(const FString& Signature, const FString& Body)
 {
-	return FString::Printf(TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 %s(int32 Value)\n\t{\n%s\n\t}\n"), *Name, *Body);
+	return FString::Printf(TEXT("\tUFUNCTION(BlueprintCallable)\n\t%s\n\t{\n%s\n\t}\n"), *Signature, *Body);
 }
 
 static FString FieldText(const FString& Type, const FString& Name, const FString& Initializer)
@@ -44,19 +46,13 @@ static FString FieldText(const FString& Type, const FString& Name, const FString
 		Initializer.IsEmpty() ? TEXT("") : *(TEXT(" = ") + Initializer));
 }
 
-struct FReader : FClingScriptDeclarationReader
+struct FReader : FClingMethodDeclarationReader
 {
-	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
+	using FClingMethodDeclarationReader::FClingMethodDeclarationReader;
 
 	bool ReadMethod(FClingScriptDocument::FMember& Member)
 	{
-		Member.bMethod = true;
-		Member.Type = TEXT("int32");
-		if (!Expect(TEXT("(")) || !Expect(TEXT("BlueprintCallable")) || !Expect(TEXT(")")) ||
-			!Expect(TEXT("int32"))) return false;
-		Member.Name = Identifier();
-		if (!Expect(TEXT("(")) || !Expect(TEXT("int32")) || !Expect(TEXT("Value")) ||
-			!Expect(TEXT(")")) || !Expect(TEXT("{"))) return false;
+		if (!ReadSignature(Member) || !Expect(TEXT("{"))) return false;
 		// Exclude the surrounding line breaks only. Never trim the user's body.
 		if (Peek() == '\r' && Peek(1) == '\n') At += 2;
 		else if (Peek() == '\n') ++At;
@@ -79,9 +75,10 @@ struct FReader : FClingScriptDeclarationReader
 	{
 		if (!Expect(TEXT("(")) || !Expect(TEXT("EditAnywhere")) || !Expect(TEXT(",")) ||
 			!Expect(TEXT("BlueprintReadWrite")) || !Expect(TEXT(")"))) return false;
-		Member.Type = Identifier();
-		if (!ClingScriptMethodEditor::Types().Contains(Member.Type))
-			return Fail(TEXT("Unsupported Blueprint field type: ") + Member.Type);
+		if (!TypeSpelling(Member.Type)) return false;
+		FEdGraphPinType Pin;
+		FString Reason;
+		if (!ClingScriptMethodEditor::MakeFieldPin(Member.Type, Pin, Reason)) return Fail(Reason);
 		Member.Name = Identifier();
 		Member.Line = Line(At);
 		Member.Begin = Member.End = At;
@@ -101,20 +98,45 @@ struct FReader : FClingScriptDeclarationReader
 	bool Read(const UClingScriptBlueprint& Asset, FClingScriptDocument& Doc)
 	{
 		Skip();
+		int32 Start = 0;
 		while (Peek() == '#')
 		{
+			const int32 Directive = At;
 			++At;
 			if (!Expect(TEXT("include"))) return false;
 			Skip();
 			if (Peek() != '"' && Peek() != '<') return Fail(TEXT("Expected a literal include path."));
 			const TCHAR End = Peek() == '"' ? '"' : '>';
 			++At;
+			const int32 IncludeStart = At;
 			while (Peek() && Peek() != End && Peek() != '\n') ++At;
 			if (Peek() != End) return Fail(TEXT("Unclosed include path."));
+			const FString Include = Source.Mid(IncludeStart, At - IncludeStart);
 			++At;
+			if (Include.StartsWith(TEXT("ScriptBlueprint/"), ESearchCase::CaseSensitive))
+			{
+				FString Package = Include.Mid(15);
+				if (!Package.RemoveFromEnd(TEXT(".h"), ESearchCase::CaseSensitive) || !FPackageName::IsValidLongPackageName(Package))
+					return Fail(TEXT("Use a Script Blueprint include such as \"ScriptBlueprint/Game/Combat/BP_Weapon.h\"."));
+				const FString Base = FPackageName::GetShortName(Package);
+				const FString Path = Package + TEXT(".") + Base;
+				if (Path == Asset.GetPathName()) return Fail(TEXT("A Script Blueprint cannot include itself."));
+				auto* Other = FindObject<UClingScriptBlueprint>(nullptr, *Path);
+				if (!Other && FPackageName::DoesPackageExist(Package))
+					Other = LoadObject<UClingScriptBlueprint>(nullptr, *Path);
+				if (!Other || !Other->bNativeMethod || !Other->GeneratedClass || !Other->ParentClass || Other->MethodDocument.IsEmpty())
+					return Fail(TEXT("Missing or unpublished Script Blueprint: ") + Include);
+				const FString Type = FString(Other->ParentClass->GetPrefixCPP()) + Base;
+				if (!ClingScriptMethodEditor::IsMemberName(Type) || (Imports.Contains(Type + TEXT("*")) && Imports[Type + TEXT("*")] != Path))
+					return Fail(TEXT("Invalid or ambiguous Script Blueprint type: ") + Type);
+				Imports.Add(Type + TEXT("*"), Path);
+				Doc.Includes += Source.Mid(Start, Directive - Start);
+				Start = At;
+			}
 			Skip();
 		}
-		Doc.Includes = Source.Left(At);
+		Doc.Imports = Imports;
+		Doc.Includes += Source.Mid(Start, At - Start);
 		if (!Expect(TEXT("UCLASS")) || !Expect(TEXT("(")) || !Expect(TEXT(")")) ||
 			!Expect(TEXT("class")) || !Expect(*ClassName(Asset)) || !Expect(TEXT(":")) ||
 			!Expect(TEXT("public")) || !Expect(*ParentName(Asset)) || !Expect(TEXT("{")) ||
@@ -154,14 +176,14 @@ struct FReader : FClingScriptDeclarationReader
 		Skip();
 		if (At != Source.Len()) return Fail(TEXT("Unexpected code after the class."));
 		if (!Error.IsEmpty()) return false;
-		const auto* Primary = Doc.Find(TEXT("Evaluate"));
-		if (!Primary || !Primary->bMethod) return Fail(TEXT("Keep int32 Evaluate(int32 Value)."));
 		// Do not infer a rename from unrelated text. An incorrect guess destroys
 		// Blueprint pin references and any saved value attached to the old GUID.
 		for (const FBPVariableDescription& Variable : Asset.NewVariables)
 		{
 			const auto* Field = Doc.Find(Variable.VarName.ToString());
-			if (!Field || Field->bMethod || Field->Type != FieldType(Variable))
+			FEdGraphPinType Pin;
+			FString Reason;
+			if (!Field || Field->bMethod || !ClingScriptMethodEditor::MakeFieldPin(Field->Type, Pin, Reason) || Variable.VarType != Pin)
 				return Fail(TEXT("Keep the name and type of published property ") + Variable.VarName.ToString() + TEXT("."));
 		}
 		for (const UEdGraph* Graph : Asset.FunctionGraphs)
@@ -177,7 +199,7 @@ struct FReader : FClingScriptDeclarationReader
 
 FString FClingScriptDocument::FMember::Signature() const
 {
-	return Type + TEXT(" ") + Name + (bMethod ? TEXT("(int32 Value)") : TEXT(""));
+	return bMethod ? Declaration() : Type + TEXT(" ") + Name;
 }
 
 const FClingScriptDocument::FMember* FClingScriptDocument::Find(const FString& Name) const
@@ -207,24 +229,114 @@ FString FClingScriptDocument::Replace(const FMember& Member, const FString& NewC
 	return Text.Left(Member.Begin) + Prefix + NewContent + Text.Mid(Member.End);
 }
 
-FString FClingScriptDocument::Append(const FString& Type, const FString& Name, bool bMethod) const
+FString FClingScriptDocument::AppendField(const FString& Type, const FString& Name) const
 {
 	using namespace ClingScriptDeclaration;
-	const FString NewMember = bMethod ? MethodText(Name, TEXT("\t\treturn Value;")) : FieldText(Type, Name, FClingScriptDefault().Literal(Type));
+	const FString NewMember = FieldText(Type, Name, FClingScriptDefault().Literal(Type));
 	// Keep variables grouped above the first function in a new document. Do
 	// not move existing comments when the user has chosen another ordering.
-	if (!bMethod)
+	if (const auto* First = Members.FindByPredicate([](const FMember& M) { return M.bMethod; }))
 	{
-		const auto* FirstMethod = Members.FindByPredicate([](const FMember& M) { return M.bMethod; });
-		if (FirstMethod)
-		{
-			int32 Index = FirstMethod->DeclarationOffset;
-			while (Index > 0 && (Text[Index - 1] == ' ' || Text[Index - 1] == '\t')) --Index;
-			if (Index > 0 && Text[Index - 1] == '\n')
-				return Text.Left(Index) + NewMember + TEXT("\n") + Text.Mid(Index);
-		}
+		int32 Index = First->DeclarationOffset;
+		while (Index > 0 && (Text[Index - 1] == ' ' || Text[Index - 1] == '\t')) --Index;
+		if (Index > 0 && Text[Index - 1] == '\n')
+			return Text.Left(Index) + NewMember + TEXT("\n") + Text.Mid(Index);
 	}
 	return Text.Left(InsertAt) + TEXT("\n") + NewMember + Text.Mid(InsertAt);
+}
+
+FString FClingScriptDocument::AppendMethod(const FString& Signature) const
+{
+	const FString Body = Signature.TrimStart().StartsWith(TEXT("void "), ESearchCase::CaseSensitive) ?
+		TEXT("\t\t") : TEXT("\t\treturn {};");
+	return Text.Left(InsertAt) + TEXT("\n") + ClingScriptDeclaration::MethodText(Signature, Body) + Text.Mid(InsertAt);
+}
+
+FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMethodSignature& Signature) const
+{
+	// The form completes imports while editing. The compiler only sees
+	// explicit, static includes and never rewrites the accepted document.
+	FString Prefix;
+	TSet<FString> Added;
+	for (const auto& Param : Signature.Parameters)
+	{
+		if (Param.ScriptPath.IsEmpty() || Imports.Contains(Param.Type) || Added.Contains(Param.ScriptPath)) continue;
+		const FString Package = FPackageName::ObjectPathToPackageName(Param.ScriptPath);
+		if (Package.StartsWith(TEXT("/Game/")) && FPackageName::IsValidLongPackageName(Package))
+		{
+			Prefix += TEXT("#include \"ScriptBlueprint") + Package + TEXT(".h\"\n");
+			Added.Add(Param.ScriptPath);
+		}
+	}
+	FString Macro = Signature.bPure ? TEXT("UFUNCTION(BlueprintPure") : TEXT("UFUNCTION(BlueprintCallable");
+	if (!Signature.Category.IsEmpty()) Macro += TEXT(", Category=\"") + Signature.Category + TEXT("\"");
+	Macro += TEXT(")");
+	if (!Member)
+	{
+		const FString Body = Signature.HasReturn() ? TEXT("\t\treturn {};") : TEXT("\t\t");
+		const FString Method = TEXT("\n\t") + Macro + TEXT("\n\t") + Signature.Declaration() + TEXT("\n\t{\n") + Body + TEXT("\n\t}\n");
+		return Prefix + Text.Left(InsertAt) + Method + Text.Mid(InsertAt);
+	}
+	FString Updated = Member->Declaration().Equals(Signature.Declaration(), ESearchCase::CaseSensitive)
+		? Text : ReplaceSignature(*Member, Signature.Declaration());
+	if (Member->bPure != Signature.bPure || !Member->Category.Equals(Signature.Category, ESearchCase::CaseSensitive))
+		Updated = Updated.Left(Member->DeclarationOffset) + Macro + Updated.Mid(Member->SpecifiersEnd);
+	return Prefix + Updated;
+}
+
+FString FClingScriptDocument::ReplaceSignature(const FMember& Member, const FString& Signature) const
+{
+	if (!Member.bMethod) return Text;
+	return Text.Left(Member.SignatureBegin) + Signature + Text.Mid(Member.SignatureEnd);
+}
+
+FString FClingScriptDocument::WithTypeIncludes(const FMember& Member) const
+{
+	TArray<FString> Headers;
+	auto Add = [&](const UObject* Object)
+	{
+		const auto* Native = Cast<UField>(Object);
+		if (!Native || Native->GetOutermost()->GetName() == TEXT("/Script/CoreUObject")) return;
+		FString Path = Native->GetMetaData(TEXT("IncludePath"));
+		if (Path.IsEmpty())
+		{
+			Path = Native->GetMetaData(TEXT("ModuleRelativePath"));
+			if (!Path.RemoveFromStart(TEXT("Public/")) && !Path.RemoveFromStart(TEXT("Classes/"))) return;
+		}
+		Path.ReplaceInline(TEXT("\\"), TEXT("/"));
+		if (!Path.EndsWith(TEXT(".h")) || Path.EndsWith(TEXT(".generated.h")) || Path.Contains(TEXT("..")) ||
+			Path.StartsWith(TEXT("/")) || Path.StartsWith(TEXT("Private/")) || Path.Contains(TEXT(":")) ||
+			Path.Contains(TEXT("\"")) || Path.Contains(TEXT("\n")) || Path.Contains(TEXT("\r"))) return;
+		Headers.AddUnique(MoveTemp(Path));
+	};
+	auto Include = [&](const FString& Type, bool bField)
+	{
+		if (Type == TEXT("void") || Imports.Contains(Type)) return;
+		FString Reason;
+		FEdGraphPinType Pin;
+		if (bField ? ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason) :
+			ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason))
+		{
+			Add(Pin.PinSubCategoryObject.Get());
+			if (Pin.IsMap()) Add(Pin.PinValueType.TerminalSubCategoryObject.Get());
+		}
+	};
+	Include(Member.Type, !Member.bMethod);
+	for (const auto& Param : Member.Parameters) Include(Param.Type, false);
+	FString Prefix;
+	for (const auto& Path : Headers)
+	{
+		if (!Includes.Contains(TEXT("\"") + Path + TEXT("\"")) && !Includes.Contains(TEXT("<") + Path + TEXT(">")))
+			Prefix += TEXT("#include \"") + Path + TEXT("\"\n");
+	}
+	return Prefix + Text;
+}
+
+FString FClingScriptDocument::EmptyClass(const UClingScriptBlueprint& Asset)
+{
+	using namespace ClingScriptDeclaration;
+	return FString::Printf(TEXT("#include \"CoreMinimal.h\"\n\nUCLASS()\nclass %s : public %s\n{\n\tGENERATED_BODY()\n\npublic:\n};\n"),
+		*ClassName(Asset), *ParentName(Asset));
 }
 
 FString FClingScriptDocument::Read(const UClingScriptBlueprint& Asset)
@@ -242,7 +354,7 @@ FString FClingScriptDocument::Read(const UClingScriptBlueprint& Asset)
 		Initial.Read(Asset, Variable.VarName, Type);
 		Result += FieldText(Type, Name, Initial.Literal(Type)) + TEXT("\n");
 	}
-	return Result + MethodText(TEXT("Evaluate"), Asset.SourceCode) + TEXT("};\n");
+	return Result + MethodText(FClingMethodSignature::Legacy(TEXT("Evaluate")).Declaration(), Asset.SourceCode) + TEXT("};\n");
 }
 
 bool FClingScriptDocument::Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error)

@@ -322,12 +322,13 @@ bool FClingFragmentNavigationTest::RunTest(const FString&)
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn));
 	if (!TestNotNull(TEXT("Transient Script Blueprint"), BP)) return false;
+	BP->MethodDocument.Reset(); // Exercise legacy projection with a second method.
 	BP->SourceCode = TEXT("return ApplyBonus(Value);");
 	FClingScriptDocument Doc;
 	FString Error;
 	if (!TestTrue(TEXT("Script source parses"), FClingScriptDocument::Parse(*BP, FClingScriptDocument::Read(*BP), Doc, Error)))
 		return false;
-	BP->MethodDocument = Doc.Append(TEXT("int32"), TEXT("ApplyBonus"), true);
+	BP->MethodDocument = Doc.AppendMethod(TEXT("int32 ApplyBonus(int32 Value)"));
 	FAutomationTestFramework::Get().EnqueueLatentCommand(MakeShared<FClingFragmentNavigation>(*this, BP));
 	return true;
 }

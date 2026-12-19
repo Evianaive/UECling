@@ -64,6 +64,9 @@ static bool Visit(FProperty* P, void* CDO, const FString& Type, Visitor&& VisitV
 {
 	if (!CDO || !P || P->ArrayDim != 1) return false;
 	if (Type == TEXT("int32") && CastField<FIntProperty>(P)) VisitValue(*P->ContainerPtrToValuePtr<int32>(CDO));
+	else if (Type == TEXT("int64") && CastField<FInt64Property>(P)) VisitValue(*P->ContainerPtrToValuePtr<int64>(CDO));
+	else if (Type == TEXT("uint8") && CastField<FByteProperty>(P)) VisitValue(*P->ContainerPtrToValuePtr<uint8>(CDO));
+	else if (Type == TEXT("FText") && CastField<FTextProperty>(P)) VisitValue(*P->ContainerPtrToValuePtr<FText>(CDO));
 	else if (Type == TEXT("float") && CastField<FFloatProperty>(P)) VisitValue(*P->ContainerPtrToValuePtr<float>(CDO));
 	else if (Type == TEXT("double") && CastField<FDoubleProperty>(P)) VisitValue(*P->ContainerPtrToValuePtr<double>(CDO));
 	else if (Type == TEXT("FString") && CastField<FStrProperty>(P)) VisitValue(*P->ContainerPtrToValuePtr<FString>(CDO));
@@ -73,6 +76,8 @@ static bool Visit(FProperty* P, void* CDO, const FString& Type, Visitor&& VisitV
 	else if (auto* S = CastField<FStructProperty>(P))
 	{
 		if (Type == TEXT("FVector") && S->Struct == TBaseStructure<FVector>::Get()) VisitValue(*P->ContainerPtrToValuePtr<FVector>(CDO));
+		else if (Type == TEXT("FVector2D") && S->Struct == TBaseStructure<FVector2D>::Get()) VisitValue(*P->ContainerPtrToValuePtr<FVector2D>(CDO));
+		else if (Type == TEXT("FColor") && S->Struct == TBaseStructure<FColor>::Get()) VisitValue(*P->ContainerPtrToValuePtr<FColor>(CDO));
 		else if (Type == TEXT("FRotator") && S->Struct == TBaseStructure<FRotator>::Get()) VisitValue(*P->ContainerPtrToValuePtr<FRotator>(CDO));
 		else if (Type == TEXT("FLinearColor") && S->Struct == TBaseStructure<FLinearColor>::Get()) VisitValue(*P->ContainerPtrToValuePtr<FLinearColor>(CDO));
 		else return false;
@@ -80,6 +85,14 @@ static bool Visit(FProperty* P, void* CDO, const FString& Type, Visitor&& VisitV
 	else return false;
 	return true;
 }
+}
+
+bool FClingScriptDefault::HasLiteral(const FString& Type)
+{
+	return Type == TEXT("bool") || Type == TEXT("uint8") || Type == TEXT("int32") || Type == TEXT("int64") ||
+		Type == TEXT("float") || Type == TEXT("double") || Type == TEXT("FString") || Type == TEXT("FName") ||
+		Type == TEXT("FText") || Type == TEXT("FVector") || Type == TEXT("FVector2D") || Type == TEXT("FRotator") ||
+		Type == TEXT("FLinearColor") || Type == TEXT("FColor");
 }
 
 bool FClingScriptDefault::Parse(const FString& Type, const FString& Literal)
@@ -90,6 +103,17 @@ bool FClingScriptDefault::Parse(const FString& Type, const FString& Literal)
 	{
 		Number[0] = Token == TEXT("true");
 		return Number[0] || Token == TEXT("false");
+	}
+	if (Type == TEXT("int64") || Type == TEXT("uint8"))
+	{
+		if (Type == TEXT("int64")) Token.RemoveFromEnd(TEXT("LL"), ESearchCase::IgnoreCase);
+		if (!LexTryParseString(Integer, *Token) || LexToString(Integer) != Token) return false;
+		return Type == TEXT("int64") || (Integer >= 0 && Integer <= 255);
+	}
+	if (Type == TEXT("FText"))
+	{
+		if (!Token.RemoveFromStart(TEXT("FText::FromString("), ESearchCase::CaseSensitive) || !Token.RemoveFromEnd(TEXT(")"))) return false;
+		return ParseString(Token.TrimStartAndEnd(), String);
 	}
 	if (Type == TEXT("int32"))
 	{
@@ -103,19 +127,31 @@ bool FClingScriptDefault::Parse(const FString& Type, const FString& Literal)
 	if (!Token.RemoveFromStart(Type + TEXT("("), ESearchCase::CaseSensitive) || !Token.RemoveFromEnd(TEXT(")"))) return false;
 	if (Type == TEXT("FName") || Type == TEXT("FString"))
 		return ParseString(Token.TrimStartAndEnd(), String) && (Type != TEXT("FName") || String.Len() < NAME_SIZE);
-	const bool bColor = Type == TEXT("FLinearColor");
-	if (!bColor && Type != TEXT("FVector") && Type != TEXT("FRotator")) return false;
+	const bool bColor = Type == TEXT("FLinearColor") || Type == TEXT("FColor");
+	if (!bColor && Type != TEXT("FVector") && Type != TEXT("FVector2D") && Type != TEXT("FRotator")) return false;
 	TArray<FString> Parts;
 	Token.ParseIntoArray(Parts, TEXT(","), false);
-	if (Parts.Num() != (bColor ? 4 : 3)) return false;
+	if (Parts.Num() != (bColor ? 4 : Type == TEXT("FVector2D") ? 2 : 3)) return false;
 	for (int32 I = 0; I < Parts.Num(); ++I)
-		if (!ParseNumber(Parts[I], bColor, Number[I])) return false;
+	{
+		if (Type == TEXT("FColor"))
+		{
+			FClingScriptDefault Channel;
+			if (!Channel.Parse(TEXT("uint8"), Parts[I])) return false;
+			Number[I] = double(Channel.Integer);
+		}
+		else if (!ParseNumber(Parts[I], bColor, Number[I])) return false;
+	}
 	return true;
 }
 
 FString FClingScriptDefault::Literal(const FString& Type) const
 {
 	if (Type == TEXT("bool")) return Number[0] ? TEXT("true") : TEXT("false");
+	if (Type == TEXT("int64") || Type == TEXT("uint8")) return LexToString(Integer);
+	if (Type == TEXT("FText")) return TEXT("FText::FromString(") + ClingScriptDefaults::Escape(String) + TEXT(")");
+	if (Type == TEXT("FVector2D")) return FString::Printf(TEXT("FVector2D(%.17g, %.17g)"), Number[0], Number[1]);
+	if (Type == TEXT("FColor")) return FString::Printf(TEXT("FColor(%d, %d, %d, %d)"), int32(Number[0]), int32(Number[1]), int32(Number[2]), int32(Number[3]));
 	if (Type == TEXT("int32")) return FString::FromInt(static_cast<int32>(Number[0]));
 	if (Type == TEXT("FString")) return ClingScriptDefaults::Escape(String);
 	if (Type == TEXT("FName")) return TEXT("FName(") + ClingScriptDefaults::Escape(String) + TEXT(")");
@@ -138,10 +174,12 @@ bool FClingScriptDefault::ReadValue(FProperty* Property, void* Container, const 
 	return ClingScriptDefaults::Visit(Property, Container, Type, [this]<typename T>(const T& Value)
 	{
 		if constexpr (std::is_same_v<T, FString>) String = Value;
-		else if constexpr (std::is_same_v<T, FName>) String = Value.ToString();
+		else if constexpr (std::is_same_v<T, FName> || std::is_same_v<T, FText>) String = Value.ToString();
+		else if constexpr (std::is_same_v<T, int64> || std::is_same_v<T, uint8>) Integer = Value;
+		else if constexpr (std::is_same_v<T, FVector2D>) { Number[0] = Value.X; Number[1] = Value.Y; }
 		else if constexpr (std::is_same_v<T, FVector>) { Number[0] = Value.X; Number[1] = Value.Y; Number[2] = Value.Z; }
 		else if constexpr (std::is_same_v<T, FRotator>) { Number[0] = Value.Pitch; Number[1] = Value.Yaw; Number[2] = Value.Roll; }
-		else if constexpr (std::is_same_v<T, FLinearColor>) { Number[0] = Value.R; Number[1] = Value.G; Number[2] = Value.B; Number[3] = Value.A; }
+		else if constexpr (std::is_same_v<T, FLinearColor> || std::is_same_v<T, FColor>) { Number[0] = Value.R; Number[1] = Value.G; Number[2] = Value.B; Number[3] = Value.A; }
 		else Number[0] = Value;
 	});
 }
@@ -157,6 +195,10 @@ bool FClingScriptDefault::WriteValue(FProperty* Property, void* Container, const
 	{
 		if constexpr (std::is_same_v<T, FString>) Value = String;
 		else if constexpr (std::is_same_v<T, FName>) Value = FName(*String);
+		else if constexpr (std::is_same_v<T, FText>) Value = FText::FromString(String);
+		else if constexpr (std::is_same_v<T, int64> || std::is_same_v<T, uint8>) Value = static_cast<T>(Integer);
+		else if constexpr (std::is_same_v<T, FVector2D>) Value = T(Number[0], Number[1]);
+		else if constexpr (std::is_same_v<T, FColor>) Value = T(uint8(Number[0]), uint8(Number[1]), uint8(Number[2]), uint8(Number[3]));
 		else if constexpr (std::is_same_v<T, FVector> || std::is_same_v<T, FRotator>) Value = T(Number[0], Number[1], Number[2]);
 		else if constexpr (std::is_same_v<T, FLinearColor>) Value = T(float(Number[0]), float(Number[1]), float(Number[2]), float(Number[3]));
 		else Value = static_cast<T>(Number[0]);

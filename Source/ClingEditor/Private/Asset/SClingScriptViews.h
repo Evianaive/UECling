@@ -7,6 +7,7 @@
 class SBox;
 class SEditableTextBox;
 class SClingCodeEditor;
+class SClingMethodForm;
 class SGraphActionMenu;
 class UClingScriptBlueprint;
 struct FCreateWidgetForActionData;
@@ -31,6 +32,8 @@ private:
 	friend class FClingScriptViewsTest;
 	friend class FClingFragmentNavigation;
 	friend class FClingScriptFieldsTest;
+	friend class FClingScriptSignatureViewTest;
+	friend class FClingScriptPairTest;
 	enum class EView { Members, Text };
 	enum { Variables = 1, Functions = 2 };
 
@@ -51,6 +54,8 @@ private:
 	TSharedRef<SWidget> MakeSection(TSharedRef<SWidget> Row, int32 Section);
 	void OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& Actions, ESelectInfo::Type Cause);
 	FReply BeginAdd(int32 Section);
+	FReply EditSignature(bool bNew);
+	FReply CancelSignature();
 	FReply AddMember();
 	FReply Compile();
 	FReply GoToError();
@@ -72,13 +77,14 @@ private:
 	bool bFinding = false;
 	TSharedPtr<class SSearchBox> Search;
 	int32 Adding = 0;
-	TArray<TSharedPtr<FString>> Types;
-	TSharedPtr<FString> SelectedType;
+	TSharedPtr<FClingMethodParameter> FieldType;
 	TSharedPtr<SBox> Content;
 	TSharedPtr<SBox> Right;
 	TSharedPtr<SBox> AddForm;
 	TSharedPtr<SGraphActionMenu> Tree;
 	TSharedPtr<SEditableTextBox> NewName;
+	TSharedPtr<SClingMethodForm> MethodForm;
+	bool bNewMethod = false;
 	TSharedPtr<class ISinglePropertyView> PropertyView;
 	FString DefaultLiteral;
 	TSharedPtr<SEditableTextBox> DefaultEditor;

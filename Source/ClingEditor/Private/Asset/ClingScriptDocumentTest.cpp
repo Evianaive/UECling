@@ -19,6 +19,12 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 	if (!TestNotNull(TEXT("Script Blueprint"), BP)) return false;
 	FClingScriptDocument Doc;
 	FString Error;
+	const FString NewClassSource = FClingScriptDocument::Read(*BP);
+	if (!TestTrue(TEXT("New assets have an empty declaration"), FClingScriptDocument::Parse(*BP, NewClassSource, Doc, Error) &&
+		Doc.Members.IsEmpty() && !NewClassSource.Contains(TEXT("Evaluate")))) return false;
+	// Simulate a pre-document asset for the lossless projection tests below.
+	BP->MethodDocument.Reset();
+	BP->SourceCode = TEXT("return Value * 2;");
 	const FString Empty = FClingScriptDocument::Read(*BP);
 	const auto Parse = [&](const FString& Text)
 	{
@@ -42,13 +48,13 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 	TestEqual(TEXT("Ignore quoted braces, lambda, comments, separators"), Doc.Content(*Doc.Find(TEXT("Evaluate"))), Body);
 	TestEqual(TEXT("Exact byte-for-character projection"), Doc.Replace(*Doc.Find(TEXT("Evaluate")), Body), Source);
 	TestTrue(TEXT("Keeps explicit includes"), Doc.Includes.Contains(TEXT("#include \"CoreMinimal.h\"")));
-	if (!Parse(Doc.Append(TEXT("int32"), TEXT("Bonus"), true))) return false;
+	if (!Parse(Doc.AppendMethod(TEXT("int32 Bonus(int32 Value)")))) return false;
 	const FString Both = Doc.Text;
 	const FString Changed = Doc.Replace(*Doc.Find(TEXT("Bonus")), TEXT("\t\treturn Value + 7;"));
 	if (!Parse(Changed)) return false;
 	TestEqual(TEXT("Untouched earlier body"), Doc.Content(*Doc.Find(TEXT("Evaluate"))), Body);
 	TestEqual(TEXT("Applying the inverse patch restores all trivia"),
-		Doc.Replace(*Doc.Find(TEXT("Bonus")), TEXT("\t\treturn Value;")), Both);
+		Doc.Replace(*Doc.Find(TEXT("Bonus")), TEXT("\t\treturn {};")), Both);
 	const FString CrLf = Changed.Replace(TEXT("\n"), TEXT("\r\n"));
 	if (!Parse(CrLf)) return false;
 	TestEqual(TEXT("Preserve CRLF"), Doc.Replace(*Doc.Find(TEXT("Bonus")), Doc.Content(*Doc.Find(TEXT("Bonus")))), CrLf);
@@ -60,10 +66,10 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 		{ TEXT("FVector"), TEXT("FVector(-1, 2, 3)") }, { TEXT("FRotator"), TEXT("FRotator(1, 2, -3.5)") },
 		{ TEXT("FLinearColor"), TEXT("FLinearColor(0.1f, 0.5f, 1.0f, 1.0f)") }
 	};
-	for (const FString& Type : ClingScriptMethodEditor::Types())
+	for (const FString& Type : ClingScriptMethodEditor::LegacyFieldTypes())
 	{
 		const FString FieldName = TEXT("Field_") + Type;
-		if (!Parse(Doc.Append(Type, FieldName, false))) return false;
+		if (!Parse(Doc.AppendField(Type, FieldName))) return false;
 		const FString Literal = Values.FindChecked(Type);
 		if (!Parse(Doc.Replace(*Doc.Find(FieldName), Literal))) return false;
 		TestEqual(*Type, Doc.Content(*Doc.Find(FieldName)), Literal);
@@ -84,14 +90,57 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 		TestEqual(TEXT("Failed parse does not change the accepted document"), Doc.Text, Valid);
 	};
 	Reject(TEXT("Reject missing class terminator"), Valid.Left(Valid.Find(TEXT("};\n// Footer"))));
-	Reject(TEXT("Duplicate, case-insensitive"), Doc.Append(TEXT("int32"), TEXT("bonus"), false));
-	Reject(TEXT("No raw fields"), Doc.Append(TEXT("void*"), TEXT("Raw"), false));
+	Reject(TEXT("Duplicate, case-insensitive"), Doc.AppendField(TEXT("int32"), TEXT("bonus")));
+	Reject(TEXT("No raw fields"), Doc.AppendField(TEXT("void*"), TEXT("Raw")));
 	Reject(TEXT("No globals"), Valid + TEXT("int32 Leak;\n"));
 	Reject(TEXT("No non-reflected members"), Valid.Replace(TEXT("public:"), TEXT("public:\nint32 Leak;")));
-	Reject(TEXT("Reserved C++ keyword"), Doc.Append(TEXT("int32"), TEXT("for"), true));
-	Reject(TEXT("Receiver name"), Doc.Append(TEXT("int32"), TEXT("Self"), false));
-	Reject(TEXT("Invalid overload"), Valid.Replace(TEXT("int32 Bonus"), TEXT("float Bonus")));
-	Reject(TEXT("No main entry"), Valid.Replace(TEXT("Evaluate"), TEXT("Missing")));
+	Reject(TEXT("Reserved C++ keyword"), Doc.AppendMethod(TEXT("void for()")));
+	Reject(TEXT("Receiver name"), Doc.AppendField(TEXT("int32"), TEXT("Self")));
+	FClingScriptDocument Typed;
+	auto Accept = [&](const TCHAR* Label, const FString& Input)
+	{
+		FString Reason;
+		if (!FClingScriptDocument::Parse(*BP, Input, Typed, Reason))
+		{
+			AddError(FString(Label) + TEXT(" ") + Reason);
+			return false;
+		}
+		return true;
+	};
+	const FString NativeField = Doc.AppendField(TEXT("TMap<FName, TObjectPtr<AActor>>"), TEXT("Roster"));
+	if (!Accept(TEXT("Object map field"), NativeField)) return false;
+	const FString WithActor = Typed.WithTypeIncludes(*Typed.Find(TEXT("Roster")));
+	TestTrue(TEXT("Add the native type header on Apply"), WithActor.Contains(TEXT("#include \"GameFramework/Actor.h\"")));
+	if (!Accept(TEXT("Native include is ordinary source"), WithActor)) return false;
+	TestEqual(TEXT("Include is idempotent"), Typed.WithTypeIncludes(*Typed.Find(TEXT("Roster"))), WithActor);
+	const FString NoMain = Valid.Replace(TEXT("Evaluate"), TEXT("Scale")).Replace(TEXT("int32 Bonus"), TEXT("float Bonus"));
+	if (!Accept(TEXT("No required entry and non-integer return"), NoMain)) return false;
+	TestNull(TEXT("No hidden Evaluate"), Typed.Find(TEXT("Evaluate")));
+	const FString Signature = TEXT("bool Find(const TMap<FName, int64>& Lookup, FString& Label, UPARAM(ref) int32& Count, double Threshold = 1.5) const");
+	const FString WithMethod = Typed.AppendMethod(Signature);
+	if (!Accept(TEXT("Typed parameters"), WithMethod)) return false;
+	const auto* Find = Typed.Find(TEXT("Find"));
+	if (!TestNotNull(TEXT("Typed function"), Find)) return false;
+	TestEqual(TEXT("Round trip canonical signature"), Find->Signature(), Signature);
+	TestEqual(TEXT("C++ strips UPARAM only"), Find->Declaration(true), Signature.Replace(TEXT("UPARAM(ref) "), TEXT("")));
+	TestEqual(TEXT("Signature location"), Typed.ReplaceSignature(*Find, Signature), WithMethod);
+	TestEqual(TEXT("Correct parameter count"), Find->Parameters.Num(), 4);
+	TestTrue(TEXT("Input, output, in/out, default"), Find->Parameters[0].Mode == EClingParameterMode::ConstReference &&
+		Find->Parameters[1].IsOutput() && Find->Parameters[2].Mode == EClingParameterMode::InOut &&
+		Find->Parameters[3].PinDefault == TEXT("1.5"));
+	if (!Accept(TEXT("No methods"), Empty.Left(Empty.Find(TEXT("UFUNCTION"))) + TEXT("};\n"))) return false;
+	TestTrue(TEXT("Property-only class"), Typed.Members.IsEmpty());
+	for (const TCHAR* Bad : {
+		TEXT("int32 Overload(int32 X, float x)"), TEXT("void Bad(int32 ReturnValue)"), TEXT("void Bad(int32 Self)"),
+		TEXT("void Bad(void)"), TEXT("void Bad(int32)"), TEXT("void Bad(uint8 N = 256)"),
+		TEXT("void Bad(int32 N = 2, double Extra)"), TEXT("void Bad(int32& N = 0)"), TEXT("void Bad(FString* Ptr)"),
+		TEXT("void Bad(UPARAM(ref) int32 N)"), TEXT("void Bad(const int32&& N)"), TEXT("void Bad(int32* Ptr)"),
+		TEXT("void Bad(TArray<AActor*> RawElements)"), TEXT("void Bad(TArray<TSet<FName>> Nested)"), TEXT("void Bad(TMap<FText, int32> Map)"), TEXT("void Bad(NoSuchType Thing)"),
+		TEXT("int32& Bad()"), TEXT("int32 Bad(int32 N = Call())"), TEXT("int32 Bad(int32 N = 2147483648)") })
+	{
+		Reject(Bad, Doc.AppendMethod(Bad));
+	}
+	Reject(TEXT("Duplicate overload with different types"), Doc.AppendMethod(TEXT("float Bonus(double Value)")));
 	Reject(TEXT("Unclosed comment"), Valid + TEXT("/*"));
 	Reject(TEXT("Unclosed raw string"), Doc.Replace(*Doc.Find(TEXT("Bonus")), TEXT("return R\"x({;")));
 	for (const TCHAR* Token : { TEXT("2147483648"), TEXT("04"), TEXT("1+2"), TEXT("Initialize()"), TEXT("-"), TEXT("") })

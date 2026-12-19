@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ClingMethodSignature.h"
 
 class UClingScriptBlueprint;
 struct FBPVariableDescription;
@@ -12,16 +13,17 @@ struct FBPVariableDescription;
  */
 struct FClingScriptDocument
 {
-	struct FMember
+	struct FMember : FClingMethodSignature
 	{
-		FString Name;
-		FString Type;
 		bool bMethod = false;
 		int32 Begin = 0;
 		int32 End = 0;
 		int32 Line = 1;
 		int32 DeclarationLine = 1;
 		int32 DeclarationOffset = 0;
+		int32 SpecifiersEnd = 0;
+		int32 SignatureBegin = 0;
+		int32 SignatureEnd = 0;
 		bool bHasInitializer = false;
 
 		FString Signature() const;
@@ -29,6 +31,7 @@ struct FClingScriptDocument
 
 	FString Text;
 	FString Includes;
+	TMap<FString, FString> Imports;
 	TArray<FMember> Members;
 	int32 InsertAt = 0;
 
@@ -36,11 +39,19 @@ struct FClingScriptDocument
 	const FMember* AtLine(int32 Line) const;
 	FString Content(const FMember& Member) const;
 	FString Replace(const FMember& Member, const FString& NewContent) const;
-	FString Append(const FString& Type, const FString& Name, bool bMethod) const;
+	FString AppendField(const FString& Type, const FString& Name) const;
+	FString AppendMethod(const FString& Signature) const;
+	FString WriteMethod(const FMember* Member, const FClingMethodSignature& Signature) const;
+	FString ReplaceSignature(const FMember& Member, const FString& Signature) const;
+	// Called on Apply in the declaration form, never during compilation.
+	FString WithTypeIncludes(const FMember& Member) const;
 
+	static FString EmptyClass(const UClingScriptBlueprint& Asset);
 	static FString Read(const UClingScriptBlueprint& Asset);
 	static void SetDraft(UClingScriptBlueprint& Asset, const FString& Text);
 	static void DiscardDraft(UClingScriptBlueprint& Asset);
 	static bool Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error);
 	static bool Compile(UClingScriptBlueprint& Asset, FString& Error);
+	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error);
+	static void BeforePlay(bool bSimulate);
 };

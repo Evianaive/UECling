@@ -37,9 +37,15 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 [跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM，修改类布局通常需要重启。
 
+## Script Blueprint
+
+在内容浏览器中新建 **Cling Script Blueprint**，从原生父类创建资产。脚本的字段和函数会出现在蓝图里。可用 **Members** 编辑变量、函数签名和 C++ 函数体，也可直接在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。普通蓝图能继承脚本，脚本之间也可以通过显式 include 互相读写字段、调用方法。
+
+详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 UE 5.9 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
+
 ## 可选的 UECppEditor
 
-本实验分支通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingCodeEditor.cpp) 统一创建 C++ 编辑区。文件脚本沿用已发布的文件接口。双视图中的函数体和全文、旧版脚本类、结构体源码、Notebook 行内与详情、蓝图执行节点的头文件和代码都通过片段接口接入。左侧成员列表、属性表和编译按钮仍归 UECling 管理。
+UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingCodeEditor.cpp) 统一创建 C++ 编辑区。文件脚本沿用已发布的文件接口。双视图中的函数体和全文、旧版脚本类、结构体源码、Notebook 行内与详情、蓝图执行节点的头文件和代码都通过片段接口接入。左侧成员列表、属性表和编译按钮仍归 UECling 管理。
 
 | 启用的插件 | 文件脚本 | 资产内的 C++ 代码 |
 | --- | --- | --- |

@@ -25,6 +25,8 @@ private:
 	TSharedRef<SDockTab> SpawnTab_Source(const FSpawnTabArgs& Args);
 	void HandleSourceChanged(const FText& NewText);
 	friend class FClingScriptViewsTest;
+	friend class FClingScriptSignatureViewTest;
+	friend class FClingScriptPairTest;
 	friend class FClingLegacyCodeTest;
 	TSharedPtr<class SClingScriptViews> MethodViews;
 

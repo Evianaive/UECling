@@ -55,6 +55,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	const FString Body = TEXT("Score += FMath::Max<int32>(Value, 0);\nOffset.X += Value;\nreturn Score + static_cast<int32>(Offset.X);");
 	if (!bReload)
 	{
+		BP->MethodDocument.Reset(); // Pre-document compatibility path.
 		TestFalse(TEXT("Reject raw pointers"), AddField(*BP, TEXT("Raw"), TEXT("void*"), Error));
 		TestFalse(TEXT("Reject reserved name"), AddField(*BP, TEXT("Value"), TEXT("int32"), Error));
 		TestFalse(TEXT("Reject invalid C++ name"), AddField(*BP, TEXT("Bad-Name"), TEXT("int32"), Error));
@@ -64,7 +65,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 			return false;
 		}
 		TestFalse(TEXT("Reject duplicate"), AddField(*BP, TEXT("Score"), TEXT("float"), Error));
-		for (const FString& Type : Types())
+		for (const FString& Type : LegacyFieldTypes())
 		{
 			if (Type == TEXT("int32") || Type == TEXT("FVector")) continue;
 			if (!AddField(*BP, TEXT("TestField_") + Type, Type, Error))
@@ -76,7 +77,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 		BP->SourceCode = Body;
 	}
 	TestEqual(TEXT("Source body"), BP->SourceCode, Body);
-	TestEqual(TEXT("Blueprint fields"), BP->NewVariables.Num(), Types().Num());
+	TestEqual(TEXT("Blueprint fields"), BP->NewVariables.Num(), LegacyFieldTypes().Num());
 	FClingScriptDocument Original;
 	if (!FClingScriptDocument::Parse(*BP, FClingScriptDocument::Read(*BP), Original, Error))
 	{
@@ -188,6 +189,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 		UClingScriptBlueprint::StaticClass(), CreatePackage(*(TEXT("/Temp/") + OtherName)), FName(*OtherName),
 		RF_Transient, nullptr, GWarn)));
 	if (!TestNotNull(TEXT("Other asset"), Other.Get())) return false;
+	Other->MethodDocument.Reset();
 	Other->SourceCode = TEXT("return 1000 + Value;");
 	if (!Build(*Other.Get(), Error)) { AddError(Error); return false; }
 	const int32 Distinct = UClingBlueprintFunctionLibrary::InvokeClingMethod(Other->GeneratedClass->GetDefaultObject(), 3);

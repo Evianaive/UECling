@@ -21,7 +21,12 @@ public:
 		int32 ArgCount);
 	DECLARE_FUNCTION(execRunCppScript);
 
-	// UHT generates execInvokeClingMethod, including the VM argument/return marshalling.
+	// Only emitted by the generated Script Blueprint function graphs.
+	UFUNCTION(BlueprintCallable, CustomThunk, Category="Cling|Execution", meta=(Variadic, BlueprintInternalUseOnly="true"))
+	static void InvokeClingFrame();
+	DECLARE_FUNCTION(execInvokeClingFrame);
+
+	// Keep both legacy thunks so existing bytecode and assets remain valid.
 	UFUNCTION(BlueprintCallable, Category="Cling|Execution", meta=(BlueprintInternalUseOnly="true", DefaultToSelf="Receiver"))
 	static int32 InvokeClingMethod(UObject* Receiver, int32 Value);
 
