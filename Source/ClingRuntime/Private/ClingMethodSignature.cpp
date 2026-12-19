@@ -13,8 +13,49 @@ FString FClingMethodParameter::Declaration(bool bNative) const
 	return Result;
 }
 
+const FClingFunctionMeta* FClingMethodSignature::FindMeta(const TCHAR* Key) const
+{
+	return Metadata.FindByPredicate([&](const auto& Item) { return Item.Key.Equals(Key, ESearchCase::IgnoreCase); });
+}
+
+FString FClingMethodSignature::FunctionMacro(bool bWrap, const FString& Indent) const
+{
+	if (IsCppOnly()) return {};
+	const auto Quote = [](const FString& Text)
+	{
+		return TEXT("\"") + Text.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""))
+			.Replace(TEXT("\n"), TEXT("\\n")).Replace(TEXT("\r"), TEXT("\\r")).Replace(TEXT("\t"), TEXT("\\t")) + TEXT("\"");
+	};
+	FString Macro = bPure ? TEXT("UFUNCTION(BlueprintPure") : TEXT("UFUNCTION(BlueprintCallable");
+	if (!Category.IsEmpty()) Macro += TEXT(", Category=") + Quote(Category);
+	if (bCallInEditor) Macro += TEXT(", CallInEditor");
+	if (bExec) Macro += TEXT(", Exec");
+	if (bAuthorityOnly) Macro += TEXT(", BlueprintAuthorityOnly");
+	if (bCosmetic) Macro += TEXT(", BlueprintCosmetic");
+	if (!Metadata.IsEmpty())
+	{
+		TArray<FString> Entries;
+		for (int32 I = 0; I < Metadata.Num(); ++I)
+		{
+			const auto& Item = Metadata[I];
+			Entries.Add(Item.bFlag ? Item.Key : Item.Key + TEXT("=") + Quote(Item.Value));
+		}
+		const FString Inline = FString::Join(Entries, TEXT(", "));
+		if (bWrap && Macro.Len() + Inline.Len() + 10 > 105)
+		{
+			const FString Step = Indent.Contains(TEXT("\t")) ? TEXT("\t") : TEXT("    ");
+			const FString Next = TEXT("\n") + Indent + Step;
+			Macro += TEXT(",") + Next + TEXT("meta=(") + Next + Step +
+				FString::Join(Entries, *(TEXT(",") + Next + Step)) + Next + TEXT(")");
+		}
+		else Macro += TEXT(", meta=(") + Inline + TEXT(")");
+	}
+	return Macro + TEXT(")");
+}
+
 FString FClingMethodSignature::Declaration(bool bNative) const
 {
+	if (IsCppOnly()) return CppSignature;
 	FString Result = Type + TEXT(" ") + Name + TEXT("(");
 	for (int32 Index = 0; Index < Parameters.Num(); ++Index)
 	{
@@ -27,7 +68,7 @@ FString FClingMethodSignature::Declaration(bool bNative) const
 
 bool FClingMethodSignature::IsLegacy() const
 {
-	return Type == TEXT("int32") && Parameters.Num() == 1 &&
+	return !IsCppOnly() && Type == TEXT("int32") && Parameters.Num() == 1 &&
 		Parameters[0].Type == TEXT("int32") && Parameters[0].Mode == EClingParameterMode::Value;
 }
 
@@ -78,6 +119,13 @@ FString FClingMethodInterface::Header(bool bForEditor) const
 	for (int32 I = 0; I < Methods.Num(); ++I)
 	{
 		const auto& M = Methods[I];
+		const bool bNativeResult = M.IsCppOnly() && M.HasReturn();
+		if (!bForEditor && bNativeResult)
+		{
+			// Delay construction until a peer actually calls this method. A local
+			// C++ return type need not be constructible by the remote caller.
+			Code += TEXT("    template<class ClingReturnType = ") + M.Type + TEXT(">\n");
+		}
 		Code += TEXT("    ") + M.Declaration(true);
 		if (bForEditor)
 		{
@@ -85,6 +133,12 @@ FString FClingMethodInterface::Header(bool bForEditor) const
 			continue;
 		}
 		Code += TEXT(" {\n");
+		if (bNativeResult)
+		{
+			Code += TEXT("        static_assert(std::is_same_v<ClingReturnType, ") + M.Type +
+				TEXT("> && std::is_default_constructible_v<ClingReturnType> && std::is_move_assignable_v<ClingReturnType>, ")
+				TEXT("\"A cross-script C++ result must support default construction and assignment. Use an output reference for this type.\");\n");
+		}
 		FString Args;
 		for (const auto& Param : M.Parameters)
 		{
@@ -92,12 +146,12 @@ FString FClingMethodInterface::Header(bool bForEditor) const
 			// A view belongs to one compiled module. Rebind its UObject in the
 			// callee, even when it is this method's original caller.
 			if (!Param.ScriptPath.IsEmpty()) Args += TEXT("::ClingPeerObject(") + Param.Name + TEXT(")");
-			else Args += TEXT("const_cast<void*>(static_cast<const void*>(&") + Param.Name + TEXT("))");
+			else Args += TEXT("const_cast<void*>(static_cast<const void*>(__builtin_addressof(") + Param.Name + TEXT(")))");
 		}
 		if (!Args.IsEmpty()) Code += TEXT("        void* ClingArguments[] = {") + Args + TEXT("};\n");
-		if (M.HasReturn()) Code += TEXT("        ") + M.Type + TEXT(" ClingResult{};\n");
+		if (M.HasReturn()) Code += TEXT("        ") + (bNativeResult ? FString(TEXT("ClingReturnType")) : M.Type) + TEXT(" ClingResult{};\n");
 		Code += FString::Printf(TEXT("        this->ClingTarget->Dispatch(this->ClingTarget->Context, %d, %s, %s);\n"),
-			I, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), M.HasReturn() ? TEXT("&ClingResult") : TEXT("nullptr"));
+			I, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), M.HasReturn() ? TEXT("__builtin_addressof(ClingResult)") : TEXT("nullptr"));
 		if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");
 		Code += TEXT("    }\n");
 	}

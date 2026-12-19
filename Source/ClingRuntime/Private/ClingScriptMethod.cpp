@@ -257,7 +257,24 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 
 	// Parameter names and types are already checked by the document reader.
 	// Functions on the same view call each other directly with C++ semantics.
-	TArray<FString> Types;
+	TArray<FString> Types, NativeTypes;
+	const auto Collect = [&](const FClingMethodSignature& Signature)
+	{
+		auto Add = [&](const FString& Type)
+		{
+			if (!Signature.IsCppOnly()) ClingScriptMethod::CollectType(Type, Types);
+			else if (Type != TEXT("void"))
+			{
+				Types.AddUnique(Type);
+				NativeTypes.AddUnique(Type);
+			}
+		};
+		Add(Signature.Type);
+		// Borrowed script parameters cross this boundary as UObjects. The local
+		// view may be an alias for FClingMethodView when a caller passes this.
+		for (const auto& P : Signature.Parameters)
+			if (!Signature.IsCppOnly() || P.ScriptPath.IsEmpty()) Add(P.Type);
+	};
 	Candidate.Interfaces = Program.Interfaces;
 	FString Interfaces, Conversions;
 	if (!Program.Interfaces.IsEmpty())
@@ -295,11 +312,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		{
 			Interfaces += Pair.Value.Header(false);
 			for (const auto& Field : Pair.Value.Fields) ClingScriptMethod::CollectType(Field.Value, Types);
-			for (const auto& Exposed : Pair.Value.Methods)
-			{
-				ClingScriptMethod::CollectType(Exposed.Type, Types);
-				for (const auto& Input : Exposed.Parameters) ClingScriptMethod::CollectType(Input.Type, Types);
-			}
+			for (const auto& Exposed : Pair.Value.Methods) Collect(Exposed);
 		}
 	}
 	FString Code = Program.Includes + Interfaces + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView {\n    const UObject* const Self;\n") + ReadMembers;
@@ -308,12 +321,23 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	for (const auto& Field : Program.Fields) ClingScriptMethod::CollectType(Field.Value, Types);
 	for (const auto& Method : Program.Methods)
 	{
-		ClingScriptMethod::CollectType(Method.Type, Types);
 		const bool bReadOnly = Method.bConst || Method.bPure;
 		FString& View = bReadOnly ? Code : Writable;
-		const FString Declaration = Method.Declaration(true) + (Method.bPure && !Method.bConst ? TEXT(" const") : TEXT(""));
-		View += FString::Printf(TEXT("    %s {\n#line %d \"%s.%s.cpp\"\n%s\n    }\n"),
-			*Declaration, Method.Line, *GetName(), *Method.Name, *Method.Body);
+		if (Method.IsCppOnly())
+		{
+			const int32 SignatureLine = Method.DeclarationLine;
+			View += FString::Printf(TEXT("\n#line %d \"%s.%s.cpp\"\n%s {\n#line %d \"%s.%s.cpp\"\n%s\n    }\n"),
+				FMath::Max(1, SignatureLine), *GetName(), *Method.Name, *Method.CppSignature,
+				Method.Line, *GetName(), *Method.Name, *Method.Body);
+			if (!Method.HasCallFrame()) continue;
+		}
+		else
+		{
+			const FString Declaration = Method.Declaration(true) + (Method.bPure && !Method.bConst ? TEXT(" const") : TEXT(""));
+			View += FString::Printf(TEXT("    %s {\n#line %d \"%s.%s.cpp\"\n%s\n    }\n"),
+				*Declaration, Method.Line, *GetName(), *Method.Name, *Method.Body);
+		}
+		Collect(Method);
 		const FString Symbol = TEXT("UEClingMethod_") + Method.Name;
 		Exports += FString::Printf(TEXT(
 			"extern \"C\" __declspec(dllexport) void %s(UObject* Object, void** Fields, void** Args, void* Result) {\n"
@@ -327,17 +351,23 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 				TEXT("    TOptional<%s> View%d;\n    if (Peer%d) View%d.Emplace(Peer%d);\n    "),
 				I, I, *Type, I, I, I, I);
 		}
-		if (Method.HasReturn()) Exports += TEXT("*static_cast<") + Method.Type + TEXT("*>(Result) = ");
+		const bool bNativeResult = Method.IsCppOnly() && Method.HasReturn();
+		if (bNativeResult)
+			Exports += TEXT("[&]<class ClingReturnType>() {\n        if constexpr (std::is_move_assignable_v<ClingReturnType>) ")
+				TEXT("*static_cast<ClingReturnType*>(Result) = ");
+		else if (Method.HasReturn()) Exports += TEXT("*static_cast<") + Method.Type + TEXT("*>(Result) = ");
 		Exports += TEXT("View.") + Method.Name + TEXT("(");
 		for (int32 I = 0; I < Method.Parameters.Num(); ++I)
 		{
 			const auto& Param = Method.Parameters[I];
-			ClingScriptMethod::CollectType(Param.Type, Types);
 			if (I) Exports += TEXT(", ");
 			if (!Param.ScriptPath.IsEmpty())
 				Exports += FString::Printf(TEXT("(Peer%d ? &View%d.GetValue() : nullptr)"), I, I);
+			else if (Method.IsCppOnly() && Param.Mode == EClingParameterMode::Value)
+				Exports += FString::Printf(TEXT("MoveTempIfPossible(*static_cast<%s*>(Args[%d]))"), *Param.Type, I);
 			else Exports += FString::Printf(TEXT("*static_cast<%s*>(Args[%d])"), *Param.Type, I);
 		}
+		if (bNativeResult) Exports += TEXT(");\n    }.template operator()<") + Method.Type + TEXT(">(");
 		Exports += TEXT(");\n}\n");
 	}
 	Code += Writable + TEXT("};\n") + Conversions + Exports;
@@ -347,6 +377,14 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		Code += FString::Printf(TEXT("    *P++ = sizeof(%s); *P++ = alignof(%s);\n"), *Type, *Type);
 	}
 	Code += TEXT("}\n");
+	if (!NativeTypes.IsEmpty())
+	{
+		Code += TEXT("template<class T> static const char* ClingTypeIdentity() { return __FUNCSIG__; }\n")
+			TEXT("extern \"C\" __declspec(dllexport) void UEClingNativeTypes(const char** Ids) {\n");
+		for (const FString& Type : NativeTypes)
+			Code += TEXT("    *Ids++ = ClingTypeIdentity<") + Type + TEXT(">();\n");
+		Code += TEXT("}\n");
+	}
 	// Data-only classes don't need a worker or a DLL.
 	if (Program.Methods.IsEmpty())
 	{
@@ -376,6 +414,20 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	{
 		Candidate.Layouts.Add(Types[I], FIntPoint(Layouts[I * 2], Layouts[I * 2 + 1]));
 	}
+	if (!NativeTypes.IsEmpty())
+	{
+		using FTypeQuery = void (*)(const char**);
+		const auto Identities = reinterpret_cast<FTypeQuery>(Session.GetArtifactExport(TEXT("UEClingNativeTypes")));
+		if (!Identities) { Error = TEXT("Missing native script type information."); return false; }
+		TArray<const char*> Names;
+		Names.SetNumZeroed(NativeTypes.Num());
+		Identities(Names.GetData());
+		for (int32 I = 0; I < NativeTypes.Num(); ++I)
+		{
+			if (!Names[I] || !Names[I][0]) { Error = TEXT("Missing C++ type identity: ") + NativeTypes[I]; return false; }
+			Candidate.NativeTypes.Add(NativeTypes[I], UTF8_TO_TCHAR(Names[I]));
+		}
+	}
 	if (!Program.Interfaces.IsEmpty() && Candidate.Layouts.FindRef(TEXT("FClingPeer")) !=
 		FIntPoint(sizeof(ClingScriptMethod::FPeer), alignof(ClingScriptMethod::FPeer)))
 	{
@@ -384,7 +436,8 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	}
 	for (const auto& Method : Program.Methods)
 	{
-		if (!ClingScriptMethod::FitsBlueprintFrame(Candidate, Method, Error)) return false;
+		if (!Method.HasCallFrame()) continue;
+		if (!Method.IsCppOnly() && !ClingScriptMethod::FitsBlueprintFrame(Candidate, Method, Error)) return false;
 		const FString Symbol = TEXT("UEClingMethod_") + Method.Name;
 		const auto Invoke = reinterpret_cast<FClingMethodBinding::FInvoke>(Session.GetArtifactExport(*Symbol));
 		if (!Invoke)
@@ -422,6 +475,12 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 	for (const auto& Pair : Candidate.Entries)
 	{
 		UFunction* Function = GeneratedClass->FindFunctionByName(Pair.Key);
+		if (Pair.Value.Signature.IsCppOnly())
+		{
+			if (Pair.Value.Invoke && !Function) continue;
+			Error = TEXT("C++ helper conflicts with a reflected function: ") + Pair.Key.ToString();
+			return false;
+		}
 		if (!Function || Function->GetOuterUClass() != GeneratedClass || !Pair.Value.Invoke ||
 			!ClingScriptMethod::CheckFunction(Candidate, Pair.Value.Signature, Function, Error))
 		{
@@ -501,7 +560,33 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 		const FName Name(*Method.Name);
 		const auto* Target = Active->Entries.Find(Name);
 		UFunction* Function = GeneratedClass->FindFunctionByName(Name);
-		if (!Target || !Target->Invoke || Method.Declaration() != Target->Signature.Declaration() ||
+		if (Target && Target->Invoke && Method.IsCppOnly() && Target->Signature.IsCppOnly() && !Function &&
+			Method.CppSignature.Equals(Target->Signature.CppSignature, ESearchCase::CaseSensitive))
+		{
+			const auto SameType = [&](const FString& Type)
+			{
+				if (Type == TEXT("void")) return true;
+				const auto* A = Caller.NativeTypes.Find(Type);
+				const auto* B = Active->NativeTypes.Find(Type);
+				const auto Size = Caller.Layouts.FindRef(Type);
+				return A && B && A->Equals(*B, ESearchCase::CaseSensitive) && Size.X > 0 && Size == Active->Layouts.FindRef(Type);
+			};
+			bool bCompatible = Method.Parameters.Num() == Target->Signature.Parameters.Num() && SameType(Method.Type);
+			for (int32 I = 0; bCompatible && I < Method.Parameters.Num(); ++I)
+			{
+				const auto& Param = Method.Parameters[I];
+				const auto& Actual = Target->Signature.Parameters[I];
+				bCompatible = Param.ScriptPath == Actual.ScriptPath && Param.Mode == Actual.Mode &&
+					Param.Type.Equals(Actual.Type, ESearchCase::CaseSensitive) && (!Param.ScriptPath.IsEmpty() || SameType(Param.Type));
+			}
+			if (bCompatible)
+			{
+				Functions.Add(Target);
+				continue;
+			}
+		}
+		if (!Target || !Target->Invoke || Method.IsCppOnly() || Target->Signature.IsCppOnly() ||
+			!Method.Declaration().Equals(Target->Signature.Declaration(), ESearchCase::CaseSensitive) ||
 			!Function || Function->GetOuterUClass() != GeneratedClass ||
 			!ClingScriptMethod::CheckFunction(Caller, Method, Function, Error))
 		{
@@ -600,6 +685,11 @@ bool UClingScriptBlueprint::InvokeMethodFrame(UObject* Instance, UFunction* Func
 		return false;
 	}
 	const auto& Signature = Entry->Signature;
+	if (Signature.IsCppOnly())
+	{
+		Error = TEXT("A C++ helper cannot be called by a Blueprint frame.");
+		return false;
+	}
 	if (!ClingScriptMethod::CheckFunction(*Active, Signature, Function, Error)) return false;
 	if (Properties.Num() != Function->NumParms || Values.Num() != Function->NumParms) return false;
 

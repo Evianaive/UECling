@@ -50,9 +50,9 @@ struct FReader : FClingMethodDeclarationReader
 {
 	using FClingMethodDeclarationReader::FClingMethodDeclarationReader;
 
-	bool ReadMethod(FClingScriptDocument::FMember& Member)
+	bool ReadMethod(FClingScriptDocument::FMember& Member, bool bBlueprint)
 	{
-		if (!ReadSignature(Member) || !Expect(TEXT("{"))) return false;
+		if (!(bBlueprint ? ReadSignature(Member) : ReadCppSignature(Member)) || !Expect(TEXT("{"))) return false;
 		// Exclude the surrounding line breaks only. Never trim the user's body.
 		if (Peek() == '\r' && Peek(1) == '\n') At += 2;
 		else if (Peek() == '\n') ++At;
@@ -154,11 +154,7 @@ struct FReader : FClingMethodDeclarationReader
 			{
 				if (!ReadField(Member)) return false;
 			}
-			else if (Accept(TEXT("UFUNCTION")))
-			{
-				if (!ReadMethod(Member)) return false;
-			}
-			else return Fail(TEXT("Expected UPROPERTY, UFUNCTION or the end of the class. Only reflected members are supported."));
+			else if (!ReadMethod(Member, Accept(TEXT("UFUNCTION")))) return false;
 
 			if (!ClingScriptMethodEditor::IsMemberName(Member.Name)) return Fail(TEXT("Invalid or reserved C++ member name: ") + Member.Name);
 			const FName Key(*Member.Name);
@@ -190,7 +186,7 @@ struct FReader : FClingMethodDeclarationReader
 		{
 			if (!Graph || Graph->GetFName() == UEdGraphSchema_K2::FN_UserConstructionScript) continue;
 			const auto* Method = Doc.Find(Graph->GetName());
-			if (!Method || !Method->bMethod) return Fail(TEXT("Keep the published method ") + Graph->GetName() + TEXT("."));
+			if (!Method || !Method->bMethod || Method->IsCppOnly()) return Fail(TEXT("Keep UFUNCTION on published method ") + Graph->GetName() + TEXT("."));
 		}
 		return true;
 	}
@@ -268,9 +264,15 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 			Added.Add(Param.ScriptPath);
 		}
 	}
-	FString Macro = Signature.bPure ? TEXT("UFUNCTION(BlueprintPure") : TEXT("UFUNCTION(BlueprintCallable");
-	if (!Signature.Category.IsEmpty()) Macro += TEXT(", Category=\"") + Signature.Category + TEXT("\"");
-	Macro += TEXT(")");
+	FString Indent = TEXT("\t");
+	if (Member)
+	{
+		int32 Start = Member->DeclarationOffset;
+		while (Start && (Text[Start - 1] == '\t' || Text[Start - 1] == ' ')) --Start;
+		Indent = Text.Mid(Start, Member->DeclarationOffset - Start);
+	}
+	FString Macro = Signature.FunctionMacro(true, Indent);
+	if (Text.Contains(TEXT("\r\n"))) Macro.ReplaceInline(TEXT("\n"), TEXT("\r\n"));
 	if (!Member)
 	{
 		const FString Body = Signature.HasReturn() ? TEXT("\t\treturn {};") : TEXT("\t\t");
@@ -279,9 +281,27 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 	}
 	FString Updated = Member->Declaration().Equals(Signature.Declaration(), ESearchCase::CaseSensitive)
 		? Text : ReplaceSignature(*Member, Signature.Declaration());
-	if (Member->bPure != Signature.bPure || !Member->Category.Equals(Signature.Category, ESearchCase::CaseSensitive))
+	if (!Member->FunctionMacro().Equals(Signature.FunctionMacro(), ESearchCase::CaseSensitive))
 		Updated = Updated.Left(Member->DeclarationOffset) + Macro + Updated.Mid(Member->SpecifiersEnd);
 	return Prefix + Updated;
+}
+
+bool FClingScriptDocument::HasSignatureComments(const FMember& Member) const
+{
+	FString Reason;
+	FClingScriptDeclarationReader Scan(Text, Reason);
+	Scan.At = Member.DeclarationOffset;
+	while (Scan.At < Member.SignatureEnd)
+	{
+		if (Scan.Peek() == '"')
+		{
+			if (!Scan.Quoted()) return true;
+			continue;
+		}
+		if (Scan.Peek() == '/' && (Scan.Peek(1) == '*' || Scan.Peek(1) == '/')) return true;
+		++Scan.At;
+	}
+	return false;
 }
 
 FString FClingScriptDocument::ReplaceSignature(const FMember& Member, const FString& Signature) const
@@ -292,6 +312,7 @@ FString FClingScriptDocument::ReplaceSignature(const FMember& Member, const FStr
 
 FString FClingScriptDocument::WithTypeIncludes(const FMember& Member) const
 {
+	if (Member.IsCppOnly()) return Text;
 	TArray<FString> Headers;
 	auto Add = [&](const UObject* Object)
 	{

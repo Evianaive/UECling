@@ -5,6 +5,13 @@
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/SClingScriptViews.h"
 #include "Asset/SClingMethodForm.h"
+#include "Asset/ClingSignatureGraph.h"
+#include "EdGraphSchema_K2.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
+#include "SKismetInspector.h"
+#include "Types/ISlateMetaData.h"
+#include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "ClingScriptBlueprint.h"
 #include "Editor.h"
@@ -24,7 +31,6 @@
 #include "UObject/Script.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
-#include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptViewsTest, "UECling.ScriptBlueprint.TwoViews",
@@ -380,6 +386,159 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 		BP->InvokeNamedMethod(BP->GeneratedClass->GetDefaultObject(), TEXT("ReadDefaults"), 1, Result) && Result == 384);
 	UE_LOG(LogTemp, Display, TEXT("ClingViews defaults=%d native property controls, CDO values and reordered fields verified"), Values.Num());
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingMethodKindsViewTest, "UECling.ScriptBlueprint.MethodKindsView",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingMethodKindsViewTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	using EView = SClingScriptViews::EView;
+	FString Screens;
+	const bool bScreen = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens);
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(), GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_ScriptAbility")), RF_Transient | RF_Transactional, nullptr, GWarn));
+	if (!BP) return false;
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	if (!Editors->OpenEditorForAsset(BP)) return false;
+	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
+	auto* Instance = Editors->FindEditorForAsset(BP, false);
+	if (!Instance || Instance->GetEditorName() != TEXT("ClingScriptBlueprintEditor")) return false;
+	auto V = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
+	if (!V) return false;
+	auto Shot = [&](const TCHAR* File)
+	{
+		return !bScreen || TestTrue(File, ClingViewTest::Capture(V.ToSharedRef(), Screens, File));
+	};
+	auto Good = [&]
+	{
+		if (V->bError) AddError(V->Status.ToString());
+		return !V->bError;
+	};
+
+	V->BeginAdd(SClingScriptViews::CppFunctions);
+	V->NewName->SetText(INVTEXT("Adjust"));
+	V->AddMember();
+	if (!Good() || !TestTrue(TEXT("Native creation opens the declaration in the shared code editor"),
+		V->View == EView::Text && !V->MethodForm && V->Code && BP->MethodDraft.Contains(TEXT("void Adjust()")))) return false;
+	const FString Source = TEXT(
+		"#include \"CoreMinimal.h\"\n\nUCLASS()\nclass AScript : public AActor\n{\n    GENERATED_BODY()\npublic:\n"
+		"    // Keep the implementation in the asset.\n"
+		"    int32 Adjust(TOptional<int32> Value) const\n    {\n        return Value.Get(0) * 2;\n    }\n\n"
+		"    UFUNCTION(BlueprintCallable, Category=\"Combat|Score\", meta=(DisplayName=\"Score, \\\"Alpha\\\"\", "
+		"ToolTip=\"https://example.org/score\", Tag, Custom=\"x,y=z\"))\n"
+		"    int32 Score(int32 Base, FString& Label, const TArray<int32>& Values, UPARAM(ref) int32& Total, int32 Extra = 3)\n"
+		"    {\n        Label = TEXT(\"Score\");\n        Total += Adjust(Base) + Values.Num();\n        return Total + Extra;\n    }\n};\n");
+	V->Code->SetText(FText::FromString(Source));
+	V->SwitchTo(EView::Members);
+	if (!Good() || !TestTrue(TEXT("Two method kinds in one document"), V->Doc.Members.Num() == 2 && V->Doc.Members[0].IsCppOnly())) return false;
+	V->Selected = TEXT("Adjust");
+	V->SelectInTree();
+	V->ShowSelection();
+	if (!Shot(TEXT("NativeBody.png"))) return false;
+	V->Code->SetText(INVTEXT("        return Value.Get(0) * 3;"));
+	V->EditSignature(false);
+	const FString BodyEdit = Source.Replace(TEXT(" * 2;"), TEXT(" * 3;"));
+	if (!TestTrue(TEXT("Native body patch touches only the chosen range"), V->View == EView::Text && !V->MethodForm &&
+		V->Code->GetText().ToString().Equals(BodyEdit, ESearchCase::CaseSensitive))) return false;
+	V->SwitchTo(EView::Members);
+	V->Selected = TEXT("Score");
+	V->SelectInTree();
+	V->ShowSelection();
+	V->EditSignature(false);
+	if (!Good() || !TestTrue(TEXT("Uses Kismet details on a transient Blueprint"),
+		V->MethodForm && V->MethodForm->Model->Inspector && V->MethodForm->Model->Entry() &&
+		V->MethodForm->Model->Entry()->GetBlueprint() != BP && V->MethodForm->Model->Result())) return false;
+	if (!Shot(TEXT("BlueprintSignature.png"))) return false;
+	if (bScreen)
+	{
+		// Exercise the actual graph details callbacks, not a second mock UI.
+		TFunction<TSharedPtr<SButton>(TSharedRef<SWidget>, FName)> FindButton;
+		FindButton = [&](TSharedRef<SWidget> Widget, FName Name) -> TSharedPtr<SButton>
+		{
+			auto Tag = Widget->GetMetaData<FTagMetaData>();
+			if (Tag && Tag->Tag == Name && Widget->GetType() == TEXT("SButton"))
+				return StaticCastSharedRef<SButton>(Widget);
+			auto* Children = Widget->GetChildren();
+			for (int32 I = 0; I < Children->Num(); ++I)
+				if (auto Button = FindButton(Children->GetChildAt(I), Name)) return Button;
+			return {};
+		};
+		auto Graph = V->MethodForm->Model;
+		const int32 Inputs = Graph->Entry()->UserDefinedPins.Num();
+		const int32 Outputs = Graph->Result()->UserDefinedPins.Num();
+		for (const TCHAR* Id : {TEXT("FunctionNewInputArg"), TEXT("FunctionNewOutputArg")})
+		{
+			auto Plus = FindButton(Graph->Inspector.ToSharedRef(), FName(Id));
+			if (!TestTrue(Id, Plus && Plus->IsEnabled())) return false;
+			Plus->SimulateClick();
+			if (auto Window = FSlateApplication::Get().FindWidgetWindow(V.ToSharedRef()))
+				FSlateApplication::Get().ForceRedrawWindow(Window.ToSharedRef());
+		}
+		if (!TestTrue(TEXT("Both Kismet plus buttons updated only the scratch graph"),
+			Graph->Entry()->UserDefinedPins.Num() == Inputs + 1 && Graph->Result()->UserDefinedPins.Num() == Outputs + 1 &&
+			!BP->GeneratedClass->FindFunctionByName(TEXT("Score")) && BP->MethodDraft == BodyEdit)) return false;
+		UE_LOG(LogTemp, Display, TEXT("ClingKindsUI Kismet input=+1 output=+1 actual buttons, draft untouched"));
+		V->CancelSignature();
+		V->EditSignature(false);
+		if (!V->MethodForm) return false;
+	}
+	V->AddMember();
+	if (!Good() || !TestTrue(TEXT("Unchanged form preserves literal spelling, comments and parameter interleaving"),
+		BP->MethodDraft.Equals(BodyEdit, ESearchCase::CaseSensitive))) return false;
+	V->EditSignature(false);
+	if (!V->MethodForm) return false;
+	V->MethodForm->Model->Entry()->MetaData.ToolTip = INVTEXT("Discard me");
+	V->MethodForm->AddMetadata({TEXT("DiscardMe"), TEXT("value")});
+	V->CancelSignature();
+	TestEqual(TEXT("Cancel discards pin and metadata edits together"), BP->MethodDraft, BodyEdit);
+	V->EditSignature(false);
+	auto Form = V->MethodForm;
+	if (!Form) return false;
+	auto* Start = Form->Model->Entry();
+	if (!Start || Start->UserDefinedPins.Num() != 4) return false;
+	Start->MetaData.ToolTip = INVTEXT("Scoring\nBonus");
+	Start->MetaData.Keywords = INVTEXT("combat score");
+	Start->UserDefinedPins.Last()->PinDefaultValue = TEXT("7");
+	Form->Page = 1;
+	Form->AddMetadata({TEXT("AdvancedDisplay"), TEXT("Extra")});
+	if (!Shot(TEXT("Metadata.png"))) return false;
+	Form->Page = 2;
+	if (!Shot(TEXT("Declaration.png"))) return false;
+	Form->AddMetadata({TEXT("tag"), TEXT("duplicate")});
+	V->AddMember();
+	if (!TestTrue(TEXT("Duplicate key cannot overwrite draft"), V->MethodForm == Form && V->bError && BP->MethodDraft == BodyEdit)) return false;
+	Form->Custom.Pop();
+	Form->RebuildMetadata();
+	V->AddMember();
+	if (!Good() || !TestTrue(TEXT("Native inspector and extended metadata combined"), BP->MethodDraft.Contains(TEXT("int32 Extra = 7")) &&
+		BP->MethodDraft.Contains(TEXT("ToolTip=\"Scoring\\nBonus\"")) && BP->MethodDraft.Contains(TEXT("AdvancedDisplay=\"Extra\"")) &&
+		BP->MethodDraft.Contains(TEXT("DisplayName=\"Score, \\\"Alpha\\\"\"")) && BP->MethodDraft.Contains(TEXT("Tag,")) && BP->MethodDraft.Contains(TEXT("Custom=\"x,y=z\"")) &&
+		BP->MethodDraft.Contains(TEXT("return Value.Get(0) * 3;")) && BP->MethodDraft.Contains(TEXT("Total += Adjust(Base)")))) return false;
+	V->SwitchTo(EView::Text);
+	if (!Shot(TEXT("BothMethods.png"))) return false;
+	const FString Final = BP->MethodDraft.Replace(TEXT("combat score"), TEXT("changed in source"));
+	V->Code->SetText(FText::FromString(Final));
+	V->SwitchTo(EView::Members);
+	V->Selected = TEXT("Score");
+	V->EditSignature(false);
+	if (!V->MethodForm || !TestTrue(TEXT("Source metadata returned to Kismet"),
+		V->MethodForm->Model->Entry()->MetaData.Keywords.ToString() == TEXT("changed in source"))) return false;
+	V->AddMember();
+	if (!Good() || !TestEqual(TEXT("Second no-op round trip"), BP->MethodDraft, Final)) return false;
+	V->Compile();
+	if (!Good()) return false;
+	auto* Function = BP->GeneratedClass->FindFunctionByName(TEXT("Score"));
+	if (!TestNotNull(TEXT("Mixed draft compiled"), Function)) return false;
+	TestEqual(TEXT("Source keyword reached the UFunction"), Function->GetMetaData(TEXT("Keywords")), FString(TEXT("changed in source")));
+	TestNull(TEXT("The helper is absent from reflection"), BP->GeneratedClass->FindFunctionByName(TEXT("Adjust")));
+	const FProperty* Extra = FindFProperty<FProperty>(Function, TEXT("Extra"));
+	FString Default;
+	return TestTrue(TEXT("Default as resolved by an actual K2 call node"), Extra &&
+		UEdGraphSchema_K2::FindFunctionParameterDefaultValue(Function, Extra, Default)) &&
+		TestEqual(TEXT("Numeric default came back from the inspector"), Default, FString(TEXT("7")));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptSignatureViewTest, "UECling.ScriptBlueprint.SignatureEditor",

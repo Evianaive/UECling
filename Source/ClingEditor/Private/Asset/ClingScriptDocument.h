@@ -42,6 +42,7 @@ struct FClingScriptDocument
 	FString AppendField(const FString& Type, const FString& Name) const;
 	FString AppendMethod(const FString& Signature) const;
 	FString WriteMethod(const FMember* Member, const FClingMethodSignature& Signature) const;
+	bool HasSignatureComments(const FMember& Member) const;
 	FString ReplaceSignature(const FMember& Member, const FString& Signature) const;
 	// Called on Apply in the declaration form, never during compilation.
 	FString WithTypeIncludes(const FMember& Member) const;

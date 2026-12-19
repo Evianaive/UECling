@@ -30,12 +30,13 @@ public:
 
 private:
 	friend class FClingScriptViewsTest;
+	friend class FClingMethodKindsViewTest;
 	friend class FClingFragmentNavigation;
 	friend class FClingScriptFieldsTest;
 	friend class FClingScriptSignatureViewTest;
 	friend class FClingScriptPairTest;
 	enum class EView { Members, Text };
-	enum { Variables = 1, Functions = 2 };
+	enum { Variables = 1, Functions = 2, CppFunctions = 3 };
 
 	void OpenDocument();
 	void SwitchTo(EView Target);

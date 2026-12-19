@@ -1,38 +1,103 @@
 #pragma once
 
 #include "Asset/ClingScriptDeclarationReader.h"
+#include "Asset/ClingFunctionMetadata.h"
+#include "Asset/ClingCppMethodReader.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "EdGraph/EdGraphPin.h"
 
-/** Only parse the reflected interface. C++ bodies and overload resolution
- *  belong to the external compiler. */
+/** Read reflected declarations. Native signatures and all bodies are checked by the external compiler. */
 struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 {
 	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
 
 	TMap<FString, FString> Imports;
+	bool ReadValue(FString& Out)
+	{
+		Skip();
+		if (Peek() != '"')
+		{
+			const int32 Start = At;
+			while (FChar::IsAlnum(Peek()) || Peek() == '_' || Peek() == '.' || Peek() == '+' || Peek() == '-') ++At;
+			Out = Source.Mid(Start, At - Start);
+			return !Out.IsEmpty() || Fail(TEXT("Expected a metadata value. Quote text with spaces or punctuation."));
+		}
+		++At;
+		while (Peek() && Peek() != '"')
+		{
+			TCHAR C = Peek();
+			if (C == '\n' || C == '\r') return Fail(TEXT("Unclosed metadata string."));
+			++At;
+			if (C == '\\')
+			{
+				switch (Peek())
+				{
+				case 'n': C = '\n'; break;
+				case 'r': C = '\r'; break;
+				case 't': C = '\t'; break;
+				case '\\': case '"': C = Peek(); break;
+				default: return Fail(TEXT("Unknown escape in metadata value."));
+				}
+				++At;
+			}
+			Out.AppendChar(C);
+		}
+		return Expect(TEXT("\""));
+	}
+
+	bool ReadMetadata(FClingMethodSignature& Method)
+	{
+		if (!Expect(TEXT("=")) || !Expect(TEXT("("))) return false;
+		if (Accept(TEXT(")"))) return true;
+		do
+		{
+			FClingFunctionMeta Item;
+			Item.Key = Identifier();
+			if (Item.Key.IsEmpty()) return Fail(TEXT("Expected a metadata key."));
+			Item.bFlag = !Accept(TEXT("="));
+			if (!Item.bFlag && !ReadValue(Item.Value)) return false;
+			Method.Metadata.Add(MoveTemp(Item));
+		} while (Accept(TEXT(",")));
+		return Expect(TEXT(")"));
+	}
+
 	bool ReadSpecifiers(FClingMethodSignature& Method)
 	{
 		if (!Expect(TEXT("("))) return false;
-		bool bCallable = false;
-		for (;;)
+		TSet<FString> Seen;
+		do
 		{
-			if (!bCallable && Accept(TEXT("BlueprintCallable"))) bCallable = true;
-			else if (!Method.bPure && Accept(TEXT("BlueprintPure"))) Method.bPure = true;
-			else if (Method.Category.IsEmpty() && Accept(TEXT("Category")))
+			const FString Key = Identifier();
+			if (Key.IsEmpty() || Seen.Contains(Key)) return Fail(TEXT("Missing or duplicate UFUNCTION specifier: ") + Key);
+			Seen.Add(Key);
+			if (Key == TEXT("BlueprintCallable")) continue;
+			if (Key == TEXT("BlueprintPure"))
 			{
-				if (!Expect(TEXT("=")) || !Expect(TEXT("\""))) return false;
-				const int32 Start = At;
-				while (Peek() && Peek() != '"' && Peek() != '\n' && Peek() != '\\') ++At;
-				Method.Category = Source.Mid(Start, At - Start);
-				if (Method.Category.TrimStartAndEnd().IsEmpty() || Peek() != '"') return Fail(TEXT("Expected a nonempty quoted Blueprint category."));
-				++At;
+				Method.bPure = true;
+				if (Accept(TEXT("=")))
+				{
+					if (Accept(TEXT("false"))) Method.bPure = false;
+					else if (!Expect(TEXT("true"))) return false;
+				}
 			}
-			else return Fail(TEXT("Expected BlueprintCallable, BlueprintPure or Category in UFUNCTION."));
-			if (!Accept(TEXT(","))) break;
-		}
-		return (bCallable || Method.bPure || Fail(TEXT("Declare BlueprintCallable or BlueprintPure."))) && Expect(TEXT(")"));
+			else if (Key == TEXT("Category"))
+			{
+				if (!Expect(TEXT("=")) || !ReadValue(Method.Category)) return false;
+				if (Method.Category.TrimStartAndEnd().IsEmpty() || Method.Category.Contains(TEXT("\n")) ||
+					Method.Category.Contains(TEXT("\r"))) return Fail(TEXT("Expected a nonempty, single-line category."));
+			}
+			else if (Key == TEXT("CallInEditor")) Method.bCallInEditor = true;
+			else if (Key == TEXT("Exec")) Method.bExec = true;
+			else if (Key == TEXT("BlueprintAuthorityOnly")) Method.bAuthorityOnly = true;
+			else if (Key == TEXT("BlueprintCosmetic")) Method.bCosmetic = true;
+			else if (Key == TEXT("meta"))
+			{
+				if (!ReadMetadata(Method)) return false;
+			}
+			else return Fail(TEXT("Unsupported UFUNCTION specifier: ") + Key);
+		} while (Accept(TEXT(",")));
+		return (Seen.Contains(TEXT("BlueprintCallable")) || Method.bPure || Fail(TEXT("Declare BlueprintCallable or BlueprintPure."))) && Expect(TEXT(")"));
 	}
 
 	bool TypeSpelling(FString& Type, int32 Depth = 0)
@@ -134,6 +199,81 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		return Expect(TEXT(")"));
 	}
 
+	// A helper's full declaration belongs to Clang. Only find the name, the
+	// top-level parameter list and the method body. In particular, never treat
+	// a non-reflected field, forward declaration or global as a helper.
+	bool ReadCppSignature(FClingScriptDocument::FMember& Member)
+	{
+		Member.bMethod = true;
+		Member.SignatureBegin = At;
+		int32 NameAt = INDEX_NONE, Parens = 0, Brackets = 0, Angles = 0;
+		FString Previous;
+		bool bParameters = false;
+		while (Peek())
+		{
+			const int32 End = At;
+			Skip();
+			const TCHAR C = Peek();
+			if (!C || (!Parens && (C == ';' || C == '}' || C == '#'))) break;
+			if (!Parens && !Brackets && C == '{')
+			{
+				if (!bParameters) break;
+				Member.SignatureEnd = End;
+				Member.CppSignature = Source.Mid(Member.SignatureBegin, End - Member.SignatureBegin);
+				Member.Type = Source.Mid(Member.SignatureBegin, NameAt - Member.SignatureBegin).TrimStartAndEnd();
+				if (Member.Type.IsEmpty()) return Fail(TEXT("A C++ method needs a return type."));
+				FString Ignored;
+				FClingCppMethodReader Candidate(Member.CppSignature, Ignored);
+				Member.bCppPeer = Candidate.Read(Member, Imports);
+				return true;
+			}
+			if (C == '"' || C == '\'' || (C == 'R' && Peek(1) == '"'))
+			{
+				if (!Quoted()) return false;
+				continue;
+			}
+			if (FChar::IsAlpha(C) || C == '_')
+			{
+				const int32 Start = At;
+				const FString Token = Identifier();
+				if (Parens || Brackets || Angles) continue;
+				if (!bParameters)
+				{
+					if (Token == TEXT("virtual") || Token == TEXT("friend") || Token == TEXT("operator") ||
+						Token == TEXT("UPROPERTY") || Token == TEXT("UFUNCTION") || Token == TEXT("UCLASS"))
+						return Fail(TEXT("Use a regular C++ member function with a body."));
+					if (Token == TEXT("static")) Member.bConst = true;
+					Previous = Token;
+					NameAt = Start;
+				}
+				else if (Token == TEXT("const")) Member.bConst = true;
+				continue;
+			}
+			if (C == '(')
+			{
+				if (!Parens && !Brackets && !Angles && !bParameters && Previous != TEXT("decltype") &&
+					Previous != TEXT("alignas") && Previous != TEXT("noexcept"))
+				{
+					if (Previous.IsEmpty() || NameAt <= Member.SignatureBegin) break;
+					Member.Name = Previous;
+					bParameters = true;
+				}
+				++Parens;
+			}
+			else if (C == ')' && --Parens < 0) break;
+			else if (C == '[') ++Brackets;
+			else if (C == ']' && --Brackets < 0) break;
+			else if (!Parens && !Brackets && !bParameters)
+			{
+				if (C == '<') ++Angles;
+				if (C == '>' && Angles) --Angles;
+				if (!Angles && (C == '=' || C == ',' || (C == ':' && Peek(1) != ':' && Peek(-1) != ':'))) break;
+			}
+			++At;
+		}
+		return Fail(TEXT("Expected UPROPERTY for data, UFUNCTION for a Blueprint call, or a C++ method with a body."));
+	}
+
 	bool ReadSignature(FClingScriptDocument::FMember& Member)
 	{
 		Member.bMethod = true;
@@ -157,6 +297,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		// NumParms is an 8-bit field of UFunction. Reject invalid declarations before K2 sees them.
 		if (Member.Parameters.Num() + (Member.HasReturn() ? 1 : 0) > MAX_uint8)
 			return Fail(TEXT("This signature exceeds UFunction::NumParms."));
-		return true;
+		FString Reason;
+		return ClingFunctionMetadata::Validate(Member, Reason) || Fail(Reason);
 	}
 };

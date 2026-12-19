@@ -29,6 +29,14 @@ struct CLINGRUNTIME_API FClingMethodParameter
 	FString Declaration(bool bNative) const;
 };
 
+// Keep spelling, order and the difference between a bare flag and an empty string.
+struct FClingFunctionMeta
+{
+	FString Key;
+	FString Value;
+	bool bFlag = false;
+};
+
 struct CLINGRUNTIME_API FClingMethodSignature
 {
 	FString Name;
@@ -37,6 +45,20 @@ struct CLINGRUNTIME_API FClingMethodSignature
 	bool bConst = false;
 	bool bPure = false;
 	FString Category;
+	TArray<FClingFunctionMeta> Metadata;
+	bool bCallInEditor = false;
+	bool bExec = false;
+	bool bAuthorityOnly = false;
+	bool bCosmetic = false;
+
+	// Unannotated member functions are C++ declarations. The compiler owns their
+	// parameter types and they never become K2 graphs or UFunction call frames.
+	FString CppSignature;
+	bool bCppPeer = false;
+	bool HasCallFrame() const { return !IsCppOnly() || bCppPeer; }
+	bool IsCppOnly() const { return !CppSignature.IsEmpty(); }
+	FString FunctionMacro(bool bWrap = false, const FString& Indent = FString()) const;
+	const FClingFunctionMeta* FindMeta(const TCHAR* Key) const;
 
 	bool HasReturn() const { return Type != TEXT("void"); }
 	bool IsLegacy() const;

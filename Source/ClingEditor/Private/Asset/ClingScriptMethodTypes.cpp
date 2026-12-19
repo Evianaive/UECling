@@ -190,6 +190,7 @@ bool SetMethodDefault(FClingMethodParameter& Param)
 	if (Type == TEXT("FString") || Type == TEXT("FName")) Param.PinDefault = Parsed.String;
 	else if (Type == TEXT("FText"))
 	{
+		Param.PinDefault.Reset(); // WriteToBuffer appends, even when recreating an existing input.
 		FTextStringHelper::WriteToBuffer(Param.PinDefault, FText::AsCultureInvariant(Parsed.String));
 	}
 	else if (Type == TEXT("FVector2D"))

@@ -8,6 +8,7 @@
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingSignatureGraph.h"
 #include "ClingScriptBlueprint.h"
 #include "Editor.h"
 #include "Components/ActorComponent.h"
@@ -181,6 +182,190 @@ static AActor* Spawn(UBlueprint& BP)
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	return GEditor->GetEditorWorldContext().World()->SpawnActor<AActor>(BP.GeneratedClass, Params);
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingPinRoundTripTest, "UECling.ScriptBlueprint.PinRoundTrip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingPinRoundTripTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	using namespace ClingSignatureTest;
+	TStrongObjectPtr<UClingScriptBlueprint> BP(Create());
+	if (!BP) return false;
+	const FString Source = FString(Document).Replace(TEXT("\n};\n"), TEXT(
+		"\n\tUFUNCTION(BlueprintCallable, meta=(ToolTip=\"Data\", Keywords=\"item slot\", ExtraFlag))\n"
+		"\tvoid Defaults(FVector2D UV = FVector2D(3, 7), FColor Tint = FColor(241, 2, 41, 190),\n"
+		"\t\tFText Prompt = FText::FromString(TEXT(\"选择\")), FName Slot = FName(TEXT(\"Team\")),\n"
+		"\t\tFString Label = TEXT(\"Hero\"), bool Active = true, FRotator Rot = FRotator(10, 20, 30),\n"
+		"\t\tUObject* Target = nullptr) { }\n"
+		"\tUFUNCTION(BlueprintCallable)\n"
+		"\tvoid ByValue(TMap<FName, TObjectPtr<AActor>> Friends, int32& Count, TArray<FString> Messages) { }\n};\n"));
+	FClingScriptDocument Doc;
+	FString Error;
+	if (!FClingScriptDocument::Parse(*BP, Source, Doc, Error)) { AddError(Error); return false; }
+	int32 Count = 0;
+	TArray<TWeakObjectPtr<UBlueprint>> ScratchGraphs;
+	for (const auto& Member : Doc.Members)
+	{
+		if (!Member.bMethod) continue;
+		FClingSignatureGraph Graph;
+		FClingMethodSignature Copy;
+		if (!Graph.Initialize(Member, Error) || !Graph.Read(Copy, Error))
+		{
+			AddError(Member.Name + TEXT(": ") + Error);
+			return false;
+		}
+		auto* Temp = Graph.Entry()->GetTypedOuter<UBlueprint>();
+		if (!TestNotNull(TEXT("Kismet draft"), Temp)) return false;
+		TestFalse(TEXT("Kismet draft is not a saved asset"), Temp->HasAnyFlags(RF_Standalone | RF_Public));
+		ScratchGraphs.Add(Temp);
+		for (const auto& Parameter : Member.Parameters)
+		{
+			if (Parameter.Default.IsEmpty()) continue;
+			const auto* Pin = Graph.Entry()->FindPin(*Parameter.Name);
+			TestTrue(*FString::Printf(TEXT("Default for %s.%s"), *Member.Name, *Parameter.Name),
+				Pin && (Parameter.Default == TEXT("nullptr") ? Pin->IsDefaultAsStringEmpty() :
+					Pin->GetDefaultAsString().Equals(Parameter.PinDefault, ESearchCase::CaseSensitive)));
+		}
+		TestTrue(*FString::Printf(TEXT("Kismet no-op for %s"), *Member.Name),
+			Doc.WriteMethod(&Member, Copy).Equals(Source, ESearchCase::CaseSensitive));
+		++Count;
+	}
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	int32 Remaining = 0;
+	for (const auto& Ptr : ScratchGraphs) if (Ptr.IsValid()) ++Remaining;
+	TestEqual(TEXT("Discarded Kismet drafts reclaimed"), Remaining, 0);
+	UE_LOG(LogTemp, Display, TEXT("ClingPinRoundTrip %d signatures through native Kismet inspector, %d drafts retained"), Count, Remaining);
+	return TestTrue(TEXT("Defaults and container cases included"), Doc.Find(TEXT("Defaults")) && Doc.Find(TEXT("ByValue")));
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingMethodKindsTest, "UECling.ScriptBlueprint.MethodKinds",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingMethodKindsTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	FString Error, Path;
+	const bool bReload = FParse::Value(FCommandLine::Get(), TEXT("ClingKindsReload="), Path);
+	const bool bSave = !bReload && FParse::Param(FCommandLine::Get(), TEXT("ClingKindsSave"));
+	TStrongObjectPtr<UClingScriptBlueprint> BP(bReload ? LoadObject<UClingScriptBlueprint>(nullptr, *Path) : Create(bSave));
+	if (!BP) return false;
+	const FString Source = TEXT(
+		"#include \"CoreMinimal.h\"\n"
+		"UCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n"
+		"\t// A helper with a non-K2 argument, an actual template and a nested default expression.\n"
+		"\ttemplate<typename T>\n\tT Twice(const T& Input) const { return Input + Input; }\n"
+		"\tdouble Factor(const TOptional<double>& N, int32 Extra = (1 + 2)) const noexcept\n"
+		"\t{\n\t\treturn N.IsSet() ? Twice(N.GetValue()) + Extra : -1;\n\t}\n"
+		"\tUFUNCTION(BlueprintPure, Category=\"Combat|Score\", meta=(DisplayName=\"Score, \\\"A\\\"\", "
+		"ToolTip=\"说明\\nLine 2\", Keywords=\"score reward\", CompactNodeTitle=\"PTS\", "
+		"AdvancedDisplay=\"Multiplier\", ClingFlag, MyValue=\"1,2=3\", Empty=\"\"))\n"
+		"\tdouble Scale(double Base, float Multiplier = 1.5f) const\n"
+		"\t{\n\t\treturn Factor(TOptional<double>(Base)) * Multiplier;\n\t}\n"
+		"\tUFUNCTION(BlueprintCallable, CallInEditor, meta=(DeprecatedFunction, DeprecationMessage=\"Use Scale\"))\n"
+		"\tvoid ResetScore() { }\n"
+		"\tUFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, BlueprintCosmetic)\n"
+		"\tvoid SyncScore() { }\n"
+		"};\n");
+	auto Fail = [&]() { AddError(Error); return false; };
+	FClingScriptDocument Doc;
+	if (!FClingScriptDocument::Parse(*BP, Source, Doc, Error)) return Fail();
+	const auto* Factor = Doc.Find(TEXT("Factor"));
+	const auto* Scale = Doc.Find(TEXT("Scale"));
+	if (!TestTrue(TEXT("Native declaration kept exactly"), Factor && Factor->IsCppOnly() && Factor->bConst &&
+		Factor->Signature() == TEXT("double Factor(const TOptional<double>& N, int32 Extra = (1 + 2)) const noexcept") &&
+		Scale && !Scale->IsCppOnly() && Scale->Metadata.Num() == 8)) return false;
+	TestEqual(TEXT("No-op edits preserve full text and comments"), Doc.WriteMethod(Scale, *Scale), Source);
+	for (const TCHAR* Bad : { TEXT("ToolTip=\"a\", tooltip=\"b\""), TEXT("BlueprintThreadSafe"), TEXT("Latent"),
+		TEXT("WorldContext=\"Base\""), TEXT("AdvancedDisplay=\"Typo\""), TEXT("CPP_Default_Base=\"4\""), TEXT("multiplier=\"5\""),
+		TEXT("DeprecationMessage=\"unpaired\""), TEXT("Missing="), TEXT("None"), TEXT("Flag,,Flag2") })
+	{
+		FClingScriptDocument Invalid;
+		TestFalse(*FString::Printf(TEXT("Reject metadata %s"), Bad), FClingScriptDocument::Parse(*BP,
+			Source.Replace(TEXT("ClingFlag"), Bad), Invalid, Error));
+		TestTrue(TEXT("Line for invalid metadata"), Error.StartsWith(TEXT("Line ")));
+	}
+	for (const TCHAR* Reserved : { TEXT("BlueprintThreadSafe"), TEXT("Latent"), TEXT("CustomThunk"), TEXT("CallInEditor") })
+	{
+		FClingScriptDocument Invalid;
+		TestFalse(TEXT("Pin default cannot enable restricted metadata"), FClingScriptDocument::Parse(*BP,
+			Source.Replace(TEXT("void SyncScore()"), *(TEXT("void SyncScore(bool ") + FString(Reserved) + TEXT(" = true)"))), Invalid, Error));
+		TestTrue(TEXT("Diagnostic names the colliding parameter"), Error.Contains(Reserved));
+	}
+	if (bReload)
+	{
+		if (!TestTrue(TEXT("Reload preserved both kinds"), BP->MethodDocument.Equals(Source, ESearchCase::CaseSensitive))) return false;
+		if (!FClingScriptDocument::RestoreAccepted(*BP, Error)) return Fail();
+	}
+	else
+	{
+		FClingScriptDocument::SetDraft(*BP, Source);
+		if (!FClingScriptDocument::Compile(*BP, Error)) return Fail();
+	}
+	auto* Reflected = BP->GeneratedClass->FindFunctionByName(TEXT("Scale"));
+	auto* Reset = BP->GeneratedClass->FindFunctionByName(TEXT("ResetScore"));
+	auto* Sync = BP->GeneratedClass->FindFunctionByName(TEXT("SyncScore"));
+	if (!TestTrue(TEXT("Only explicit UFUNCTIONs become graphs"), Reflected && Reset && Sync &&
+		!BP->GeneratedClass->FindFunctionByName(TEXT("Factor")) && !BP->GeneratedClass->FindFunctionByName(TEXT("Twice")) &&
+		!BP->FunctionGraphs.ContainsByPredicate([](const UEdGraph* Graph){ return Graph && Graph->GetName() == TEXT("Factor"); })))
+		return false;
+	TestTrue(TEXT("Extended flags"), Sync->HasAllFunctionFlags(FUNC_BlueprintAuthorityOnly | FUNC_BlueprintCosmetic));
+	TestTrue(TEXT("Inspector fields"), Reset->GetBoolMetaData(TEXT("CallInEditor")) && Reset->GetBoolMetaData(TEXT("DeprecatedFunction")) &&
+		Reset->GetMetaData(TEXT("DeprecationMessage")) == TEXT("Use Scale"));
+	for (const auto& Item : Scale->Metadata)
+	{
+		TestTrue(*FString::Printf(TEXT("UFunction metadata %s"), *Item.Key), Reflected->HasMetaData(*Item.Key) &&
+			Reflected->GetMetaData(*Item.Key).Equals(Item.bFlag ? TEXT("true") : Item.Value, ESearchCase::CaseSensitive));
+	}
+	if (bSave)
+	{
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		const FString File = FPackageName::LongPackageNameToFilename(BP->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
+		if (!TestTrue(TEXT("Save method types and metadata"), UPackage::SavePackage(BP->GetOutermost(), BP.Get(), *File, Args))) return false;
+		UE_LOG(LogTemp, Display, TEXT("ClingKindsFixture %s"), *BP->GetPathName());
+	}
+	TStrongObjectPtr<UBlueprint> Caller(CreateCaller(*BP, Error));
+	if (!Caller) return Fail();
+	auto Call = [&](double Expected)
+	{
+		AActor* A = Spawn(*BP);
+		AActor* B = Spawn(*Caller);
+		ON_SCOPE_EXIT { if (IsValid(A)) A->Destroy(); if (IsValid(B)) B->Destroy(); };
+		if (!A || !B || !B->FindFunction(TEXT("ShowScore"))) return false;
+		FCall Other(B, TEXT("ShowScore"));
+		Other.Ref<TObjectPtr<AActor>>(TEXT("TargetActor")) = A;
+		Other.Ref<double>(TEXT("StartScore")) = 4;
+		Other.Run();
+		return TestEqual(TEXT("Blueprint node -> UFunction -> optional and template helper"), Other.Ref<double>(), Expected);
+	};
+	if (!Call(16.5)) return false;
+	if (bReload) return true;
+	const auto* FoundGraph = BP->FunctionGraphs.FindByPredicate([](const UEdGraph* G){ return G && G->GetName() == TEXT("Scale"); });
+	if (!FoundGraph) return false;
+	UEdGraph* Graph = FoundGraph->Get();
+	const auto Nodes = Graph->Nodes;
+	const FGuid GraphId = Graph->GraphGuid;
+	const FString Update = Source.Replace(TEXT("Combat|Score"), TEXT("Combat|Bonus")).Replace(TEXT("score reward"), TEXT("new points"))
+		.Replace(TEXT("ClingFlag, "), TEXT("")).Replace(TEXT(" + Extra :"), TEXT(" + Extra + 2 :"));
+	FClingScriptDocument::SetDraft(*BP, Update);
+	if (!FClingScriptDocument::Compile(*BP, Error)) return Fail();
+	auto* NewFunction = BP->GeneratedClass->FindFunctionByName(TEXT("Scale"));
+	if (!TestTrue(TEXT("Metadata updates in place with a wired Blueprint caller"), Graph->Nodes == Nodes && Graph->GraphGuid == GraphId &&
+		NewFunction && NewFunction->GetMetaData(TEXT("Category")) == TEXT("Combat|Bonus") &&
+		!NewFunction->HasMetaData(TEXT("ClingFlag")) && NewFunction->GetMetaData(TEXT("Keywords")) == TEXT("new points"))) return false;
+	if (!Call(19.5)) return false;
+	const FGuid Revision = BP->MethodRevision;
+	FClingScriptDocument::SetDraft(*BP, Update.Replace(TEXT("return Input + Input;"), TEXT("return SyntaxError(;")));
+	TestFalse(TEXT("Native compiler rejects a helper error"), FClingScriptDocument::Compile(*BP, Error));
+	TestTrue(TEXT("Failed helper did not publish"), BP->MethodRevision == Revision && BP->bHasMethodDraft &&
+		BP->MethodDocument == Update && BP->GeneratedClass->FindFunctionByName(TEXT("Scale")) == NewFunction);
+	FClingScriptDocument::SetDraft(*BP, Update.Replace(TEXT("UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, BlueprintCosmetic)"), TEXT("")));
+	TestFalse(TEXT("Retain published graphs on accidental annotation removal"), FClingScriptDocument::Compile(*BP, Error));
+	FClingScriptDocument::DiscardDraft(*BP);
+	return Call(19.5);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptSignatureTest, "UECling.ScriptBlueprint.Signatures",
@@ -386,6 +571,8 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	const FString WeaponSource = TEXT(
 		"UCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n"
 		"\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Power = 20;\n"
+		"\tTOptional<int32> NativeDamage(const TOptional<int32>& Bonus, int32& Calls) const\n"
+		"\t{\n\t\t++Calls;\n\t\treturn Power + Bonus.Get(0) + 100;\n\t}\n"
 		"\tUFUNCTION(BlueprintCallable)\n\tint32 Damage(int32 Bonus) { return Power + Bonus; }\n"
 		"\tUFUNCTION(BlueprintCallable)\n\tFString Describe(const FString& Prefix) { return Prefix + FString::FromInt(Power); }\n};\n");
 	auto Build = [&](UClingScriptBlueprint& BP, const FString& Source)
@@ -400,7 +587,8 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	const FString HeaderPath = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include;
 	FString Header;
 	if (!TestTrue(TEXT("Mirrored public C++ header"), FFileHelper::LoadFileToString(Header, *HeaderPath) &&
-		Header.Contains(TEXT("int32& Power;")) && Header.Contains(TEXT("FString Describe(const FString& Prefix)")))) return false;
+		Header.Contains(TEXT("int32& Power;")) && Header.Contains(TEXT("FString Describe(const FString& Prefix)")) &&
+		Header.Contains(TEXT("TOptional<int32> NativeDamage(")) && !Weapon->GeneratedClass->FindFunctionByName(TEXT("NativeDamage")))) return false;
 	FClingScriptDocument Selection, Selected;
 	if (!FClingScriptDocument::Parse(*Player, Player->MethodDocument, Selection, Error)) return false;
 	FClingMethodSignature Added;
@@ -422,7 +610,10 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 		"\tint32 Attack(A%s* Weapon, int32 Bonus, FString& Label)\n"
 		"\t{\n\t\tif (!Weapon) return -1;\n\t\tWeapon->Power += 2;\n"
 		"\t\tLabel = Weapon->Describe(TEXT(\"Damage \"));\n"
-		"\t\treturn Weapon->Damage(Bonus);\n\t}\n};\n"), *Include, *Weapon->GetName());
+		"\t\treturn Weapon->Damage(Bonus);\n\t}\n"
+		"\tUFUNCTION(BlueprintCallable)\n\tint32 AttackNative(A%s* Weapon)\n"
+		"\t{\n\t\tint32 Calls = 0;\n\t\tauto Score = Weapon->NativeDamage(TOptional<int32>(5), Calls);\n"
+		"\t\treturn Score.Get(-1) + Calls;\n\t}\n};\n"), *Include, *Weapon->GetName(), *Weapon->GetName());
 	if (!Build(*Player, PlayerSource)) return false;
 	AActor* Item = Spawn(*Weapon);
 	AActor* Owner = Spawn(*Player);
@@ -443,16 +634,27 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	Attack.Run();
 	TestEqual(TEXT("Native call and direct property write"), Attack.Ref<int32>(), 25);
 	TestEqual(TEXT("Cross-script string return"), Attack.Ref<FString>(TEXT("Label")), FString(TEXT("Damage 22")));
-	if (!Build(*Weapon, WeaponSource.Replace(TEXT("Power + Bonus"), TEXT("Power * Bonus")))) return false;
+	FCall Native(Owner, TEXT("AttackNative"));
+	Native.Ref<TObjectPtr<AActor>>(TEXT("Weapon")) = Item;
+	Native.Run();
+	TestEqual(TEXT("C++ peer uses optional return and reference, no UFunction"), Native.Ref<int32>(), 128);
+	const FString NewSource = WeaponSource.Replace(TEXT("return Power + Bonus;"), TEXT("return Power * Bonus;"))
+		.Replace(TEXT(" + 100;"), TEXT(" + 200;"));
+	if (!Build(*Weapon, NewSource)) return false;
 	if (!TestTrue(TEXT("Existing caller and instance still live"), Player->MethodRevision == Original &&
 		Owner->FindFunction(TEXT("Attack")) == Attack.Function && IsValid(Item))) return false;
 	Attack.Run();
 	TestEqual(TEXT("Only the callee was recompiled"), Attack.Ref<int32>(), 72);
+	Native.Run();
+	TestEqual(TEXT("Old native caller uses the new optional implementation"), Native.Ref<int32>(), 230);
 	TestEqual(TEXT("Live data survives the body edit"), Attack.Ref<FString>(TEXT("Label")), FString(TEXT("Damage 24")));
 	FClingScriptDocument::SetDraft(*Weapon, WeaponSource.Replace(TEXT("Power + Bonus"), TEXT("MissingTerm")));
 	TestFalse(TEXT("Callee error"), ClingScriptMethodEditor::Build(*Weapon, Error));
 	Attack.Run();
 	TestEqual(TEXT("Callee retained after failure"), Attack.Ref<int32>(), 78);
+	Native.Run();
+	TestEqual(TEXT("Native peer also retains its implementation"), Native.Ref<int32>(), 232);
+	UE_LOG(LogTemp, Display, TEXT("ClingCppPeer noUFunction=1 caller=unchanged optional=128,230,%d"), Native.Ref<int32>());
 	UE_LOG(LogTemp, Display, TEXT("ClingPeer caller=unchanged values=25,72,%d"), Attack.Ref<int32>());
 	return true;
 }
@@ -593,10 +795,16 @@ bool FClingScriptPinDefaultsTest::RunTest(const FString&)
 		"\t\tif (Slot != TEXT(\"Team\") || Label != TEXT(\"Hero\")) return -4;\n"
 		"\t\tif (!Active || Rot.Pitch != 10 || Rot.Roll != 30 || Target) return -5;\n"
 		"\t\treturn Base * Multiplier;\n\t}\n"
-		"\tUFUNCTION(BlueprintCallable)\n\tdouble Native() { return Scale(10); }\n};"));
+		"\tUFUNCTION(BlueprintCallable)\n\tdouble Native() { return Scale(10); }\n"
+		"\tUFUNCTION(BlueprintCallable, meta=(WorldContext=\"WorldContext\", DefaultToSelf=\"Target\"))\n"
+		"\tvoid WithContext(UObject* WorldContext, UObject* Target) { }\n};"));
 	FClingScriptDocument::SetDraft(*Script, Source);
 	FString Error;
 	if (!ClingScriptMethodEditor::Build(*Script, Error)) { AddError(Error); return false; }
+	const UFunction* WithContext = Script->GeneratedClass->FindFunctionByName(TEXT("WithContext"));
+	if (!TestTrue(TEXT("Object pin and metadata may share the WorldContext name"), WithContext &&
+		WithContext->GetMetaData(TEXT("WorldContext")) == TEXT("WorldContext") &&
+		WithContext->GetMetaData(TEXT("DefaultToSelf")) == TEXT("Target"))) return false;
 	TStrongObjectPtr<UBlueprint> CallerBP(CreateCaller(*Script, Error));
 	if (!CallerBP) { AddError(TEXT("Pin defaults: ") + Error); return false; }
 	AActor* Target = Spawn(*Script);
@@ -731,6 +939,71 @@ bool FClingScriptInheritanceTest::RunTest(const FString&)
 	TestEqual(TEXT("Empty array"), Call.Ref<int32>(), 74);
 	UE_LOG(LogTemp, Display, TEXT("ClingChild base=10 childDefault=25 instance=37 v1=27 v2=76 empty=%d"), Call.Ref<int32>());
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptNativePeerTest, "UECling.ScriptBlueprint.NativePeers",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptNativePeerTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	TStrongObjectPtr<UClingScriptBlueprint> Player(Create(true)), Weapon(Create(true));
+	if (!Player || !Weapon) return false;
+	const FString Head = TEXT("#include \"CoreMinimal.h\"\nUCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n");
+	const FString Bonus = TEXT("\tTOptional<int32> Bonus() const { return TOptional<int32>(6); }\n");
+	auto WithPeer = [&](const UClingScriptBlueprint& Peer)
+	{
+		return TEXT("#include \"ScriptBlueprint") + Peer.GetOutermost()->GetName() + TEXT(".h\"\n") + Head;
+	};
+	auto Build = [&](UClingScriptBlueprint& Script, const FString& Source)
+	{
+		FString Error;
+		FClingScriptDocument::SetDraft(Script, Source);
+		if (ClingScriptMethodEditor::Build(Script, Error)) return true;
+		AddError(Script.GetName() + TEXT(" ") + Error);
+		return false;
+	};
+	if (!Build(*Player, Head + Bonus + TEXT("};\n"))) return false;
+	const FString Native = WithPeer(*Player) + TEXT("\tTOptional<int32> DamageFor(A") + Player->GetName() +
+		TEXT("* Owner, int32 Power) const { return TOptional<int32>(Power + Owner->Bonus().GetValue()); }\n};\n");
+	if (!Build(*Weapon, Native)) return false;
+	if (!TestTrue(TEXT("Native-only class publishes no reflected helper"), Weapon->HasCompiledMethod() &&
+		!Weapon->GeneratedClass->FindFunctionByName(TEXT("DamageFor")) &&
+		!Player->GeneratedClass->FindFunctionByName(TEXT("Bonus")))) return false;
+	const FString Caller = WithPeer(*Weapon) + Bonus + TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 Attack(A") +
+		Weapon->GetName() + TEXT("* Other) { return Other ? Other->DamageFor(this, 21).GetValue() : 0; }\n};\n");
+	if (!Build(*Player, Caller)) return false;
+	const auto Revision = Player->MethodRevision;
+	auto* Source = Spawn(*Player);
+	auto* Target = Spawn(*Weapon);
+	ON_SCOPE_EXIT { if (IsValid(Source)) Source->Destroy(); if (IsValid(Target)) Target->Destroy(); };
+	if (!Source || !Target) return false;
+	auto Attack = [&]()
+	{
+		FCall Call(Source, TEXT("Attack"));
+		Call.Ref<TObjectPtr<AActor>>(TEXT("Other")) = Target;
+		Call.Run();
+		return Call.Ref<int32>();
+	};
+	if (!TestEqual(TEXT("Round trip through native-only class, passing this"), Attack(), 27)) return false;
+	if (!Build(*Weapon, Native.Replace(TEXT("Power +"), TEXT("Power * 2 +")))) return false;
+	TestTrue(TEXT("The caller stays compiled"), Player->MethodRevision == Revision);
+	const int32 Updated = Attack();
+	if (!TestEqual(TEXT("Native peer rebound after body change"), Updated, 48)) return false;
+
+	// Deliberately keep Player on the old ABI until it has observed the
+	// rejection. No stale pointer may be interpreted as the new argument.
+	const FString NewAPI = Native.Replace(TEXT("int32 Power"), TEXT("double Power"))
+		.Replace(TEXT("Power +"), TEXT("int32(Power) * 3 +"));
+	if (!Build(*Weapon, NewAPI)) return false;
+	AddExpectedMessagePlain(TEXT("Changed Script Blueprint method. Recompile the caller of A") + Weapon->GetName() +
+		TEXT("::DamageFor"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	if (!TestEqual(TEXT("Incompatible call stopped before invocation"), Attack(), 0)) return false;
+	if (!Build(*Player, Caller)) return false;
+	const int32 Recompiled = Attack();
+	UE_LOG(LogTemp, Display, TEXT("ClingNativePeers initial=27 updated=%d stale=blocked rebound=%d, optional result and borrowed this"), Updated, Recompiled);
+	return TestEqual(TEXT("Caller recompiled against the new parameter type"), Recompiled, 69);
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptPassiveTest, "UECling.ScriptBlueprint.DataOnly",

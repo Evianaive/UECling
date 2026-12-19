@@ -46,7 +46,7 @@ static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UC
 	}
 	for (const auto& Member : Doc.Members)
 	{
-		if (Member.bMethod) API.Methods.Add(Member);
+		if (Member.bMethod && Member.HasCallFrame()) API.Methods.Add(Member);
 	}
 	return API;
 }
@@ -105,8 +105,8 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 	{
 		if (Member.bMethod)
 		{
-			Program.Methods.Emplace(Member, Doc.Content(Member), Member.Line);
-			Functions.Add(Member);
+			Program.Methods.Emplace_GetRef(Member, Doc.Content(Member), Member.Line).DeclarationLine = Member.DeclarationLine;
+			if (!Member.IsCppOnly()) Functions.Add(Member);
 		}
 		else if (!Program.Fields.ContainsByPredicate([&](const auto& Pair) { return Pair.Key == Member.Name; }))
 		{
@@ -219,7 +219,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 		{
 			GraphEdits.Restore(Asset);
 			if (!Added.IsEmpty()) FBlueprintEditorUtils::BulkRemoveMemberVariables(&Asset, Added);
-			if (!GraphEdits.Added.IsEmpty() || !GraphEdits.Replaced.IsEmpty() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
+			if (GraphEdits.Changed() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
 			for (const auto& Pair : Previous)
 				Pair.Value.Write(Asset, Pair.Key, Doc.Find(Pair.Key.ToString())->Type);
 			Edit.Cancel();

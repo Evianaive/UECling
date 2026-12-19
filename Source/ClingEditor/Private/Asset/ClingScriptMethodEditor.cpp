@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingFunctionMetadata.h"
 #include "CppHighLight/ClingScriptKeywords.h"
 #include "ClingScriptBlueprint.h"
 #include "Asset/ClingScriptDocument.h"
@@ -60,6 +61,7 @@ TArray<FString> FieldPresets()
 	TArray<FString> Types = LegacyFieldTypes();
 	for (const TCHAR* Type : { TEXT("uint8"), TEXT("int64"), TEXT("FText"), TEXT("FVector2D"), TEXT("FColor"),
 		TEXT("FTransform"), TEXT("TObjectPtr<UObject>"), TEXT("TObjectPtr<AActor>"),
+		TEXT("TSubclassOf<AActor>"), TEXT("TSoftObjectPtr<AActor>"), TEXT("TSoftClassPtr<AActor>"), TEXT("TArray<TObjectPtr<AActor>>"),
 		TEXT("TArray<FString>"), TEXT("TSet<FName>"), TEXT("TMap<FName, int32>") })
 	{
 		FEdGraphPinType Pin;
@@ -132,9 +134,27 @@ static UEdGraph* FindGraph(const UClingScriptBlueprint& Asset, FName Name)
 	return nullptr;
 }
 
+static FString GraphSignature(const FClingMethodSignature& Method)
+{
+	return FString(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration() + TEXT(" | ");
+}
+
 static FString GraphDeclaration(const FClingMethodSignature& Method)
 {
-	return FString(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration() + TEXT(" | ") + Method.Category;
+	// Preserve the existing graph stamp for assets authored without extended metadata.
+	const FString Stamp = GraphSignature(Method) + Method.Category;
+	return Method.Metadata.IsEmpty() && !Method.bCallInEditor && !Method.bExec && !Method.bAuthorityOnly && !Method.bCosmetic
+		? Stamp : Stamp + TEXT("\n") + Method.FunctionMacro();
+}
+
+static UK2Node_ClingMethodCall* MetadataChange(UEdGraph& Graph, const FClingMethodSignature& Method)
+{
+	TArray<UK2Node_ClingMethodCall*> Calls;
+	Graph.GetNodesOfClass(Calls);
+	if (Calls.Num() != 1 || !Calls[0]->Declaration.StartsWith(GraphSignature(Method), ESearchCase::CaseSensitive)) return nullptr;
+	TArray<UK2Node_FunctionEntry*> Entries;
+	Graph.GetNodesOfClass(Entries);
+	return Entries.Num() == 1 ? Calls[0] : nullptr;
 }
 
 static bool Matches(UEdGraph& Graph, const FClingMethodSignature& Method, bool& bOwned)
@@ -154,7 +174,7 @@ static bool Matches(UEdGraph& Graph, const FClingMethodSignature& Method, bool& 
 	bOwned = Target->GetFName() == GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingMethod) ||
 		Target->GetFName() == GET_FUNCTION_NAME_CHECKED(UClingBlueprintFunctionLibrary, InvokeClingNamedMethod);
 	return bOwned && Method.IsLegacy() && Method.Parameters[0].Name == TEXT("Value") &&
-		Method.Parameters[0].Default.IsEmpty() && Method.Category.IsEmpty() && !Method.bConst && !Method.bPure;
+		Method.Parameters[0].Default.IsEmpty() && Method.FunctionMacro() == TEXT("UFUNCTION(BlueprintCallable)") && !Method.bConst;
 }
 
 bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FString& Error)
@@ -177,6 +197,7 @@ bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSigna
 			Error = TEXT("Cannot replace a graph with custom nodes: ") + Method.Name;
 			return false;
 		}
+		if (MetadataChange(*Graph, Method)) continue;
 		// Recompiling a dependency must not silently disconnect a caller's pins.
 		// Look for both in-memory dependencies and packages not loaded here.
 		TArray<UBlueprint*> Dependents;
@@ -213,6 +234,28 @@ bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSigna
 	return true;
 }
 
+bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error)
+{
+	if (!Param.ScriptPath.IsEmpty())
+	{
+		const auto* Other = FindObject<UClingScriptBlueprint>(nullptr, *Param.ScriptPath);
+		if (!Other || !Other->GeneratedClass)
+		{
+			Error = TEXT("Cannot resolve the Script Blueprint parameter ") + Param.Name;
+			return false;
+		}
+		Pin.PinCategory = K2::PC_Object;
+		Pin.PinSubCategoryObject = Other->GeneratedClass;
+	}
+	else if (!MakeMethodPin(Param.Type, Pin, Error)) return false;
+	if (!Param.IsOutput())
+	{
+		Pin.bIsReference = Param.Mode != EClingParameterMode::Value || Pin.IsContainer();
+		Pin.bIsConst = Pin.bIsReference && Param.Mode != EClingParameterMode::InOut;
+	}
+	return true;
+}
+
 static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClingMethodSignature& Method, FString& Error)
 {
 	UFunction* Bridge = UClingBlueprintFunctionLibrary::StaticClass()->FindFunctionByName(
@@ -223,9 +266,7 @@ static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClin
 	Graph.GetNodesOfClass(Entries);
 	if (Entries.Num() != 1) return false;
 	UK2Node_FunctionEntry* Entry = Entries[0];
-	if (Method.bPure) Entry->AddExtraFlags(FUNC_BlueprintPure);
-	if (Method.bConst) Entry->AddExtraFlags(FUNC_Const);
-	Entry->MetaData.Category = FText::FromString(Method.Category);
+	ClingFunctionMetadata::Apply(*Entry, Method);
 	UK2Node_FunctionResult* Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entry);
 	if (!Result) return false;
 
@@ -235,27 +276,17 @@ static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClin
 	auto Add = [&](FName Name, const FString& Type, bool bOut, const FClingMethodParameter* Param)
 	{
 		FEdGraphPinType Pin;
-		if (Param && !Param->ScriptPath.IsEmpty())
-		{
-			const auto* Other = FindObject<UClingScriptBlueprint>(nullptr, *Param->ScriptPath);
-			if (!Other || !Other->GeneratedClass) return false;
-			Pin.PinCategory = K2::PC_Object;
-			Pin.PinSubCategoryObject = Other->GeneratedClass;
-		}
-		else if (!MakeMethodPin(Type, Pin, Error)) return false;
-		TypesForCall.Add(Pin);
+		if (Param ? !MakeParameterPin(*Param, Pin, Error) : !MakeMethodPin(Type, Pin, Error)) return false;
+		FEdGraphPinType BridgeType = Pin;
+		BridgeType.bIsReference = BridgeType.bIsConst = false;
+		TypesForCall.Add(MoveTemp(BridgeType));
 		Outputs.Add(bOut);
-		if (Param && !bOut)
-		{
-			Pin.bIsReference = Param->Mode != EClingParameterMode::Value || Pin.IsContainer();
-			Pin.bIsConst = Pin.bIsReference && Param->Mode != EClingParameterMode::InOut;
-		}
 		UEdGraphPin* Port = bOut ? Result->CreateUserDefinedPin(Name, Pin, EGPD_Input, false)
 			: Entry->CreateUserDefinedPin(Name, Pin, EGPD_Output, false);
 		if (!Port || Port->PinName != Name) return false;
 		if (Param && !Param->Default.IsEmpty())
 		{
-			Port->DefaultValue = Param->PinDefault;
+			GetDefault<K2>()->SetPinAutogeneratedDefaultValue(Port, Param->PinDefault);
 			Entry->UserDefinedPins.Last()->PinDefaultValue = Param->PinDefault;
 		}
 		FunctionPins.Add(Port);
@@ -294,9 +325,10 @@ static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClin
 
 void FGraphEdits::Restore(UClingScriptBlueprint& Asset)
 {
+	for (auto& Undo : RevertMetadata) Undo();
 	for (auto& Pair : Replaced) Pair.Key->Nodes = MoveTemp(Pair.Value);
 	if (!Added.IsEmpty()) FBlueprintEditorUtils::RemoveGraphs(&Asset, Added);
-	if (!Replaced.IsEmpty()) FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+	if (!Replaced.IsEmpty() || !RevertMetadata.IsEmpty()) FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
 }
 
 bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FGraphEdits& Edits, FString& Error)
@@ -311,6 +343,24 @@ bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSign
 		if (Graph)
 		{
 			if (!bOwned) return false;
+			if (UK2Node_ClingMethodCall* Call = MetadataChange(*Graph, Method))
+			{
+				// Editing a label or tooltip must not replace nodes, pins or graph GUIDs.
+				TArray<UK2Node_FunctionEntry*> Entries;
+				Graph->GetNodesOfClass(Entries);
+				auto* Entry = Entries[0];
+				Edits.RevertMetadata.Add([Entry, Call, Data = Entry->MetaData, Flags = Entry->GetExtraFlags(), Stamp = Call->Declaration]
+				{
+					Entry->MetaData = Data;
+					Entry->SetExtraFlags(Flags);
+					Call->Declaration = Stamp;
+				});
+				Entry->Modify();
+				Call->Modify();
+				ClingFunctionMetadata::Apply(*Entry, Method);
+				Call->Declaration = GraphDeclaration(Method);
+				continue;
+			}
 			Graph->Modify();
 			Edits.Replaced.Add(Graph, MoveTemp(Graph->Nodes));
 		}
@@ -327,7 +377,7 @@ bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSign
 			return false;
 		}
 	}
-	if (!Edits.Added.IsEmpty() || !Edits.Replaced.IsEmpty())
+	if (Edits.Changed())
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
 	if (Asset.Status != BS_UpToDate && Asset.Status != BS_UpToDateWithWarnings)
 		FKismetEditorUtilities::CompileBlueprint(&Asset);

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "CoreMinimal.h"
 #include "Engine/Blueprint.h"
@@ -17,6 +17,7 @@ struct FClingMethodProgram
 			: FClingMethodSignature(Signature), Body(MoveTemp(InBody)), Line(InLine) {}
 		FString Body;
 		int32 Line = 1;
+		int32 DeclarationLine = 1;
 	};
 	FString Includes;
 	TArray<TPair<FString, FString>> Fields;
@@ -38,6 +39,9 @@ struct FClingMethodBinding
 	TMap<FName, FEntry> Entries;
 	// Size and alignment from the actual C++ compiler for every transmitted type.
 	TMap<FString, FIntPoint> Layouts;
+	// The native peer path has no FProperty. Compare the compiler's resolved
+	// type identity as well as size and alignment on the two sides.
+	TMap<FString, FString> NativeTypes;
 	TMap<FString, FClingMethodInterface> Interfaces;
 	TArray<TPair<FName, FString>> Fields;
 };

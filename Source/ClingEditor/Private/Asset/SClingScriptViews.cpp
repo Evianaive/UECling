@@ -452,10 +452,11 @@ void SClingScriptViews::ShowMembers()
 					.IsEnabled_Lambda([this] { return !MethodForm; })
 					.AutoExpandActionMenu(true).AlphaSortItems(false).ShowFilterTextBox(true).UseSectionStyling(true)
 					.OnCollectAllActions(this, &SClingScriptViews::Collect)
-					.OnCollectStaticSections_Lambda([](TArray<int32>& Sections) { Sections.Add(Variables); Sections.Add(Functions); })
+					.OnCollectStaticSections_Lambda([](TArray<int32>& Sections) { Sections.Add(Variables); Sections.Add(Functions); Sections.Add(CppFunctions); })
 					.OnGetSectionTitle_Lambda([](int32 Section)
 					{
-						return Section == Variables ? LOCTEXT("Variables", "Variables") : LOCTEXT("Functions", "Functions");
+						return Section == Variables ? LOCTEXT("Variables", "Variables") : Section == Functions ?
+							LOCTEXT("Functions", "Blueprint functions") : LOCTEXT("Native", "C++ methods");
 					})
 					.OnGetSectionWidget(this, &SClingScriptViews::MakeSection)
 					.OnCreateWidgetForAction(this, &SClingScriptViews::MakeRow)
@@ -469,7 +470,7 @@ void SClingScriptViews::ShowMembers()
 		]
 		+ SSplitter::Slot().Value(.72f).MinSize(220)
 		[SAssignNew(Right, SBox)]);
-	Tree->SetSectionExpansion({{Variables, true}, {Functions, true}});
+	Tree->SetSectionExpansion({{Variables, true}, {Functions, true}, {CppFunctions, true}});
 	SelectInTree();
 	ShowSelection();
 }
@@ -479,7 +480,7 @@ void SClingScriptViews::Collect(FGraphActionListBuilderBase& Actions)
 	for (const auto& M : Doc.Members)
 	{
 		Actions.AddAction(MakeShared<FEdGraphSchemaAction>(FText::GetEmpty(), FText::FromString(M.Name),
-			FText::FromString(M.Signature()), 0, FText::FromString(M.Type), M.bMethod ? Functions : Variables));
+			FText::FromString(M.Signature()), 0, FText::FromString(M.Type), !M.bMethod ? Variables : M.IsCppOnly() ? CppFunctions : Functions));
 	}
 }
 
@@ -505,7 +506,8 @@ TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const
 TSharedRef<SWidget> SClingScriptViews::MakeSection(TSharedRef<SWidget>, int32 Section)
 {
 	return SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
-	.ToolTipText(Section == Variables ? LOCTEXT("AddVariable", "Add Blueprint variable") : LOCTEXT("AddFunction", "Add C++ function"))
+	.ToolTipText(Section == Variables ? LOCTEXT("AddVariable", "Add Blueprint variable") : Section == Functions ?
+		LOCTEXT("AddFunction", "Add a Blueprint function") : LOCTEXT("AddCpp", "Add a C++ method without a Blueprint pin signature"))
 	.IsEnabled(this, &SClingScriptViews::CanEdit)
 	.OnClicked(this, &SClingScriptViews::BeginAdd, Section)
 	[SNew(SImage).Image(FAppStyle::GetBrush("Icons.Plus"))];
@@ -589,7 +591,7 @@ void SClingScriptViews::ShowSelection()
 			[SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold")).AutoWrapText(true).Text(FText::FromString(M->Signature()))]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
 			[
-				SNew(SButton).Text(LOCTEXT("EditSignature", "Edit signature"))
+				SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
 				.Visibility(M->bMethod ? EVisibility::Visible : EVisibility::Collapsed)
 				.IsEnabled(this, &SClingScriptViews::CanEdit)
 				.OnClicked(this, &SClingScriptViews::EditSignature, false)
@@ -681,8 +683,14 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 	if (!bNew && (!Member || !Member->bMethod)) return FReply::Handled();
 	if (Member)
 	{
-		const FString Header = Doc.Text.Mid(Member->DeclarationOffset, Member->SignatureEnd - Member->DeclarationOffset);
-		if (Header.Contains(TEXT("/*")) || Header.Contains(TEXT("//")))
+		if (Member->IsCppOnly())
+		{
+			ShowText();
+			JumpTo(Member->DeclarationLine - 1, 0);
+			SetStatus(LOCTEXT("NativeTip", "Edit this C++ declaration in source. Only UFUNCTION methods have Blueprint pins."));
+			return FReply::Handled();
+		}
+		if (Doc.HasSignatureComments(*Member))
 		{
 			ShowText();
 			JumpTo(Member->DeclarationLine - 1, 0);
@@ -700,7 +708,6 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 	Right->SetContent(
 		SAssignNew(MethodForm, SClingMethodForm)
 		.Method(Member)
-		.OwnerPackage(Asset->GetOutermost()->GetFName())
 		.LockName(Member && Asset->FunctionGraphs.ContainsByPredicate([Member](const UEdGraph* Graph)
 		{
 			return Graph && Graph->GetFName() == FName(*Member->Name);
@@ -730,7 +737,7 @@ FReply SClingScriptViews::BeginAdd(int32 Section)
 		+ SVerticalBox::Slot().AutoHeight().Padding(4)
 		[
 			SAssignNew(NewName, SEditableTextBox)
-			.HintText(LOCTEXT("VariableName", "Variable name"))
+			.HintText(Section == CppFunctions ? LOCTEXT("CppName", "C++ method name") : LOCTEXT("VariableName", "Variable name"))
 			.OnTextCommitted_Lambda([this](const FText&, ETextCommit::Type Commit) { if (Commit == ETextCommit::OnEnter) AddMember(); })
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(4, 0, 4, 6)
@@ -738,7 +745,8 @@ FReply SClingScriptViews::BeginAdd(int32 Section)
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
 			[
-				SClingMethodForm::TypePicker(FieldType, SClingMethodForm::ETypeUse::Field)
+				SNew(SBox).Visibility(Section == CppFunctions ? EVisibility::Collapsed : EVisibility::Visible)
+				[SClingMethodForm::FieldPicker(FieldType)]
 			]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4, 0)
 			[SNew(SButton).Text(LOCTEXT("Add", "Add")).OnClicked(this, &SClingScriptViews::AddMember)]
@@ -768,7 +776,11 @@ FReply SClingScriptViews::AddMember()
 	FClingMethodSignature Signature;
 	if (MethodForm)
 	{
-		Signature = MethodForm->Read();
+		if (!MethodForm->TryRead(Signature, Error))
+		{
+			SetStatus(FText::FromString(Error), true);
+			return FReply::Handled();
+		}
 		for (const auto& Parameter : Signature.Parameters)
 		{
 			const FString* Existing = Doc.Imports.Find(Parameter.Type);
@@ -779,13 +791,11 @@ FReply SClingScriptViews::AddMember()
 				return FReply::Handled();
 			}
 		}
-		if (Signature.Category.Contains(TEXT("\"")) || Signature.Category.Contains(TEXT("\\")) ||
-			Signature.Category.Contains(TEXT("\n")) || Signature.Category.Contains(TEXT("\r")))
-		{
-			SetStatus(LOCTEXT("InvalidCategory", "Choose a single-line category without quotes or backslashes."), true);
-			return FReply::Handled();
-		}
 		Updated = Doc.WriteMethod(Edited, Signature);
+	}
+	else if (Adding == CppFunctions)
+	{
+		Updated = Doc.Text.Left(Doc.InsertAt) + TEXT("\n\tvoid ") + Name + TEXT("()\n\t{\n\t\t\n\t}\n") + Doc.Text.Mid(Doc.InsertAt);
 	}
 	else Updated = Doc.AppendField(FieldType->Type.TrimStartAndEnd(), Name);
 	FClingScriptDocument Candidate;
@@ -797,7 +807,7 @@ FReply SClingScriptViews::AddMember()
 	// One form represents exactly one declaration. Free-form type and default
 	// entries must not silently reshape the parameter list or the method body.
 	const auto* Result = Candidate.Find(Name);
-	if (!Result || Result->bMethod != MethodForm.IsValid() || Candidate.Members.Num() != Doc.Members.Num() + (Edited ? 0 : 1) ||
+	if (!Result || Result->bMethod != (Adding != Variables) || Result->IsCppOnly() != (Adding == CppFunctions) || Candidate.Members.Num() != Doc.Members.Num() + (Edited ? 0 : 1) ||
 		(MethodForm && Result->Parameters.Num() != Signature.Parameters.Num()) ||
 		(Edited && !Candidate.Content(*Result).Equals(Doc.Content(*Edited), ESearchCase::CaseSensitive)))
 	{
@@ -810,6 +820,7 @@ FReply SClingScriptViews::AddMember()
 	FClingScriptDocument::SetDraft(*Asset, Updated);
 	Selected = Name;
 	OpenDocument();
+	if (Result->IsCppOnly()) return EditSignature(false);
 	SetStatus(LOCTEXT("Added", "Draft updated. Compile to expose the changes to Blueprints."));
 	return FReply::Handled();
 }
