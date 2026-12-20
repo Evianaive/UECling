@@ -1,4 +1,4 @@
-"""One Win64 file-compile parent owned by a serialized build driver."""
+"""Win64 file-compile parents owned by a serialized build driver."""
 
 import os
 import re
@@ -17,10 +17,11 @@ MISSING_PCM = re.compile(
 
 
 class FileClone:
-    """Only the native preamble survives between requests. Every TU gets a new child."""
+    """One compatible native parent. Every translation unit gets a new child."""
 
     def __init__(self):
         self.process = None
+        self.unsupported_main = None
 
     def __enter__(self):
         return self
@@ -51,9 +52,14 @@ class FileClone:
         return path.read_text(encoding="utf-8").split()
 
     def prepare(self, build, worker, header, flags, inventory, write_response, read_deps):
-        # flags include the validated PCM generation. Do not tie this parent to
-        # an individual script body or to the registration object's lifetime.
-        key = (build.cache, build.directory, flags, inventory, build.snapshot([worker, header, *build.global_inputs]))
+        main = bool(getattr(build, "typed_clones", False))
+        if main and not readonly_modules(flags):
+            raise ValueError("The file frontend needs an explicit read-only PCM generation")
+        snapshot = build.snapshot([worker, header, *build.global_inputs])
+        key = (build.cache, build.directory, flags, inventory, snapshot, main)
+        binary = worker, snapshot[str(worker)]
+        if main and self.unsupported_main == binary:
+            raise ValueError("The file Worker does not support --main-file-v1")
         if (self.process and self.process.poll() is None and self.key == key
                 and build.unchanged(self.inputs)):
             return
@@ -63,12 +69,22 @@ class FileClone:
         (self.session / "anchor.cpp").touch()
         write_response(self.session / "worker.rsp", [*flags, "-c"])
         start = time.perf_counter()
+        command = [worker, self.session, header, str(os.getpid()), "120000"]
+        if main:
+            # Older companions reject the extra argument. Never silently
+            # switch typed files back to an interpreter #include wrapper.
+            command.append("--main-file-v1")
         with (self.session / "parent.log").open("wb") as log:
             self.process = subprocess.Popen(
-                [worker, self.session, header, str(os.getpid()), "120000"],
+                command,
                 cwd=build.directory, env=build.environment, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
-        pid, internal = self.wait(self.session / "ready", 120)
+        try:
+            pid, internal = self.wait(self.session / "ready", 120)
+        except ValueError:
+            if main and self.process.poll() == 64:
+                self.unsupported_main = binary
+            raise
         if int(pid) != self.process.pid:
             raise ValueError("Unexpected file parent identity")
         inputs = read_deps(self.session / "preamble.d", build.directory, build.regular_files)
@@ -80,12 +96,14 @@ class FileClone:
                      f"native_ms={internal} session={self.session}")
 
     def compile(self, build, worker, header, flags, inventory, source, output, depfile,
-                write_response, read_deps):
+                write_response, read_deps, *, on_dispatched=None):
         try:
             self.prepare(build, worker, header, flags, inventory, write_response, read_deps)
             pending = self.session / "pending"
             pending.write_bytes(f"{source.as_posix()}\n{output.parent.as_posix()}\n".encode("utf-8"))
             pending.replace(self.session / "request")
+            if on_dispatched is not None:
+                on_dispatched()
             result = self.wait(output.parent / "clone-result", 60)
             code, pid, child, native, clone_ms, child_ms, write_ms, total_ms = result
             messages = output.parent / "clone.log"
@@ -125,3 +143,107 @@ class FileClone:
             self.close()
             build.report(f"file clone fallback for {source}: {error}")
             return None
+
+
+def readonly_modules(flags):
+    return "-fno-implicit-modules" in flags and any(f.startswith("-fmodule-file=") for f in flags)
+
+
+def registration_inventory(build, source, flags, inventory):
+    # Only the compiler-options parent can omit the changing UUID. The OBJ
+    # key still includes the full directory, source bytes and every header.
+    # A source directory in the search flags must keep its exact spelling.
+    folder = source.parent
+    if (folder == getattr(build, "registration_directory", None) and folder.name == "registration"
+            and source.name.endswith(".generated.cpp") and str(folder) in inventory
+            and folder.parent.parent == build.cache / "generate-registration"
+            and re.fullmatch(r"[0-9a-f]{32}", folder.parent.name)
+            and not any("generate-registration" in flag.lower() for flag in flags)
+            and folder.resolve() == folder and source.resolve() == source
+            and list(folder.iterdir()) == [source]):
+        inventory = inventory.copy()
+        inventory["@registration-source"] = inventory.pop(str(folder))
+    return inventory
+
+
+class FileClonePool:
+    """Bounded batches of independent, read-only Clang jobs on one owner.
+
+    Only native children run concurrently. Parent selection, cache updates,
+    logging and dependency validation all remain on the build thread.
+    """
+    def __init__(self, limit):
+        if not 1 <= limit <= 3:
+            raise ValueError("Reserve a compiler slot for the registration TU")
+        self.slots = [FileClone() for _ in range(limit)]
+        self.available = list(self.slots)
+        self.registration = FileClone()
+        self.joined = False
+        self.fill = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for slot in [self.registration, *self.slots]:
+            slot.close()
+
+    def objects(self, nodes, compile_one, *, registration=None):
+        if self.fill is not None:
+            raise RuntimeError("Nested file compilation batch")
+        outputs = {}
+        width = len(self.slots)
+        for start in range(0, len(nodes), width):
+            batch = nodes[start:start + width]
+            self.joined = start == 0 and registration is not None
+            pending = iter([registration, *batch] if self.joined else batch)
+
+            def fill():
+                # After sending a clone request, advance the same iterator
+                # through any cache hits. A batch bounds the nesting depth.
+                for node in pending:
+                    outputs[node["id"]] = compile_one(node)
+
+            self.fill = fill
+            try:
+                fill()
+            finally:
+                self.fill = None
+                self.joined = False
+        order = [*nodes, registration] if registration is not None else nodes
+        return {node["id"]: outputs[node["id"]] for node in order}
+
+    def compile(self, build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps):
+        args = build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps
+        if self.fill is None:
+            return self.slots[0].compile(*args)
+        # This is only an affinity hint. FileClone.prepare revalidates the
+        # entire key, worker, header and actual input digests on every use.
+        if self.joined and output.stem == "registration":
+            slot = self.registration
+            args = (build, worker, header, flags, registration_inventory(build, source, flags, inventory),
+                    source, output, depfile, write_response, read_deps)
+        else:
+            hint = build.cache, build.directory, flags, inventory
+            slot = next((s for s in self.available if s.process and s.key[:4] == hint), self.available[0])
+            self.available.remove(slot)
+        sibling_failure = None
+
+        def dispatched():
+            nonlocal sibling_failure
+            try:
+                self.fill()
+            except Exception as error:
+                # Drain this child's answer before propagating a peer's
+                # diagnostic. Never mistake the peer's error for IPC failure.
+                sibling_failure = error
+
+        try:
+            overlap = self.available and readonly_modules(flags)
+            result = slot.compile(*args, on_dispatched=dispatched if overlap else None)
+        finally:
+            if slot is not self.registration:
+                self.available.append(slot)
+        if sibling_failure is not None:
+            raise sibling_failure
+        return result

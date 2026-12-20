@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from HeaderJournal import volume_delta
 from NativeSearch import NativeSearch
 from ResolveUeModules import ModuleIndex
 from TypedBuildService import ensure_profile
@@ -71,7 +72,54 @@ class NativeSearchTests(unittest.TestCase):
         self.search.begin()
         self.assertIsNone(self.search.inventory(self.a, self.b))
 
+    def test_failed_requests_keep_the_last_successful_cursor_and_inventory_together(self):
+        search = self.search
+        drive = self.a.drive
+        key = self.a, self.b
+        search.begin()
+        search.cursors[drive] = ["vol", 100, 2, 300]
+        search.records[key] = ({drive: ({120}, {121})}, ("original", set()))
+        search.paths[str(self.a), self.b] = self.a
+        for _ in range(3):
+            search.begin()
+            search.cursors[drive] = ["vol", 100, 2, 500]
+            search.records[self.b, self.a] = ({}, ("partial", set()))
+            failed = search.epoch
+            search.rollback()
+            self.assertGreater(search.epoch, failed)
+            self.assertNotIn((self.b, self.a), search.records)
+        search.begin()
+        with patch("NativeSearch.volume_delta", return_value=(["vol", 100, 2, 600], (set(), set()))) as query:
+            self.assertEqual(search.resolved_directory(self.a, self.b), self.a)
+            query.assert_called_once_with(drive, ["vol", 100, 2, 300])
+            self.assertEqual(search.inventory(self.a, self.b)[0], "original")
+        search.begin()
+        search.cursors[drive] = ["vol", 100, 2, 700]
+        search.rollback()
+        search.begin()
+        # A new header during the failed request is in the interval anchored
+        # to the last success. The old inventory must be rejected.
+        with patch("NativeSearch.volume_delta", return_value=(["vol", 100, 2, 800], ({130}, {121}))) as query:
+            self.assertIsNone(search.resolved_directory(self.a, self.b))
+            self.assertIsNone(search.inventory(self.a, self.b))
+            query.assert_called_once_with(drive, ["vol", 100, 2, 600])
+
+    def test_missing_journal_forces_new_inventory_and_path_lookup(self):
+        with patch("NativeSearch.volume_delta", side_effect=PermissionError):
+            for _ in range(2):
+                self.search.begin()
+                self.assertIsNone(self.search.resolved_directory(self.a, self.b))
+                self.assertIsNone(self.search.inventory(self.a, self.b))
+                self.search.remember(self.a, self.b, [self.a, self.a / "Local"], "hash", set())
+                self.assertFalse(self.search.records)
+
     def test_only_exact_canonical_directories_are_reused(self):
+        # The temp volume may be NTFS without an active (or readable) journal.
+        # Check the OS independently so a broken cache cannot skip this assertion.
+        try:
+            volume_delta(self.a.drive, None)
+        except OSError as error:
+            self.skipTest(f"No usable local journal: {error}")
         self.search.begin()
         self.search.inventory(self.a, self.b)
         self.search.remember(self.a, self.b, [self.a, self.a / "Local"], "hash", set())

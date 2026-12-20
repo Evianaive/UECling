@@ -1,6 +1,8 @@
+#include "FileFrontend.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/BackendUtil.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Frontend/Utils.h"
@@ -138,7 +140,24 @@ struct CloneResult {
   double WriteMs = 0;
 };
 
-CloneResult CompileInChild(CloneInterpreter &interpreter, const CompileDependencies &dependencies,
+struct FileCompiler {
+  // Manually configured include-only preambles retain the original parser.
+  // Typed scripts instead share compiler options and use a fresh file frontend.
+  std::unique_ptr<CloneInterpreter> Interpreter;
+  std::shared_ptr<clang::CompilerInvocation> Plan;
+  std::shared_ptr<CompileDependencies> Dependencies = std::make_shared<CompileDependencies>();
+
+  DWORD compile(const fs::path &source, const fs::path &output, FileDiagnostics &messages,
+                llvm::SmallVectorImpl<char> &bytes) {
+    if (Plan)
+      return uecling::emitMainFile(*Plan, source.generic_u8string(), output.generic_u8string(),
+                                   messages, Dependencies, bytes) ? Success : ParseError;
+    Interpreter->getCompilerInstance()->getDiagnostics().setClient(&messages, false);
+    return EmitObject(*Interpreter, Include(source), bytes);
+  }
+};
+
+CloneResult CompileInChild(FileCompiler &compiler,
                           const fs::path &anchor, SharedProgress &progress,
                           CloneUserProcess clone, TerminateSelf terminate,
                           HANDLE job, const fs::path &source, const fs::path &objectPath,
@@ -154,11 +173,9 @@ CloneResult CompileInChild(CloneInterpreter &interpreter, const CompileDependenc
     SetStage(&progress, ParsingContinuation);
     // The clone does not inherit a usable stderr stream. Attach a diagnostic
     // consumer in the child only, preserving the parent's clean parse state.
-    auto &ci = *interpreter.getCompilerInstance();
     FileDiagnostics messages;
-    ci.getDiagnostics().setClient(&messages, false);
     llvm::SmallVector<char, 0> bytes;
-    const auto code = EmitObject(interpreter, Include(source), bytes);
+    const auto code = compiler.compile(source, objectPath, messages, bytes);
     if (code != Success) {
       // Failed compilations never publish object bytes, so the dependency
       // slot is available for the child's bounded error report.
@@ -167,7 +184,7 @@ CloneResult CompileInChild(CloneInterpreter &interpreter, const CompileDependenc
       InterlockedExchange(&progress.DependencyLength, static_cast<LONG>(length));
       FinishChild(terminate, code);
     }
-    const auto dependencyBytes = DependencyFile(dependencies, anchor);
+    const auto dependencyBytes = DependencyFile(*compiler.Dependencies, anchor);
     if (bytes.size() > ArtifactCapacity || dependencyBytes.size() > DependencyCapacity)
       FinishChild(terminate, Oversize);
     std::memcpy(progress.Artifact, bytes.data(), bytes.size());
@@ -230,9 +247,14 @@ CloneResult CompileInChild(CloneInterpreter &interpreter, const CompileDependenc
 }
 } // namespace
 
+int RunDependencyScanSession();
+
 int wmain(int argc, wchar_t **argv) {
-  if (argc != 5) {
-    std::fprintf(stderr, "usage: UEClingFileCompileCloneWorker session preamble owner-pid idle-ms\n");
+  if (argc == 2 && std::wcscmp(argv[1], L"--dependency-scan-v1") == 0)
+    return RunDependencyScanSession();
+  const bool mainFile = argc == 6 && std::wcscmp(argv[5], L"--main-file-v1") == 0;
+  if (argc != 5 && !mainFile) {
+    std::fprintf(stderr, "usage: UEClingFileCompileCloneWorker session preamble owner-pid idle-ms [--main-file-v1]\n");
     return 64;
   }
   const fs::path session(argv[1]);
@@ -275,32 +297,55 @@ int wmain(int argc, wchar_t **argv) {
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
   llvm::InitializeNativeTargetAsmParser();
-  llvm::ExitOnError check("prepare warm clone: ");
-  clang::IncrementalCompilerBuilder builder;
-  std::vector<const char *> arguments(tokens.begin() + 1, tokens.end());
-  builder.SetCompilerArgs(arguments);
-  auto compiler = check(builder.CreateCpp());
-  auto &inputs = compiler->getFrontendOpts().Inputs;
-  if (inputs.size() != 1 || compiler->getFrontendOpts().ProgramAction != clang::frontend::EmitObj)
-    return 13;
   const auto anchor = session / L"anchor.cpp";
-  inputs[0] = clang::FrontendInputFile(anchor.generic_u8string(), inputs[0].getKind(), inputs[0].isSystem());
-  auto dependencies = std::make_shared<CompileDependencies>();
-  compiler->addDependencyCollector(dependencies);
-  auto executor = std::make_unique<clang::IncrementalExecutorBuilder>();
-  executor->JITBuilder = std::make_unique<llvm::orc::LLJITBuilder>();
-  executor->JITBuilder->setNumCompileThreads(0);
-  llvm::Error error = llvm::Error::success();
-  CloneInterpreter interpreter(std::move(compiler), error, std::move(executor));
-  check(std::move(error));
-
-  auto stable = interpreter.Parse(Include(preamble));
-  if (!stable) {
-    llvm::logAllUnhandledErrors(stable.takeError(), llvm::errs(), "warm_preamble: ");
-    return 14;
+  FileCompiler file;
+  std::string parentInputs;
+  if (mainFile) {
+    // Only bind explicitly supplied PCMs. Implicit writers belong to the
+    // ordinary file compiler under the build cache lock.
+    if (std::none_of(tokens.begin(), tokens.end(), [](const char *arg) {
+          return llvm::StringRef(arg).starts_with("-fmodule-file=");
+        }))
+      return 13;
+    FileDiagnostics messages;
+    const auto forced = preamble.generic_u8string();
+    const auto placeholder = anchor.generic_u8string();
+    tokens.append({"-x", "c++", "-include", forced.c_str(), placeholder.c_str()});
+    file.Plan = uecling::fileInvocation(tokens, messages);
+    if (!file.Plan || file.Plan->getFrontendOpts().ProgramAction != clang::frontend::EmitObj ||
+        file.Plan->getLangOpts().ImplicitModules) {
+      llvm::errs() << messages.Text;
+      return 13;
+    }
+    // No script, PCM or header content was loaded into the parent. Each
+    // child must report the real source, forced header and transitive inputs.
+    parentInputs = "UEClingDependencies: \"" + forced + "\"\n";
+  } else {
+    llvm::ExitOnError check("prepare warm clone: ");
+    clang::IncrementalCompilerBuilder builder;
+    std::vector<const char *> arguments(tokens.begin() + 1, tokens.end());
+    builder.SetCompilerArgs(arguments);
+    auto compiler = check(builder.CreateCpp());
+    auto &inputs = compiler->getFrontendOpts().Inputs;
+    if (inputs.size() != 1 || compiler->getFrontendOpts().ProgramAction != clang::frontend::EmitObj)
+      return 13;
+    inputs[0] = clang::FrontendInputFile(anchor.generic_u8string(), inputs[0].getKind(), inputs[0].isSystem());
+    compiler->addDependencyCollector(file.Dependencies);
+    auto executor = std::make_unique<clang::IncrementalExecutorBuilder>();
+    executor->JITBuilder = std::make_unique<llvm::orc::LLJITBuilder>();
+    executor->JITBuilder->setNumCompileThreads(0);
+    llvm::Error error = llvm::Error::success();
+    file.Interpreter = std::make_unique<CloneInterpreter>(std::move(compiler), error, std::move(executor));
+    check(std::move(error));
+    auto stable = file.Interpreter->Parse(Include(preamble));
+    if (!stable) {
+      llvm::logAllUnhandledErrors(stable.takeError(), llvm::errs(), "warm_preamble: ");
+      return 14;
+    }
+    parentInputs = DependencyFile(*file.Dependencies, anchor);
   }
   const DWORD parent = GetCurrentProcessId();
-  if (!WriteOutput(session / L"preamble.d", DependencyFile(*dependencies, anchor)) ||
+  if (!WriteOutput(session / L"preamble.d", parentInputs) ||
       !Publish(session / L"ready", llvm::formatv("{0}\t{1:F6}\n", parent, Elapsed(started)).str()))
     return 14;
 
@@ -321,7 +366,7 @@ int wmain(int argc, wchar_t **argv) {
       return 15;
     const auto begin = Clock::now();
     const auto output = fs::u8path(destination);
-    const auto result = CompileInChild(interpreter, *dependencies, anchor, *view.Get(), clone, terminate,
+    const auto result = CompileInChild(file, anchor, *view.Get(), clone, terminate,
                                       job.Get(), fs::u8path(source), output / L"clone.obj", output / L"clone.d");
     if (!Publish(output / L"clone-result", llvm::formatv("{0}\t{1}\t{2}\t{3}\t{4:F6}\t{5:F6}\t{6:F6}\t{7:F6}\n",
                  result.Code, parent, result.Child, result.Native, result.CloneMs,

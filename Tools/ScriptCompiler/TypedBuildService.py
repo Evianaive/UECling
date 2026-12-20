@@ -15,7 +15,21 @@ import traceback
 from BuildIncremental import Build, MissingReadOnlyModule, digest, validate_names, write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
 from CreateTypedProfile import create, discover_package
-from FileClone import FileClone, MISSING_PCM
+from FileClone import FileClone, FileClonePool, MISSING_PCM
+
+
+def compiler_slots():
+    if os.environ.get("UECLING_SERIAL_BUILD") == "1":
+        return 1
+    return min(4, max(1, (os.cpu_count() or 1) - 2))
+
+
+def file_parents():
+    # Registration may use a separate compiler at the same time.
+    limit = compiler_slots() - 1
+    if limit < 2 or os.environ.get("UECLING_PARALLEL_CLONES") == "off":
+        return FileClone()
+    return FileClonePool(limit)
 
 
 def read(path):
@@ -62,6 +76,7 @@ class EditorBuild(TypedBuild):
         super().__init__(path, profile)
         self.report = self.note
         self.linker = None
+        self.scan_pool = None
 
     def run_worker(self, mode, response, log):
         if mode == "--link" and self.linker:
@@ -70,8 +85,10 @@ class EditorBuild(TypedBuild):
             return
         super().run_worker(mode, response, log)
 
-    def submit_dependency_scan(self, pool, response, log):
+    def submit_dependency_scan(self, pool, response, log, proof=None, one_shot=False):
         self.record_log(log)
+        if self.scan_pool is not None and not one_shot:
+            return self.scan_pool.submit(pool, self, response, log, proof)
         return pool.submit(Build.run_worker, self, "--compile-only", response, log)
 
     def file_hash(self, path):
@@ -118,7 +135,8 @@ class EditorBuild(TypedBuild):
         start = time.perf_counter()
         output = super().compile(node, parent, suffix, action_kind, overlap=overlap)
         if suffix == "obj" and node["id"] == "registration" and not overlap:
-            self.note(f"registration serial action_ms={(time.perf_counter()-start)*1000:.3f}")
+            mode = "batch" if getattr(self.file_parent, "joined", False) else "serial"
+            self.note(f"registration {mode} action_ms={(time.perf_counter()-start)*1000:.3f}")
         return output
 
     def objects(self, nodes, layers):
@@ -126,13 +144,23 @@ class EditorBuild(TypedBuild):
                 or nodes[-1]["id"] != "registration" or not nodes[-1].get("header_module_map")):
             return super().objects(nodes, layers)
         validate_names(nodes, "object")
+        parents = getattr(self, "file_parent", None)
+        if (isinstance(parents, FileClonePool) and getattr(self, "clone_registration", False)
+                and "registration" in self.clone_objects):
+            return parents.objects(nodes[:-1], lambda node: self.compile(node, None, "obj"), registration=nodes[-1])
         authored = {}
+
+        def implementations():
+            if (isinstance(parents, FileClonePool) and getattr(self, "typed_clones", False)
+                    and len(self.clone_objects) > 1 and all(not n.get("pch") for n in nodes)):
+                return parents.objects(nodes[:-1], lambda node: self.compile(node, None, "obj"))
+            return TypedBuild.objects(self, nodes[:-1], layers)
 
         def overlap(response, log):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 start = time.perf_counter()
                 reader = pool.submit(self.compile_registration, response, log)
-                authored.update(TypedBuild.objects(self, nodes[:-1], layers))
+                authored.update(implementations())
                 elapsed = (time.perf_counter() - start) * 1000
                 try:
                     registration_ms = reader.result()
@@ -152,7 +180,7 @@ class EditorBuild(TypedBuild):
         registration = self.compile(nodes[-1], None, "obj", overlap=overlap)
         if not authored:
             # Registration cache hit or cold module writer.
-            authored = super().objects(nodes[:-1], layers)
+            authored = implementations()
         return {**authored, "registration": registration}
 
     @property
@@ -196,7 +224,7 @@ class EditorBuild(TypedBuild):
         print(message, file=sys.stderr, flush=True)
 
 
-def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None):
+def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, scan_pool=None):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -221,14 +249,23 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                 build.linker = linker
                 build.uht_host = uht_host
                 build.versioned_images = True
-                # Only independent scans, and a read-only registration compiler
-                # alongside the authored TUs, can overlap. The cache, clone
-                # parent, UHT and link service each have one owner.
+                # Only independent scans and read-only object readers can
+                # overlap. The build thread owns the caches and linker.
                 serial = os.environ.get("UECLING_SERIAL_BUILD") == "1"
-                build.scan_jobs = 1 if serial else min(4, max(1, (os.cpu_count() or 1) - 2))
+                build.scan_jobs = compiler_slots()
                 build.overlap_registration = build.scan_jobs > 1
+                build.clone_registration = (build.overlap_registration and isinstance(parent, FileClonePool)
+                                            and os.environ.get("UECLING_REGISTRATION_CLONE") != "off")
                 build.batch_reflection = True
                 build.track_resolved_native_headers = True
+                companion = profile.get("win64_typed_clone")
+                if (scan_pool and native_search and profile.get("win64_header_journal") is True
+                        and not serial and companion and os.environ.get("UECLING_DEPENDENCY_SCAN") != "off"):
+                    path = build.path(companion)
+                    if path.is_file():
+                        build.binary_paths.add(path)
+                        build.scan_executable = path
+                        build.scan_pool = scan_pool
             if native_search and profile.get("win64_header_journal") is True:
                 native_search.begin()
                 build.native_search = native_search
@@ -245,6 +282,9 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                 search = build.native_search
                 build.note(f"native search inventory_hits={search.roots} scanned={search.scans} "
                            f"owner_hits={search.owners} checked_paths={search.resolutions}")
+                if not result["ok"]:
+                    search.rollback()
+                    build.note("Native search kept the last successful directory inventories and journal cursors.")
             collect_diagnostics(build, result)
             result["built_actions"] = build.built_actions
             result["pcm_target"] = build.pcm_target
@@ -270,6 +310,7 @@ def serve(project, session, owner, fast):
     from FileLinker import FileLinker
     from NativeSearch import NativeSearch
     from NativeUhtHost import UhtHost
+    from ScanService import ScanPool
     native_search = NativeSearch()
     root = project.parent / "Saved/UECling/FileScripts"
     if session.parent != root or not re.fullmatch("service-[0-9a-fA-F]{32}", session.name):
@@ -284,7 +325,7 @@ def serve(project, session, owner, fast):
         raise ctypes.WinError(ctypes.get_last_error())
     request = session / "request"
     try:
-        with FileClone() as parent, FileLinker() as linker, UhtHost() as uht_host:
+        with file_parents() as parent, FileLinker() as linker, UhtHost() as uht_host, ScanPool() as scans:
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
                     time.sleep(0.015)
@@ -295,7 +336,7 @@ def serve(project, session, owner, fast):
                     raise ValueError("Invalid job ID")
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
-                run_job(project, root, job, parent, fast, native_search, linker, uht_host)
+                run_job(project, root, job, parent, fast, native_search, linker, uht_host, scans)
     finally:
         win.CloseHandle(handle)
 

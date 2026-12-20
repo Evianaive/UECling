@@ -13,18 +13,30 @@ from HeaderJournal import volume_delta
 
 class NativeSearch:
     def __init__(self):
+        self.epoch = 0
         self.cursors = {}
         self.records = {}
         self.paths = {}
 
     def begin(self):
-        # Retain only entries checked in the immediately preceding build.
+        self.epoch += 1
+        # Retain only entries checked in the last successful build. A copy
+        # of the cursors must travel with the old inventories. Otherwise an
+        # edit during a failed build can fall behind the next USN interval.
+        self.old_cursors = self.cursors.copy()
         self.old, self.records = self.records, {}
         self.old_paths, self.paths = self.paths, {}
         self.deltas = {}
         self.info = {}
         self.owners = self.roots = self.scans = 0
         self.resolutions = 0
+
+    def rollback(self):
+        """Discard this request's partial inventories, including its cursors."""
+        self.cursors, self.records, self.paths = self.old_cursors, self.old, self.old_paths
+        # A scanner may already have observed this failed build. Force a
+        # gap so no temporary VFS state can leak into the next request.
+        self.epoch += 1
 
     def volume(self, drive):
         if drive not in self.deltas:

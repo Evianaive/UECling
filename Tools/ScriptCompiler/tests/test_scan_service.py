@@ -1,0 +1,182 @@
+"""Safety boundary for persistent Win64 -M workers, independent of the editor."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from BuildIncremental import Build, dependency_names, write_response
+from NativeSearch import NativeSearch
+from ScanService import ScanPool, ScanWorker, native_snapshot
+
+
+class ScanServiceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.native = self.root / "Native"
+        self.cache = self.root / "Cache"
+        self.scripts = self.root / "Scripts"
+        for directory in (self.native, self.scripts, self.cache):
+            directory.mkdir()
+        self.search = NativeSearch()
+        self.search.begin()
+        self.key = (self.native, self.cache)
+        self.build = SimpleNamespace(native_search=self.search, header_prefixes=(str(self.native) + os.sep,),
+                                     inventories={self.native: "digest"}, cache=self.cache)
+
+    def test_only_covered_namespaces_can_reuse_entries(self):
+        self.assertIsNone(native_snapshot(self.build))
+        self.search.records[self.key] = ({}, ("digest", set()))
+        self.assertTrue(native_snapshot(self.build)[2])
+        self.search.begin()
+        self.search.records[self.key] = self.search.old[self.key]
+        # Same directory object is insufficient when the journal has a gap.
+        self.assertTrue(native_snapshot(self.build)[2])
+        self.search.deltas[self.native.drive] = ({(1 << 62) + 5}, set())
+        epoch, roots, reset, changed = native_snapshot(self.build)
+        self.assertEqual((epoch, roots), (2, (self.native.as_posix() + "/",)))
+        self.assertFalse(reset)
+        self.assertEqual(changed, [str((1 << 62) + 5)])
+        self.search.records[self.key] = ({}, ("digest", set()))
+        self.assertTrue(native_snapshot(self.build)[2], "A fresh inventory can have the same spellings")
+        self.build.inventories.clear()
+        self.assertIsNone(native_snapshot(self.build))
+
+    def test_idle_epochs_must_be_continuous_with_bounded_deltas(self):
+        slot = ScanWorker()
+        slot.epoch, slot.roots = 4, ("D:/Native/",)
+        slot.advance((5, slot.roots, False, ["1", "2"]))
+        slot.advance((6, slot.roots, False, ["1", "3"]))
+        self.assertEqual(slot.epoch, 6)
+        self.assertEqual(slot.pending_changes, {"1", "2", "3"})
+        slot.advance((7, slot.roots, True, []))
+        slot.advance((7, ("D:/Other/",), False, []))
+        slot.advance((8, slot.roots, False, []))
+        self.assertEqual(slot.epoch, 6)
+        with patch("ScanService.MAX_CHANGED_FILES", 3):
+            slot.advance((7, slot.roots, False, ["4"]))
+        self.assertIsNone(slot.epoch)
+        self.assertFalse(slot.pending_changes)
+
+    def test_an_incomplete_reply_falls_back_without_reusing_partial_output(self):
+        response = self.cache / "Check.rsp"
+        dep, log = response.with_suffix(".d"), response.with_suffix(".log")
+        dep.write_text("partial")
+        log.write_text("partial")
+
+        def fallback(build, mode, rsp, trace):
+            self.assertFalse(dep.exists())
+            self.assertEqual(mode, "--compile-only")
+            self.assertEqual((rsp, trace), (response, log))
+            trace.write_text("original")
+            dep.write_text("complete")
+
+        with ScanPool() as pool, patch("ScanService.ScanWorker.scan", side_effect=BrokenPipeError()), \
+                patch.object(Build, "run_worker", new=fallback):
+            self.assertIn("fallback", pool.run(None, None, self.build, response, log))
+        self.assertEqual((log.read_text(), dep.read_text()), ("original", "complete"))
+
+    def test_verify_mode_keeps_the_full_scan_on_disagreement(self):
+        response = self.cache / "Probe.rsp"
+        dep, log = response.with_suffix(".d"), response.with_suffix(".log")
+        self.build.environment = {"UECLING_DEPENDENCY_SCAN": "verify"}
+
+        def wrong(*_):
+            log.write_text("candidate")
+            dep.write_text("same")
+            return "pid=1"
+
+        def original(*_):
+            log.write_text("original")
+            dep.write_text("same")
+
+        with ScanPool() as pool, patch("ScanService.ScanWorker.scan", new=wrong), \
+                patch.object(Build, "run_worker", new=original):
+            note = pool.run(("companion",), None, self.build, response, log)
+        self.assertIn("mismatch", note)
+        self.assertEqual(log.read_text(), "original")
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_CLONE_WORKER"),
+                         "Set the Win64 Worker pair for the integration test")
+    def test_repeated_writes_under_one_open_handle(self):
+        # Verify both the C++ cache and the Python journal gate, including
+        # coalesced NTFS writes. A system without a readable journal must
+        # still return the correct results without retaining file buffers.
+        compiler = Path(os.environ["UECLING_TEST_WORKER"])
+        companion = Path(os.environ["UECLING_TEST_CLONE_WORKER"])
+        plan = dict(version=1, directory="Scripts", cache="../Cache", worker=str(compiler))
+        main = self.scripts / "Main.cpp"
+        main.write_text('#include "Select.h"\n')
+        selector = self.native / "Select.h"
+        for h in ("A.h", "B.h"):
+            (self.native / h).write_text("#pragma once\n")
+        selector.write_bytes(b'#include "A.h"\n')
+        stamp = selector.stat()
+        digests = {}
+        notes = []
+        with ScanPool() as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            def check(leaf=None, *, without_journal=False):
+                self.search.begin()
+                build = Build(self.root / "plan.json", plan, None, self.fail)
+                build.hashes.update(digests)
+                build.native_search = self.search
+                build.header_prefixes = (str(self.native) + os.sep,)
+                build.scan_executable = companion
+                build.environment["UECLING_DEPENDENCY_SCAN"] = "verify"
+                if without_journal:
+                    with patch("NativeSearch.volume_delta", side_effect=OSError("no journal")):
+                        build.inventory(self.native)
+                    self.assertIsNone(native_snapshot(build))
+                else:
+                    build.inventory(self.native)
+                if leaf is None:
+                    sessions.advance(build)
+                    return
+                response = self.cache / f"Probe{len(notes)}.rsp"
+                dep = response.with_suffix(".d")
+                write_response(response, ["clang", "--no-default-config", "-nostdinc", "-I", self.native.as_posix(),
+                                          "-H", "-fshow-skipped-includes", "-x", "c++", "-M", "-MG", "-MV",
+                                          "-MT", "UEClingDependencies", "-MF", dep.as_posix(), main.as_posix()])
+                proof = {} if without_journal else None
+                notes.append(sessions.submit(pool, build, response, response.with_suffix(".log"), proof).result() or "")
+                if without_journal and "verified" in notes[-1]:
+                    self.assertIn("roots=0 status_hits=0 file_hits=0 bytes=0", notes[-1])
+                    self.assertTrue(proof.get("closed"))
+                digests.update(build.hashes)
+                self.assertNotIn("mismatch", notes[-1])
+                self.assertEqual({Path(x).name for x in dependency_names(dep)}, {"Main.cpp", "Select.h", leaf})
+
+            check("A.h")
+            check()
+            check()
+            check("A.h")
+            selector.write_bytes(b'#include "B.h"\n')
+            os.utime(selector, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            check()
+            check()
+            check("B.h")
+            selector.write_bytes(b'#include "A.h"\n')
+            check("A.h")
+            with selector.open("r+b", buffering=0) as handle:
+                for name in ("B.h", "A.h", "B.h"):
+                    handle.seek(0)
+                    handle.write(f'#include "{name}"\n'.encode())
+                    os.fsync(handle.fileno())
+                    os.utime(selector, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    check(name)
+            check("B.h")
+            check("B.h", without_journal=True)
+            selector.write_bytes(b'#include "A.h"\n')
+            os.utime(selector, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            check("A.h", without_journal=True)
+            check("A.h")
+            if any("verified" in v for v in notes):
+                self.assertTrue(all("verified" in v for v in notes if v), notes)
+            elif any(notes):
+                self.assertTrue(all("unsupported scanner" in v for v in notes if v), notes)

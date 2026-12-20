@@ -413,7 +413,7 @@ class ModuleTests(unittest.TestCase):
         src.write_bytes((single + 'int f() { return 42; }\n').encode())
         self.assertEqual(plain_prefix(src), single)
         for case in ['#include HEADER\n', '#if 0\n' + single + '#endif\n',
-                     single + 'int x;\n#include "Other.h"\n', single + '%:include "Other.h"\n',
+                     single + 'int x;\n#include OTHER\n', single + '%:include "Other.h"\n',
                      single + '??=include "Other.h"\n', single + '#define LOCAL 1\n',
                      single + '??/\n%:include "Other.h"\n',
                      single + 'int x;\\ \t\r\nint y;\n', single + 'int x;\\\nint y;\n',
@@ -422,6 +422,124 @@ class ModuleTests(unittest.TestCase):
                      single + '\\\n#include "Other.h"\n']:
             src.write_bytes(case.encode())
             self.assertIsNone(plain_prefix(src), case)
+
+    def test_local_switches_keep_the_exact_source_prefix(self):
+        src = self.root / "Guarded.cpp"
+        block = '#define A 1\n#include "Settings.h"\n#undef A\n'
+        for front in (block, block.replace("A 1", "A"), block.replace("\n", "\r\n"),
+                      '#include "Main.h"\n# define B 20 // config\n' + block + '# undef B\n'):
+            for body in ("int f(){return 1;}\n", "#if WITH_EDITOR\nint editor;\n#endif\n"):
+                src.write_bytes((front + body).encode())
+                self.assertEqual(plain_prefix(src), front + (body if "#" in body else ""))
+        for bad in (block.replace("A 1", "A OTHER"), block.replace("A 1", "A() 1"),
+                    block.replace('"Settings.h"', "HEADER"), block.replace("#undef A", "#undef OTHER"),
+                    block.replace("#undef A", ""), block + "#undef A\n",
+                    '#include "Other.h"\n#define A 1\n#undef A\n',
+                    "#define A 0\n" + block, block + 'int n;\n#include OTHER\n',
+                    block + '#if __has_include("late.h")\n#endif\n',
+                    block.replace("#include", "#inc\\\nlude")):
+            src.write_bytes(bad.encode())
+            self.assertIsNone(plain_prefix(src), bad)
+
+    def test_dont_attach_a_witness_to_a_source_edited_during_discovery(self):
+        from BuildIncremental import dependency_names, write_response
+        from ResolveUeModules import scan_entries
+        scripts = self.root / "Scripts"
+        scripts.mkdir()
+        src = scripts / "Main.cpp"
+        src.write_text('#include "Gate.h"\nint x = 1;\n')
+        for name in ("Worker.exe", "clangCppInterOp.dll", "Gate.h"):
+            (scripts / name).write_text("// placeholder\n")
+        node = dict(id="Main", source=str(src), arguments=[])
+        plan = dict(version=1, directory="Scripts", cache="../Cache", worker="Worker.exe")
+        build = Build(self.root / "plan.json", plan, None, self.fail)
+
+        def simulate_edit(mode, rsp, log):
+            rsp.with_suffix(".d").write_text(f'UEClingDependencies: "{src.as_posix()}"\n')
+            log.write_text("")
+            src.write_text('#include "Gate.h"\nint x = 2;\n')
+
+        with locked_cache(build.cache), patch.object(build, "run_worker", simulate_edit):
+            with self.assertRaisesRegex(ValueError, "Unstable discovery input"):
+                scan_entries(build, node, build.cache, True, write_response, dependency_names)
+        self.assertFalse((build.cache / "include-scan-Main" / "current.json").exists())
+
+    def discover(self, source, flags=(), *, registration_headers=()):
+        from BuildIncremental import dependency_names, write_response
+        from ResolveUeModules import scan_entries
+        plan = dict(version=1, directory="Scripts", cache="../cache", worker=os.environ["UECLING_TEST_WORKER"])
+        node = dict(id=source.stem, source=str(source), arguments=["-std=c++20", *flags])
+        events = []
+        build = Build(self.root / "plan.json", plan, None, events.append)
+        if registration_headers:
+            build.registration_directory = source.parent
+            build.registration_header_roots = registration_headers
+        with locked_cache(build.cache):
+            result = scan_entries(build, node, build.cache, True, write_response, dependency_names)
+        return events, set(map(Path, dependency_names(result["dependencies"])))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_missing_outside_file_does_not_stay_missing(self):
+        scripts = self.root / "Scripts"
+        shared = self.root / "Shared"
+        scripts.mkdir()
+        shared.mkdir()
+        src = scripts / "Check.cpp"
+        src.write_text('#include "Check.h"\n')
+        (scripts / "Check.h").write_text('#if __has_include("../Shared/New.h")\n#include "Use.h"\n#endif\n')
+        local = scripts / "Use.h"
+        local.write_text("#pragma once\n")
+        self.assertNotIn(local, self.discover(src)[1])
+        (shared / "New.h").write_text("#pragma once\n")
+        events, paths = self.discover(src)
+        self.assertNotIn("reused include-scan-Check", events)
+        self.assertIn(local, paths)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_registration_watches_absolute_header_neighbours_without_new_include_flags(self):
+        scripts = self.root / "Scripts"
+        generated = self.root / "Generated"
+        scripts.mkdir()
+        generated.mkdir()
+        src = generated / "Registration.cpp"
+        header = scripts / "Widget.h"
+        header.write_text('#if __has_include("Ready.h")\n#include "Ready.h"\n#endif\n')
+        src.write_text(f'#include "{header.as_posix()}"\n', encoding="utf-8")
+
+        def step():
+            return self.discover(src, registration_headers=(scripts,))
+
+        self.assertIn("built include-scan-Registration", step()[0])
+        self.assertIn("reused include-scan-Registration", step()[0])
+        local = scripts / "Ready.h"
+        local.write_text("#pragma once\n")
+        events, paths = step()
+        self.assertIn("built include-scan-Registration", events)
+        self.assertIn(local, paths)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_local_switch_cache_rechecks_macro_and_real_header(self):
+        folder = self.root / "Scripts"
+        folder.mkdir()
+        src, switch = folder / "Use.cpp", folder / "Switch.h"
+        a, b = folder / "A.h", folder / "B.h"
+        for header in (a, b):
+            header.write_text("#pragma once\n")
+        switch.write_text('#if PICK\n#include "A.h"\n#else\n#include "B.h"\n#endif\n')
+
+        def run(value, body, expected, which):
+            src.write_text(f'#define PICK {value}\n#include "Switch.h"\n#undef PICK\nint x={body};\n')
+            report, paths = self.discover(src)
+            self.assertIn(which + " include-scan-Use", report)
+            self.assertEqual(paths, {src, switch, expected})
+
+        run(1, 1, a, "built")
+        run(1, 2, a, "reused")
+        run(0, 2, b, "built")
+        stamp = switch.stat()
+        switch.write_text(switch.read_text().replace('"B.h"', '"A.h"'))
+        os.utime(switch, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        run(0, 2, a, "built")
 
     def test_plain_function_expressions_reuse_include_scan(self):
         src = self.root / "test.cpp"
@@ -439,7 +557,8 @@ class ModuleTests(unittest.TestCase):
                      'void Tick() {\n #ifdef PLATFORM_WINDOWS\n#if !WITH_EDITOR\nf();\n'
                      '#elif ENABLE_DEBUG\nh();\n#else\ng();\n#endif\n#endif // windows\n}\n'):
             src.write_bytes((prefix + body).encode())
-            self.assertEqual(plain_prefix(src), prefix)
+            last = body.index("\n", body.rindex("#endif")) + 1
+            self.assertEqual(plain_prefix(src), prefix + body[:last])
         for body in ('#if WITH_EDITOR\n#include "X.h"\n#endif\n',
                      '#ifdef WITH_EDITOR\n#include M\n#endif\n',
                      '#if __has_include("X.h")\n#endif\n',
@@ -451,6 +570,131 @@ class ModuleTests(unittest.TestCase):
                      '#if A\n#else\n#elif B\n#endif\n', '#ifndef X\n#line 42\n#endif\n'):
             src.write_bytes((prefix + body).encode())
             self.assertIsNone(plain_prefix(src), body)
+
+    def test_defined_compiler_guards_keep_the_whole_checked_region(self):
+        src = self.root / "Win.cpp"
+        front = '#include "Win.h"\n'
+        for expression in ('defined(_MSC_VER)', 'defined(__clang__) && !defined(__clang_major__)',
+                           '!defined(A)||defined (B)'):
+            prefix = front + f'#if {expression}\n#error invalid compiler\n#endif\n'
+            src.write_bytes((prefix + 'int Foo() { return 1; }\n').encode())
+            self.assertEqual(plain_prefix(src), prefix)
+        for unsafe in ('#error text\n', '#if defined(X) && QUERY\n#endif\n',
+                       '#if defined(X)\n#include "A.h"\n#endif\n',
+                       '#if defined(A)\n#error text \\\ncontinued\n#endif\n'):
+            src.write_bytes((front + unsafe).encode())
+            self.assertIsNone(plain_prefix(src), unsafe)
+
+    def test_headerless_identity_checks_whole_source_and_extra_search_arguments(self):
+        from ResolveUeModules import has_untracked_search
+        src = self.root / "Leaf.cpp"
+        src.write_bytes(b"int f(){return 1;}\n")
+        first = scan_identity(src, None)
+        self.assertTrue(first.startswith("source:"))
+        src.write_bytes(b"int f(){return 2;}\n")
+        self.assertNotEqual(scan_identity(src, None), first)
+        for body in (b"import Lib;\n", b"%:include <Header.h>\n", b"??=include <Header.h>\n",
+                     b'#include HEADER\n', b'_Pragma("once")\n', b'import "Header.h";\n'):
+            src.write_bytes(body)
+            self.assertIsNone(scan_identity(src, None), body)
+        self.assertFalse(has_untracked_search(dict(arguments=["-std=c++20", "-DNAME=1", "-fms-extensions"],
+                                                   include_dirs=["one"], system_include_dirs=["two"])))
+        for arg in ("-Iextra", "-isystem", "-imacros", "-include", "-include-pch", "-ivfsoverlay", "/FIfile",
+                    "-working-directory", "-fmodule-map-file=m.map", "-Wp,-include,a.h", "@nested.rsp",
+                    "-DCHECK=__has_include", "-DJOIN(a,b)=a##b", "-trigraphs"):
+            self.assertTrue(has_untracked_search(dict(arguments=[arg])), arg)
+
+    def test_untracked_query_syntax_does_not_publish_a_scan(self):
+        from ResolveUeModules import tracked_queries
+        header = self.root / "Gate.h"
+        for spelling in (b"__has_\\\ninclude", b"__ha\\ \r\ns_include", b"__ha??/\ns_include",
+                         b"__ha##s_include", b"__ha%:%:s_include"):
+            header.write_bytes(b'#if ' + spelling + b'("../other/Optional.h")\n#endif\n')
+            self.assertFalse(tracked_queries(header, digest(header), False), spelling)
+        header.write_bytes(b'#if __has_include("local.h")\n#endif\n')
+        self.assertTrue(tracked_queries(header, digest(header), False))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_synthesized_lookup_outside_the_inventory(self):
+        folder = self.root / "Scripts"
+        folder.mkdir()
+        main = folder / "Check.cpp"
+        main.write_text('#include "Gate.h"\n')
+        (folder / "Gate.h").write_text(
+            '#define JOIN(a,b) a##b\n#if JOIN(__ha,s_include)("../extra/Optional.h")\n'
+            '#include "Present.h"\n#endif\n')
+        (folder / "Present.h").write_text("#pragma once\n")
+        self.assertNotIn("Present.h", {p.name for p in self.discover(main)[1]})
+        (self.root / "extra").mkdir()
+        (self.root / "extra" / "Optional.h").write_text("#pragma once\n")
+        events, paths = self.discover(main)
+        self.assertNotIn("reused include-scan-Check", events)
+        self.assertIn("Present.h", {p.name for p in paths})
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_relative_forced_include_never_disappears_from_validation(self):
+        folder = self.root / "Scripts"
+        folder.mkdir()
+        (folder / "Leaf.cpp").write_text("int f(){return 1;}\n")
+        forced = folder / "Force.h"
+        forced.write_text('#include "A.h"\n')
+        for name in ("A.h", "B.h"):
+            (folder / name).write_text("#pragma once\n")
+        arguments = []
+
+        def step():
+            events, paths = self.discover(folder / "Leaf.cpp", arguments)
+            return events, {path.name for path in paths}
+
+        self.assertIn("built include-scan-Leaf", step()[0])
+        self.assertIn("reused include-scan-Leaf", step()[0])
+        arguments.extend(["-include", "Force.h"])
+        self.assertEqual(step()[1], {"Leaf.cpp", "Force.h", "A.h"})
+        stamp = forced.stat()
+        forced.write_text('#include "B.h"\n')
+        os.utime(forced, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        events, names = step()
+        self.assertNotIn("reused include-scan-Leaf", events)
+        self.assertEqual(names, {"Leaf.cpp", "Force.h", "B.h"})
+
+    def test_interleaved_headers_capture_every_preceding_byte(self):
+        src = self.root / "Widget.cpp"
+        start = '#include "A.h"\nint n = NEXT;\n'
+        for prefix in (start + '  #include <new>\n', start + '#include "Other.h"\r\n',
+                       start + '#if CHECK\nint k;\n#endif\n', start + '#if CHECK\n#endif'):
+            for tail in ([""] if not prefix.endswith("\n") else ["int a;\n", "// UE module, script\nfloat b;\n"]):
+                src.write_bytes((prefix + tail).encode())
+                self.assertEqual(plain_prefix(src), prefix)
+            src.write_bytes(prefix.replace("NEXT", "1234").encode())
+            self.assertNotEqual(plain_prefix(src), prefix)
+        for tail in ("#include OTHER\n", '#if CHECK\n#include "X.h"\n#endif\n',
+                     'import "X.h";\n', '_Pragma("clang module import X")\n',
+                     '__pragma(push_macro("OLD"))\n', 'export module Foo;\n'):
+            src.write_bytes((start + tail).encode())
+            self.assertIsNone(plain_prefix(src), tail)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_cached_scan_tracks_macro_queries_and_late_includes(self):
+        folder = self.root / "Scripts"
+        folder.mkdir()
+        (folder / "Common.h").write_text('#define CHECK __has_include("A.h")\n#define NEXT __COUNTER__\n')
+        (folder / "Select.h").write_text('#if __COUNTER__ == 1\n#include "A.h"\n#else\n#include "B.h"\n#endif\n')
+        for name in ("A.h", "B.h"):
+            (folder / name).write_text("#pragma once\n")
+
+        def check(body, outcome, *extra):
+            (folder / "Use.cpp").write_text('#include "Common.h"\n' + body)
+            events, paths = self.discover(folder / "Use.cpp")
+            self.assertIn(outcome + " include-scan-Use", events)
+            self.assertEqual({p.name for p in paths}, {"Use.cpp", "Common.h", *extra})
+
+        check("int n;\n", "built")
+        check("#if CHECK\nint n;\n#endif\n", "built", "A.h")
+        check("#if MISSING\nint n;\n#endif\n", "built")
+        front = 'int n = NEXT;\n#include "Select.h"\n'
+        check(front + "int a;\n", "built", "Select.h", "A.h")
+        check(front + "int b;\n", "reused", "Select.h", "A.h")
+        check(front.replace("NEXT", "1234") + "int b;\n", "built", "Select.h", "B.h")
 
     def test_scan_prefix_keeps_comment_bytes_and_all_literal_includes(self):
         src = self.root / "test.cpp"
@@ -708,8 +952,13 @@ class ModuleTests(unittest.TestCase):
         self.assertIn("reused obj-Lookup", log)
         self.assertEqual(module_files(), initial)
 
-        # Code-only guards require recompiling the object but introduce no new includes.
+        # A new guard can hide a file probe in its condition. Recheck once,
+        # then keep the result for edits after the final directive.
         src.write_text(prefix + 'int f(){\n#if WITH_EDITORONLY_DATA\nreturn N+1;\n#else\nreturn N+2;\n#endif\n}\n')
+        _, log = run()
+        self.assertIn("built include-scan-Lookup", log)
+        self.assertIn("built obj-Lookup", log)
+        src.write_text(src.read_text() + "int extra(){ return 3; }\n")
         _, log = run()
         self.assertIn("reused include-scan-Lookup", log)
         self.assertIn("built obj-Lookup", log)

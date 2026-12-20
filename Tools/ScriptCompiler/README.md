@@ -133,6 +133,12 @@ Set `"header_module_map": "Generated/module.modulemap"` on each participating ob
 
 Standalone file plans use one-shot Workers by default. To reuse a native preamble for selected PCM objects, add the following top-level field and use the clone worker from your own build. The automatic Editor profile already selects eligible implementations.
 
+The managed Win64 Editor uses `--main-file-v1` for typed scripts. The parent resolves the installed MSVC target and Clang options once per compatible set of flags. Every child opens the real CPP as its main file with a fresh frontend. This matters for `__BASE_FILE__`, `__INCLUDE_LEVEL__`, diagnostics and debug line tables. An older companion that rejects this mode falls back to ordinary file compilation. Install the matching `UEClingFileCompileCloneWorker.exe` with the Python drivers.
+
+The Editor can overlap up to three authored translation units and one independent multi-header UHT registration. Parallel clones require verified, explicit read-only PCMs. Missing modules go through an ordinary compiler under the cache lock. The generated registration directory can change between builds. Only the option cache can ignore that UUID, and only for an isolated generated file outside the search flags. The object action always includes the real source path, directory inventory, header inputs and generation. Completed peers are drained even if a sibling fails.
+
+The explicit `win64_clone` example below retains the older include-only preamble workflow. In that mode the incremental interpreter includes the source from an input buffer. Use a one-shot plan for files that depend on main-file semantics.
+
 ```json
 {
   "win64_clone": {
@@ -236,7 +242,7 @@ An internal file plan can opt in by supplying two files from the same Win64 Deve
 }
 ```
 
-The first file is a UBT JsonExport target. Keep the base compiler, defines and CRT configuration. The driver runs a Clang dependency scan for each standalone source before checking the object cache. It resolves active missing includes against public module paths and uses the UHT manifest to identify reflected headers and generated include roots. It adds the public compile environment and adds each selected module's import library to links containing that object. Inspect `ue_modules` in the result and `module-discovery` in the cache. Ambiguous or unknown headers and unavailable module libraries fail the build.
+The first file is a UBT JsonExport target. Keep the base compiler, defines and CRT configuration. The driver obtains a Clang dependency scan or a validated discovery cache hit for each standalone source before checking the object cache. It resolves active missing includes against public module paths and uses the UHT manifest to identify reflected headers and generated include roots. It adds the public compile environment and adds each selected module's import library to links containing that object. Inspect `ue_modules` in the result and `module-discovery` in the cache. Ambiguous or unknown headers and unavailable module libraries fail the build.
 
 With the two paths alone the driver discovers missing includes only. A host can supply an existing `header_module_map` on a standalone object, or set `"header_modules": true` inside `win64_ue_modules` for automatic discovery and PCM generation. Choose one map source. The original plan remains unchanged on disk.
 
@@ -245,10 +251,25 @@ With the two paths alone the driver discovers missing includes only. A host can 
 * Some public UE headers include an SDK through `PrivateDependencyModules` or `PrivateIncludePathModules`. The driver can consult the declared External module's public system roots when a header in the actual input contains the missing literal include. The match must be unique. No private engine directory or additional DLL is selected by this rule. It does not make arbitrary SDK headers valid script entry points.
 * Import library lookup follows the DLL's own UE or plugin root and Win64 subdirectory. If a UBT short name changed the intermediate directory, the resolver checks for a single matching import archive within that target and configuration.
 * A separate native-only probe traces the resolved entry headers and their dependencies. Eligible native entries and their immediate public includes are candidates. A cross-module header can be reachable through an intermediate UBT public dependency. The standalone map generator also accepts `--transitive` to reproduce that policy. Private include directories are never added by this rule. The generated map includes the reflection entry for CoreUObject. Clang builds PCMs on demand. Check `ue_modules.<id>.pcm_candidates`, `header_module_map`, the adjacent owners JSON and the actual PCM files to distinguish selection from import.
-* The cache keeps the native map separate from script bodies. For an initial block of simple literal includes with no later directives or potentially ambiguous escapes, the driver can also reuse Clang's discovery scan. It verifies the prefix, flags, search inventories, compiler and previously read headers. Other source shapes still use the Clang scan. An error leaves the previous linked generation available. Keep the cache outside all search roots.
+* The cache keeps the native map separate from script bodies. Discovery uses a full Clang preprocessing pass with `-M -MG -H`. A hit checks flags, tools, search inventories and previous headers. A change before a later include can affect it through macro expansion or `__COUNTER__`. By default the source prefix through the last supported include or condition must be byte-identical. Generated registration sources use their full contents. Keep the cache outside all search roots.
+* On the managed path a bounded `.witness.json` beside the `.d` and include log records facts from preprocessing. For simple decimal edits only, the prefix may differ if Clang saw every changed position as a final token spelled directly in the main file and all other bytes match. A numeric lookup key alone cannot validate a hit. Macro arguments, inactive branches and quoted digits provide no such evidence. Some complete statements after an unchanged prefix can also change if they avoid macro names. Ambiguous edits and unsupported lookups go back to Clang. An edit still invalidates the affected object. A discovery hit never certifies ABI or authorizes a reload.
+* A simple declaration or function appended on a fresh line can also reuse discovery. The complete previous file must match. A final semicolon or closing brace must be directly observed by Clang, with only whitespace after it. The added text must avoid active macros, directives, imports, pragmas, comments, quoted strings and unsupported tokens. A header's temporary definition, such as the UE Windows header's `static` macro, may be gone at end of file. Only appends use that end state. Changes in the original body still check the full macro history.
+* Up to four disposable scan processes each create a new frontend per request. Each process may retain up to 64 MiB of native file contents and 32,768 cached paths. Only inventoried native roots with continuous journal coverage can contribute. Lost coverage or relevant changes clear the affected snapshot. Without a readable journal the driver can collect evidence against the real filesystem with no retained native paths. After a failed job, the service restores the previous successful directory inventories and journal cursors together, then discards uncertain compiler-side observations.
 * Use this experiment for stable, independently includable native headers. A fresh discovery scan cannot transfer script-local macro state into a compiled module. Keep macro-sensitive inputs on the textual path and validate additional module families before rollout. The switch does not enable `-gmodules`. That flag can omit native type definitions from the script PDB.
 
-This mode targets modular Win64 x64 Development Editor binaries, matching import libraries and ordinary file objects. It cannot infer headers hidden behind an inactive `__has_include` branch, or every link dependency of inline code. It does not load dynamic modules, evaluate arbitrary UBT rules or combine discovery with PCH layers, file clones or Notebook cells.
+This mode targets modular Win64 x64 Development Editor binaries, matching import libraries and ordinary file objects. It cannot infer headers hidden behind an inactive `__has_include` branch, or every link dependency of inline code. It does not load dynamic modules or evaluate arbitrary UBT rules. Discovery is incompatible with manual `win64_clone` plans, PCH layers and Notebook cells. The managed service can use file clones after discovery and PCM preparation.
+
+### Editor comparison switches
+
+Set these environment variables before starting the Editor. They affect the automatic file-build service. Notebook and manual file-server plans keep their own scheduling.
+
+| Variable | Effect |
+| --- | --- |
+| `UECLING_DEPENDENCY_SCAN=verify` | Repeat discovery with the one-shot compiler and compare the dependency list and include log, including for cache hits. Use the reference results on disagreement. |
+| `UECLING_DEPENDENCY_SCAN=off` | Disable the persistent scan processes. Eligible disk actions can still hit. |
+| `UECLING_REGISTRATION_CLONE=off` | Keep the ordinary registration compiler alongside the authored pool. |
+| `UECLING_PARALLEL_CLONES=off` | Keep one authored parent. Ordinary registration can still run alongside it. |
+| `UECLING_SERIAL_BUILD=1` | Serialize file discovery and object scheduling. Keep validation enabled. |
 
 ### Warm Worker and on-disk checkpoints
 

@@ -1,0 +1,81 @@
+#include "FileFrontend.h"
+#include "clang/Basic/Diagnostic.h"
+#include "clang/Basic/DiagnosticOptions.h"
+#include "clang/CodeGen/CodeGenAction.h"
+#include "clang/CodeGen/ObjectFilePCHContainerWriter.h"
+#include "clang/Driver/Compilation.h"
+#include "clang/Driver/Driver.h"
+#include "clang/Driver/ToolChain.h"
+#include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Frontend/TextDiagnosticPrinter.h"
+#include "clang/Frontend/Utils.h"
+#include "clang/Serialization/ObjectFilePCHContainerReader.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/TargetParser/Host.h"
+
+namespace uecling {
+using namespace clang;
+
+std::shared_ptr<CompilerInvocation>
+fileInvocation(llvm::ArrayRef<const char *> Args, DiagnosticConsumer &Messages) {
+  if (Args.empty() || llvm::StringRef(Args.front()) != "clang")
+    return nullptr;
+
+  // Resolve the installed MSVC target in the owner. A disposable child may
+  // otherwise get Clang's default MSVC version and reject the owner's PCM.
+  DiagnosticOptions Options;
+  auto *Printer = new TextDiagnosticPrinter(llvm::errs(), Options);
+  Printer->setPrefix("clang");
+  DiagnosticsEngine Diagnostics(DiagnosticIDs::create(), Options, Printer);
+  auto Real = llvm::vfs::getRealFileSystem();
+  ProcessWarningOptions(Diagnostics, Options, *Real);
+  driver::Driver Driver("", llvm::sys::getDefaultTargetTriple(), Diagnostics,
+                        "clang LLVM compiler", Real);
+  Driver.setTargetAndMode(driver::ToolChain::getTargetAndModeFromProgramName("clang"));
+  std::unique_ptr<driver::Compilation> Job(Driver.BuildCompilation(Args));
+  if (!Job || Job->containsError() || Job->getJobs().size() != 1)
+    return nullptr;
+
+  auto Invocation = std::make_shared<CompilerInvocation>();
+  DiagnosticOptions FrontendOptions;
+  DiagnosticsEngine FrontendDiags(DiagnosticIDs::create(), FrontendOptions, &Messages, false);
+  bool OK = CompilerInvocation::CreateFromArgs(*Invocation, Job->getJobs().getJobs()[0]->getArguments(),
+                                                FrontendDiags, nullptr);
+  Diagnostics.getClient()->finish();
+  if (!OK || FrontendDiags.hasErrorOccurred() || Invocation->getFrontendOpts().Inputs.size() != 1)
+    return nullptr;
+  return Invocation;
+}
+
+std::shared_ptr<PCHContainerOperations> fileContainers() {
+  auto Containers = std::make_shared<PCHContainerOperations>();
+  Containers->registerWriter(std::make_unique<ObjectFilePCHContainerWriter>());
+  Containers->registerReader(std::make_unique<ObjectFilePCHContainerReader>());
+  return Containers;
+}
+
+bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::StringRef Output,
+                  DiagnosticConsumer &Messages, std::shared_ptr<DependencyCollector> Dependencies,
+                  llvm::SmallVectorImpl<char> &Bytes) {
+  // A file is a complete translation unit. Including it inside an interpreter
+  // input instead changes __INCLUDE_LEVEL__, __BASE_FILE__ and active branches.
+  auto Invocation = std::make_shared<CompilerInvocation>(Plan);
+  auto &Front = Invocation->getFrontendOpts();
+  Front.Inputs.front() = FrontendInputFile(Source, Front.Inputs.front().getKind());
+  Front.OutputFile = Output.str();
+  auto &CodeGen = Invocation->getCodeGenOpts();
+  CodeGen.MainFileName = llvm::sys::path::filename(Source).str();
+  if (!CodeGen.ObjectFilenameForDebug.empty())
+    CodeGen.ObjectFilenameForDebug = Output.str();
+
+  CompilerInstance CI(std::move(Invocation), fileContainers());
+  CI.createVirtualFileSystem(llvm::vfs::getRealFileSystem(), &Messages);
+  CI.createDiagnostics(&Messages, false);
+  CI.addDependencyCollector(std::move(Dependencies));
+  CI.setOutputStream(std::make_unique<llvm::raw_svector_ostream>(Bytes));
+  EmitObjAction Action;
+  return CI.ExecuteAction(Action) && !CI.getDiagnostics().hasErrorOccurred() && !Bytes.empty();
+}
+} // namespace uecling

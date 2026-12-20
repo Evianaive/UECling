@@ -39,12 +39,16 @@ add_custom_command(TARGET UEClingScriptCompiler POST_BUILD
 
 # Keep a separate executable for disposable file TUs. Notebook children retain
 # incremental parser state, while file children always exit after a single OBJ.
-add_executable(UEClingFileCompileCloneWorker FileCompileCloneWorker.cpp)
+add_executable(UEClingFileCompileCloneWorker FileCompileCloneWorker.cpp FileFrontend.cpp DependencyScan.cpp)
+if(MSVC)
+  # Clang's generated driver option table uses the conforming preprocessor.
+  set_source_files_properties(DependencyScan.cpp FileFrontend.cpp PROPERTIES COMPILE_OPTIONS "/Zc:preprocessor;/bigobj")
+endif()
 target_compile_features(UEClingFileCompileCloneWorker PRIVATE cxx_std_17)
 target_compile_definitions(UEClingFileCompileCloneWorker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(UEClingFileCompileCloneWorker SYSTEM PRIVATE ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
 target_link_libraries(UEClingFileCompileCloneWorker PRIVATE clangInterpreter clangSerialization clangCodeGen
-  clangFrontend LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser)
+  clangFrontend clangDriver LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser)
 target_link_options(UEClingFileCompileCloneWorker PRIVATE /INCREMENTAL:NO)
 
 # Optional Notebook experiment, deliberately separate from ClingRuntime.

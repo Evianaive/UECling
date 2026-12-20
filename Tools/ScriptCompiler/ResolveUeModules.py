@@ -1,6 +1,7 @@
 """Opt-in module discovery for standalone Win64 file builds with UBT JsonExport."""
 import hashlib
 import json
+import os
 import re
 import time
 from collections import OrderedDict
@@ -9,6 +10,7 @@ from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 
+import DiscoveryProof
 from GenerateHeaderModules import (MSVC_WINDOWS, generate, import_library_path, parse_includes,
                                    public_dependencies, textual_reason, trace_includes, uses_win32_imports)
 
@@ -297,21 +299,33 @@ _PREFIX_TOKEN = re.compile(
     rb'|[ \t\r\n]+|//[^\r\n]*|/\*.*?\*/', re.S)
 
 
+_LOCAL_SWITCH = re.compile(
+    rb'#[ \t]*(?:define[ \t]+(?P<define>[A-Za-z_]\w*)(?:[ \t]+[0-9]+)?'
+    rb'|undef[ \t]+(?P<undef>[A-Za-z_]\w*))[ \t]*(?://[^\r\n]*)?\r?\n')
+
+
+_DEFINED_TERM = rb'!?[ \t]*defined[ \t]*\([ \t]*[A-Za-z_]\w*[ \t]*\)'
 _BODY_GUARD = re.compile(
-    rb'[ \t]*#[ \t]*(?:(if|elif)[ \t]+!?[ \t]*[A-Za-z_]\w*'
+    rb'[ \t]*#[ \t]*(?:(if|elif)[ \t]+(?:!?[ \t]*[A-Za-z_]\w*|'
+    + _DEFINED_TERM + rb'(?:[ \t]*(?:&&|\|\|)[ \t]*' + _DEFINED_TERM + rb')*)'
     rb'|(ifdef|ifndef)[ \t]+[A-Za-z_]\w*|(else|endif))[ \t]*(?://[^#\r\n]*)?')
+_GUARDED_ERROR = re.compile(rb'[ \t]*#[ \t]*error[ \t]+[A-Za-z_][\w \t]*')
 
 
 def code_guards_only(body):
-    """A conditional in code after the last include need not rerun Clang -M."""
+    """Accept balanced simple guards. Their inputs still belong in the key."""
     if b"#" not in body:
         return True
     # Never interpret macro values. Only balanced guards over ordinary
-    # identifiers are eligible. Reject every other '#' even in disabled code.
+    # identifiers and defined(NAME) tests are eligible. The whole region,
+    # including inactive #error messages, stays in the exact prefix.
     # The caller already rejects splices, digraphs and trigraphs.
     seen_else = []
     for line in body.splitlines():
         if b"#" not in line:
+            continue
+        if seen_else and _GUARDED_ERROR.fullmatch(line):
+            # An active #error fails the scan and can never publish.
             continue
         match = _BODY_GUARD.fullmatch(line)
         if not match:
@@ -330,32 +344,137 @@ def code_guards_only(body):
     return not seen_else
 
 
+def discovery_end(data, end):
+    """Keep *all bytes* preceding the last possible dependency decision."""
+    body = data[end:]
+    if b"#" in body:
+        # Even '#if CHECK' can expand to __has_include. Earlier ordinary
+        # code can consume __COUNTER__ and change a subsequent test. Never
+        # hash just the list of directives or just the include spellings.
+        guards = code_guards_only(body)
+        offset = end
+        for line in body.splitlines(keepends=True):
+            offset += len(line)
+            if b"#" not in line:
+                continue
+            if not guards:
+                # Also allow interleaved literal includes, e.g. a <new>
+                # after a function. Reject mixed or computed directives.
+                match = _PREFIX_TOKEN.fullmatch(line.lstrip(b" \t"))
+                if not match or match.lastgroup != "header":
+                    return None
+            end = offset
+    # Imports and pragmas can run without '#'. Also leave leading C++20
+    # module declarations to Clang. "module" alone is a contextual keyword.
+    if re.search(rb"\b(?:import|_Pragma|__pragma)\b|^[ \t]*(?:export[ \t]+)?module\b", data[end:], re.M):
+        return None
+    return end
+
+
 def plain_prefix(source):
     """Conservative cache eligibility only. Clang still resolves every include."""
-    data = source.read_bytes().removeprefix(b"\xef\xbb\xbf")
+    return _discovery_input(source.read_bytes(), allow_whole_file=False)
+
+
+def _discovery_input(contents, *, allow_whole_file):
+    data = contents.removeprefix(b"\xef\xbb\xbf")
     # Ordinary string escapes (e.g. JSON text) don't splice physical lines.
     # Reject splices even in comments, digraphs and possible trigraphs.
     if re.search(rb'%:|\?\?|\\[ \t\v\f]*(?:[\r\n]|\Z)', data):
         return None
+    if allow_whole_file and b"#" not in data:
+        # These TUs used to launch Clang on every unrelated edit. Key on the
+        # entire source, never assume that the absence of '#' means no inputs.
+        if discovery_end(data, 0) is not None:
+            return "source:" + hashlib.sha256(contents).hexdigest()
+        return None
+    # Local switches are part of the exact key. Never substitute a projected
+    # list of include names for the original bytes or inspect header bodies here.
     pos = end = 0
-    while match := _PREFIX_TOKEN.match(data, pos):
-        pos = match.end()
-        if match.lastgroup == "header":
-            end = pos
-    if end and code_guards_only(data[end:]):
+    active = {}
+    headers = 0
+    while True:
+        if match := _PREFIX_TOKEN.match(data, pos):
+            pos = match.end()
+            if match.lastgroup == "header":
+                headers += 1
+                end = pos
+        elif switch := _LOCAL_SWITCH.match(data, pos):
+            pos = switch.end()
+            if name := switch["define"]:
+                if name in active:
+                    return None
+                active[name] = headers
+            else:
+                previous = active.pop(switch["undef"], None)
+                if previous is None or previous == headers:
+                    return None
+                end = pos
+        else:
+            break
+    if end and not active and (end := discovery_end(data, end)):
         try:
             return data[:end].decode("utf-8")
         except UnicodeDecodeError:
             return None
 
 
-def scan_identity(source, registration_directory):
+def scan_identity(source, registration_directory, *, content=None):
     # Generated UHT code has interleaved directives. Only the driver's
     # immutable registration output can opt into a full-file scan key.
     # Its actual dependencies, flags and search order are checked below.
+    if content is None:
+        content = source.read_bytes()
     if source.parent == registration_directory:
-        return "registration:" + hashlib.sha256(source.read_bytes()).hexdigest()
-    return plain_prefix(source)
+        return "registration:" + hashlib.sha256(content).hexdigest()
+    return _discovery_input(content, allow_whole_file=True)
+
+
+def has_untracked_search(node):
+    # Only the structured search paths below have inventories. With e.g.
+    # '-include Force.h', Clang can write a real header as a *relative* name
+    # in -M output. That name is absent from checked()'s absolute input set.
+    for arg in node.get("arguments", []):
+        if arg.startswith(("-I", "-i", "-F", "/I", "/FI", "-Wp,", "-Xpreprocessor",
+                           "-working-directory", "--sysroot", "-vfsoverlay", "-fmodule-", "@",
+                           "-trigraphs", "-ftrigraphs", "/clang:")):
+            return True
+        # A -D (including the separate-argument form) can supply syntax
+        # which never occurs in a file. This is a veto, not a macro parser.
+        if "__has_" in arg or "include_alias" in arg or _INDIRECT.search(arg.encode("utf-8")):
+            return True
+    return False
+
+
+_FILE_QUERY = re.compile(rb"__has_(?:include(?:_next)?|embed)\b")
+_LOCAL_QUERY = re.compile(rb'[ \t]*\([ \t]*(?:<[\w./-]+>|"[\w./-]+")[ \t]*\)')
+_INDIRECT = re.compile(rb"##|%:%:|\?\?[=/]|\b(?:import|_Pragma|__pragma)\b")
+_SPLICE = re.compile(rb"\\[ \t\v\f]*(?:\r\n|\n\r|[\r\n])")
+
+
+@lru_cache(maxsize=8192)
+def tracked_queries(path, digest, observed_native):
+    """Veto unsupported probes. A .d file has no entry for failed __has_include."""
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Unstable discovery input: {path}")
+    # A query, import or pragma name may span physical lines. Refuse
+    # indirect constructions in project headers rather than guessing which
+    # identifiers they might synthesize with ## or its digraph.
+    if b"\\" in data:
+        data = _SPLICE.sub(b"", data)
+    if b"include_alias" in data:
+        return False
+    # A stable SDK header can still define a macro that the next edit
+    # invokes for the first time. Require the Clang witness for such roots.
+    if not observed_native and _INDIRECT.search(data):
+        return False
+    if b"__has_" in data:
+        for query in _FILE_QUERY.finditer(data):
+            name = _LOCAL_QUERY.match(data, query.end())
+            if not name or b".." in name[0] or re.search(rb'["<]/', name[0]):
+                return False
+    return True
 
 
 def unresolved_names(names):
@@ -368,7 +487,10 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
     name = node["id"]
     source = build.path(node["source"])
     registration_directory = getattr(build, "registration_directory", None)
-    prefix = scan_identity(source, registration_directory) if automatic else None
+    structured = automatic and not has_untracked_search(node)
+    content = source.read_bytes() if structured else None
+    prefix = scan_identity(source, registration_directory, content=content) if structured else None
+    proof = {}
     args = scan_args(node, build.path)
     if automatic:
         args.extend(["-H", "-fshow-skipped-includes"])
@@ -384,10 +506,16 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
         if pool is None:
             build.run_worker("--compile-only", response, trace)
             return outputs
-        pending = build.submit_dependency_scan(pool, response, trace)
+        if getattr(build, "scan_pool", None) is not None:
+            pending = build.submit_dependency_scan(pool, response, trace, proof=proof if prefix else None,
+                                                   one_shot=not structured)
+        else:
+            pending = build.submit_dependency_scan(pool, response, trace)
 
         def finish():
-            pending.result()
+            message = pending.result()
+            if message:
+                build.report(message)
             return outputs
         return finish
 
@@ -397,24 +525,66 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
     # but new earlier search hits, header edits and changed flags invalidate it.
     roots = [source.parent, *(build.path(p) for k in ("include_dirs", "system_include_dirs")
                               for p in node.get(k, []))]
-    key = dict(source=str(source), directory=str(build.directory), prefix=prefix, args=args,
-               search={str(r): build.inventory(r) for r in roots},
-               compiler=build.snapshot([*build.global_inputs, Path(__file__).resolve()]))
-
-    def checked(files):
-        paths = {Path(s) for s in dependency_names(files["dependencies"]) if Path(s).is_absolute()}
-        if source not in paths or scan_identity(source, registration_directory) != prefix:
-            raise ValueError(f"Unstable discovery input: {source}")
-        return files, (paths - {source}).union(build.global_inputs)
+    if source.parent == registration_directory:
+        roots.extend(getattr(build, "registration_header_roots", ()))
+    compiler = [*build.global_inputs, Path(__file__).resolve(), Path(DiscoveryProof.__file__).resolve()]
+    if getattr(build, "scan_pool", None) is not None:
+        compiler.extend((build.scan_executable, Path(__file__).with_name("ScanService.py").resolve()))
+    lookup = DiscoveryProof.lookup_prefix(prefix) if getattr(build, "scan_pool", None) is not None else prefix
+    key = dict(source=str(source), directory=str(build.directory), prefix=lookup, args=args,
+               search={str(r): build.inventory(r) for r in roots}, native=sorted(build.header_prefixes),
+               compiler=build.snapshot(compiler))
 
     action = "include-scan-" + name
-    if pool is None:
-        return build.action(action, key, lambda folder: checked(scan(folder)))
-    cached, destination, publish = build.prepare_action(action, key)
+
+    def accept(paths):
+        if lookup != prefix and "witness" not in paths:
+            return False
+        return DiscoveryProof.accept_witness(paths, source)
+
+    cached, destination, publish = build.prepare_action(action, key, accept_outputs=accept)
     if cached is not None:
+        if pool is not None and build.environment.get("UECLING_DEPENDENCY_SCAN") == "verify":
+            # Verify hot .d hits as well as cold session results. The job's
+            # workspace is distinct from the immutable action directory.
+            fresh = scan(work)
+
+            def verify():
+                observed = fresh()
+                if all(cached[k].read_bytes() == observed[k].read_bytes() for k in ("dependencies", "trace")):
+                    build.report(f"verified {action}")
+                    return cached
+                # We hold the cache lock. Drop only the bad lookup record.
+                (build.cache / action / "current.json").unlink(missing_ok=True)
+                build.report(f"mismatch {action}, using full scan")
+                return observed
+
+            return verify
         return cached
-    finish = scan(destination)
-    return lambda: publish(*checked(finish()))
+
+    def checked(files):
+        names = {Path(s) for s in dependency_names(files["dependencies"])}
+        paths = {p for p in names if p.is_absolute()}
+        # Do not describe a different edit with tokens from an in-flight scan.
+        if source not in paths or source.read_bytes() != content:
+            raise ValueError(f"Unstable discovery input: {source}")
+        # An existing or missing ../path can select a file outside every
+        # enumerated directory. Keep the result for this build only.
+        prefixes = tuple(str(r) + os.sep for r in roots)
+        observed = proof.get("closed") is True
+        if (((proof or lookup != prefix) and not observed) or any(".." in p.parts for p in names)
+                or any(not str(p).startswith(prefixes) for p in paths)
+                or any(not tracked_queries(p, build.file_hash(p), observed and str(p).startswith(build.header_prefixes))
+                       for p in paths)):
+            build.report(f"uncached {action}: untracked lookup")
+            return files
+        if observed and not prefix.startswith(("source:", "registration:")):
+            files["witness"] = destination / f"{name}.witness.json"
+            DiscoveryProof.write_witness(files["witness"], source, prefix, proof, content=content)
+        return publish(files, (paths - {source}).union(build.global_inputs))
+
+    result = scan(destination)
+    return (lambda: checked(result())) if pool is not None else checked(result)
 
 
 def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_names):
@@ -422,13 +592,17 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     # this stage. Keep inventory, USN, diagnostics and cache commits ordered.
     concurrency = min(4, len(nodes), getattr(build, "scan_jobs", 1)) if automatic else 1
     pending = []
-    with (ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else nullcontext()) as pool:
+    asynchronous = concurrency > 1 or (automatic and getattr(build, "scan_pool", None) is not None)
+    with (ThreadPoolExecutor(max_workers=concurrency) if asynchronous else nullcontext()) as pool:
         for node in nodes:
             if node.get("pch") or (automatic and node.get("header_module_map")):
                 raise ValueError(f"Expected a standalone file object: {node['id']}")
             index.add_engine_source(node)
             pending.append(scan_entries(build, node, work, automatic, write_response, dependency_names, pool))
-        return [item() if callable(item) else item for item in pending]
+        results = [item() if callable(item) else item for item in pending]
+    if automatic and getattr(build, "scan_pool", None) is not None:
+        build.scan_pool.advance(build)
+    return results
 
 
 def check_ufunction_layout(index, nodes):

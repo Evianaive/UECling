@@ -61,6 +61,7 @@ class TypedBuild(Build):
         self.generated_include = None
         self.script_header_root = None
         self.registration_directory = None
+        self.registration_header_roots = ()
         self.batch_reflection = False
         self.target_exports = {}
 
@@ -615,7 +616,7 @@ def compile_database(build, authored, pch_layers, *, header=None, owner=None, ad
 
 
 def prepare_clones(build, profile, nodes):
-    """Select only resolved, standalone authored TUs. Never clone registration."""
+    """Select resolved, standalone translation units without forced includes."""
     worker = profile.get("win64_typed_clone")
     if not worker:
         return
@@ -747,6 +748,9 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             # The first TU need not include all secondary headers. Discover
             # native imports for the joined registration independently.
             build.registration_directory = generated["source"].parent
+            # UHT can include authored headers by absolute path. Watch their
+            # sibling files for discovery without changing Clang's -I order.
+            build.registration_header_roots = tuple(dict.fromkeys(p.parent for p in (header, *additional)))
             registration = {**next(n for n in authored_nodes if n["id"] == implementation["id"]),
                             "id": declaration["id"], "source": str(generated["source"])}
             registration = deepcopy(registration)
@@ -772,7 +776,11 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             registration = {**consumer, "id": declaration["id"], "source": str(generated["source"])}
 
         build.stage = "compile"
-        prepare_clones(build, profile, authored_nodes)
+        # Only the managed multi-header UHT registration has its own verified
+        # module discovery and a dedicated read-only slot in the Editor pool.
+        joined = (managed_profile and native_uht and additional and not layers
+                  and registration["id"] == "registration" and getattr(build, "clone_registration", False))
+        prepare_clones(build, profile, [*authored_nodes, registration] if joined else authored_nodes)
         lifetime = nullcontext(file_parent)
         if build.clone_objects and file_parent is None:
             from FileClone import FileClone
@@ -832,13 +840,36 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
     })
 
 
+def diagnostic_lines(log, contents):
+    if log.name != "clone.log":
+        # A normal clang log can also contain code excerpts and carets.
+        yield from contents
+        return
+    # FileDiagnostics emits only formatted diagnostics. An expression (e.g.
+    # a constexpr lambda) can span several lines before the user's actual
+    # static_assert message. Keep the original log and give Slate one line.
+    parts = []
+    for raw in contents:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(("error: ", "fatal error: ", "warning: ", "note: ")):
+            line = "clang: " + line
+        if parts and (CLANG_DIAGNOSTIC.match(line) or TOOL_DIAGNOSTIC.match(line)):
+            yield " ".join(parts)
+            parts = []
+        parts.append(line)
+    if parts:
+        yield " ".join(parts)
+
+
 def collect_diagnostics(build, result):
     for stage, log in build.logs:
         if not log.is_file():
             continue
         pending_link = None
         with log.open(encoding="utf-8", errors="replace") as contents:
-            for line in contents:
+            for line in diagnostic_lines(log, contents):
                 line = line.strip()
                 # LLD prints the source on a separate line, then a COFF
                 # object and function. Use the first real source location.

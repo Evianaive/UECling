@@ -557,7 +557,7 @@ class Build:
             return cached
         return publish(*build_outputs(destination))
 
-    def prepare_action(self, name, key, source=None):
+    def prepare_action(self, name, key, source=None, *, accept_outputs=None):
         """Check and publish on the owning thread, optionally run the tool in between."""
         if not NAME_PATTERN.fullmatch(name):
             raise ValueError(f"Invalid build action name: {name}")
@@ -574,7 +574,8 @@ class Build:
                 and previous.get("key") == key_digest
                 and all(isinstance(previous.get(field), dict) and previous[field]
                         for field in ("inputs", "outputs", "paths"))
-                and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])):
+                and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])
+                and (accept_outputs is None or accept_outputs(previous["paths"]))):
             self.record_action(name, source, previous)
             self.report(f"reused {name}")
             return {kind: Path(path) for kind, path in previous["paths"].items()}, None, None
@@ -719,6 +720,10 @@ class Build:
                 key["pcm_storage"] = str(pcm_storage)
         if clone:
             key["file_clone"] = [str(self.clone_worker), str(self.clone_header)]
+            if getattr(self, "typed_clones", False):
+                # Also invalidate objects made with the same older binary.
+                # It used an interpreter input and now falls back to a TU.
+                key["typed_file_frontend"] = 1
 
         def compile_action(destination):
             output = destination / f'{node["id"]}.{suffix}'
