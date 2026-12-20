@@ -79,6 +79,16 @@ FString UScriptGreeting::Greet(const FString& Name) const
 
 不加 `-WithClice` 仍可用增强文本视图。语言功能依赖外部 clice 和首次成功构建生成的 `Saved/UECling/FileScripts/compile_commands.json`。可通过 `UECPPEDITOR_CLICE` 或 `-Clice="D:/Tools/clice/bin/clice.exe"` 指向已有程序。用 **F12** 跳转定义，**Alt+左/右** 往返，**Ctrl+Space** 请求补全。参考 [UECppEditor 安装与许可说明](https://github.com/Evianaive/UECppEditor/blob/v0.2.0-ue59/README.md)。
 
+## 启动地图与上次可用版本
+
+Win64 编辑器启动时，UECling 会先尝试把上次在正式脚本包里成功注册的类和结构体装回原来的路径。默认包名为 `/Script/<工程名>Scripts`。只有编译成功、实际注册通过且没有依赖蓝图错误的版本才会更新记录。会话内临时类型不会接管旧资产。
+
+本机记录在 `Intermediate/UECling/FileScripts/LastInstalled.txt`，引用 `Saved/UECling/FileScripts/<作业 ID>` 下的编译结果和对应的脚本 DLL。插件检查工程、引擎、目标导出、构建配置、脚本头和产物。清理缓存后会重新构建。请勿跨工程复制这份记录。
+
+只改实现文件时，编辑器可以先用旧版打开地图，再在后台验证和编译源文件。构建出错会保留可用版本。没有可用版本时，依赖脚本的地图会在加载前等待首次构建。失败或取消等待会跳过地图。修好脚本后重新打开即可。未引用脚本的地图无需等待。
+
+普通资产的加载入口有时无法取消。未能解析脚本包时，插件在编辑器中禁止保存受影响的包。即使之后脚本编译成功，也需要从磁盘重新加载这些资产，确认属性正确再保存。这里的保护针对未烘焙的编辑器资产，不涵盖打包运行时。
+
 ## 头模块缓存
 
 在项目设置中搜索 **Lazy Module Header Lookup**。自动管理的文件脚本默认勾选。工具在生成的模块清单里写入头文件字节数，Clang 可以推迟查找尚未用到的头。候选头仍按实际依赖选择，宏和内容校验继续生效。手写配置可在启用自动头模块后设置布尔值 `win64_ue_modules.header_sizes`，省略时保留原行为。
@@ -86,6 +96,10 @@ FString UScriptGreeting::Greet(const FString& Name) const
 已开始构建的自动脚本在切换设置后会排队使用新模式。无需重启 Editor。第一次切到另一种模式可能需要创建一套 PCM，这段时间仍可使用当前已加载的脚本。切回后可以复用匹配的 PCM。缓存目录为 `Saved/UECling/TypedActions-<包名>/pcm/Win64_Editor-<配置摘要>/`。请勿将这份 Editor 缓存用于游戏打包。
 
 自动配置下，新增或改名一个反射头会切换生成头目录，防止已经删除的 `.generated.h` 残留。原生依赖探测确认未读脚本生成头时，Worker 单独构建 UE 模块，这个编译单元没有脚本生成头搜索路径。脚本和注册代码仍保留完整的搜索顺序，只读导入已校验的 PCM。若新头引入了不同的原生模块、修改了宏或改变了原生搜索范围，仍可能需要新建 PCM。原生依赖读到了脚本生成头或无法统一导入时，使用包含脚本目录的独立模块缓存。
+
+UE 5.9 的反射入口 `GeneratedCppIncludes.h` 已经包含 `UObject/Object.h`。自动生成的原生依赖探测文件固定这个入口的位置，避免从结构体切换到手写类作为注册主文件时打乱相同的模块表。若探测确认原生头没有使用脚本目录，构建原生 PCM 时也会省去插件为跨目录引用自动加入的脚本主头目录。脚本自身的搜索顺序不变。
+
+编辑 Script Struct 的单行方法时，如果上一次完整的 Clang 扫描已经确认了宏和禁用标识符，简单语句的改动可复用依赖。修改的实现仍要编译和链接。修改 include、条件编译、使用宏或缺少证据时会重新检查依赖。生成文件和报错行列保持原样。
 
 ## 反射生成与热更新
 
