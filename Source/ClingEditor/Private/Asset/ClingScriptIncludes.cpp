@@ -294,6 +294,18 @@ void FScriptHeaderIndex::Refresh(const FString& File)
 	}
 }
 
+static const FPublicTypes& PublicTypes()
+{
+	static const FPublicTypes Types;
+	return Types;
+}
+
+FString FindPublicTypeHeader(const FString& Type)
+{
+	const auto& Public = PublicTypes();
+	return Public.Conflicts.Contains(Type) ? FString() : Public.Headers.FindRef(Type);
+}
+
 static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource* Current, const FString& Before, const FString& Now,
 	const FScriptHeaderIndex* Index)
 {
@@ -307,7 +319,7 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	const FReferences Old = References(Before);
 	TSet<FString> Added = After.Types.Difference(Old.Types).Difference(After.Declared);
 	if (Added.IsEmpty()) return Edit;
-	static const FPublicTypes Public;
+	const auto& Public = PublicTypes();
 	TSet<FString> Paths;
 	const FString Project = Current ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()) : FString();
 	const auto Absolute = [&Project](const FString& Path) { return FPaths::ConvertRelativePathToFull(Project, Path); };

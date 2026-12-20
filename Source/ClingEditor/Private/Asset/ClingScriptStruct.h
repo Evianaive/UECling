@@ -7,6 +7,31 @@
 class UClingScriptStruct;
 
 UENUM()
+enum class EClingStructParent : uint8
+{
+	None,
+	ScriptStruct,
+	NativeStruct
+};
+
+USTRUCT()
+struct FClingStructParent
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = "Inheritance")
+	EClingStructParent Kind = EClingStructParent::None;
+
+	/** Another Script Struct asset. Renaming it preserves the dependency. */
+	UPROPERTY(EditAnywhere, Category = "Inheritance", meta = (EditCondition = "Kind == EClingStructParent::ScriptStruct", EditConditionHides))
+	TSoftObjectPtr<UClingScriptStruct> Script;
+
+	/** Public, reflected C++ base type, for example FTableRowBase. */
+	UPROPERTY(EditAnywhere, Category = "Inheritance", meta = (EditCondition = "Kind == EClingStructParent::NativeStruct", EditConditionHides))
+	FString NativeType;
+};
+
+UENUM()
 enum class EClingStructField : uint8
 {
 	Int32, Int64, Float, Double, Bool, Name, String, Text, Vector, Rotator, LinearColor, ScriptStruct
@@ -49,6 +74,10 @@ public:
 	UPROPERTY(EditAnywhere, AssetRegistrySearchable, Category = "Script", meta = (EditCondition = "!bPublished", HideEditConditionToggle))
 	FString CppType;
 
+	/** Single public USTRUCT base. A published layout keeps its original base. */
+	UPROPERTY(EditAnywhere, Category = "Script", meta = (EditCondition = "!bPublished", HideEditConditionToggle))
+	FClingStructParent ParentStruct;
+
 	UPROPERTY(EditAnywhere, Category = "Script", meta = (TitleProperty = "Name"))
 	TArray<FClingStructField> Fields;
 
@@ -63,6 +92,7 @@ public:
 	void CompileScriptStruct();
 
 	bool GenerateHeaders(FText& Error);
+	const FGuid& GetDefinitionId() const { return DefinitionId; }
 #if WITH_DEV_AUTOMATION_TESTS
 	bool PreviewHeadersForTest(TArray<FString>& Text, FText& Error) const;
 #endif
@@ -77,7 +107,8 @@ private:
 	friend struct FClingStructExport;
 	friend struct FClingStructDocument;
 
-	bool ValidateDeclaration(const FString& Type, const TMap<FName, FString>& ProposedFields, FString& Error) const;
+	bool ValidateDeclaration(const FString& Type, const FClingStructParent& Parent,
+		const TMap<FName, FString>& ProposedFields, FString& Error) const;
 
 	// User comments and formatting live here, never in the generated header.
 	UPROPERTY()
@@ -97,6 +128,11 @@ private:
 
 	UPROPERTY()
 	FString PublishedType;
+
+	// Empty on original assets. Keep the identity as well as the spelling so
+	// swapping two definitions with the same C++ name cannot change a layout.
+	UPROPERTY()
+	FString PublishedParent;
 
 	// Saving an uncompiled edit must not turn it into an approved change to the schema.
 	UPROPERTY()

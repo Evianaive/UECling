@@ -44,23 +44,34 @@ def _single_header(directory, headers):
 def discover_package(directory):
     """One DLL and registration unit, potentially several UHT headers."""
     headers = _reflected_headers(directory)
-    if len(headers) < 2:
+    if not headers:
         header, sources = _single_header(directory, headers)
         return header, sources, []
     from NativeUht import validate_header_names
     validate_header_names(headers)
     from TypedReflectionDiscovery import _tokens
-    # A header containing only USTRUCTs or UENUMs can precede the first
-    # class. It contributes to the package but cannot be the entry UClass.
-    owner = next((p for p in headers if p.with_suffix(".cpp").is_file() and
-                  any(t.kind == "identifier" and t.text == "UCLASS"
-                      for t in _tokens(p.read_text(encoding="utf-8-sig")))), None)
+    kinds = {p: {t.text for t in _tokens(p.read_text(encoding="utf-8-sig"))
+                 if t.kind == "identifier" and t.text in ("UCLASS", "USTRUCT")} for p in headers}
+    owner = next((p for p in headers if "UCLASS" in kinds[p] and p.with_suffix(".cpp").is_file()), None)
+    if owner is None and not any("UCLASS" in values for values in kinds.values()):
+        owner = next((p for p in headers if "USTRUCT" in kinds[p]), None)
     if owner is None:
+        if len(headers) == 1:
+            header, sources = _single_header(directory, headers)
+            return header, sources, []
         raise ValueError(f"Expected a UCLASS header and matching .cpp in {directory}")
     first = owner.with_suffix(".cpp")
-    sources = [first, *(p for p in sorted(directory.rglob("*.cpp"))
-                        if p != first and not p.name.endswith(".generated.cpp"))]
+    sources = [p for p in sorted(directory.rglob("*.cpp")) if not p.name.endswith(".generated.cpp")]
+    if first in sources:
+        sources.remove(first)
+        sources.insert(0, first)
     return owner, sources, [p for p in headers if p != owner]
+
+
+def header_unit(project, module, header):
+    """The registration action needs an owner even in a project with no implementation files."""
+    path = project / "Saved" / "UECling" / "HeaderUnits" / module / "UEClingHeaderUnit.cpp"
+    return path, f'#include "{(project / header).as_posix()}"\n'.encode("utf-8")
 
 
 def shared_defines(path, base_modules):
@@ -157,6 +168,16 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     if not re.fullmatch(r"[A-Za-z_]\w*", module):
         raise ValueError("Invalid script package name")
     header = (project / header).resolve(strict=True).relative_to(project)
+    anchor = None
+    if not (project / header).with_suffix(".cpp").is_file():
+        from TypedReflectionDiscovery import _tokens
+        kinds = {t.text for t in _tokens((project / header).read_text(encoding="utf-8-sig")) if t.kind == "identifier"}
+        if "USTRUCT" in kinds and "UCLASS" not in kinds:
+            anchor, content = header_unit(project, module, header)
+            anchor.parent.mkdir(parents=True, exist_ok=True)
+            if not anchor.exists() or anchor.read_bytes() != content:
+                anchor.write_bytes(content)
+            sources = [anchor, *(sources or [])]
     objects = []
     for path in sources or [header.with_suffix(".cpp")]:
         path = (project / path).resolve(strict=True).relative_to(project)
@@ -171,7 +192,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     if additional:
         registration["additional_headers"] = [p.as_posix() for p in additional]
     watched = dict.fromkeys([header.parent, *(p.parent for p in additional),
-                             *(Path(n["source"]).parent for n in objects)])
+                             *(Path(n["source"]).parent for n in objects if project / n["source"] != anchor)])
     return dict(
         version=1, directory="..", python=sys.executable, worker=str(worker.resolve()),
         cache=f"Saved/UECling/TypedActions-{module}", watch=True, source_roots=[v.as_posix() for v in watched],
@@ -192,7 +213,7 @@ def main():
     parser.add_argument("project", type=Path)
     parser.add_argument("--worker", type=Path, required=True)
     inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--header", type=Path, help="choose a project-relative UCLASS header")
+    inputs.add_argument("--header", type=Path, help="choose a project-relative UCLASS or USTRUCT header")
     inputs.add_argument("--scripts", type=Path, default=Path("Scripts"), help="discover a script package in this folder")
     parser.add_argument("--source", type=Path, action="append", help="implementation first, then optional extra sources")
     parser.add_argument("--module", help="script package name, defaults to <Project>Scripts")

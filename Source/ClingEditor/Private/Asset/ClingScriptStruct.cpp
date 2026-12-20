@@ -151,6 +151,7 @@ struct FClingStructExport
 		FString Type;
 		FString Include;
 		TMap<FName, FString> FieldTypes;
+		FString ParentIdentity;
 	};
 	TMap<const UClingScriptStruct*, FOutput> Finished;
 	TSet<const UClingScriptStruct*> Visiting;
@@ -287,6 +288,37 @@ struct FClingStructExport
 		return true;
 	}
 
+	bool CheckBase(const UClingScriptStruct& Asset, const FString& Type, const FClingStructParent& Parent,
+		const TMap<FName, FString>& Fields, ClingScriptStructPrivate::FResolvedParent& Resolved)
+	{
+		using namespace ClingScriptStructPrivate;
+		FString Why;
+		if (!ResolveParent(Parent, Resolved, Why)) return Fail(Why);
+		if (Asset.bPublished && !Resolved.Identity.Equals(Asset.PublishedParent, ESearchCase::CaseSensitive))
+			return Fail(TEXT("Changing the base of a published Script Struct requires migration. Keep the original base of ") + Type);
+		TSet<const UClingScriptStruct*> Seen{&Asset};
+		FResolvedParent Current = Resolved;
+		while (const UClingScriptStruct* Script = Current.Script)
+		{
+			if (Seen.Contains(Script) || Current.Type.Equals(Type, ESearchCase::IgnoreCase))
+				return Fail(TEXT("Circular struct inheritance at ") + Script->GetPathName());
+			Seen.Add(Script);
+			for (const auto& Field : Script->Fields)
+				if (IsIdentifier(Field.Name) && Fields.Contains(FName(*Field.Name)))
+					return Fail(Type + TEXT(" shadows an inherited field: ") + Field.Name);
+			if (!ResolveParent(Script->ParentStruct, Current, Why)) return Fail(Why);
+		}
+		if (Current.Native)
+		{
+			if (Current.Type.Equals(Type, ESearchCase::IgnoreCase))
+				return Fail(TEXT("A struct cannot inherit its own type: ") + Type);
+			for (TFieldIterator<FProperty> It(Current.Native); It; ++It)
+				if (Fields.Contains(It->GetFName()))
+					return Fail(Type + TEXT(" shadows an inherited field: ") + It->GetName());
+		}
+		return true;
+	}
+
 	bool Visit(const UClingScriptStruct& Asset)
 	{
 		using namespace ClingScriptStructPrivate;
@@ -307,18 +339,25 @@ struct FClingStructExport
 		{
 			return Fail(Package + TEXT(" needs a unique C++ type name, for example FCombatDamage."));
 		}
-		if (Asset.bPublished && Type != Asset.PublishedType)
+		if (Asset.bPublished && !Type.Equals(Asset.PublishedType, ESearchCase::CaseSensitive))
 		{
 			return Fail(TEXT("Changing a published type requires migration. Keep ") + Asset.PublishedType);
 		}
-		if (Asset.Fields.IsEmpty()) return Fail(Package + TEXT(" needs at least one field."));
+		if (Asset.Fields.IsEmpty() && Asset.ParentStruct.Kind == EClingStructParent::None)
+			return Fail(Package + TEXT(" needs at least one field or a base struct."));
 		TMap<FName, FString> FieldTypes;
 		TArray<FString> Includes;
+		TSet<FName> MethodNames;
+		FString Methods, Reason;
+		if (!FClingStructDocument::ExportMethods(Asset, Includes, Methods, MethodNames, Reason)) return Fail(Reason);
+		if (MethodNames.Contains(FName(*Type))) return Fail(TEXT("A method cannot be named after ") + Type);
 		FString Members;
 		for (const FClingStructField& Field : Asset.Fields)
 		{
+			if (!IsIdentifier(Field.Name)) return Fail(Package + TEXT(" has an invalid field: ") + Field.Name);
 			const FName Name(*Field.Name);
-			if (!IsIdentifier(Field.Name) || Name.IsNone() || FieldTypes.Contains(Name) || Field.Name == Type || Field.Name == TEXT("StaticStruct"))
+			if (Name.IsNone() || FieldTypes.Contains(Name) || Field.Name == Type || Field.Name == TEXT("StaticStruct") ||
+				Field.Name == TEXT("Super") || MethodNames.Contains(Name))
 			{
 				return Fail(Package + TEXT(" has a duplicate or invalid field: ") + Field.Name);
 			}
@@ -341,12 +380,21 @@ struct FClingStructExport
 			FieldTypes.Add(Name, MemberType);
 			Members += Declaration;
 		}
-		if (!CheckSavedFields(Asset, Type, FieldTypes)) return false;
+		FResolvedParent Parent;
+		if (!CheckBase(Asset, Type, Asset.ParentStruct, FieldTypes, Parent) || !CheckSavedFields(Asset, Type, FieldTypes)) return false;
+		if (Parent.Script && !Finished.Contains(Parent.Script))
+		{
+			if (!Visit(*Parent.Script)) return false;
+			Dependencies.Add(Parent.Script);
+		}
+		if (!Parent.Include.IsEmpty()) Includes.AddUnique(Parent.Include);
+		if (Includes.Contains(Include)) return Fail(Package + TEXT(" cannot include itself."));
 
 		FString Native = TEXT("#pragma once\n#include \"CoreMinimal.h\"\n");
 		for (const FString& Child : Includes) Native += TEXT("#include \"") + Child + TEXT("\"\n");
 		Native += TEXT("#include \"") + Asset.GetName() + TEXT(".generated.h\"\n\nUSTRUCT(BlueprintType)\nstruct ")
-			+ Type + TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + TEXT("};\n");
+			+ Type + (Parent.Type.IsEmpty() ? FString() : TEXT(" : public ") + Parent.Type)
+			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Methods + TEXT("};\n");
 		if (!Stage(Asset.DefinitionId, TEXT("Scripts/") + Include, Native)) return false;
 		if (Asset.bPublished)
 		{
@@ -360,7 +408,7 @@ struct FClingStructExport
 			// Pre-mirror prototypes put the definition here. Retire that UHT input only if it is still ours.
 			if (!Stage(Asset.DefinitionId, TEXT("Scripts/UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
 		}
-		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes)});
+		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity)});
 		Visiting.Remove(&Asset);
 		return true;
 	}
@@ -406,6 +454,7 @@ void UClingScriptStruct::PostDuplicate(EDuplicateMode::Type DuplicateMode)
 		DefinitionId = FGuid::NewGuid();
 		bPublished = false;
 		PublishedType.Reset();
+		PublishedParent.Reset();
 		GeneratedFields.Reset();
 		SavedFields.Reset();
 		CppType.Reset();
@@ -425,15 +474,17 @@ EDataValidationResult UClingScriptStruct::IsDataValid(FDataValidationContext& Co
 	return Parent == EDataValidationResult::Invalid ? Parent : EDataValidationResult::Valid;
 }
 
-bool UClingScriptStruct::ValidateDeclaration(const FString& Type, const TMap<FName, FString>& ProposedFields, FString& Error) const
+bool UClingScriptStruct::ValidateDeclaration(const FString& Type, const FClingStructParent& Parent,
+	const TMap<FName, FString>& ProposedFields, FString& Error) const
 {
-	if (bPublished && Type != PublishedType)
+	if (bPublished && !Type.Equals(PublishedType, ESearchCase::CaseSensitive))
 	{
 		Error = TEXT("Keep the published type ") + PublishedType;
 		return false;
 	}
 	FClingStructExport Plan;
-	if (Plan.CheckSavedFields(*this, Type, ProposedFields)) return true;
+	ClingScriptStructPrivate::FResolvedParent Resolved;
+	if (Plan.CheckBase(*this, Type, Parent, ProposedFields, Resolved) && Plan.CheckSavedFields(*this, Type, ProposedFields)) return true;
 	Error = Plan.Error.ToString();
 	return false;
 }
@@ -475,6 +526,7 @@ bool UClingScriptStruct::GenerateHeaders(FText& Error)
 		{
 			Asset.Modify();
 			Asset.CppType = Asset.PublishedType = Output.Type;
+			Asset.PublishedParent = MoveTemp(Output.ParentIdentity);
 			Asset.IncludePath = Output.Include;
 			Asset.GeneratedFields = MoveTemp(Output.FieldTypes);
 			Asset.bPublished = true;

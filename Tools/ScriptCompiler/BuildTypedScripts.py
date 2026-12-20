@@ -288,6 +288,7 @@ def read_generated_metadata(path, header, module, additional=()):
     defaults = metadata["defaults"]
     fields = metadata["fields"]
     classes = metadata["classes"]
+    structs = metadata.get("structs", [])
     if (not isinstance(source["path"], str) or Path(source["path"]).resolve() != header
             or type(source["line"]) is not int or source["line"] < 1
             or not isinstance(defaults, dict)
@@ -302,11 +303,14 @@ def read_generated_metadata(path, header, module, additional=()):
         raise ValueError(f"Invalid typed reflection metadata in {path}")
     class_path = re.compile(rf"/Script/{re.escape(module)}\.[A-Za-z_][A-Za-z_0-9]*")
     allowed = {source["path"], *(str(p) for p in additional)}
-    if (not isinstance(classes, list) or not classes or classes[0]["source"] != source
+    if not isinstance(classes, list) or not isinstance(structs, list):
+        raise ValueError(f"Invalid typed class or struct list in {path}")
+    types = classes + structs
+    if (not types or types[0]["source"] != source
             or any(not class_path.fullmatch(entry["path"]) or entry["source"]["path"] not in allowed
-                   or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in classes)
-            or len({entry['path'].casefold() for entry in classes}) != len(classes)):
-        raise ValueError(f"Invalid typed class list in {path}")
+                   or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in types)
+            or len({entry['path'].casefold() for entry in types}) != len(types)):
+        raise ValueError(f"Invalid typed class list or struct list in {path}")
     return metadata
 
 
@@ -520,7 +524,15 @@ def script_includes(build, node, header, *, managed_profile):
     # via -I would also put every new sibling into the native PCM key.
     # Keep explicit search paths and the legacy cross-directory lookup.
     roots = [str(build.generated_include)]
-    if not managed_profile or build.path(node["source"]).parent != header.parent:
+    source = build.path(node["source"])
+    if managed_profile and source.name == "UEClingHeaderUnit.cpp":
+        # Only the generated absolute include can skip the cross-directory
+        # search path. User code with the same basename keeps its normal -I.
+        from CreateTypedProfile import header_unit
+        anchor, expected = header_unit(build.directory, source.parent.name, header)
+        if source == anchor and source.read_bytes() == expected:
+            source = header
+    if not managed_profile or source.parent != header.parent:
         roots.append(str(header.parent))
     return list(dict.fromkeys([*roots, *node.get("include_dirs", [])]))
 
@@ -672,6 +684,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         "ok": True, "stage": "complete", "generation": generation, "compatibility": compatibility,
         "links": links, "graph": str(build.graph_path),
         "source": metadata["source"], "defaults": metadata["defaults"], "classes": metadata["classes"],
+        "structs": metadata.get("structs", []),
         "structural": structural,
     })
 

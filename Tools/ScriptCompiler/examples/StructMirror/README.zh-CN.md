@@ -1,6 +1,6 @@
 # 从 Content 生成原生脚本结构体
 
-本实验面向 UE 5.9 Win64 Editor。需要配有 UECling 文件脚本和原生 UHT 注册功能的 C++ 工程。只含结构体、不含脚本类的工程需要同时使用支持纯头文件包的反射后端。本次验证基于 `20261218-uecling-reflection-b05e`。旧版文件脚本工具可能还要求提供一个入口类及对应的 CPP。
+面向 UE 5.9 Win64 Editor。需要配有 UECling 文件脚本和原生 UHT 注册功能的 C++ 工程。仅使用结构体时，插件在 Saved 下生成编译用的入口文件，用户只需创建结构体资产。请一起更新插件的 Runtime、Editor 和 Tools 目录。
 
 ## 在内容浏览器中编辑
 
@@ -37,7 +37,27 @@ struct FCombatDamage
 };
 ```
 
-目前结构体视图接受原字段面板能表达的单值和一层 `TArray`，可自定义的初值为标量 `int32` 与 `FString`。脚本函数在 [Script Blueprint](../../ScriptBlueprint.zh-CN.md) 中编辑。已保存且生成过的字段继续执行原有迁移检查。
+结构体视图接受字段面板能表达的单值和一层 `TArray`，已保存且生成过的字段继续执行原有迁移检查。[Script Blueprint](../../ScriptBlueprint.zh-CN.md) 有独立的类和方法编辑器。
+
+### 继承和方法
+
+可以在详情面板设置一个公有反射基类，或直接编辑源码。基类可以是另一份 Script Struct 资产，也可以是当前已加载、能定位到公共头并具有原生结构体操作的引擎或项目类型。以下例子可用作数据表行。
+
+```cpp
+USTRUCT(BlueprintType)
+struct FAbilityBase : public FTableRowBase
+{
+    GENERATED_BODY()
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    int32 Points = 6;
+
+    int32 Read() const { return Points; }
+};
+```
+
+另一份资产声明 `struct FAbilityStats : public FAbilityBase`，即可直接调用继承的 `Read()`。编译时按依赖顺序导出两份头，自动写入基类的 include。方法里可以使用普通 C++ 局部变量和模板。数据字段均须声明为可编辑的反射属性。系统拒绝循环、多个基类、遮蔽父字段及直接加入未反射的成员变量。
+
+首次发布后基类身份和类型名固定。移动同一基类资产会更新头文件路径。变更已注册的纯结构体包后，若状态为 `restart_required`，请重启编辑器。现有对象继续使用旧代的原生结构体操作。
 
 | Content 资产 | 字段 | 脚本中使用的头 | C++ 类型 |
 | --- | --- | --- | --- |

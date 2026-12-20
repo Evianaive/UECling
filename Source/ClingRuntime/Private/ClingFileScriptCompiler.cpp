@@ -498,14 +498,13 @@ bool CanApplyDefaults()
 	return !IsGarbageCollecting() && !IsAsyncLoading() && !UE::IsSavingPackage() && !GIsTransacting;
 }
 
-bool ReadClasses(const FJsonObject& Result, TArray<FSourceClass>& Classes)
+bool ReadTypes(const FJsonObject& Result, const TCHAR* Field, TArray<FSourceClass>& Classes, TSet<FName>& Paths)
 {
 	const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
-	if (!Result.TryGetArrayField(TEXT("classes"), Entries) || Entries->IsEmpty())
+	if (!Result.TryGetArrayField(Field, Entries))
 	{
 		return false;
 	}
-	TSet<FName> Paths;
 	for (const TSharedPtr<FJsonValue>& Value : *Entries)
 	{
 		const TSharedPtr<FJsonObject>* Entry = nullptr;
@@ -624,10 +623,26 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		SetStatus(TEXT("active"), TEXT("The current generation already matches the sources."));
 		return;
 	}
-	TArray<FSourceClass> Classes;
-	if (!ReadClasses(Result, Classes))
+	TArray<FSourceClass> Classes, Structs;
+	TSet<FName> Paths;
+	if (!ReadTypes(Result, TEXT("classes"), Classes, Paths) ||
+		(Result.HasField(TEXT("structs")) && !ReadTypes(Result, TEXT("structs"), Structs, Paths)) ||
+		(Classes.IsEmpty() && Structs.IsEmpty()))
 	{
-		SetStatus(TEXT("build_failed"), TEXT("The builder did not supply a valid list of compiled script classes."));
+		SetStatus(TEXT("build_failed"), TEXT("The builder did not supply valid compiled script types."));
+		return;
+	}
+	// A header-only module still has live native struct operations. Never
+	// register the same package twice or patch those operations in place.
+	const auto MissingNativeStruct = [](const FSourceClass& Entry)
+	{
+		const auto* Registered = FindObjectSafe<UScriptStruct>(nullptr, *Entry.ClassPath);
+		return !Registered || !(Registered->StructFlags & STRUCT_Native) || !Registered->GetCppStructOps();
+	};
+	const bool bStructsOnly = Classes.IsEmpty();
+	if (!Status.ActiveGeneration.IsEmpty() && (!ActiveClass || bStructsOnly))
+	{
+		SetStatus(TEXT("restart_required"), TEXT("A script struct package is already active. Restart the Editor to install this build."));
 		return;
 	}
 	TMap<FName, int32> Defaults;
@@ -681,7 +696,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		SetStatus(TEXT("restart_required"), TEXT("Changing defaults in a multi-class script module requires restarting the Editor. The previous version is still active."));
 		return;
 	}
-	if ((!ChangedDefaults.IsEmpty() || bStructural) &&
+	if ((bStructsOnly || !ChangedDefaults.IsEmpty() || bStructural) &&
 		(!CanApplyDefaults() || (bStructural && !CanReinstanceTypedScript().Execute())))
 	{
 		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, bStructural});
@@ -730,6 +745,24 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		}
 		ActiveClass = Replacement;
 	}
+	else if (bStructsOnly)
+	{
+		using FInstallStructs = bool (*)();
+		const auto Install = reinterpret_cast<FInstallStructs>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingInstallScriptStructs")));
+		if (!Install)
+		{
+			FPlatformProcess::FreeDllHandle(Handle);
+			SetStatus(TEXT("load_failed"), TEXT("This DLL does not export the script struct installer."));
+			return;
+		}
+		if (!Install() || Structs.ContainsByPredicate(MissingNativeStruct))
+		{
+			AdoptedLibraries.Add(Handle);
+			bRegistrationNeedsRestart = true;
+			SetStatus(TEXT("load_failed"), TEXT("UE could not register the script structs. Restart the Editor before retrying."));
+			return;
+		}
+	}
 	else if (ActiveClass)
 	{
 		bool bApplied = false;
@@ -763,7 +796,8 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			return;
 		}
 		ActiveClass = Install();
-		if (!ActiveClass || ActiveClass->GetPathName() != Classes[0].ClassPath || Classes.ContainsByPredicate([](const FSourceClass& Entry)
+		if (!ActiveClass || ActiveClass->GetPathName() != Classes[0].ClassPath ||
+			Structs.ContainsByPredicate(MissingNativeStruct) || Classes.ContainsByPredicate([](const FSourceClass& Entry)
 		{
 			const UClass* Registered = FindObjectSafe<UClass>(nullptr, *Entry.ClassPath);
 			return !Registered || !Registered->HasAllClassFlags(CLASS_Native | CLASS_Constructed);
@@ -772,7 +806,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			// Once called, the installer may have entered UE's compiled-in registry.
 			AdoptedLibraries.Add(Handle);
 			bRegistrationNeedsRestart = true;
-			SetStatus(TEXT("load_failed"), TEXT("UE did not return a registered script class. Restart the Editor before retrying."));
+			SetStatus(TEXT("load_failed"), TEXT("UE did not register all script types. Restart the Editor before retrying."));
 			return;
 		}
 	}
@@ -804,10 +838,12 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	PublishEnvironment(Result);
 	const bool bEntryChanged = bStructural || Status.Classes != Classes;
 	Status.Classes = MoveTemp(Classes);
-	Status.ClassPath = Status.Classes[0].ClassPath;
-	Status.SourceFile = Status.Classes[0].SourceFile;
-	Status.SourceLine = Status.Classes[0].SourceLine;
-	SetStatus(TEXT("active"), Status.Classes.Num() == 1
+	const auto& Entry = bStructsOnly ? Structs[0] : Status.Classes[0];
+	Status.ClassPath = bStructsOnly ? FString() : Entry.ClassPath;
+	Status.SourceFile = Entry.SourceFile;
+	Status.SourceLine = Entry.SourceLine;
+	SetStatus(TEXT("active"), bStructsOnly
+		? FString::Printf(TEXT("%d script structs are active."), Structs.Num()) : Status.Classes.Num() == 1
 		? FString::Printf(TEXT("%s is active."), *Status.ClassPath)
 		: FString::Printf(TEXT("%d script classes are active."), Status.Classes.Num()));
 	if (bEntryChanged)
@@ -1092,7 +1128,7 @@ bool HasBuildWork()
 
 bool HasInstalledClass()
 {
-	return ActiveClass != nullptr || bRegistrationNeedsRestart;
+	return !AdoptedLibraries.IsEmpty() || bRegistrationNeedsRestart;
 }
 }
 

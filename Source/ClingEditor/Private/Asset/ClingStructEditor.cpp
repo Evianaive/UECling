@@ -246,6 +246,13 @@ void FClingStructEditor::Refresh()
 					Before = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/ObjectMacros.h\"\n");
 					if (!Weak.IsValid()) return;
 					TSet<FString> Included;
+					ClingScriptStructPrivate::FResolvedParent Base;
+					FString BaseError;
+					if (ClingScriptStructPrivate::ResolveParent(Weak->ParentStruct, Base, BaseError) && !Base.Include.IsEmpty())
+					{
+						Included.Add(Base.Include);
+						Before += FString::Printf(TEXT("#include \"%s\"\n"), *Base.Include);
+					}
 					for (const auto& Field : Weak->Fields)
 					{
 						if (Field.Type != EClingStructField::ScriptStruct) continue;

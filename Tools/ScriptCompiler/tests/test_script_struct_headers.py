@@ -1,13 +1,16 @@
 """Script Struct declarations share one reflected-header namespace with the Editor target."""
 
 from pathlib import Path
+import json
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from CreateTypedProfile import _reflected_headers, discover_package
-from NativeUht import make_manifest
+from CreateTypedProfile import _reflected_headers, discover_package, header_unit
+from BuildTypedScripts import read_generated_metadata, script_includes
+from NativeUht import _adapt, make_manifest, use_uht
 
 
 class ScriptStructHeaderTests(unittest.TestCase):
@@ -25,6 +28,62 @@ class ScriptStructHeaderTests(unittest.TestCase):
             discover_package(self.root)
         for path in [self.primary, self.other]:
             self.assertIn(str(path), str(failure.exception))
+
+    def test_struct_only_package_needs_no_user_cpp_or_dummy_class(self):
+        self.assertEqual(discover_package(self.root), (self.primary, [], []))
+        self.assertTrue(use_uht(self.primary, "auto"))
+        anchor, source = header_unit(self.root, "SampleScripts", self.primary.relative_to(self.root))
+        self.assertEqual(anchor.parent, self.root / "Saved/UECling/HeaderUnits/SampleScripts")
+        self.assertEqual(source.decode(), f'#include "{self.primary.as_posix()}"\n')
+        self.assertFalse(anchor.exists())
+        build = SimpleNamespace(directory=self.root, path=lambda s: self.root / s, generated_include=self.root/"gen")
+        node = {"source": str(anchor.relative_to(self.root))}
+        anchor.parent.mkdir(parents=True)
+        anchor.write_bytes(source)
+        self.assertEqual(script_includes(build, node, self.primary, managed_profile=True), [str(build.generated_include)])
+        anchor.write_bytes(source + b'// user file\n')
+        self.assertIn(str(self.primary.parent), script_includes(build, node, self.primary, managed_profile=True))
+
+    def test_class_owner_wins_over_struct_in_another_folder(self):
+        header = self.other.with_name("Worker.h")
+        header.write_text('#include "Worker.generated.h"\nUCLASS() class UWorker : public UObject {};')
+        source = header.with_suffix(".cpp")
+        source.write_text('#include "Worker.h"')
+        self.assertEqual(discover_package(self.root), (header, [source], [self.primary]))
+
+    def test_local_struct_registration_excludes_external_base_and_defers_installation(self):
+        init = """static FPackageRegistrationInfo Z_Registration_Info_UPackage__Script_SampleScripts;
+static FRegisterCompiledInInfo Z_CompiledInDeferPackage_Test{BuildPackage};"""
+        cpp = '''#include "Damage.h"
+UScriptStruct* Z_Construct_UScriptStruct_FTableRowBase();
+#define UHT_STATICS Z_CompiledInDeferFile_Test
+const FStructRegisterCompiledInInfo ScriptStructInfo[] = {
+    { Z_Construct_UScriptStruct_FCombatDamage, FCombatDamage::StaticStruct, TEXT("CombatDamage"), &Info, CONSTRUCT_RELOAD_VERSION_INFO(1, 2) },
+};
+static FRegisterCompiledInInfo Z_CompiledInDeferFile_Test{BuildType};'''
+        structs = []
+        code, classes = _adapt("SampleScripts", [(self.primary, "", cpp)], init, "", structures=structs)
+        self.assertEqual(classes, [])
+        self.assertEqual(structs, [dict(path="/Script/SampleScripts.CombatDamage",
+                                        source=dict(path=str(self.primary), line=3))])
+        self.assertIn("bool UEClingInstallScriptStructs()", code)
+        self.assertIn("UEClingRegisterPackage();\n    UEClingRegisterFile();", code)
+        with self.assertRaisesRegex(ValueError, "unsupported UHT struct"):
+            _adapt("SampleScripts", [(self.primary, "", cpp.replace("TEXT(", "Unexpected("))], init, "")
+
+    def test_struct_metadata_must_be_owned_and_unique_across_kinds(self):
+        path = self.root / "test.json"
+        source = dict(path=str(self.primary), line=3)
+        entry = dict(path="/Script/SampleScripts.CombatDamage", source=source)
+        data = dict(classes=[], structs=[entry], source=source, defaults={}, fields=[], additive_base_header_sha256="",
+                    compatibility_header_sha256="e"*64, glue_abi_sha256="f"*64)
+        path.write_text(json.dumps(data))
+        self.assertEqual(read_generated_metadata(path, self.primary, "SampleScripts"), data)
+        for change in (dict(classes=[entry]), dict(structs=[]),
+                       dict(structs=[dict(entry, path="/Script/SomeModule.CombatDamage")])):
+            path.write_text(json.dumps(dict(data, **change)))
+            with self.assertRaisesRegex(ValueError, "struct list"):
+                read_generated_metadata(path, self.primary, "SampleScripts")
 
     def test_alias_and_non_reflected_headers_do_not_reserve_a_name(self):
         for text in ['#pragma once\n#include "Game/Combat/Damage.h"', '// #include "damage.generated.h"']:

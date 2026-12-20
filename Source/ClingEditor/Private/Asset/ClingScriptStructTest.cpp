@@ -14,6 +14,7 @@
 #include "EdGraphSchema_K2.h"
 #include "Editor.h"
 #include "Engine/Blueprint.h"
+#include "Engine/DataTable.h"
 #include "Factories/DataAssetFactory.h"
 #include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -574,6 +575,119 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		}
 		return false;
 	}));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructMethodsTest, "UECling.ScriptStruct.InheritanceAndMethods",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructMethodsTest::RunTest(const FString&)
+{
+	using namespace ClingStructTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	const bool bSave = FParse::Param(FCommandLine::Get(), TEXT("ClingStructMethodsSave"));
+	const bool bReload = FParse::Param(FCommandLine::Get(), TEXT("ClingStructMethodsReload"));
+	const FString Suffix = bSave || bReload ? FString() : TEXT("_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(10);
+	auto Definition = [&](const FString& Name)
+	{
+		const FString Package = TEXT("/Game/Ability/") + Name + Suffix;
+		return bReload ? LoadObject<UClingScriptStruct>(nullptr, *(Package + TEXT(".") + Name + Suffix)) : Make(*Package);
+	};
+	auto* Base = Definition(TEXT("ClingAbilityBase"));
+	auto* Stats = Definition(TEXT("ClingAbilityStats"));
+	if (!Base || !Stats) return false;
+	FString Error, Text;
+	FText Message;
+	auto Apply = [&](UClingScriptStruct& Asset, const FString& Draft)
+	{
+		FClingStructDocument::Edit(Asset, Draft);
+		if (FClingStructDocument::Apply(Asset, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	auto Reject = [&](UClingScriptStruct& Asset, const FString& Draft, const TCHAR* Reason)
+	{
+		FClingStructDocument::Edit(Asset, Draft);
+		const bool bRejected = !FClingStructDocument::Apply(Asset, Error) && !Error.IsEmpty() &&
+			FClingStructDocument::HasDraft(Asset);
+		FClingStructDocument::Discard(Asset);
+		return TestTrue(Reason, bRejected);
+	};
+	const FString BaseName = TEXT("FClingAbilityBase") + Suffix;
+	const FString StatsName = TEXT("FClingAbilityStats") + Suffix;
+	const FString Start = TEXT("USTRUCT(BlueprintType)\nstruct ");
+	const FString Head = TEXT("\n{\n    GENERATED_BODY()\n\n    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    int32 ");
+	const FString Parent = Start + BaseName + TEXT(" : public FTableRowBase") + Head + TEXT("Points = 6;\n")
+		TEXT("    int32 Read() const { return Points; }\n};\n");
+	const FString Child = TEXT("#include \"Math/UnrealMathUtility.h\"\n") + Start + StatsName + TEXT(" : public ") + BaseName +
+		Head + TEXT("Bonus = 3;\n\n    // Preserve nested braces and literals.\n")
+		TEXT("    int32 Score(int32 Scale) const { auto Twice = [](int32 X) { return X * 2; }; return Twice(Read() + Bonus) * Scale; }\n")
+		TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    float Weight = 0.f;\n")
+		TEXT("    void Add(int32 Delta) { Bonus += Delta; }\n};\n");
+	if (!bReload && (!Apply(*Base, Parent) || !Apply(*Stats, Child))) return false;
+	if (!TestTrue(TEXT("Native and asset parents"), Base->ParentStruct.Kind == EClingStructParent::NativeStruct &&
+		Base->ParentStruct.NativeType == TEXT("FTableRowBase") && Stats->ParentStruct.Script.LoadSynchronous() == Base &&
+		Stats->Fields.Num() == 2 && Stats->Fields[0].InitialInteger == 3)) return false;
+	if (!FClingStructDocument::Read(*Stats, Text, Error) || !TestEqual(TEXT("Lossless methods between fields"), Text, Child)) return false;
+	Stats->Fields[0].InitialInteger = 4;
+	if (!FClingStructDocument::Read(*Stats, Text, Error) ||
+		!TestEqual(TEXT("Details changes only a literal"), Text, Child.Replace(TEXT("Bonus = 3;"), TEXT("Bonus = 4;")))) return false;
+	Stats->Fields[0].InitialInteger = 3;
+	if (!Reject(*Stats, Child.Replace(*BaseName, *StatsName), TEXT("No self inheritance")) ||
+		!Reject(*Stats, Child.Replace(*BaseName, TEXT("FNoSuchClingBase")), TEXT("No unresolved base")) ||
+		!Reject(*Stats, Child.Replace(TEXT("Bonus ="), TEXT("Points =")), TEXT("No shadowed base field")) ||
+		!Reject(*Stats, Child.Replace(TEXT("Bonus ="), TEXT("Score =")), TEXT("No property and method collision")) ||
+		!Reject(*Stats, Child.Replace(TEXT("void Add("), TEXT("TSharedPtr<int32> State;\n    void Add(")), TEXT("No unreflected state")) ||
+		!Reject(*Stats, Child.Replace(TEXT(" : public "), TEXT(" : private ")), TEXT("No private base")) ||
+		!Reject(*Stats, Child.Replace(*BaseName, *(BaseName + TEXT(", public FTableRowBase"))), TEXT("No multiple inheritance")) ||
+		!Reject(*Base, Parent.Replace(TEXT("FTableRowBase"), *StatsName), TEXT("No inheritance cycle"))) return false;
+	TArray<FString> Headers;
+	if (!Stats->PreviewHeadersForTest(Headers, Message)) { AddError(Message.ToString()); return false; }
+	if (!TestTrue(TEXT("Mirrors use native and Script Struct include paths with complete methods"),
+		Headers.Num() == 2 && Headers[0].Contains(TEXT("#include \"Engine/DataTable.h\"")) && Headers[0].Contains(TEXT(" : public FTableRowBase")) &&
+		Headers[1].Contains(TEXT("#include \"Game/Ability/") + BaseName.Mid(1) + TEXT(".h\"")) &&
+		Headers[1].Contains(TEXT(" : public ") + BaseName) && Headers[1].Contains(TEXT("Twice(Read() + Bonus)")) &&
+		Headers[1].Contains(TEXT("void Add(int32 Delta)")) && Headers[1].Contains(TEXT("Math/UnrealMathUtility.h")))) return false;
+	if (bSave)
+	{
+		if (!Stats->GenerateHeaders(Message)) { AddError(Message.ToString()); return false; }
+		if (!Save(Base) || !Save(Stats)) return false;
+	}
+	if ((bSave || bReload) && !Reject(*Stats, Child.Replace(*BaseName, TEXT("FTableRowBase")), TEXT("Published base is stable"))) return false;
+	if (bSave || bReload)
+	{
+		if (bReload && !Stats->GenerateHeaders(Message)) { AddError(Message.ToString()); return false; }
+		const double Deadline = FPlatformTime::Seconds() + 300.;
+		AddCommand(new FFunctionLatentCommand([this, Deadline]()
+		{
+			const auto State = ClingFileScripts::GetStatus();
+			if (State.Phase != TEXT("active"))
+			{
+				if (FPlatformTime::Seconds() < Deadline && !State.Phase.EndsWith(TEXT("_failed"))
+					&& State.Phase != TEXT("configuration_required") && State.Phase != TEXT("restart_required")) return false;
+				AddError(State.Phase + TEXT(" ") + State.Message);
+				return true;
+			}
+			const FString Package = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
+			auto* ParentType = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingAbilityBase")));
+			auto* ChildType = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingAbilityStats")));
+			if (!TestTrue(TEXT("Registered native and script base types"), ParentType && ChildType &&
+				ParentType->GetCppStructOps() && ChildType->GetCppStructOps() &&
+				ChildType->GetSuperStruct() == ParentType && ParentType->GetSuperStruct() == FTableRowBase::StaticStruct())) return true;
+			auto* Points = FindFProperty<FIntProperty>(ChildType, TEXT("Points"));
+			auto* Bonus = FindFProperty<FIntProperty>(ChildType, TEXT("Bonus"));
+			auto* Weight = FindFProperty<FFloatProperty>(ChildType, TEXT("Weight"));
+			FStructOnScope Instance(ChildType);
+			TestTrue(TEXT("Native defaults and exact inherited property types"), Points && Bonus && Weight &&
+				Points->GetOwnerStruct() == ParentType && Bonus->GetOwnerStruct() == ChildType &&
+				Points->GetPropertyValue_InContainer(Instance.GetStructMemory()) == 6 &&
+				Bonus->GetPropertyValue_InContainer(Instance.GetStructMemory()) == 3 &&
+				Weight->GetPropertyValue_InContainer(Instance.GetStructMemory()) == 0.f);
+			AddInfo(TEXT("Registered ") + ChildType->GetPathName() + TEXT(" : ") + ParentType->GetPathName() + TEXT(" : FTableRowBase"));
+			return true;
+		}));
+	}
+	UE_LOG(LogTemp, Display, TEXT("ClingStructMethods save=%d reload=%d parent=FTableRowBase script=%s headers=%d"), bSave, bReload, *StatsName, Headers.Num());
 	return true;
 }
 

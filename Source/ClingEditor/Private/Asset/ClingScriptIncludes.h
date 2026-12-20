@@ -16,6 +16,8 @@ struct FIncludeBlock
 };
 
 FIncludeBlock ReadIncludes(const FString& Text);
+// Resolve only a single unambiguous public header from the target's UHT export.
+FString FindPublicTypeHeader(const FString& Type);
 struct FIncludeEdit
 {
 	int32 Offset = 0;

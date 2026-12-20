@@ -1,6 +1,7 @@
 #include "Asset/ClingStructDocument.h"
 
-#include "Asset/ClingScriptDeclarationReader.h"
+#include "Asset/ClingMethodDeclarationReader.h"
+#include "Asset/ClingScriptIncludes.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ScopedTransaction.h"
@@ -16,7 +17,7 @@ static FString TypeName(const UClingScriptStruct& Asset)
 	return Asset.CppType.IsEmpty() ? SuggestedType(Asset.GetPackage()->GetName()) : Asset.CppType;
 }
 
-static bool ResolveNested(const FString& Type, TSoftObjectPtr<UClingScriptStruct>& Out, FString& Error)
+static bool ResolveNested(const FString& Type, TSoftObjectPtr<UClingScriptStruct>& Out, FString& Error, bool* bMissing = nullptr)
 {
 	// Use loaded (possibly unsaved) definitions before registry tags. Never
 	// infer a dependency from a coincidentally matching file basename.
@@ -42,6 +43,7 @@ static bool ResolveNested(const FString& Type, TSoftObjectPtr<UClingScriptStruct
 	}
 	if (Matches.Num() != 1)
 	{
+		if (bMissing) *bMissing = Matches.IsEmpty();
 		Error = (Matches.IsEmpty() ? TEXT("Unknown Script Struct type ") : TEXT("Ambiguous Script Struct type ")) + Type;
 		return false;
 	}
@@ -66,13 +68,29 @@ struct FFieldRange
 	FString DeclaredType() const { return bArray ? TEXT("TArray<") + Element + TEXT(">") : Element; }
 };
 
-struct FReader : FClingScriptDeclarationReader
+struct FReader : FClingMethodDeclarationReader
 {
-	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
-	FRange Type;
+	using FClingMethodDeclarationReader::FClingMethodDeclarationReader;
+	FRange Type, Parent;
 	int32 FirstField = 0;
 	int32 Tail = 0;
 	TArray<FFieldRange> Fields;
+	TArray<FString> Includes;
+	TArray<FRange> Methods;
+	TSet<FName> MethodNames;
+
+	bool ReadMethod(int32 Start)
+	{
+		FClingScriptDocument::FMember Member;
+		if (!ReadCppSignature(Member)) return false;
+		if (!IsIdentifier(Member.Name) || Member.Name == Type.Value(Source) ||
+			Member.Name == TEXT("StaticStruct") || Member.Name == TEXT("Super"))
+			return Fail(TEXT("Invalid or reserved Script Struct method: ") + Member.Name);
+		if (!Expect(TEXT("{")) || !ScanUntil('}') || !Expect(TEXT("}"))) return false;
+		Methods.Add({Start, At});
+		MethodNames.Add(FName(*Member.Name));
+		return true;
+	}
 
 	bool ReadField(FFieldRange& Field)
 	{
@@ -115,12 +133,33 @@ struct FReader : FClingScriptDeclarationReader
 
 	bool Parse()
 	{
+		while (Accept(TEXT("#")))
+		{
+			if (!Expect(TEXT("include")) || !Expect(TEXT("\""))) return false;
+			const int32 Start = At;
+			while (Peek() && Peek() != '"' && Peek() != '\n' && Peek() != '\r') ++At;
+			const FString Include = Source.Mid(Start, At - Start);
+			if (Peek() != '"' || !Include.EndsWith(TEXT(".h")) || Include.EndsWith(TEXT(".generated.h")) ||
+				Include.Contains(TEXT("..")) || Include.Contains(TEXT("\\")) || Include.Contains(TEXT(":")) ||
+				!FPaths::IsRelative(Include)) return Fail(TEXT("Use a relative public .h include. UECling manages the generated header."));
+			++At;
+			if (Include != TEXT("CoreMinimal.h")) Includes.AddUnique(Include);
+		}
 		if (!Expect(TEXT("USTRUCT")) || !Expect(TEXT("(")) || !Expect(TEXT("BlueprintType")) || !Expect(TEXT(")")) ||
 			!Expect(TEXT("struct"))) return false;
 		Skip();
 		Type.Start = At;
 		Identifier();
 		Type.End = At;
+		if (Accept(TEXT(":")))
+		{
+			if (!Expect(TEXT("public"))) return false;
+			Skip();
+			Parent.Start = At;
+			if (Identifier().IsEmpty()) return Fail(TEXT("Expected a public USTRUCT base type."));
+			Parent.End = At;
+			if (Accept(TEXT(","))) return Fail(TEXT("A Script Struct has a single reflected base."));
+		}
 		if (!Expect(TEXT("{")) || !Expect(TEXT("GENERATED_BODY")) || !Expect(TEXT("(")) || !Expect(TEXT(")"))) return false;
 		FirstField = At;
 		for (;;)
@@ -128,6 +167,13 @@ struct FReader : FClingScriptDeclarationReader
 			Tail = At;
 			Skip();
 			if (Peek() == '}') break;
+			const int32 Start = At;
+			if (!Accept(TEXT("UPROPERTY")))
+			{
+				At = Start;
+				if (!ReadMethod(Tail)) return false;
+				continue;
+			}
 			At = Tail;
 			if (!ReadField(Fields.AddDefaulted_GetRef())) return false;
 		}
@@ -138,15 +184,32 @@ struct FReader : FClingScriptDeclarationReader
 		return Error.IsEmpty();
 	}
 
-	bool Decode(const UClingScriptStruct& Asset, TArray<FClingStructField>& Values, TMap<FName, FString>& Proposed)
+	bool Decode(const UClingScriptStruct& Asset, FClingStructParent& Base, TArray<FClingStructField>& Values, TMap<FName, FString>& Proposed)
 	{
 		const FString Cpp = Type.Value(Source);
 		if (!IsIdentifier(Cpp) || Cpp.Len() < 2 || Cpp[0] != 'F' || !FChar::IsUpper(Cpp[1]))
 			return Fail(TEXT("Use a C++ type such as FCombatDamage."));
+		if (Parent.End)
+		{
+			At = Parent.Start;
+			const FString Name = Parent.Value(Source);
+			if (Name == Cpp) return Fail(TEXT("A struct cannot inherit from itself."));
+			bool bMissing = false;
+			FString Reason;
+			if (ResolveNested(Name, Base.Script, Reason, &bMissing)) Base.Kind = EClingStructParent::ScriptStruct;
+			else if (!bMissing) return Fail(Reason);
+			else
+			{
+				Base.Kind = EClingStructParent::NativeStruct;
+				Base.NativeType = Name;
+			}
+		}
 		for (const auto& Item : Fields)
 		{
 			At = Item.Name.Start;
 			const FString Name = Item.Name.Value(Source);
+			if (!IsIdentifier(Name) || MethodNames.Contains(FName(*Name)) || Name == TEXT("Super"))
+				return Fail(TEXT("Field name conflicts with a method or generated member: ") + Name);
 			if (!IsIdentifier(Name) || Name == Cpp || Name == TEXT("StaticStruct") || FName(*Name).IsNone() || Proposed.Contains(FName(*Name)))
 				return Fail(TEXT("Invalid or duplicate field: ") + Name);
 			FClingStructField Value;
@@ -247,6 +310,50 @@ static FString ProjectField(const FString& Old, const FFieldRange& Before, const
 }
 }
 
+bool ClingScriptStructPrivate::ResolveParent(const FClingStructParent& Base, FResolvedParent& Result, FString& Error)
+{
+	Result = {};
+	if (Base.Kind == EClingStructParent::None) return true;
+	if (Base.Kind == EClingStructParent::ScriptStruct)
+	{
+		Result.Script = Base.Script.LoadSynchronous();
+		if (!Result.Script)
+		{
+			Error = TEXT("Choose a Script Struct base or select None.");
+			return false;
+		}
+		Result.Type = ClingStructText::TypeName(*Result.Script);
+		Result.Include = Result.Script->GetPackage()->GetName().Mid(1) + TEXT(".h");
+		Result.Identity = Result.Script->GetDefinitionId().ToString(EGuidFormats::Digits) + TEXT("/") + Result.Type;
+		return true;
+	}
+	Result.Type = Base.NativeType;
+	Result.Include = ClingTypedScriptAssets::FindPublicTypeHeader(Result.Type);
+	if (Base.Kind != EClingStructParent::NativeStruct || !IsIdentifier(Result.Type) || Result.Include.IsEmpty())
+	{
+		Error = TEXT("Expected a unique public USTRUCT from the Editor target, such as FTableRowBase. Got ") + Result.Type;
+		return false;
+	}
+	for (TObjectIterator<UScriptStruct> It; It; ++It)
+	{
+		if (!(It->StructFlags & STRUCT_Native) || It->HasAnyFlags(RF_NewerVersionExists) ||
+			!It->GetStructCPPName().Equals(Result.Type, ESearchCase::CaseSensitive) || !It->GetCppStructOps()) continue;
+		if (Result.Native)
+		{
+			Error = TEXT("Ambiguous native USTRUCT base ") + Result.Type;
+			return false;
+		}
+		Result.Native = *It;
+	}
+	if (!Result.Native)
+	{
+		Error = TEXT("Expected a loaded, reflected native USTRUCT base. Got ") + Result.Type;
+		return false;
+	}
+	Result.Identity = Result.Native->GetPathName();
+	return true;
+}
+
 FString ClingScriptStructPrivate::DisplayType(const FClingStructField& Field)
 {
 	FString Element;
@@ -281,13 +388,32 @@ bool FClingStructDocument::Read(const UClingScriptStruct& Asset, FString& Text, 
 	FReader Previous(Original, Error);
 	const bool bSaved = !Original.IsEmpty();
 	if (bSaved && !Previous.Parse()) return false;
-	Text = bSaved ? Original.Left(Previous.Type.Start) + Type + Original.Mid(Previous.Type.End, Previous.FirstField - Previous.Type.End)
-		: TEXT("USTRUCT(BlueprintType)\nstruct ") + Type + TEXT("\n{\n    GENERATED_BODY()\n");
+	FResolvedParent Base;
+	if (!ResolveParent(Asset.ParentStruct, Base, Error)) return false;
+	Text = (bSaved ? Original.Left(Previous.Type.Start) : FString(TEXT("USTRUCT(BlueprintType)\nstruct "))) + Type;
+	int32 Rest = Previous.Type.End;
+	if (Previous.Parent.End)
+	{
+		if (!Base.Type.IsEmpty())
+			Text += Original.Mid(Rest, Previous.Parent.Start - Rest) + Base.Type;
+		Rest = Previous.Parent.End;
+	}
+	else if (!Base.Type.IsEmpty()) Text += TEXT(" : public ") + Base.Type;
+	Text += bSaved ? Original.Mid(Rest, Previous.FirstField - Rest) : FString(TEXT("\n{\n    GENERATED_BODY()\n"));
+	// Reconcile only the old field slots. Method bodies and their comments
+	// between slots stay in the document even when fields move or disappear.
+	int32 Cursor = Previous.FirstField;
 	TSet<FString> Names;
 	for (const auto& Field : Asset.Fields) Names.Add(Field.Name);
 	TSet<int32> Used;
 	for (int32 Index = 0; Index < Asset.Fields.Num(); ++Index)
 	{
+		if (Previous.Fields.IsValidIndex(Index))
+		{
+			const auto& Slot = Previous.Fields[Index].Whole;
+			Text += Original.Mid(Cursor, Slot.Start - Cursor);
+			Cursor = Slot.End;
+		}
 		const auto& Field = Asset.Fields[Index];
 		FString Element;
 		if (Field.Type == EClingStructField::ScriptStruct)
@@ -314,7 +440,26 @@ bool FClingStructDocument::Read(const UClingScriptStruct& Asset, FString& Text, 
 		}
 		else Text += TEXT("\n") + Canonical.TrimEnd();
 	}
-	Text += bSaved ? Original.Mid(Previous.Tail) : FString(TEXT("\n};\n"));
+	for (int32 I = Asset.Fields.Num(); I < Previous.Fields.Num(); ++I)
+	{
+		const auto& Slot = Previous.Fields[I].Whole;
+		Text += Original.Mid(Cursor, Slot.Start - Cursor);
+		Cursor = Slot.End;
+	}
+	Text += bSaved ? Original.Mid(Cursor) : FString(TEXT("\n};\n"));
+	return true;
+}
+
+bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, TArray<FString>& Includes,
+	FString& Methods, TSet<FName>& Names, FString& Error)
+{
+	if (Asset.Declaration.IsEmpty()) return true;
+	ClingStructText::FReader Reader(Asset.Declaration, Error);
+	if (!Reader.Parse()) return false;
+	for (const auto& Include : Reader.Includes) Includes.AddUnique(Include);
+	Names = MoveTemp(Reader.MethodNames);
+	for (const auto& Method : Reader.Methods)
+		Methods += TEXT("\n    ") + Method.Value(Asset.Declaration).TrimStart() + TEXT("\n");
 	return true;
 }
 
@@ -346,13 +491,15 @@ bool FClingStructDocument::Apply(UClingScriptStruct& Asset, FString& Error)
 	if (!Asset.bHasDeclarationDraft) return true;
 	FReader Reader(Asset.DeclarationDraft, Error);
 	TArray<FClingStructField> Values;
+	FClingStructParent Parent;
 	TMap<FName, FString> Proposed;
-	if (!Reader.Parse() || !Reader.Decode(Asset, Values, Proposed)) return false;
+	if (!Reader.Parse() || !Reader.Decode(Asset, Parent, Values, Proposed)) return false;
 	const FString Type = Reader.Type.Value(Asset.DeclarationDraft);
-	if (!Asset.ValidateDeclaration(Type, Proposed, Error)) return false;
+	if (!Asset.ValidateDeclaration(Type, Parent, Proposed, Error)) return false;
 	FScopedTransaction EditFields(INVTEXT("Apply Script Struct text"));
 	Asset.Modify();
 	if (TypeName(Asset) != Type) Asset.CppType = Type;
+	Asset.ParentStruct = MoveTemp(Parent);
 	Asset.Fields = MoveTemp(Values);
 	Asset.Declaration = MoveTemp(Asset.DeclarationDraft);
 	Asset.bHasDeclarationDraft = false;
