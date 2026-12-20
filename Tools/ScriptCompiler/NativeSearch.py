@@ -1,9 +1,11 @@
 """In-memory search cache for one serialized Editor service, Win64 NTFS only.
 
-Only namespace results are cached. A hit says nothing about file contents:
-the dependency scanner and the binary/header digest checks still run.
+Directory hits alone say nothing about contents. The UHT header batch uses
+independent cursors, identities of the files and checks of the bytes read.
 """
 from collections import defaultdict
+import hashlib
+import os
 from pathlib import Path
 import stat
 import struct
@@ -17,6 +19,12 @@ class NativeSearch:
         self.cursors = {}
         self.records = {}
         self.paths = {}
+        self._uht = None
+
+    def uht_headers(self):
+        if self._uht is None:
+            self._uht = UhtHeaders()
+        return self._uht
 
     def begin(self):
         self.epoch += 1
@@ -34,6 +42,7 @@ class NativeSearch:
     def rollback(self):
         """Discard this request's partial inventories, including its cursors."""
         self.cursors, self.records, self.paths = self.old_cursors, self.old, self.old_paths
+        self._uht = None
         # A scanner may already have observed this failed build. Force a
         # gap so no temporary VFS state can leak into the next request.
         self.epoch += 1
@@ -160,3 +169,59 @@ class NativeSearch:
             self.paths[str(root), cache] = root
         except (OSError, ValueError):
             pass
+
+
+class UhtHeaders:
+    """At most one set of verified *native* UHT headers for one serial service.
+
+    Separate journal cursors allow rechecking after UHT and after linking
+    without advancing the scanner's or the directory inventory's cursors.
+    """
+    def __init__(self):
+        self.watch = NativeSearch()
+
+    def reusable(self):
+        self.watch.begin()
+        return self.watch.get("headers") or {}
+
+    @staticmethod
+    def _read(path, expected, volume, tracked):
+        from BinaryUsn import kernel, open_read
+        import msvcrt
+
+        # A writer still open on the first observation may coalesce more
+        # writes into one USN. Bind the hash and ID while writers are denied.
+        handle = open_read(path, 1)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            kernel.CloseHandle(handle)
+            raise
+        with os.fdopen(fd, "rb") as stream:
+            entry = path.stat(follow_symlinks=False)
+            info = os.fstat(fd)
+            if (entry.st_reparse_tag or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_dev != volume or not 0 < info.st_ino <= 0xffffffffffffffff
+                    or not os.path.samestat(entry, info)):
+                raise ValueError("Untracked native UHT header")
+            tracked.add(info.st_ino)
+            return hashlib.file_digest(stream, "sha256").hexdigest() == expected
+
+    def verify(self, expected):
+        if self.reusable() == expected:
+            return True
+        self.watch.records.clear()
+        if len(expected) <= 32768:
+            try:
+                paths = [(Path(k), v) for k, v in expected.items()]
+                guard = self.watch.guard({p.parent for p, _ in paths})
+                for p, value in paths:
+                    if not self._read(p, value, self.watch.cursors[p.drive][2], guard[p.drive][0]):
+                        return False
+                self.watch.records["headers"] = guard, expected.copy()
+                # Also check changes during this multi-file read.
+                if self.reusable() == expected:
+                    return True
+            except (OSError, ValueError, struct.error):
+                self.watch.records.clear()
+        return all(hashlib.sha256(Path(k).read_bytes()).hexdigest() == v for k, v in expected.items())

@@ -64,6 +64,7 @@ class TypedBuild(Build):
         self.registration_header_roots = ()
         self.batch_reflection = False
         self.target_exports = {}
+        self.native_uht_headers = {}
 
     def check_target(self, profile, modules):
         from ResolveUeModules import export_digest
@@ -86,6 +87,10 @@ class TypedBuild(Build):
                     return True
             elif digest(Path(name)) != expected:
                 return True
+        if self.native_uht_headers:
+            from NativeUht import native_matches
+            if not native_matches(self, self.native_uht_headers):
+                raise ValueError("A native UHT header changed during the build")
         return False
 
     def inventory(self, root):

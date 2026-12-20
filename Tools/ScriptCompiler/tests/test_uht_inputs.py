@@ -1,0 +1,153 @@
+"""Register reflection only from the native and script inputs actually read by UHT."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from BuildTypedScripts import TypedBuild
+from NativeSearch import NativeSearch, UhtHeaders
+from NativeUht import _check_reads, _locked_inputs, _native_headers, native_matches
+from NativeUhtPlan import FIELDS
+
+
+class UhtInputTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.header = self.root / "Native" / "Data.h"
+        self.header.parent.mkdir()
+        self.header.write_bytes(b"int a;")
+        self.plan = self.root / "Script.uhtmanifest"
+        self.plan.write_bytes(b"{}")
+        self.receipt = self.plan.with_suffix(".reads.json")
+        self.expected = {str(self.header): hashlib.sha256(b"int a;").hexdigest()}
+
+    def change(self):
+        stamp = self.header.stat().st_mtime_ns
+        self.header.write_bytes(b"int b;")
+        os.utime(self.header, ns=(stamp, stamp))
+
+    def test_manifest_headers_include_private_and_internal_once(self):
+        paths = [self.root / (field + ".h") for field in FIELDS]
+        module = {k: [str(p)] for k, p in zip(FIELDS, paths)}
+        module["SaveExportedHeaders"] = False
+        self.assertEqual(_native_headers([module, module]), paths)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            _native_headers([dict(module, SaveExportedHeaders=True)])
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            _native_headers([dict(module, InternalHeaders=["relative.h"])])
+
+    def test_require_actual_reads_of_headers_and_manifest(self):
+        expected = dict(self.expected)
+        expected[str(self.plan)] = hashlib.sha256(b"{}").hexdigest()
+        with self.assertRaisesRegex(ValueError, "complete"):
+            _check_reads(self.plan, expected)
+        for invalid in (b"[", b"null", b"[]", b'{"x":false}'):
+            self.receipt.write_bytes(invalid)
+            with self.assertRaisesRegex(ValueError, "complete"):
+                _check_reads(self.plan, expected)
+        for bad in (self.expected, dict(expected, other="0"), {str(self.plan): "1"}, {}):
+            self.receipt.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "different input"):
+                _check_reads(self.plan, expected)
+        self.receipt.write_text(json.dumps({k: v.upper() for k, v in expected.items()}))
+        _check_reads(self.plan, expected)
+        self.assertFalse(self.receipt.exists())
+
+    def test_missing_journal_and_standalone_reread_contents(self):
+        for search in (None, NativeSearch()):
+            build = SimpleNamespace(native_search=search, target_exports={}, native_uht_headers=self.expected)
+            self.header.write_bytes(b"int a;")
+            with patch("NativeSearch.volume_delta", return_value=(None, None)):
+                self.assertTrue(native_matches(build, self.expected))
+                self.change()
+                self.assertFalse(native_matches(build, self.expected))
+                with self.assertRaisesRegex(ValueError, "native UHT header changed"):
+                    TypedBuild.inputs_changed(build, {})
+                if search:
+                    self.assertFalse(search.uht_headers().reusable())
+
+    def test_ubt_fallback_excludes_writers_and_releases_handles(self):
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with _locked_inputs(self.expected):
+                self.assertEqual(self.header.read_bytes(), b"int a;")
+                with self.assertRaises(PermissionError):
+                    with self.header.open("r+b"):
+                        self.fail("write access granted")
+                raise RuntimeError("abort")
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            with _locked_inputs({**self.expected, str(self.plan): "bad"}):
+                self.fail("unexpected UBT call")
+        with self.header.open("r+b"):
+            with self.assertRaisesRegex(ValueError, "read-only input"):
+                with _locked_inputs(self.expected):
+                    self.fail("an existing writer escaped detection")
+        self.change()
+
+    def test_rollback_drops_batch(self):
+        search = NativeSearch()
+        search.begin()
+        old = search.uht_headers()
+        self.assertTrue(old.verify(self.expected))
+        search.rollback()
+        self.assertIsNot(old, search.uht_headers())
+        self.assertFalse(search.uht_headers().reusable())
+
+    def test_live_journal_rejects_replacement_and_directory_move(self):
+        guard = UhtHeaders()
+        self.assertTrue(guard.verify(self.expected))
+        if not guard.reusable():
+            self.skipTest("No continuous NTFS journal")
+        self.change()
+        self.assertFalse(guard.verify(self.expected))
+        self.header.write_bytes(b"int a;")
+        self.assertTrue(guard.verify(self.expected))
+        new = self.root / "New.h"
+        new.write_bytes(b"int c;")
+        new.replace(self.header)
+        self.assertFalse(guard.verify(self.expected))
+        self.header.write_bytes(b"int a;")
+        self.assertTrue(guard.verify(self.expected))
+        self.header.parent.rename(self.root / "Old")
+        self.header.parent.mkdir()
+        self.header.write_bytes(b"int b;")
+        self.assertFalse(guard.verify(self.expected))
+
+    def test_untracked_inputs_never_seed_journal(self):
+        guard = UhtHeaders()
+        with self.header.open("r+b"):
+            self.assertTrue(guard.verify(self.expected))
+            self.assertFalse(guard.reusable())
+        os.link(self.header, self.root / "Alias.h")
+        self.assertTrue(guard.verify(self.expected))
+        self.assertFalse(guard.reusable())
+
+    def test_change_during_verification_and_gap(self):
+        guard = UhtHeaders()
+        read = guard._read
+        seen = []
+
+        def swap(*args):
+            ok = read(*args)
+            seen.append(ok)
+            self.change()
+            return ok
+
+        with patch.object(guard, "_read", side_effect=swap):
+            current = guard.verify(self.expected)
+        if not seen:
+            self.skipTest("A local NTFS journal is required to exercise guarded reading")
+        self.assertFalse(current)
+        self.header.write_bytes(b"int a;")
+        self.assertTrue(guard.verify(self.expected))
+        with patch("NativeSearch.volume_delta", side_effect=OSError("gap")):
+            self.change()
+            self.assertFalse(guard.verify(self.expected))
+            self.assertFalse(guard.reusable())

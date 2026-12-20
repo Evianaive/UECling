@@ -3,6 +3,7 @@
 Only the temporary script module can write generated code. The live target
 manifest and installed engine outputs are inputs, never UHT output directories.
 """
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -87,7 +88,9 @@ def _defer(code, kind, suffix=""):
     return code[:m.start()] + f"static void UEClingRegister{kind}{suffix}()\n{{\n" + m[0] + "\n}\n" + code[m.end():]
 
 
-def _adapt(module, units, init, bridge, *, structures=None):
+def _adapt(module, units, init, bridge, *, structures=None, sources=None):
+    if sources is None:
+        sources = {h: h.read_text(encoding="utf-8-sig") for h, _, _ in units}
     package = "Z_Registration_Info_UPackage__Script_" + module
     if structures is None:
         structures = []
@@ -98,7 +101,7 @@ def _adapt(module, units, init, bridge, *, structures=None):
         if len(order) != len(local) or set(order) != local.keys() or names.keys() & local.keys():
             raise ValueError(f"{header}:1: unable to identify all script class registrations")
         names.update(local)
-        tokens = list(_tokens(header.read_text(encoding="utf-8-sig")))
+        tokens = list(_tokens(sources[header]))
         ordered.extend((name, header, tokens, cpp) for name in order)
         # R.Name in the local table is authoritative. A generated file also
         # contains extern declarations for imported native and sibling types.
@@ -203,7 +206,7 @@ extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
     bridge += PropertyReload.exports(primary, module, native=True, classes=class_entries,
                                      type_checks="\n".join(checks[len(classes):]),
                                      type_bindings="\n".join(bindings[len(classes):]))
-    if struct_tables and any("UEClingSchemaOnly" in h.read_text(encoding="utf-8-sig") for h, _, _ in units):
+    if struct_tables and any("UEClingSchemaOnly" in sources[h] for h, _, _ in units):
         bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries)
     return PropertyReload.package_source("\n".join([*parts, bridge]), module, package), classes
 
@@ -213,11 +216,11 @@ def _manifest(data):
     return json.loads(data)
 
 
-def _core_only(header, index):
+def _core_only(header, index, source=None):
     # Only narrow an explicit, self-contained Core/CoreUObject include list.
     # No includes are inferred, added to the script or reordered here.
     roots = [Path(index.modules[name]["Directory"]) / "Public" for name in ("Core", "CoreUObject")]
-    for token in _tokens(header.read_text(encoding="utf-8-sig")):
+    for token in _tokens(source if source is not None else header.read_text(encoding="utf-8-sig")):
         if token.kind != "directive" or not re.match(r"\s*#\s*include", token.text):
             continue
         match = re.fullmatch(r'\s*#\s*include\s*"([^"]+)"\s*(?://.*)?', token.text)
@@ -232,17 +235,56 @@ def _core_only(header, index):
     return True
 
 
-def _run(build, dotnet, ubt, project, plan, stamp):
+def _check_reads(plan, expected):
+    # Only accept the complete set from this pass, including script headers.
+    # Each action gets its own new directory. A missing receipt is an error.
+    receipt = plan.with_suffix(".reads.json")
+    try:
+        raw = json.loads(receipt.read_bytes())
+        actual = {Path(k): v.lower() for k, v in raw.items()}
+        expected = {Path(k): v for k, v in expected.items()}
+    except (OSError, AttributeError, TypeError, ValueError) as error:
+        raise ValueError("UHT did not report a complete source snapshot") from error
+    if actual != expected:
+        changed = next((p for p in expected if actual.get(p) != expected[p]), None)
+        changed = changed or next(p for p in actual if p not in expected)
+        raise ValueError(f"UHT read a different input than planned: {changed}")
+    receipt.unlink()
+
+
+@contextmanager
+def _locked_inputs(expected):
+    # Only the legacy UBT command has no read receipt. Keep its Win64
+    # inputs read-only until it exits. Release all handles even on failure.
+    from BinaryUsn import kernel, open_read
+    with ExitStack() as stack:
+        for name, value in expected.items():
+            try:
+                stack.callback(kernel.CloseHandle, open_read(name, 1))  # FILE_SHARE_READ
+                if hashlib.sha256(Path(name).read_bytes()).hexdigest() != value:
+                    raise ValueError(f"UHT input changed before UBT started: {name}")
+            except OSError as error:
+                raise ValueError(f"UHT cannot hold a read-only input for UBT: {name}") from error
+        yield
+
+
+def _run(build, dotnet, ubt, project, plan, stamp, expected):
     from NativeUhtHost import environment
     log = plan.with_name("generator.log")
     host = getattr(build, "uht_host", None)
     if host is not None:
         try:
-            return host.run(build, dotnet, ubt, project, plan, stamp, log), log
+            status = host.run(build, dotnet, ubt, project, plan, stamp, log)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             host.close()
             build.report(f"UHT host unavailable ({error}). Retrying with the engine's UBT.")
-    with log.open("w", encoding="utf8") as stream:
+        else:
+            if not status:
+                _check_reads(plan, expected)
+                build.report(f"UHT verified reads={len(expected)}")
+            return status, log
+    with _locked_inputs(expected), log.open("w", encoding="utf8") as stream:
+        build.report(f"UHT guarded UBT inputs={len(expected)}")
         try:
             result = subprocess.run([dotnet, ubt, "-Mode=UnrealHeaderTool", project, plan,
                 "-NoGoWide", "-Log="+str(plan.with_name("uht.log"))], cwd=plan.parent,
@@ -251,6 +293,28 @@ def _run(build, dotnet, ubt, project, plan, stamp):
         except subprocess.TimeoutExpired as error:
             raise ValueError(f"UHT timed out. See {log}") from error
     return result.returncode, log
+
+
+def _native_headers(modules):
+    """Return the read-only headers from the exact pass submitted to UHT."""
+    from NativeUhtPlan import FIELDS
+    result = {}
+    for entry in modules:
+        if entry.get("SaveExportedHeaders", True):
+            raise ValueError("Expected read-only native UHT modules")
+        for group in FIELDS:
+            for name in entry.get(group, ()):
+                path = Path(name)
+                if not path.is_absolute():
+                    raise ValueError(f"Expected an absolute native UHT header path: {name}")
+                result.setdefault(path, None)
+    return list(result)
+
+
+def native_matches(build, expected):
+    if build.native_search:
+        return build.native_search.uht_headers().verify(expected)
+    return all(hashlib.sha256(Path(k).read_bytes()).hexdigest() == v for k, v in expected.items())
 
 
 def generate(build, declaration, header, modules, additional=()):
@@ -288,19 +352,26 @@ def generate(build, declaration, header, modules, additional=()):
                headers=list(map(str, headers)), inputs=build.snapshot(inputs))
 
     def output(destination):
+        # Select declarations, derive source lines and decide schema support
+        # from the exact bytes in the action key, even across an editor save.
+        sources = {}
+        for p in headers:
+            contents = p.read_bytes()
+            if hashlib.sha256(contents).hexdigest() != key["inputs"][str(p)]:
+                raise ValueError(f"Script header changed before UHT: {p}")
+            sources[p] = contents.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
         graph = None
         passes = []
         if dependencies in inputs:
             try:
                 native = NativeUhtPlan.load(dependencies, key["inputs"][str(dependencies)],
                                             key["inputs"][str(manifest)])
-                subset = native.select("\n".join(p.read_text(encoding="utf-8-sig") for p in headers),
-                                       original["Modules"])
+                subset = native.select("\n".join(sources.values()), original["Modules"])
                 graph = native
                 passes.append(("core" if len(subset) == 1 else "indexed", subset))
             except (OSError, ValueError) as error:
                 build.report(f"UHT dependency index unavailable ({error}). Using the complete target.")
-        elif not force_full and all(_core_only(p, index) for p in headers):
+        elif not force_full and all(_core_only(p, index, sources[p]) for p in headers):
             passes.append(("core", [m for m in original["Modules"] if m["Name"] == "CoreUObject"]))
         passes.append(("target", None))
         for scope, selection in passes:
@@ -313,8 +384,15 @@ def generate(build, declaration, header, modules, additional=()):
                 # Every original entry stays read-only, including full CoreUObject.
                 data["Modules"] = [dict(m, SaveExportedHeaders=False) for m in selection] + data["Modules"][-1:]
             build.report(f"UHT scope={scope} native_modules={len(data['Modules']) - 1}")
-            plan.write_text(json.dumps(data), encoding="utf-8")
-            status, log = _run(build, dotnet, ubt, project, plan, stamp)
+            plan_bytes = json.dumps(data).encode("utf-8")
+            plan.write_bytes(plan_bytes)
+            # A manifest binds file names, not the contents of a native base
+            # class. Use the final selected closure (including target fallback).
+            native_headers = _native_headers(data["Modules"][:-1])
+            observed = build.snapshot(native_headers)
+            expected = {**observed, **{str(p): key["inputs"][str(p)] for p in headers}}
+            expected[str(plan)] = hashlib.sha256(plan_bytes).hexdigest()
+            status, log = _run(build, dotnet, ubt, project, plan, stamp, expected)
             if not status:
                 break
             if selection is not None:
@@ -328,12 +406,15 @@ def generate(build, declaration, header, modules, additional=()):
         for p in headers:
             if hashlib.sha256(p.read_bytes()).hexdigest() != key["inputs"][str(p)]:
                 raise ValueError(f"Script header changed while UHT was running: {p}")
+        if not native_matches(build, observed):
+            raise ValueError("A native header changed while UHT was running")
+
         def read(name):
             return (folder/name).read_text(encoding="utf-8-sig")
         units = [(p, read(p.stem+".generated.h"), read(p.stem+".gen.cpp")) for p in headers]
         structs = []
         cpp, classes = _adapt(module, units, read(module+".init.gen.cpp"), bridge.read_text(encoding="utf-8"),
-                              structures=structs)
+                              structures=structs, sources=sources)
         (destination/"include").mkdir()
         outputs = {}
         for i, (path, generated, _) in enumerate(units):
@@ -347,5 +428,25 @@ def generate(build, declaration, header, modules, additional=()):
         metadata.write_text(json.dumps(dict(classes=classes, structs=structs, source=(classes or structs)[0]["source"], defaults={},
             fields=[], additive_base_header_sha256="", compatibility_header_sha256=key["inputs"][str(header)],
             glue_abi_sha256=hashlib.sha256(cpp.encode("utf-8")).hexdigest())), encoding="utf-8")
-        return dict(source=source, metadata=metadata, **outputs), inputs
-    return build.action("generate-"+declaration["id"], key, output, source=header)
+        return dict(source=source, metadata=metadata, **outputs), [*inputs, *native_headers]
+
+    action = "generate-"+declaration["id"]
+    # Warm the per-job digest table only from a complete journal interval.
+    # No cursor survives an Editor restart. The on-disk action is independently
+    # bound to the selected native inputs by Build.prepare_action.
+    primed = set()
+    if build.native_search:
+        for name, value in build.native_search.uht_headers().reusable().items():
+            if name not in build.hashes:
+                build.hashes[name] = value
+                primed.add(name)
+    result = build.action(action, key, output, source=header)
+    # record_action carries the same verified input list on hits and misses.
+    # Check those headers again after compiling and linking the candidate.
+    build.native_uht_headers = {k: build.hashes[k] for k in build.actions[action]["inputs"]
+                                if k not in key["inputs"]}
+    for name in primed.difference(build.native_uht_headers):
+        del build.hashes[name]
+    build.report(f"UHT native headers={len(build.native_uht_headers)} "
+                 f"journal_hits={len(primed.intersection(build.native_uht_headers))}")
+    return result

@@ -1,15 +1,48 @@
 // Compiled on demand with the Editor's own SDK and managed assemblies.
 // One worker per script service. Never retain a UhtSession across requests.
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using EpicGames.Core;
 using EpicGames.UHT.Tables;
 using EpicGames.UHT.Utils;
 using Microsoft.Extensions.Logging;
 using UnrealBuildBase;
 using UnrealBuildTool.Modes;
+
+// Bind the result to the bytes actually decoded, even if a save was
+// undone before UHT returned. One instance belongs to a single UhtSession.
+internal sealed class ScriptInputs : IUhtFileManager
+{
+    readonly UhtStdFileManager output = new();
+    public readonly ConcurrentDictionary<string, string> Reads = new(StringComparer.OrdinalIgnoreCase);
+    public bool ReadSource(string path, out UhtSourceFragment fragment)
+    {
+        fragment = default;
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            string digest = Convert.ToHexString(SHA256.HashData(bytes));
+            if (Reads.GetOrAdd(Path.GetFullPath(path), digest) != digest)
+                return false;
+            Encoding encoding = FileUtils.GetEncoding(bytes, out int skip);
+            fragment = new UhtSourceFragment { FilePath = path, LineNumber = 0,
+                Data = new StringView(encoding.GetString(bytes.AsSpan(skip)).AsMemory()) };
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    public string GetFullFilePath(string path) => output.GetFullFilePath(path);
+    public bool ReadOutput(string path, out UhtPoolBuffer<char> data) => output.ReadOutput(path, out data);
+    public bool WriteOutput(string path, ReadOnlySpan<char> data) => output.WriteOutput(path, data);
+    public bool RenameOutput(string src, string dst) => output.RenameOutput(src, dst);
+}
 
 internal sealed class NativeUhtHost : ILogger
 {
@@ -40,14 +73,18 @@ internal sealed class NativeUhtHost : ILogger
         while ((manifest = Console.ReadLine()) != null)
         {
             var watch = Stopwatch.StartNew();
+            var files = new ScriptInputs();
             var session = new UhtSession(logger)
             {
-                Tables = tables, Config = config, FileManager = new UhtStdFileManager(),
+                Tables = tables, Config = config, FileManager = files,
                 EngineDirectory = Unreal.EngineDirectory.FullName,
                 ProjectFile = project, ProjectDirectory = directory, GoWide = parallel
             };
             session.Run(manifest, options);
             session.LogMessages();
+            if (!session.HasErrors)
+                File.WriteAllBytes(Path.ChangeExtension(manifest, ".reads.json"),
+                    JsonSerializer.SerializeToUtf8Bytes(files.Reads));
             Console.WriteLine(FormattableString.Invariant(
                 $"UECLING_UHT_RESULT {(session.HasErrors ? 1 : 0)} {watch.Elapsed.TotalMilliseconds:F3} {session.HeaderFiles.Count} {session.FilesWritten.Count}"));
         }
