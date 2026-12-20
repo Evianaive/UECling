@@ -721,6 +721,12 @@ def native_probe_headers(record, owner=None, registration_headers=()):
     if owner and "CoreUObject" in record["modules"]:
         base = {"UObject/Object.h", "UObject/UObjectGlobals.h",
                 "UObject/ObjectMacros.h", "UObject/ReflectedTypeAccessors.h", "UObject/ScriptMacros.h"}
+        # For generated UHT probes, GeneratedCppIncludes already imports
+        # Object.h. Give this one shared entry a fixed position even when the
+        # registration owner switches from a generated library to a UCLASS.
+        # Do not sort the trace, the user's includes, or arbitrary map headers.
+        if "Core" in record["modules"]:
+            headers.extend(path for path in registration_headers if path.name == "Object.h")
         headers.extend(Path(item["header"]) for item in owner["matches"]
                        if item["module"] == "CoreUObject" and item["include"] in base)
         if registration_headers and "Core" in record["modules"]:
@@ -756,6 +762,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         for name in ("GarbageCollection.h", "Reload.h", "GeneratedCppIncludes.h"):
             if (public / name).is_file():
                 registration_headers.append(public / name)
+        if (public / "GeneratedCppIncludes.h") in registration_headers and (public / "Object.h").is_file():
+            registration_headers.insert(0, public / "Object.h")
 
     # Only launch independent clang invocations concurrently. Join equivalent
     # probes (including a second pass after a missing header) before publishing.

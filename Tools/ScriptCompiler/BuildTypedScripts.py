@@ -62,6 +62,7 @@ class TypedBuild(Build):
         self.built_actions = []
         self.generated_include = None
         self.script_header_root = None
+        self.script_owner_root = None
         self.registration_directory = None
         self.registration_header_roots = ()
         self.batch_reflection = False
@@ -152,7 +153,15 @@ class TypedBuild(Build):
                     kept.extend([flag, folder])
             else:
                 kept.append(flag)
-        native = dict(key, include_dirs=key["include_dirs"][1:], native_modules=names,
+        includes = key["include_dirs"][1:]
+        # script_includes may also add the registration owner's folder to
+        # cross-directory TUs. Only isolate this implicit -I if the native
+        # trace already proved that it read nothing under Scripts. Authored
+        # TUs and discovery still get the complete, ordered search list.
+        if (self.script_owner_root and includes and Path(includes[0]) == self.script_owner_root
+                and any(self.script_owner_root.is_relative_to(root) for root in quotes)):
+            includes = includes[1:]
+        native = dict(key, include_dirs=includes, native_modules=names,
                       arguments=kept, script_quotes=[])
         options = compiler_arguments(native)
         try:
@@ -765,6 +774,10 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             build.generated_include = generated["header"].parent
         if managed_profile and build.generated_include.parent == build.cache / "typed-current":
             build.script_header_root = build.path(build.generated_include)
+            # Never treat a directory explicitly supplied by the profile as
+            # the implicit owner path, even when it happens to be identical.
+            if not any(build.path(p) == header.parent for node in authored for p in node.get("include_dirs", [])):
+                build.script_owner_root = header.parent
         authored_nodes = [
             {**node, "include_dirs": script_includes(build, node, header, managed_profile=managed_profile)}
             if managed_profile or node["id"] in authored_ids else node

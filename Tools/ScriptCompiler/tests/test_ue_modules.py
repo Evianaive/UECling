@@ -595,6 +595,27 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(native_probe_headers(ui, owner), [Path(widget["header"])])
         self.assertEqual(plain["matches"], [package, widget])
 
+    def test_uht_probe_keeps_object_when_a_handwritten_class_becomes_owner(self):
+        def item(name):
+            return dict(module="CoreUObject", include="UObject/" + name, header="UE/UObject/" + name)
+        obj, macros, generated = map(item, ("Object.h", "ObjectMacros.h", "GeneratedCppIncludes.h"))
+        common = dict(module="Core", include="CoreMinimal.h", header="Core/CoreMinimal.h")
+        original = dict(modules=["Core", "CoreUObject"], matches=[macros, common])
+        extra = dict(original, matches=[obj, macros, common])
+        prelude = [Path(obj["header"]), Path(generated["header"])]
+        expected = [prelude[0], Path(macros["header"]), prelude[1], Path(common["header"])]
+        for owner in (original, extra):
+            self.assertEqual(native_probe_headers(original, owner, prelude), expected)
+            self.assertEqual(native_probe_headers(extra, owner, prelude), expected)
+        a, b = item("A.h"), item("B.h")
+        for first, second in ((a, b), (b, a)):
+            other = dict(original, matches=[first, second])
+            self.assertEqual(native_probe_headers(other, extra, prelude)[-2:],
+                             [Path(first["header"]), Path(second["header"])])
+        self.assertEqual(native_probe_headers(original, None, prelude),
+                         [Path(macros["header"]), Path(common["header"])])
+        self.assertEqual(original["matches"], [macros, common])
+
     def test_second_script_header_keeps_the_reflection_probe(self):
         names = ["GarbageCollection.h", "Reload.h", "GeneratedCppIncludes.h"]
         registered = [dict(module="CoreUObject", include="UObject/" + h, header="UE/UObject/" + h) for h in names]

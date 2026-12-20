@@ -135,7 +135,7 @@ class TypedModulesTests(unittest.TestCase):
                           '#if __has_include("Extra.generated.h")\n#include "Extra.generated.h"\n#endif\n'
                           'int run() { return value + SCRIPT; }\n')
 
-        def compile_one(extra):
+        def compile_one(extra, owner=None, define=None):
             build = TypedBuild(self.plan, self.data)
             inputs = [(self.header, "#define SCRIPT 3\n")]
             if extra:
@@ -143,11 +143,18 @@ class TypedModulesTests(unittest.TestCase):
             build.publish_headers(self.data["typed_headers"][0], inputs)
             build.script_header_root = build.generated_include
             build.native_module_sets[mapping] = ("UECore",)
+            build.script_owner_root = owner
             node = dict(id="Main", source=str(source), header_module_map=str(mapping),
                         include_dirs=[str(build.generated_include), str(native)],
                         arguments=["-std=c++20", "-iquote", script.as_posix()])
+            if owner:
+                node["include_dirs"].insert(1, str(owner))
+            if define:
+                node["arguments"].append(define)
             obj = build.compile(node, None, "obj")
             context = json.loads(build.file_contexts["Main"].read_text())
+            if owner:
+                self.assertIn(owner.as_posix(), context["arguments"])
             self.assertEqual(len(context["pcm"]), 1)
             self.assertIn("-fno-implicit-modules", context["arguments"])
             return obj, Path(context["pcm"][0])
@@ -161,6 +168,14 @@ class TypedModulesTests(unittest.TestCase):
         third, after = compile_one(False)
         self.assertEqual(pcm, after)
         self.assertNotEqual(second, third)
+        owner = script / "Probe"
+        owner.mkdir()
+        fourth, same = compile_one(False, owner)
+        self.assertNotEqual(third, fourth)
+        self.assertEqual(pcm, same)
+        self.assertEqual(previous.st_mtime_ns, same.stat().st_mtime_ns)
+        _, different = compile_one(False, owner, "-DUE_NATIVE_MODE=1")
+        self.assertNotEqual(pcm, different)
         # Keep every native input check, even with restored size and time.
         original = header.stat()
         header.write_text('#pragma once\nconstexpr int value = 2;\n')
@@ -173,6 +188,8 @@ class TypedModulesTests(unittest.TestCase):
         native, scripts = self.root / "Public", self.root / "Scripts"
         native.mkdir()
         scripts.mkdir()
+        owner = scripts / "Probe"
+        owner.mkdir()
         header = native / "Probe.h"
         header.write_text('#pragma once\n#if __has_include("Overlay.generated.h")\n'
                           'constexpr int Mode = 1;\n#elif __has_include("Extra.h")\n'
@@ -192,8 +209,9 @@ class TypedModulesTests(unittest.TestCase):
                 inputs.append((self.root / "Overlay.h", "// optional\n"))
             build.publish_headers(self.data["typed_headers"][0], inputs)
             build.script_header_root = build.generated_include
+            build.script_owner_root = owner
             plan = dict(self.data, objects=[dict(id="Types", source=str(self.source),
-                        include_dirs=[str(build.generated_include), str(native)],
+                        include_dirs=[str(build.generated_include), str(owner), str(native)],
                         arguments=["-std=c++20", "-iquote", scripts.as_posix()])])
             summary = {"Types": dict(matches=[dict(header=str(header))], modules=["Core"])}
             with patch("ResolveUeModules.generate", return_value=(mapping, dict(owners))):
@@ -208,6 +226,10 @@ class TypedModulesTests(unittest.TestCase):
         (scripts / "Extra.h").write_text('constexpr int Mode = 2;\n')
         check(2)
         (scripts / "Extra.h").unlink()
+        check(0)
+        (owner / "Extra.h").write_text('constexpr int Mode = 3;\n')
+        check(3)
+        (owner / "Extra.h").unlink()
         check(0)
 
     def test_generated_set_removal_cannot_leak_stale_includes(self):
