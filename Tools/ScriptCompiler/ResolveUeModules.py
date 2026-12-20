@@ -496,7 +496,7 @@ def native_probe_headers(record, owner=None):
     headers = []
     if owner and "CoreUObject" in record["modules"]:
         base = {"UObject/Object.h", "UObject/UObjectGlobals.h",
-                "UObject/ObjectMacros.h", "UObject/ScriptMacros.h"}
+                "UObject/ObjectMacros.h", "UObject/ReflectedTypeAccessors.h", "UObject/ScriptMacros.h"}
         headers.extend(Path(item["header"]) for item in owner["matches"]
                        if item["module"] == "CoreUObject" and item["include"] in base)
     headers.extend(Path(item["header"]) for item in record["matches"])

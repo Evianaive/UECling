@@ -27,6 +27,7 @@ public:
 	bool Recompile();
 
 	static TArray<FString> ListLoadedAssetPaths(const UClass& ScriptClass);
+	static bool CheckPropertyUsers(UClass* ScriptClass, const TArray<FName>& Added, const TArray<FName>& RemovedOrRetyped, FString& Reason);
 
 private:
 	struct FEntry

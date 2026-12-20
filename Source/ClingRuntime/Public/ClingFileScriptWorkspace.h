@@ -6,6 +6,7 @@
 #include "Templates/Function.h"
 
 class UClass;
+class UScriptStruct;
 
 namespace ClingFileScripts
 {
@@ -61,9 +62,16 @@ CLINGRUNTIME_API FSourceChanged& OnSourceChanged();
 CLINGRUNTIME_API FSimpleMulticastDelegate& OnBuildStatusChanged();
 CLINGRUNTIME_API FSimpleMulticastDelegate& OnActiveClassChanged();
 DECLARE_DELEGATE_RetVal(bool, FCanReinstanceTypedScript);
-DECLARE_DELEGATE_RetVal_TwoParams(bool, FReinstanceTypedScript, UClass*, TFunctionRef<UClass*()>);
+// Once UE has replaced the native class, a dependent Blueprint error
+// must not turn the retired class back into the runtime's active class.
+enum class EReinstanceResult : uint8 { Failed, Installed, BlueprintErrors };
+DECLARE_DELEGATE_RetVal_TwoParams(EReinstanceResult, FReinstanceTypedScript, UClass*, TFunctionRef<UClass*()>);
 CLINGRUNTIME_API FCanReinstanceTypedScript& CanReinstanceTypedScript();
+DECLARE_DELEGATE_RetVal_FourParams(bool, FCheckScriptPropertyUsers, UClass*, const TArray<FName>&, const TArray<FName>&, FString&);
+CLINGRUNTIME_API FCheckScriptPropertyUsers& OnCheckScriptPropertyUsers();
 CLINGRUNTIME_API FReinstanceTypedScript& OnReinstanceTypedScript();
+DECLARE_DELEGATE_RetVal_TwoParams(bool, FExtendScriptSchema, UScriptStruct*, TFunctionRef<UScriptStruct*()>);
+CLINGRUNTIME_API FExtendScriptSchema& OnExtendScriptSchema();
 CLINGRUNTIME_API void RequestBuild();
 /** Re-publish the current code after attaching VS. All input and ABI checks still apply. */
 CLINGRUNTIME_API void RequestDebugReload();

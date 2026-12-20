@@ -1,6 +1,7 @@
 // Included after the two generated translation units have been joined.
 // UECling defers both automatic registrars until the host accepts a cold install.
-// A replacement DLL uses the original reflection objects and never registers.
+// Body-only updates reuse reflection objects. A property edit has its own
+// explicit class-only registration path scoped by the host FReload.
 namespace UEClingNative
 {
 struct FReplacement
@@ -42,6 +43,16 @@ bool CheckClass(UClass* Class, UClass* Super, const FClassRegistrationInfo& Info
     return true;
 }
 
+// Only after a structural install. New instances of an unchanged sibling
+// must use constructors compiled against the new StaticClass/StaticStruct
+// bindings. Never rewrite vtables or destructors of existing objects.
+template <class T>
+void AdoptConstructor(FClassRegistrationInfo& Info)
+{
+    Info.OuterSingleton->ClassConstructor = InternalConstructor<T>;
+    Info.OuterSingleton->ClassVTableHelperCtorCaller = InternalVTableHelperCtorCaller<T>;
+}
+
 template <class T, class V>
 void Bind(TRegistrationInfo<T, V>& Info, T* Value)
 {
@@ -62,7 +73,7 @@ extern "C" __declspec(dllexport) UClass* UEClingInstallTypedScript()
 }
 
 // The host first compares the complete declaration, generator, generated glue,
-// registration inputs and flags. A type or layout change requires a restart.
+// registration inputs and flags. Layout changes never use this function.
 extern "C" __declspec(dllexport) bool UEClingApplyTypedScript(UClass* Existing)
 {
     if (!IsInGameThread() || IsGarbageCollecting() || !Existing

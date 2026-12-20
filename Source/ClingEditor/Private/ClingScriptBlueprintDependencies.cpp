@@ -263,6 +263,92 @@ bool IsLoadedDependentBlueprint(const UBlueprint& Blueprint, const TSet<const UC
 }
 }
 
+bool FClingScriptBlueprintDependencies::CheckPropertyUsers(UClass* ScriptClass, const TArray<FName>& Added,
+	const TArray<FName>& RemovedOrRetyped, FString& Reason)
+{
+	check(IsInGameThread());
+	if (Added.IsEmpty() && RemovedOrRetyped.IsEmpty())
+	{
+		return true;
+	}
+	// K2 variable nodes serialize a reflected FMemberReference. Check the
+	// actual owner, including self-context, without loading any assets.
+	static const FName VariableReference(TEXT("VariableReference"));
+	static const FName MemberReferenceName(TEXT("MemberReference"));
+	static const FName EnginePackageName(TEXT("/Script/Engine"));
+	TMap<UClass*, const FStructProperty*> ReferenceFields;
+	TArray<UEdGraph*> Graphs;
+	for (TObjectIterator<UBlueprint> It; It; ++It)
+	{
+		UBlueprint* Blueprint = *It;
+		if (!IsLoadedBlueprint(*Blueprint))
+		{
+			continue;
+		}
+		UClass* Scope = Blueprint->GeneratedClass;
+		if (Blueprint->ParentClass && Blueprint->ParentClass->IsChildOf(ScriptClass))
+		{
+			// Protect both compiled variables and uncompiled drafts.
+			for (const FName Name : Added)
+			{
+				if (Blueprint->NewVariables.ContainsByPredicate([Name](const FBPVariableDescription& Var) { return Var.VarName == Name; }) ||
+					Scope->FindPropertyByName(Name) || Scope->FindFunctionByName(Name))
+				{
+					Reason = FString::Printf(TEXT("%s already defines %s. Choose a different name or migrate the Blueprint member first. The current script remains active."),
+						*Blueprint->GetPathName(), *Name.ToString());
+					return false;
+				}
+			}
+		}
+		if (RemovedOrRetyped.IsEmpty())
+		{
+			continue;
+		}
+		Graphs.Reset();
+		Blueprint->GetAllGraphs(Graphs);
+		for (const UEdGraph* Graph : Graphs)
+		{
+			if (!IsValid(Graph))
+			{
+				continue;
+			}
+			for (const UEdGraphNode* Node : Graph->Nodes)
+			{
+				if (!IsValid(Node))
+				{
+					continue;
+				}
+				UClass* NodeClass = Node->GetClass();
+				const FStructProperty* const* Cached = ReferenceFields.Find(NodeClass);
+				if (!Cached)
+				{
+					const FStructProperty* Field = FindFProperty<FStructProperty>(NodeClass, VariableReference);
+					const bool bMember = Field && Field->Struct && Field->Struct->GetFName() == MemberReferenceName &&
+						Field->Struct->GetOutermost()->GetFName() == EnginePackageName;
+					Cached = &ReferenceFields.Add(NodeClass, bMember ? Field : nullptr);
+				}
+				if (!*Cached)
+				{
+					continue;
+				}
+				const FMemberReference* Reference = (*Cached)->ContainerPtrToValuePtr<FMemberReference>(Node);
+				if (Reference->IsLocalScope() || !RemovedOrRetyped.Contains(Reference->GetMemberName()))
+				{
+					continue;
+				}
+				const UClass* Owner = Reference->GetMemberParentClass(Scope);
+				if (Owner && Owner->IsChildOf(ScriptClass))
+				{
+					Reason = FString::Printf(TEXT("%s still uses %s at %s. Update the Blueprint node before removing or retyping the property. The current script remains active."),
+						*Blueprint->GetPathName(), *Reference->GetMemberName().ToString(), *Node->GetPathName(Blueprint));
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
 TArray<FString> FClingScriptBlueprintDependencies::ListLoadedAssetPaths(const UClass& ScriptClass)
 {
 	check(IsInGameThread());

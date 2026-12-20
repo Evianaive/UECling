@@ -9,6 +9,7 @@
 #include "HAL/PlatformTime.h"
 #include "Kismet2/CompilerResultsLog.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "Misc/App.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
@@ -25,7 +26,6 @@
 
 namespace
 {
-constexpr TCHAR ScriptPath[] = TEXT("/Script/UEClingScriptLiveCounter.ScriptLiveCounter");
 constexpr TCHAR SeedBody[] = TEXT("return Value + Delta;");
 constexpr TCHAR ChangedBody[] = TEXT("return Value + Delta + 20;");
 constexpr TCHAR BrokenBody[] = TEXT("return MissingSymbol;");
@@ -41,7 +41,8 @@ enum class EStep : uint8
 	Failed,
 	Restored,
 	StructuralEdited,
-	RemovalRejected
+	RemovalRejected,
+	RemovalRetried
 };
 
 bool ReplaceFile(const FString& Path, TFunctionRef<bool(const TCHAR*)> Save)
@@ -61,6 +62,9 @@ bool ReplaceFile(const FString& Path, TFunctionRef<bool(const TCHAR*)> Save)
 
 struct FSaveReloadTestState
 {
+	const bool bManaged = !FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
+	const FString ScriptPath = bManaged ? FString::Printf(TEXT("/Script/%sScripts.ScriptLiveCounter"), FApp::GetProjectName())
+		: FString(TEXT("/Script/UEClingScriptLiveCounter.ScriptLiveCounter"));
 	FString File = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts/ScriptLiveCounter.cpp"));
 	FString Header = FPaths::ChangeExtension(File, TEXT("h"));
 	FString InitialText;
@@ -287,7 +291,7 @@ struct FSaveReloadTestState
 
 	bool CheckInstances(FAutomationTestBase& Test, int32 ExpectedValue, int32 ExpectedResult)
 	{
-		UClass* Class = FindObjectSafe<UClass>(nullptr, ScriptPath);
+		UClass* Class = FindObjectSafe<UClass>(nullptr, *ScriptPath);
 		if (!Test.TestTrue(TEXT("The native and Blueprint instances retain their exact types"),
 			Class && Instance.IsValid() && Instance->GetClass() == Class && Blueprint.IsValid()
 			&& Blueprint->GeneratedClass == InitialBlueprintClass && InitialBlueprintClass->GetSuperClass() == Class
@@ -301,7 +305,7 @@ struct FSaveReloadTestState
 
 	bool PrepareInstance(FAutomationTestBase& Test, const ClingFileScripts::FStatus& Status)
 	{
-		UClass* Class = FindObjectSafe<UClass>(nullptr, ScriptPath);
+		UClass* Class = FindObjectSafe<UClass>(nullptr, *ScriptPath);
 		if (!Test.TestTrue(TEXT("The initial script generation registered the exact native class"),
 			Class && Class->HasAnyClassFlags(CLASS_Native) && Status.ClassPath == ScriptPath))
 		{
@@ -380,7 +384,7 @@ struct FSaveReloadTestState
 
 	bool CheckStructuralEdit(FAutomationTestBase& Test)
 	{
-		UClass* Class = FindObjectSafe<UClass>(nullptr, ScriptPath);
+		UClass* Class = FindObjectSafe<UClass>(nullptr, *ScriptPath);
 		if (!Test.TestTrue(TEXT("The script path names a replacement native class with the same parent"),
 			Class && Class->HasAnyClassFlags(CLASS_Native) && FObjectKey(Class) != OldClassKey
 			&& FObjectKey(Class->GetSuperClass()) == OldSuperClassKey))
@@ -457,7 +461,7 @@ struct FSaveReloadTestState
 		if ((Step == EStep::Initial || Step == EStep::Edited || Step == EStep::DefaultEdited || Step == EStep::StructuralEdited)
 			&& (Status.Phase == TEXT("build_failed")
 			|| Status.Phase == TEXT("load_failed") || Status.Phase == TEXT("configuration_required")
-			|| Status.Phase == TEXT("restart_required")))
+			|| Status.Phase == TEXT("restart_required") || Status.Phase == TEXT("migration_required")))
 		{
 			Test.AddError(FString::Printf(TEXT("Unexpected file script phase %s, log %s, %s"),
 				*Status.Phase, *Status.LogPath, *Status.Message));
@@ -554,7 +558,7 @@ struct FSaveReloadTestState
 				Test.AddError(TEXT("Removing a reflected field unexpectedly installed another generation"));
 				return Finish(Test);
 			}
-			if (Status.Phase != TEXT("restart_required"))
+			if (Status.Phase != TEXT("migration_required"))
 			{
 				return false;
 			}
@@ -565,10 +569,42 @@ struct FSaveReloadTestState
 				Test.TestTrue(TEXT("The rejected candidate leaves the migrated object's field and value intact"),
 					Added && Added->GetPropertyValue_InContainer(Object) == AddedPropertyDefault + 1);
 				CheckReceiver(Test, *Object, OverriddenValue, OverriddenValue + DeltaValue);
+				if (bManaged && Added)
+				{
+					Added->SetPropertyValue_InContainer(Object, AddedPropertyDefault);
+					ClingFileScripts::RequestBuild();
+					Advance(EStep::RemovalRetried);
+					return false;
+				}
 			}
 			else
 			{
 				Test.AddError(TEXT("The rejected candidate invalidated a migrated object"));
+			}
+			return Finish(Test);
+
+		case EStep::RemovalRetried:
+			if (Status.Phase != TEXT("active") || Status.ActiveGeneration.IsEmpty() || Status.ActiveGeneration == EditedGeneration)
+			{
+				return false;
+			}
+			if (UClass* Class = FindObjectSafe<UClass>(nullptr, *ScriptPath))
+			{
+				Test.TestNull(TEXT("Reset and retry removes the field in the same Editor"), Class->FindPropertyByName(TEXT("ReloadBonus")));
+				ExpectedFunction = Class->FindFunctionByName(TEXT("Compute"));
+				const auto& Objects = ReloadReferences->ReferencedObjects;
+				for (int32 Index = 0; Index < Objects.Num(); ++Index)
+				{
+					if (Test.TestTrue(TEXT("Reset and retry keeps a reflected reference"), IsValid(Objects[Index].Get()) && Objects[Index]->IsA(Class)))
+					{
+						const int32 Value = Index < 2 ? OverriddenValue : 7;
+						CheckReceiver(Test, *Objects[Index], Value, Value + DeltaValue);
+					}
+				}
+			}
+			else
+			{
+				Test.AddError(TEXT("Missing script class after retry"));
 			}
 			return Finish(Test);
 		}

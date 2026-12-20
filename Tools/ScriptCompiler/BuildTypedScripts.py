@@ -11,6 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import PropertyReload
+
 from BuildIncremental import (
     DEP_TARGET,
     Build,
@@ -148,7 +150,8 @@ class TypedBuild(Build):
         user_includes = [self.path(path) for path in implementation.get("include_dirs", [])]
         system_includes = [self.path(path) for path in implementation.get("system_include_dirs", [])]
         roots = dict.fromkeys([header.parent, *user_includes, *system_includes])
-        explicit = [header, Path(__file__).resolve(), GENERATOR.resolve(), DISCOVERY.resolve()]
+        explicit = [header, Path(__file__).resolve(), GENERATOR.resolve(), DISCOVERY.resolve(),
+                    Path(PropertyReload.__file__).resolve()]
         module_map = self.path(implementation["header_module_map"]) if preview and implementation.get("header_module_map") else None
         if module_map:
             explicit.append(module_map)
@@ -364,6 +367,86 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
                         "header": build.file_hash(generated["header"]), "glue": metadata["glue_abi_sha256"]})
 
 
+def property_layout(build, profile, header, metadata, owner, *, schema_result=None):
+    """Separate key used only when the ordinary body compatibility check fails.
+
+    The class is reconstructed by UE. Preserve the effective compilation
+    environment, every external input and the rest of the authored header.
+    Only the class's own UPROPERTY declarations and generator-owned outputs
+    may vary. Never use this key for caching an object or skipping a compile.
+    """
+    if len(profile["typed_headers"]) != 1 or profile.get("pch_layers"):
+        return None
+    declaration = profile["typed_headers"][0]
+    headers = [header, *(build.path(x) for x in declaration.get("additional_headers", ()))]
+    generated = build.actions["generate-" + declaration["id"]]["outputs"]
+    excluded = set(generated.values())
+    shells, targets, fields = {}, [], []
+    schema_shells, schemas = {}, []
+    for source_header in headers:
+        payload = source_header.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest != build.file_hash(source_header):
+            raise ValueError(f"Script header changed while checking property edits: {source_header}")
+        owners = [item["path"] for item in metadata["classes"]
+                  if Path(item.get("source", {}).get("path", header)) == source_header]
+        text = payload.decode("utf-8-sig")
+        shape = PropertyReload.describe(text, owners[0]) if len(owners) == 1 else None
+        if schema_result is not None and metadata["classes"]:
+            schema = PropertyReload.describe_schema(text, metadata["classes"][0]["path"].split(".")[0])
+            if schema:
+                schemas.append(schema)
+            schema_shells[str(source_header)] = schema["shell"] if schema else digest
+        # A sibling with custom storage, a constructor, multiple declarations
+        # or only USTRUCTs is immutable. Do not weaken its content comparison.
+        shells[str(source_header)] = shape["shell"] if shape else digest
+        if shape:
+            targets.append(owners[0])
+            fields.extend(dict(field, owner=owners[0]) for field in shape["fields"])
+        excluded.add(str(source_header))
+        if build.generated_include:
+            excluded.add(str(build.generated_include / (source_header.stem + ".generated.h")))
+    if not targets and len(schemas) != 1:
+        return None
+    paths, modules = set(), set()
+    source = {n["id"]: str(build.path(n["source"])) for n in profile["objects"]}
+    for name, action in build.actions.items():
+        if not name.startswith("obj-"):
+            continue
+        own = source.get(name[4:])
+        for path in action["inputs"]:
+            if path in excluded or path == own:
+                continue
+            p = Path(path)
+            if p.suffix == ".pcm" and p.is_relative_to(build.cache / "pcm"):
+                modules.add(p.stem.split("-", 1)[0])
+            elif path not in build.generated_map_declarations:
+                paths.add(path)
+    # The generated module map and the mutable cache path can acquire
+    # different names. The declarations and native input digests must agree.
+    context = dict(owner)
+    module_map = context.pop("header_module_map", None)
+    if module_map:
+        context["map"] = (build.generated_map_declarations.get(str(module_map))
+                          or build.file_hash(build.path(module_map)))
+    libraries = [build.path(x) for x in profile["links"][0].get("libraries", ())]
+    sources = [Path(__file__), GENERATOR, DISCOVERY, Path(PropertyReload.__file__),
+               GENERATOR.with_name("NativeUht.py"), GENERATOR.with_name("NativeUhtBridge.inl"),
+               GENERATOR.with_name("BuildIncremental.py")]
+    inputs = build.snapshot([p.resolve() for p in [*sources, *libraries]])
+    for path in paths:
+        inputs[path] = build.hashes.get(path) or build.file_hash(Path(path))
+    common = {"version": 3, "profile": profile, "owner": context, "inputs": inputs,
+              "modules": sorted(modules), "classes": [item["path"] for item in metadata["classes"]]}
+    if len(schemas) == 1:
+        path = schemas[0]["path"]
+        schema_result.update(base=fingerprint(dict(common, schema_shells=schema_shells, schema=path)),
+                             targets=[path], fields=[dict(f, owner=path) for f in schemas[0]["fields"]])
+    if not targets:
+        return None
+    return {"base": fingerprint(dict(common, shells=shells, targets=targets)), "targets": targets, "fields": fields}
+
+
 def build_compatibility(build, profile, authored, header, generated, metadata, *, managed_owner=None):
     body = None
     if managed_owner is not None:
@@ -570,6 +653,12 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if modules:
             import NativeUht
             native_uht = bool(additional) or NativeUht.use_uht(header, declaration.get("reflection", "auto"))
+        if native_uht or (managed_profile and modules):
+            # Both generators build the same script package inside this DLL.
+            # Moving a field to UHT (e.g. FString) must keep the owner flags.
+            api = declaration["module"].upper()
+            for node in authored:
+                node.setdefault("arguments", []).extend(["-D"+api+"_API=", "-D"+api+"_NON_ATTRIBUTED_API="])
         if native_uht:
             result["reflection"] = "uht"
             generated = NativeUht.generate(build, declaration, header, modules, additional)
@@ -579,10 +668,6 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             build.publish_headers(declaration, [
                 (p, generated["header" if not i else f"header{i}"].read_text(encoding="utf-8"))
                 for i, p in enumerate([header, *additional])])
-            # The script package lives inside this DLL, never import it.
-            api = declaration["module"].upper()
-            for node in authored:
-                node.setdefault("arguments", []).extend(["-D"+api+"_API=", "-D"+api+"_NON_ATTRIBUTED_API="])
         elif build.batch_reflection and modules and modules.get("header_modules"):
             preview = build.preview(declaration, header)
         if not preview and not native_uht:
@@ -652,6 +737,12 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         compatibility, structural = build_compatibility(
             build, original_profile, authored, header, generated, metadata,
             managed_owner=consumer if managed_profile else None)
+        if managed_profile:
+            schema = {}
+            result["property_reload"] = property_layout(build, original_profile, header, metadata, consumer,
+                                                        schema_result=schema)
+            if schema:
+                result["schema_reload"] = schema
         result["compatibility_scope"] = "registration" if managed_profile else "full-profile"
         generation = fingerprint({"links": links, "dll": build.file_hash(outputs["dll"])})
         save_caches(build)

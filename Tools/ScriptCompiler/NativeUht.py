@@ -12,6 +12,7 @@ import subprocess
 from functools import lru_cache
 
 from TypedReflectionDiscovery import DiscoveryError, _tokens, scan_header
+import PropertyReload
 
 
 def use_uht(header, mode="auto"):
@@ -97,7 +98,7 @@ def _adapt(module, units, init, bridge):
         names.update(local)
         tokens = list(_tokens(header.read_text(encoding="utf-8-sig")))
         ordered.extend((name, header, tokens, cpp) for name in order)
-    classes, bindings, checks = [], [], []
+    classes, bindings, checks, class_entries = [], [], [], []
     if package not in init or not ordered or ordered[0][1] != units[0][0]:
         raise ValueError(f"{units[0][0]}:1: expected a script UCLASS and a UE 5.9 Params registration")
     for n, (name, header, tokens, cpp) in enumerate(ordered):
@@ -116,6 +117,7 @@ def _adapt(module, units, init, bridge):
         base = names[name]
         parent = (f'FindObject<UClass>(Package, TEXT("{base[1:]}"))' if base in names
                   else f"{name}::Super::StaticClass()")
+        class_entries.append((name, parent, funcs))
         obj = 'Existing' if not n else f'FindObject<UClass>(Package, TEXT("{name[1:]}"))'
         checks.append(f"    UClass* C{n} = {obj};\n"
                       f"    if (!UEClingNative::CheckClass<{name}>(C{n}, {parent}, {info}, {funcs}, Plan)) return false;")
@@ -132,8 +134,10 @@ def _adapt(module, units, init, bridge):
             target = authored.get(match[1].replace("\\", "/"))
             return f'#include "{target.as_posix()}"' if target else match[0]
         return re.sub(r'(?m)^#include "([^"]+)"', replace, text)
-    parts = ['#include "UObject/GarbageCollection.h"', _defer(absolute_includes(init), "Package")]
-    calls = []
+    parts = ['#include "UObject/GarbageCollection.h"', '#include "UObject/Reload.h"',
+             _defer(absolute_includes(init), "Package")]
+    calls, struct_tables = [], []
+    schema_bindings = bindings.copy()
     for i, (header, _, cpp) in enumerate(units):
         # UHT can emit the path relative to BaseDirectory for nested headers.
         refs = [p for p in re.findall(r'(?m)^#include "([^"]+)"', cpp) if Path(p).name == header.name]
@@ -151,14 +155,17 @@ def _adapt(module, units, init, bridge):
             if len(ident) != 1:
                 raise ValueError("Missing UHT script type table")
             scope = ident[0] + "::" + table
+            if ue_type == "UScriptStruct":
+                struct_tables.append(scope)
             checks.append(f'''    for (const auto& R : {scope})
     {{
         if (!FindObject<{ue_type}>(Package, R.Name)) return false;
     }}''')
-            bindings.append(f'''    for (const auto& R : {scope})
-    {{
-        UEClingNative::Bind(*R.Info, FindObject<{ue_type}>(Package, R.Name));
-    }}''')
+            bind = f"UEClingNative::Bind(*R.Info, FindObject<{ue_type}>(Package, R.Name));"
+            loop = f"    for (const auto& R : {scope})\n    {{\n        "
+            bindings.append(loop + bind + "\n    }")
+            skip = "if (&R != Selected) " if ue_type == "UScriptStruct" else ""
+            schema_bindings.append(loop + skip + bind + "\n    }")
     if len(units) > 1:
         parts.append("static void UEClingRegisterFile()\n{\n" + "\n".join(calls) + "\n}")
     primary = ordered[0][0]
@@ -166,6 +173,12 @@ def _adapt(module, units, init, bridge):
                            NAME=primary[1:], PACKAGE=package, CHECKS="\n".join(checks),
                            BINDINGS="\n".join(bindings)).items():
         bridge = bridge.replace("@"+tag+"@", value)
+    # Per-class checks and bindings precede the immutable structs and enums.
+    bridge += PropertyReload.exports(primary, module, native=True, classes=class_entries,
+                                     type_checks="\n".join(checks[len(classes):]),
+                                     type_bindings="\n".join(bindings[len(classes):]))
+    if struct_tables and any("UEClingSchemaOnly" in h.read_text(encoding="utf-8-sig") for h, _, _ in units):
+        bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries)
     return "\n".join([*parts, bridge]), classes
 
 
@@ -241,7 +254,7 @@ def generate(build, declaration, header, modules, additional=()):
     dependencies = export.with_name(NativeUhtPlan.INDEX)
     headers = [header, *additional]
     inputs = [*headers, manifest, export, Path(__file__).resolve(), bridge,
-              Path(NativeUhtPlan.__file__).resolve(), Path(__file__).with_name("TypedReflectionDiscovery.py"), *host_inputs]
+              Path(PropertyReload.__file__).resolve(), Path(NativeUhtPlan.__file__).resolve(), Path(__file__).with_name("TypedReflectionDiscovery.py"), *host_inputs]
     force_full = os.environ.get("UECLING_UHT_FULL_TARGET") == "1"
     if not force_full and dependencies.is_file():
         inputs.append(dependencies)

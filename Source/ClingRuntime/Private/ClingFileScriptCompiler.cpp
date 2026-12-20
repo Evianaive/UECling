@@ -33,6 +33,18 @@ ClingFileScripts::FCanReinstanceTypedScript& ClingFileScripts::CanReinstanceType
 	return Delegate;
 }
 
+ClingFileScripts::FCheckScriptPropertyUsers& ClingFileScripts::OnCheckScriptPropertyUsers()
+{
+	static FCheckScriptPropertyUsers Delegate;
+	return Delegate;
+}
+
+ClingFileScripts::FExtendScriptSchema& ClingFileScripts::OnExtendScriptSchema()
+{
+	static FExtendScriptSchema Delegate;
+	return Delegate;
+}
+
 ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScript()
 {
 	static FReinstanceTypedScript Delegate;
@@ -68,6 +80,8 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "UObject/Class.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
+#include "UObject/UObjectIterator.h"
+#include "UObject/UnrealType.h"
 
 namespace ClingFileScripts
 {
@@ -108,12 +122,15 @@ struct FStructuralField
 {
 	FString Name;
 	FString Declaration;
+	FString CppType;
+	FString Owner;
 	bool operator==(const FStructuralField&) const = default;
 };
 
 struct FStructuralProfile
 {
 	FString Base;
+	TArray<FString> Targets;
 	TArray<FStructuralField> Fields;
 };
 
@@ -148,6 +165,11 @@ double CompileAfter = 0;
 FString ActiveCompatibility;
 TMap<FName, int32> ActiveDefaults;
 TOptional<FStructuralProfile> ActiveStructure;
+TOptional<FStructuralProfile> ActivePropertyLayout;
+TOptional<FStructuralProfile> ActiveSchemaLayout;
+// Track the DLL which actually registered each class. Sibling and body
+// updates may use other DLLs. AdoptedLibraries pins the registration records.
+TMap<FString, const FClassRegistrationInfo*> PropertyOwners;
 UClass* ActiveClass = nullptr;
 bool bRegistrationNeedsRestart = false;
 // UE keeps pointers to native class, CDO and function code after registration.
@@ -535,14 +557,19 @@ bool ReadClasses(const FJsonObject& Result, TArray<FSourceClass>& Classes)
 	return true;
 }
 
-TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result)
+TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result, const TCHAR* Layout = nullptr)
 {
+	const bool bProperties = Layout != nullptr;
 	const TSharedPtr<FJsonObject>* Object = nullptr;
 	const TArray<TSharedPtr<FJsonValue>>* Fields = nullptr;
 	FStructuralProfile Structure;
-	if (!Result.TryGetObjectField(TEXT("structural"), Object) ||
+	if (!Result.TryGetObjectField(Layout ? Layout : TEXT("structural"), Object) || !Object->IsValid() ||
 		!(*Object)->TryGetStringField(TEXT("base"), Structure.Base) || Structure.Base.IsEmpty() ||
 		!(*Object)->TryGetArrayField(TEXT("fields"), Fields))
+	{
+		return {};
+	}
+	if (bProperties && (!(*Object)->TryGetStringArrayField(TEXT("targets"), Structure.Targets) || Structure.Targets.IsEmpty()))
 	{
 		return {};
 	}
@@ -551,16 +578,225 @@ TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result)
 	{
 		const TSharedPtr<FJsonObject>* Field = nullptr;
 		FStructuralField Record;
-		if (!Value->TryGetObject(Field) || !(*Field)->TryGetStringField(TEXT("name"), Record.Name) ||
+		if (!Value || !Value->TryGetObject(Field) || !Field->IsValid() || !(*Field)->TryGetStringField(TEXT("name"), Record.Name) ||
 			Record.Name.IsEmpty() || !(*Field)->TryGetStringField(TEXT("declaration_sha256"), Record.Declaration) ||
-			Record.Declaration.IsEmpty() || Names.Contains(FName(Record.Name)))
+			Record.Declaration.IsEmpty() ||
+			(bProperties && (!(*Field)->TryGetStringField(TEXT("cpp_type"), Record.CppType) || Record.CppType.IsEmpty() ||
+				!(*Field)->TryGetStringField(TEXT("owner"), Record.Owner) || !Structure.Targets.Contains(Record.Owner))))
 		{
 			return {};
 		}
-		Names.Add(FName(Record.Name));
+		const FName ScopedName(Record.Owner + TEXT(".") + Record.Name);
+		if (Names.Contains(ScopedName))
+		{
+			return {};
+		}
+		Names.Add(ScopedName);
 		Structure.Fields.Add(MoveTemp(Record));
 	}
 	return Structure;
+}
+
+// A class-only reinstance is separate from the old one-field additive protocol.
+// Its baseline includes all non-property declarations, dependencies and target inputs.
+UClass* FindPropertyEdit(const TOptional<FStructuralProfile>& Candidate, const TArray<FSourceClass>& Classes)
+{
+	if (!ActiveClass || !ActivePropertyLayout || !Candidate || Classes.Num() != Status.Classes.Num() ||
+		ActivePropertyLayout->Base != Candidate->Base || ActivePropertyLayout->Targets != Candidate->Targets)
+	{
+		return nullptr;
+	}
+	for (int32 Index = 0; Index < Classes.Num(); ++Index)
+	{
+		if (Classes[Index].ClassPath != Status.Classes[Index].ClassPath)
+		{
+			return nullptr;
+		}
+	}
+	UClass* Edited = nullptr;
+	for (const FString& Path : Candidate->Targets)
+	{
+		const auto IsOwner = [&Path](const FStructuralField& Field) { return Field.Owner == Path; };
+		if (ActivePropertyLayout->Fields.FilterByPredicate(IsOwner) == Candidate->Fields.FilterByPredicate(IsOwner))
+		{
+			continue;
+		}
+		const FClassRegistrationInfo* Registration = PropertyOwners.FindRef(Path);
+		UClass* Class = FindObjectSafe<UClass>(nullptr, *Path);
+		if (Edited || !Class || !Registration || Registration->OuterSingleton != Class)
+		{
+			return nullptr;
+		}
+		Edited = Class;
+	}
+	return Edited;
+}
+
+// Explicit schema-only contract: no persistent C++ values, including opaque
+// FInstancedStructs. A loaded reflected use by value vetoes even an opted-in type.
+UScriptStruct* FindSchemaExtension(const TOptional<FStructuralProfile>& Candidate)
+{
+	if (!ActiveClass || !ActiveSchemaLayout || !Candidate || Candidate->Targets.Num() != 1 ||
+		Candidate->Base != ActiveSchemaLayout->Base || Candidate->Targets != ActiveSchemaLayout->Targets ||
+		Candidate->Fields.Num() <= ActiveSchemaLayout->Fields.Num())
+	{
+		return nullptr;
+	}
+	UScriptStruct* Type = FindObjectSafe<UScriptStruct>(nullptr, *Candidate->Targets[0]);
+	if (!Type || Type->GetOutermost() != ActiveClass->GetOutermost() || !Type->HasMetaData(TEXT("UEClingSchemaOnly")) ||
+		!(Type->StructFlags & STRUCT_Native) || (Type->StructFlags & STRUCT_NewerVersionExists))
+	{
+		return nullptr;
+	}
+	int32 Index = 0;
+	for (const FStructuralField& Field : Candidate->Fields)
+	{
+		if (ActiveSchemaLayout->Fields.IsValidIndex(Index) && ActiveSchemaLayout->Fields[Index] == Field)
+		{
+			++Index;
+			continue;
+		}
+		if ((Field.CppType != TEXT("double") && Field.CppType != TEXT("float") &&
+			Field.CppType != TEXT("int32") && Field.CppType != TEXT("bool")) ||
+			FindFProperty<FProperty>(Type, FName(*Field.Name)))
+		{
+			return nullptr;
+		}
+	}
+	return Index == ActiveSchemaLayout->Fields.Num() ? Type : nullptr;
+}
+
+bool SchemaHasValueUsers(UScriptStruct* Schema, FString& Reason)
+{
+	TArray<FField*> Fields;
+	for (TObjectIterator<UStruct> It; It; ++It)
+	{
+		UStruct* Owner = *It;
+		if (Owner->GetSuperStruct() == Schema)
+		{
+			Reason = FString::Printf(TEXT("%s derives from the edited schema. The current script remains active."), *Owner->GetPathName());
+			return true;
+		}
+		Fields.Reset();
+		for (TFieldIterator<FProperty> Field(Owner, EFieldIterationFlags::None); Field; ++Field)
+		{
+			Fields.Add(*Field);
+			Field->GetInnerFields(Fields);
+		}
+		for (FField* Field : Fields)
+		{
+			const FStructProperty* Value = CastField<FStructProperty>(Field);
+			if (Value && Value->Struct == Schema)
+			{
+				Reason = FString::Printf(TEXT("%s stores this schema by value. Migrate its instances first. The current script remains active."),
+					*Value->GetPathName());
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool HasNativeDescendants(UClass* Target)
+{
+	TArray<UClass*> Descendants;
+	GetDerivedClasses(Target, Descendants);
+	return Descendants.ContainsByPredicate([](const UClass* Class)
+	{
+		return Class->HasAnyClassFlags(CLASS_Native) && !Class->HasAnyClassFlags(CLASS_NewerVersionExists);
+	});
+}
+
+bool CanMigratePropertyValues(UClass* Target, const FStructuralProfile& Candidate, FString& Reason)
+{
+	// This check runs at the game-thread safe point, before loading the DLL or
+	// entering the compiled-in registry. Never silently discard an override.
+	if (HasNativeDescendants(Target))
+	{
+		Reason = TEXT("The script has a native subclass. Its layout must be migrated together with the parent.");
+		return false;
+	}
+	const FString Path = Target->GetPathName();
+	const auto Owned = [&Path](const FStructuralField& Record) { return Record.Owner == Path; };
+	const TArray<FStructuralField> OldFields = ActivePropertyLayout->Fields.FilterByPredicate(Owned);
+	const TArray<FStructuralField> NewFields = Candidate.Fields.FilterByPredicate(Owned);
+	TArray<FName> Added, RemovedOrRetyped;
+	for (const FStructuralField& Field : NewFields)
+	{
+		const FName Name(Field.Name);
+		if (!OldFields.ContainsByPredicate([Name](const FStructuralField& Old) { return FName(Old.Name) == Name; }))
+		{
+			Added.Add(Name);
+		}
+	}
+	const UObject* Defaults = Target->GetDefaultObject();
+	TArray<UObject*> Instances;
+	bool bCollected = false;
+	int32 FieldCount = 0;
+	for (TFieldIterator<FProperty> It(Target, EFieldIterationFlags::None); It; ++It)
+	{
+		++FieldCount;
+		const FProperty* Property = *It;
+		const FName Name = Property->GetFName();
+		const auto Match = [Name](const FStructuralField& Record) { return FName(Record.Name) == Name; };
+		const FStructuralField* Old = OldFields.FindByPredicate(Match);
+		const FStructuralField* Next = NewFields.FindByPredicate(Match);
+		if (!Old || Old->CppType.IsEmpty())
+		{
+			Reason = FString::Printf(TEXT("The installed field %s does not match the active script layout."), *Name.ToString());
+			return false;
+		}
+		if (Next && Next->CppType == Old->CppType)
+		{
+			continue;
+		}
+		RemovedOrRetyped.Add(Name);
+		if (!bCollected)
+		{
+			GetObjectsOfClass(Target, Instances, true, RF_NoFlags);
+			bCollected = true;
+		}
+		const FIntProperty* Int = CastField<FIntProperty>(Property);
+		const FFloatProperty* Float = CastField<FFloatProperty>(Property);
+		for (const UObject* Object : Instances)
+		{
+			if (!IsValid(Object) || Object == Defaults || Object->GetClass()->HasAnyClassFlags(CLASS_NewerVersionExists)
+				|| Property->Identical_InContainer(Object, Defaults))
+			{
+				continue;
+			}
+			if (Next && Int && Next->CppType == TEXT("float"))
+			{
+				const int32 Value = Int->GetPropertyValue_InContainer(Object);
+				if (double(float(Value)) == double(Value))
+				{
+					continue;
+				}
+			}
+			if (Next && Float && Next->CppType == TEXT("int32"))
+			{
+				const double Value = Float->GetPropertyValue_InContainer(Object);
+				if (Value >= double(MIN_int32) && Value <= double(MAX_int32) && double(int32(Value)) == Value)
+				{
+					continue;
+				}
+			}
+			Reason = FString::Printf(TEXT("Migrate or reset the custom value of %s on %s before %s. The current script remains active."),
+				*Name.ToString(), *Object->GetPathName(), Next ? TEXT("changing its type") : TEXT("removing this property"));
+			return false;
+		}
+	}
+	if (FieldCount != OldFields.Num())
+	{
+		Reason = TEXT("The installed property count differs from the script layout. The current script remains active.");
+		return false;
+	}
+	if (!OnCheckScriptPropertyUsers().IsBound())
+	{
+		Reason = TEXT("Blueprint dependency checks are unavailable. The current script remains active.");
+		return false;
+	}
+	return OnCheckScriptPropertyUsers().Execute(Target, Added, RemovedOrRetyped, Reason);
 }
 
 bool IsAdditiveStructure(const TOptional<FStructuralProfile>& Candidate, const TMap<FName, int32>& Defaults)
@@ -578,16 +814,13 @@ bool IsAdditiveStructure(const TOptional<FStructuralProfile>& Candidate, const T
 			return false;
 		}
 	}
-	TArray<UClass*> Descendants;
-	GetDerivedClasses(ActiveClass, Descendants);
-	return !Descendants.ContainsByPredicate([](const UClass* Class)
-	{
-		return Class->HasAnyClassFlags(CLASS_Native) && !Class->HasAnyClassFlags(CLASS_NewerVersionExists);
-	});
+	return !HasNativeDescendants(ActiveClass);
 }
 
 void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 {
+	const double AdoptionStart = FPlatformTime::Seconds();
+	const bool bFirstInstall = ActiveClass == nullptr;
 	const FJsonObject& Result = Candidate.Get();
 	FString Generation, Compatibility, Dll;
 	const TSharedPtr<FJsonObject>* Links = nullptr;
@@ -655,12 +888,21 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		}
 	}
 	TOptional<FStructuralProfile> Structure = ReadStructure(Result);
+	TOptional<FStructuralProfile> PropertyLayout = ReadStructure(Result, TEXT("property_reload"));
+	TOptional<FStructuralProfile> SchemaLayout = ReadStructure(Result, TEXT("schema_reload"));
 	const bool bStructural = ActiveClass && Compatibility != ActiveCompatibility;
-	if (bStructural && (Classes.Num() != 1 || Status.Classes.Num() != 1 ||
-		!CanReinstanceTypedScript().IsBound() || !OnReinstanceTypedScript().IsBound() ||
-		!IsAdditiveStructure(Structure, Defaults)))
+	UClass* EditedClass = bStructural ? FindPropertyEdit(PropertyLayout, Classes) : nullptr;
+	const bool bPropertyEdit = EditedClass != nullptr;
+	UScriptStruct* Schema = bStructural && !bPropertyEdit ? FindSchemaExtension(SchemaLayout) : nullptr;
+	if (bStructural && (!CanReinstanceTypedScript().IsBound() ||
+		(Schema ? !OnExtendScriptSchema().IsBound() : !OnReinstanceTypedScript().IsBound()) ||
+		(!Schema && !bPropertyEdit && (Classes.Num() != 1 || Status.Classes.Num() != 1 ||
+			ActivePropertyLayout || PropertyLayout || ActiveSchemaLayout || SchemaLayout || !IsAdditiveStructure(Structure, Defaults)))))
 	{
-		SetStatus(TEXT("restart_required"), TEXT("The script declaration or build inputs changed beyond a compatible update. The previous version is still active."));
+		const bool bSchemaChanged = ActiveSchemaLayout && SchemaLayout && ActiveSchemaLayout->Fields != SchemaLayout->Fields;
+		SetStatus(TEXT("migration_required"), bSchemaChanged
+			? TEXT("Only add scalar columns to the marked schema. Keep existing columns, classes and other inputs unchanged. The previous script remains active.")
+			: TEXT("Update one class's reflected properties at a time. Other declarations, untracked members and build inputs must stay unchanged. The previous script remains active."));
 		return;
 	}
 	TArray<FName> ChangedDefaults;
@@ -668,7 +910,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	{
 		if (Defaults.Num() != ActiveDefaults.Num())
 		{
-			SetStatus(TEXT("restart_required"), TEXT("The candidate has a different set of script defaults. The previous version is still active."));
+			SetStatus(TEXT("migration_required"), TEXT("The candidate has a different set of script defaults. The previous version is still active."));
 			return;
 		}
 		for (const auto& Entry : ActiveDefaults)
@@ -676,7 +918,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			const int32* NewValue = Defaults.Find(Entry.Key);
 			if (!NewValue)
 			{
-				SetStatus(TEXT("restart_required"), TEXT("The candidate has a different set of script defaults. The previous version is still active."));
+				SetStatus(TEXT("migration_required"), TEXT("The candidate has a different set of script defaults. The previous version is still active."));
 				return;
 			}
 			if (*NewValue != Entry.Value)
@@ -687,7 +929,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	}
 	if (Classes.Num() > 1 && !ChangedDefaults.IsEmpty())
 	{
-		SetStatus(TEXT("restart_required"), TEXT("Changing defaults in a multi-class script module requires restarting the Editor. The previous version is still active."));
+		SetStatus(TEXT("migration_required"), TEXT("These defaults belong to a multi-class module. Restore them or migrate the classes together. The previous version is still active."));
 		return;
 	}
 	if ((!ChangedDefaults.IsEmpty() || bStructural) &&
@@ -697,47 +939,127 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		SetStatus(TEXT("waiting_for_safe_update"), TEXT("Waiting for a safe editor state before adopting the script generation."));
 		return;
 	}
+	if (bPropertyEdit)
+	{
+		FString Reason;
+		if (!CanMigratePropertyValues(EditedClass, PropertyLayout.GetValue(), Reason))
+		{
+			SetStatus(TEXT("migration_required"), MoveTemp(Reason));
+			return;
+		}
+	}
+	if (Schema)
+	{
+		FString Reason;
+		if (SchemaHasValueUsers(Schema, Reason))
+		{
+			SetStatus(TEXT("migration_required"), MoveTemp(Reason));
+			return;
+		}
+	}
 	void* Handle = FPlatformProcess::GetDllHandle(*Dll);
 	if (!Handle)
 	{
 		SetStatus(TEXT("load_failed"), TEXT("Could not load the candidate DLL. See the Output Log for missing dependencies."));
 		return;
 	}
-	if (bStructural)
+	bool bBlueprintErrors = false;
+	const bool bInstallClass = !ActiveClass || (bStructural && !Schema);
+	TMap<FString, const FClassRegistrationInfo*> NewOwners;
+	if (bInstallClass && PropertyLayout)
 	{
-		using FValidate = bool (*)(UClass*);
-		using FInstall = UClass* (*)(UClass*);
-		const FValidate Validate = reinterpret_cast<FValidate>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingCanReinstanceTypedScript")));
-		const FInstall Install = reinterpret_cast<FInstall>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingReinstanceTypedScript")));
-		if (!Validate || !Install || !Validate(ActiveClass))
+		using FGetOwner = const FClassRegistrationInfo* (*)(const TCHAR*);
+		const FGetOwner GetOwner = reinterpret_cast<FGetOwner>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingPropertyOwnerForClass")));
+		for (const FString& Path : PropertyLayout->Targets)
 		{
-			FPlatformProcess::FreeDllHandle(Handle);
-			SetStatus(TEXT("restart_required"), TEXT("The candidate cannot safely replace the active native class. The previous version is still active."));
-			return;
+			if (bPropertyEdit && Path != EditedClass->GetPathName())
+			{
+				continue;
+			}
+			const FClassRegistrationInfo* Owner = GetOwner ? GetOwner(*Path) : nullptr;
+			if (!Owner || Owner->InnerSingleton || Owner->OuterSingleton || NewOwners.Contains(Path))
+			{
+				FPlatformProcess::FreeDllHandle(Handle);
+				SetStatus(TEXT("load_failed"), TEXT("The script needs a fresh class registration. Recompile the current script."));
+				return;
+			}
+			NewOwners.Add(Path, Owner);
 		}
-		UClass* Replacement = nullptr;
+	}
+	if (Schema)
+	{
+		using FCheck = bool (*)(UClass*, UScriptStruct*);
+		using FExtend = UScriptStruct* (*)(UClass*, UScriptStruct*);
+		const FCheck Check = reinterpret_cast<FCheck>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingCanExtendSchema")));
+		const FExtend Extend = reinterpret_cast<FExtend>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingExtendSchema")));
 		bool bEnteredRegistration = false;
-		const bool bApplied = OnReinstanceTypedScript().Execute(ActiveClass, [&]()
+		if (!Check || !Extend || !Check(ActiveClass, Schema) || !OnExtendScriptSchema().Execute(Schema, [&]()
 		{
 			bEnteredRegistration = true;
-			Replacement = Install(ActiveClass);
-			return Replacement;
-		});
-		if (!bApplied || !Replacement)
+			return Extend(ActiveClass, Schema);
+		}))
 		{
 			if (bEnteredRegistration)
 			{
 				AdoptedLibraries.Add(Handle);
 				bRegistrationNeedsRestart = true;
+				SetStatus(TEXT("restart_required"), TEXT("UE did not confirm the registered schema. Further loads are disabled."));
 			}
 			else
 			{
 				FPlatformProcess::FreeDllHandle(Handle);
+				SetStatus(TEXT("migration_required"), TEXT("Cannot extend the schema safely. The previous script remains active."));
 			}
-			SetStatus(TEXT("restart_required"), TEXT("Typed script reinstancing could not be completed. Restart the Editor before loading another generation."));
 			return;
 		}
-		ActiveClass = Replacement;
+	}
+	else if (bStructural)
+	{
+		using FValidate = bool (*)(UClass*);
+		using FInstall = UClass* (*)(UClass*);
+		using FInstallProperties = UClass* (*)(UClass*, const FClassRegistrationInfo*);
+		const FValidate Validate = reinterpret_cast<FValidate>(FPlatformProcess::GetDllExport(Handle,
+			bPropertyEdit ? TEXT("UEClingCanReplaceProperties") : TEXT("UEClingCanReinstanceTypedScript")));
+		const FInstall Install = reinterpret_cast<FInstall>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingReinstanceTypedScript")));
+		const FInstallProperties InstallProperties = reinterpret_cast<FInstallProperties>(
+			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingReplaceProperties")));
+		UClass* Target = bPropertyEdit ? EditedClass : ActiveClass;
+		const FClassRegistrationInfo* PropertyOwner = PropertyOwners.FindRef(Target->GetPathName());
+		if (!Validate || !Validate(Target) || (bPropertyEdit
+			? (!InstallProperties || !PropertyOwner || PropertyOwner->OuterSingleton != Target) : !Install))
+		{
+			FPlatformProcess::FreeDllHandle(Handle);
+			SetStatus(TEXT("migration_required"), TEXT("The candidate cannot safely replace the active native class. The previous version is still active."));
+			return;
+		}
+		UClass* Replacement = nullptr;
+		bool bEnteredRegistration = false;
+		const EReinstanceResult Application = OnReinstanceTypedScript().Execute(Target, [&]()
+		{
+			bEnteredRegistration = true;
+			Replacement = bPropertyEdit ? InstallProperties(Target, PropertyOwner) : Install(Target);
+			return Replacement;
+		});
+		if (Application == EReinstanceResult::Failed || !Replacement)
+		{
+			if (bEnteredRegistration)
+			{
+				AdoptedLibraries.Add(Handle);
+				bRegistrationNeedsRestart = true;
+				SetStatus(TEXT("restart_required"), TEXT("UE entered native registration without confirming the replacement class. Further loads are disabled."));
+			}
+			else
+			{
+				FPlatformProcess::FreeDllHandle(Handle);
+				SetStatus(TEXT("migration_required"), TEXT("The Editor rejected the update before registration. The previous script remains active."));
+			}
+			return;
+		}
+		bBlueprintErrors = Application == EReinstanceResult::BlueprintErrors;
+		if (Target == ActiveClass)
+		{
+			ActiveClass = Replacement;
+		}
 	}
 	else if (ActiveClass)
 	{
@@ -757,7 +1079,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		if (!bApplied)
 		{
 			FPlatformProcess::FreeDllHandle(Handle);
-			SetStatus(TEXT("restart_required"), TEXT("The candidate did not match the active native class. The previous version is still active."));
+			SetStatus(TEXT("migration_required"), TEXT("The candidate did not match the active native class. The previous version is still active."));
 			return;
 		}
 	}
@@ -809,6 +1131,12 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	ActiveCompatibility = Compatibility;
 	ActiveDefaults = MoveTemp(Defaults);
 	ActiveStructure = MoveTemp(Structure);
+	if (bInstallClass)
+	{
+		PropertyOwners.Append(MoveTemp(NewOwners));
+	}
+	ActivePropertyLayout = MoveTemp(PropertyLayout);
+	ActiveSchemaLayout = MoveTemp(SchemaLayout);
 	Status.ActiveGeneration = Generation;
 	PublishEnvironment(Result);
 	const bool bEntryChanged = bStructural || Status.Classes != Classes;
@@ -816,13 +1144,26 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	Status.ClassPath = Status.Classes[0].ClassPath;
 	Status.SourceFile = Status.Classes[0].SourceFile;
 	Status.SourceLine = Status.Classes[0].SourceLine;
-	SetStatus(TEXT("active"), Status.Classes.Num() == 1
-		? FString::Printf(TEXT("%s is active."), *Status.ClassPath)
-		: FString::Printf(TEXT("%d script classes are active."), Status.Classes.Num()));
+	if (bBlueprintErrors)
+	{
+		SetStatus(TEXT("blueprint_errors"), TEXT("The new script class is installed. Fix the dependent Blueprints in the Output Log before saving them."));
+	}
+	else
+	{
+		SetStatus(TEXT("active"), Status.Classes.Num() == 1
+			? FString::Printf(TEXT("%s is active."), *Status.ClassPath)
+			: FString::Printf(TEXT("%d script classes are active."), Status.Classes.Num()));
+	}
 	if (bEntryChanged)
 	{
 		OnActiveClassChanged().Broadcast();
 	}
+	// Includes the game-thread checks and synchronous callbacks. The Worker
+	// and any wait for a safe point finish before this invocation of Adopt.
+	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : (Schema ? TEXT("schema") :
+		(bStructural ? TEXT("properties") : (ChangedDefaults.IsEmpty() ? TEXT("body") : TEXT("defaults"))));
+	UE_LOG(LogCling, Display, TEXT("file_script adoption=%s generation=%s game_thread_ms=%.3f"),
+		Mode, *Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
 }
 
 void FinishBuild(FJob& Finished, const FString& Text)

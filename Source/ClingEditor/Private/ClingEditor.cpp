@@ -1,6 +1,7 @@
 #include "ClingEditor.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprintDependencies.h"
+#include "ClingPropertyMigration.h"
 #include "ClingScriptClassBrowser.h"
 #include "ClingScriptWorkspaceMenu.h"
 
@@ -21,6 +22,7 @@
 #include "Editor.h"
 #include "EditorSubsystem.h"
 #include "Engine/Engine.h"
+#include "GameFramework/Actor.h"
 #include "GameMapsSettings.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
@@ -39,6 +41,8 @@
 #include "UObject/GarbageCollection.h"
 #include "UObject/GarbageCollectionGlobals.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectHash.h"
+#include "UObject/Package.h"
 
 #define LOCTEXT_NAMESPACE "FClingEditorModule"
 
@@ -136,29 +140,138 @@ UBlueprintEditorSettings* GetBlueprintEditorSettings()
 	return SettingsClass ? static_cast<UBlueprintEditorSettings*>(SettingsClass->GetDefaultObject()) : nullptr;
 }
 
-bool ReinstanceTypedScript(UClass* Previous, TFunctionRef<UClass*()> Install)
+ClingFileScripts::EReinstanceResult ReinstanceTypedScript(UClass* Previous, TFunctionRef<UClass*()> Install)
 {
+	using ClingFileScripts::EReinstanceResult;
 	UBlueprintEditorSettings* Settings = GetBlueprintEditorSettings();
 	if (!Previous || Previous->IsChildOf(UEngine::StaticClass()) || GetReinstanceBlocker() || !Settings)
 	{
-		return false;
+		return EReinstanceResult::Failed;
 	}
 	const FString ClassPath = Previous->GetPathName();
 	TGuardValue<TEnumAsByte<ESaveOnCompile>> SaveOnCompile(Settings->SaveOnCompile, SoC_Never);
 	FClingScriptBlueprintDependencies Dependencies(*Previous);
+	FClingPropertyMigration PropertyMigration(Previous);
+	UClass* Replacement = nullptr;
 	{
 		FReload Reload(EActiveReloadType::Reinstancing, TEXT("UECling"), *GLog);
+		if (!Reload.GetEnableReinstancing(false))
+		{
+			return EReinstanceResult::Failed;
+		}
 		// Native registration itself notifies and invokes the active FReload.
-		UClass* Replacement = Install();
+		Replacement = Install();
 		if (!Replacement || Replacement == Previous || Replacement->GetPathName() != ClassPath ||
 			Reload.GetReinstancedClasses().FindRef(Previous) != Replacement)
 		{
 			UE_LOG(LogClingScriptReinstance, Error, TEXT("Typed script native reinstancing did not replace %s"), *ClassPath);
-			return false;
+			return EReinstanceResult::Failed;
 		}
+		const int32 Rebound = FClingPropertyMigration::RebindPackageTypes(Previous, Replacement);
+		UE_LOG(LogClingScriptReinstance, Display, TEXT("Property reload class=%s updated_type_references=%d"), *ClassPath, Rebound);
 		Reload.Finalize(false);
 	}
-	return Dependencies.Recompile();
+	const bool bBlueprintsReady = Dependencies.Recompile();
+	PropertyMigration.Apply(Replacement);
+	return bBlueprintsReady ? EReinstanceResult::Installed : EReinstanceResult::BlueprintErrors;
+}
+
+// Opt-in only. A type change does not tell the Editor how to rebuild a
+// project's own column store. Let live actors use an explicit editor method.
+bool CollectSchemaCallbacks(UScriptStruct* Schema, TArray<UFunction*>& Functions)
+{
+	TArray<UObject*> Members;
+	GetObjectsWithOuter(Schema->GetOutermost(), Members, EGetObjectsFlags::IncludeNestedObjects);
+	for (UObject* Member : Members)
+	{
+		UFunction* Function = Cast<UFunction>(Member);
+		if (!Function || Function->GetMetaData(TEXT("UEClingOnSchemaExtended")) != Schema->GetName())
+		{
+			continue;
+		}
+		UClass* Owner = Function->GetOuterUClass();
+		if (!Owner || !Owner->IsChildOf(AActor::StaticClass()) || !Function->GetBoolMetaData(TEXT("CallInEditor")) ||
+			Function->NumParms != 0 || !Function->HasAllFunctionFlags(FUNC_Native) ||
+			Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate | FUNC_Net | FUNC_Event))
+		{
+			UE_LOG(LogClingScriptReinstance, Warning, TEXT("Expected a parameterless CallInEditor actor method for %s"),
+				*Function->GetPathName());
+			return false;
+		}
+		Functions.Add(Function);
+	}
+	return true;
+}
+
+void NotifySchemaUsers(const TArray<UFunction*>& Functions)
+{
+	UWorld* World = GEditor->GetEditorWorldContext().World();
+	if (!World)
+	{
+		return;
+	}
+	for (UFunction* Function : Functions)
+	{
+		TArray<UObject*> Objects;
+		GetObjectsOfClass(Function->GetOuterUClass(), Objects, false,
+			RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad | RF_NeedPostLoad);
+		TArray<TWeakObjectPtr<AActor>> Actors;
+		for (UObject* Object : Objects)
+		{
+			AActor* Actor = Cast<AActor>(Object);
+			if (IsValid(Actor) && Actor->GetWorld() == World)
+			{
+				Actors.Add(Actor);
+			}
+		}
+		int32 Count = 0;
+		for (const TWeakObjectPtr<AActor>& Weak : Actors)
+		{
+			AActor* Actor = Weak.Get();
+			if (Actor && !Actor->IsActorBeingDestroyed() && Actor->GetWorld() == World)
+			{
+				Actor->ProcessEvent(Function, nullptr);
+				++Count;
+			}
+		}
+		UE_LOG(LogClingScriptReinstance, Display, TEXT("Schema callback function=%s instances=%d"), *Function->GetPathName(), Count);
+	}
+}
+
+bool ExtendScriptSchema(UScriptStruct* Previous, TFunctionRef<UScriptStruct*()> Install)
+{
+	UBlueprintEditorSettings* Settings = GetBlueprintEditorSettings();
+	if (!Previous || GetReinstanceBlocker() || !Settings)
+	{
+		return false;
+	}
+	const FString Path = Previous->GetPathName();
+	const int32 Size = Previous->GetStructureSize();
+	TGuardValue<TEnumAsByte<ESaveOnCompile>> SaveOnCompile(Settings->SaveOnCompile, SoC_Never);
+	TArray<UFunction*> Callbacks;
+	if (!CollectSchemaCallbacks(Previous, Callbacks))
+	{
+		return false;
+	}
+	{
+		FReload Reload(EActiveReloadType::Reinstancing, TEXT("UECling"), *GLog);
+		if (!Reload.GetEnableReinstancing(false))
+		{
+			return false;
+		}
+		UScriptStruct* Next = Install();
+		if (!Next || Next == Previous || Next->GetPathName() != Path || Next->GetStructureSize() <= Size ||
+			!Next->GetCppStructOps() || Next->GetCppStructOps()->GetSize() != Next->GetStructureSize() ||
+			!(Previous->StructFlags & STRUCT_NewerVersionExists))
+		{
+			UE_LOG(LogClingScriptReinstance, Error, TEXT("Schema replacement did not complete for %s"), *Path);
+			return false;
+		}
+		UE_LOG(LogClingScriptReinstance, Display, TEXT("Schema reload type=%s size=%d->%d"), *Path, Size, Next->GetStructureSize());
+		Reload.Finalize(false);
+	}
+	NotifySchemaUsers(Callbacks);
+	return true;
 }
 
 void ReinstanceScriptCache(const TArray<FString>& Arguments)
@@ -323,7 +436,9 @@ void FClingEditorModule::StartupModule()
 	FCoreDelegates::OnEnginePreExit.AddRaw(this, &FClingEditorModule::ShutdownCommandExecutor);
 	FModuleManager::LoadModuleChecked<FClingRuntimeModule>(TEXT("ClingRuntime"));
 	ClingFileScripts::CanReinstanceTypedScript().BindLambda([] { return GetReinstanceBlocker() == nullptr; });
+	ClingFileScripts::OnCheckScriptPropertyUsers().BindStatic(&FClingScriptBlueprintDependencies::CheckPropertyUsers);
 	ClingFileScripts::OnReinstanceTypedScript().BindStatic(&ReinstanceTypedScript);
+	ClingFileScripts::OnExtendScriptSchema().BindStatic(&ExtendScriptSchema);
 	if (FParse::Param(FCommandLine::Get(), TEXT("UEClingExperimentalScriptReinstance")))
 	{
 		ScriptCacheReinstanceCommand = MakeUnique<FAutoConsoleCommand>(
@@ -354,7 +469,9 @@ void FClingEditorModule::ShutdownModule()
 	ScriptClassesChanged.Reset();
 	FTSTicker::RemoveTicker(PendingSubsystemActivation);
 	PendingSubsystemActivation.Reset();
+	ClingFileScripts::OnExtendScriptSchema().Unbind();
 	ClingFileScripts::OnReinstanceTypedScript().Unbind();
+	ClingFileScripts::OnCheckScriptPropertyUsers().Unbind();
 	ClingFileScripts::CanReinstanceTypedScript().Unbind();
 	ClingScriptClassBrowser::Shutdown();
 	ClingScriptWorkspaceMenu::Shutdown();

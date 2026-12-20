@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from TypedReflectionDiscovery import read_ast, scan_header
+import PropertyReload
 
 
 # The suffix selects the UE property class, parameter type and generation flag.
@@ -68,6 +69,9 @@ def generated_header(scans, module):
     return f'''#pragma once
 
 #include "UObject/ObjectMacros.h"
+#if __has_include("UObject/ReflectedTypeAccessors.h")
+#include "UObject/ReflectedTypeAccessors.h"
+#endif
 #include "UObject/ScriptMacros.h"
 
 {classes}
@@ -868,7 +872,10 @@ extern "C" __declspec(dllexport) UClass* UEClingReinstanceTypedScript(UClass*)
 def generate_module_cpp(scans, module, managed_load=False, normalize_default_values=False):
     primary = scans[0]
     if len(scans) == 1:
-        return generate_cpp(primary, module, managed_load, normalize_default_values)
+        source = generate_cpp(primary, module, managed_load, normalize_default_values)
+        if managed_load:
+            source += PropertyReload.exports(primary['class_name'], module)
+        return source
 
     class_names = tuple(scan['class_name'] for scan in scans)
     name = primary['class_name']
