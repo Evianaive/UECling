@@ -79,8 +79,9 @@ def stamp(handle, volumes, drive):
 
 
 class BinaryUsnCache:
-    def __init__(self, path, *, batch_volumes=False):
+    def __init__(self, path, *, batch_volumes=False, session=None):
         self.path = path
+        self.session = session
         self.volumes = {} if batch_volumes else None
         self.current = {}
         self.hits = 0
@@ -119,4 +120,6 @@ class BinaryUsnCache:
                     kernel.CloseHandle(handle)
         except (OSError, struct.error):
             self.fallbacks += 1
+            if self.session is not None:
+                return self.session.digest(path, fallback)
             return fallback(path)

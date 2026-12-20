@@ -946,7 +946,7 @@ def bind_notebook_cell(plan, key, source, cache):
 def initialize_caches(build, plan):
     if plan.get("win64_usn_cache") is True:
         from BinaryUsn import BinaryUsnCache
-        build.binary_cache = BinaryUsnCache(build.cache / "binary-usn-v1.json")
+        build.binary_cache = BinaryUsnCache(build.cache / "binary-usn-v1.json", session=getattr(build, "binary_session", None))
         build.binary_paths.update([build.worker, build.worker.with_name("clangCppInterOp.dll")])
 
 

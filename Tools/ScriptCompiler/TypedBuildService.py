@@ -109,7 +109,7 @@ class EditorBuild(TypedBuild):
         print(message, file=sys.stderr, flush=True)
 
 
-def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None):
+def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, binary_session=None):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -130,6 +130,9 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             if profile_path.parent == job_root:
                 build.linker = linker
                 build.uht_host = uht_host
+                build.binary_session = binary_session
+                if binary_session:
+                    before = binary_session.hits, binary_session.misses, binary_session.bytes_reused
                 build.versioned_images = True
                 build.batch_reflection = True
                 build.track_resolved_native_headers = True
@@ -145,6 +148,9 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             result["diagnostics"].append(dict(stage=result["stage"], severity="error", message=str(error)))
             traceback.print_exc()
         if build:
+            if getattr(build, "binary_session", None):
+                build.note(f"binary session hits={binary_session.hits-before[0]} "
+                           f"hashed={binary_session.misses-before[1]} bytes_reused={binary_session.bytes_reused-before[2]}")
             if build.native_search:
                 search = build.native_search
                 build.note(f"native search inventory_hits={search.roots} scanned={search.scans} "
@@ -168,6 +174,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
 
 
 def serve(project, session, owner, fast):
+    from BinaryReadSession import BinaryReadSession
     from FileLinker import FileLinker
     from NativeSearch import NativeSearch
     from NativeUhtHost import UhtHost
@@ -185,9 +192,10 @@ def serve(project, session, owner, fast):
         raise ctypes.WinError(ctypes.get_last_error())
     request = session / "request"
     try:
-        with FileClone() as parent, FileLinker() as linker, UhtHost() as uht_host:
+        with FileClone() as parent, FileLinker() as linker, UhtHost() as uht_host, BinaryReadSession() as binaries:
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
+                    binaries.idle()
                     time.sleep(0.015)
                     continue
                 job = request.read_text(encoding="utf-8-sig").strip()
@@ -196,7 +204,7 @@ def serve(project, session, owner, fast):
                     raise ValueError("Invalid job ID")
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
-                run_job(project, root, job, parent, fast, native_search, linker, uht_host)
+                run_job(project, root, job, parent, fast, native_search, linker, uht_host, binaries)
     finally:
         win.CloseHandle(handle)
 

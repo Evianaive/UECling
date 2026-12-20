@@ -51,6 +51,31 @@ class NativeSearchTests(unittest.TestCase):
         self.assertEqual(self.lookup(), "Beta")
         self.assertEqual(self.search.owners, 0)
 
+    def test_untracked_project_is_rechecked_for_conflicting_headers(self):
+        # Model the engine and project on separate volumes without requiring
+        # a second disk, elevated privileges or an enabled change journal.
+        self.index.roots_by_drive = {self.a.drive: [self.a], "project": [self.b]}
+
+        def journal(drive, old):
+            if drive == "project":
+                raise PermissionError
+            return (0, 0, self.a.stat().st_dev), (set(), set())
+
+        with patch("NativeSearch.volume_delta", side_effect=journal), \
+                patch.object(self.index, "owner_candidates", wraps=self.index.owner_candidates) as probes:
+            self.assertEqual(self.lookup(), "Alpha")
+            self.assertEqual(self.lookup(), "Alpha")
+            self.assertEqual(self.search.owners, 1)
+            (self.b / "Local").mkdir()
+            duplicate = self.b / "Local/Header.h"
+            duplicate.write_text("int other;")
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                self.lookup()
+            duplicate.unlink()
+            self.assertEqual(self.lookup(), "Alpha")
+            self.assertEqual([call.args[1] for call in probes.call_args_list],
+                             [[self.a], [self.b], [self.b], [self.b], [self.b]])
+
     def test_inventory_never_skips_an_interval(self):
         folder = self.a / "Local"
         self.search.begin()

@@ -94,22 +94,31 @@ class NativeSearch:
         return result
 
     def owner(self, index, spelling):
-        key = index, spelling
+        # A project without a readable journal must not disable tracking of
+        # the entire Engine on a different drive. Always combine *all* hits,
+        # including fresh probes on untracked drives, before resolving a name.
+        for drive in index.roots_by_drive:
+            self.volume(drive)
+        hits = {}
+        for drive, roots in index.roots_by_drive.items():
+            hits.update(self.candidates(index, spelling, drive, roots))
+        return index.select_owner(spelling, hits)
+
+    def candidates(self, index, spelling, drive, roots):
+        key = index, spelling, drive
         hit = self.get(key)
         if hit is not None:
             self.owners += 1
-            return hit.copy()
-        # Start the journal interval before checking *any* candidate. This
-        # includes absent files, since a second match must cause ambiguity.
-        for drive in {path.drive for path in index.roots}:
-            self.volume(drive)
-        result = index.owner(spelling)
+            return hit
+        result = index.owner_candidates(spelling, roots)
+        if not self.volume(drive):
+            return result
         try:
             parent = Path(spelling).parent
-            guard = self.guard(root / parent for root in index.roots)
+            guard = self.guard(root / parent for root in roots)
             # A dangling symlink could become a competing match when a
             # different directory changes. Do not retain such an answer.
-            for root in index.roots:
+            for root in roots:
                 if self.directory_id(root / parent):
                     try:
                         info = (root / spelling).stat(follow_symlinks=False)
@@ -117,7 +126,7 @@ class NativeSearch:
                         continue
                     if info.st_reparse_tag:
                         return result
-            self.records[key] = guard, result.copy()
+            self.records[key] = guard, result
         except (OSError, ValueError):
             pass
         return result

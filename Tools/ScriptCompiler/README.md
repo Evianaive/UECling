@@ -149,6 +149,10 @@ The existing Notebook server has a separate session lifecycle. File clones canno
 
 Set `"win64_usn_cache": true` at plan level to reuse previously computed SHA-256 digests of the Worker, paired CppInterOp DLL, link libraries and driver-managed PCMs. The private cache records the volume GUID, journal ID, file ID, last file USN, size and modification time. The driver opens each candidate with write sharing denied. It reads the current file USN directly and falls back to content hashing when the journal cannot be accessed, the record is unsupported or the identity differs. It never creates or clears the journal.
 
+The Editor's managed file-build service can also reuse results **within that service** on a local NTFS drive without readable USN. It requests [read-handle oplocks](https://learn.microsoft.com/en-us/windows/win32/fileio/types-of-opportunistic-locks) for the compiler, file-clone worker, paired DLL and managed PCMs of at least 4 MiB. A hit requires the same file identity and an uninterrupted notification. Breaks, denials or an unsupported filesystem cause a new digest. The cache holds at most 24 notifications and drops them after two minutes of inactivity. It never persists these entries or covers authored files. The `binary session` log reports hits, bytes reused and fresh hashes.
+
+The service checks public-header candidates separately on each drive. Drives without continuous journal history are searched again. Matches from every drive participate in the ambiguity check. For generated Script Struct implementations, the include scanner can reuse a simple include prefix when only the body and its checksum changed. Object compilation still checks the complete source.
+
 To reuse native header digests, independently select stable directories already declared in `include_dirs` or `system_include_dirs`. For example, the following plan field selects two engine include roots.
 
 ```json
