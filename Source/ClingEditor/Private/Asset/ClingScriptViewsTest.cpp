@@ -429,7 +429,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 		"    int32 Adjust(TOptional<int32> Value) const\n    {\n        return Value.Get(0) * 2;\n    }\n\n"
 		"    UFUNCTION(BlueprintCallable, Category=\"Combat|Score\", meta=(DisplayName=\"Score, \\\"Alpha\\\"\", "
 		"ToolTip=\"https://example.org/score\", Tag, Custom=\"x,y=z\"))\n"
-		"    int32 Score(int32 Base, FString& Label, const TArray<double>& Values, UPARAM(ref) int32& Total, int32 Extra = 3)\n"
+		"    int32 Score(int32 Base, FString& Label, UPARAM(ref) TArray<double>& Values, UPARAM(ref) int32& Total, int32 Extra = 3)\n"
 		"    {\n        Label = TEXT(\"Score\");\n        Total += Adjust(Base) + Values.Num();\n        return Total + Extra;\n    }\n};\n");
 	V->Code->SetText(FText::FromString(Source));
 	V->SwitchTo(EView::Members);
@@ -508,7 +508,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	const auto TotalPin = Start->UserDefinedPins[2];
 	const auto LabelPin = Form->Model->Result()->UserDefinedPins[0];
 	Form->Page = 3;
-	if (!TestTrue(TEXT("Change array element precision without changing const reference"),
+	if (!TestTrue(TEXT("Change array element precision without changing a writable reference"),
 		Form->Model->SetPrecision(ValuesPin, false, UEdGraphSchema_K2::PC_Float))) return false;
 	Form->AddParameterMetadata(ValuesPin, {TEXT("DisplayName"), TEXT("Samples")});
 	Form->AddParameterMetadata(TotalPin, {TEXT("DisplayName"), TEXT("Running score")});
@@ -526,7 +526,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	Form->RebuildMetadata();
 	V->AddMember();
 	if (!Good() || !TestTrue(TEXT("Native inspector and extended metadata combined"), BP->MethodDraft.Contains(TEXT("int32 Extra = 7")) &&
-		BP->MethodDraft.Contains(TEXT("UPARAM(meta=(DisplayName=\"Samples\")) const TArray<float>& Values")) &&
+		BP->MethodDraft.Contains(TEXT("UPARAM(ref, meta=(DisplayName=\"Samples\")) TArray<float>& Values")) &&
 		BP->MethodDraft.Contains(TEXT("UPARAM(ref, meta=(DisplayName=\"Running score\")) int32& Total")) &&
 		BP->MethodDraft.Contains(TEXT("UPARAM(meta=(ToolTip=\"Final label\")) FString& Label")) &&
 		BP->MethodDraft.Contains(TEXT("ToolTip=\"Scoring\\nBonus\"")) && BP->MethodDraft.Contains(TEXT("AdvancedDisplay=\"Extra\"")) &&
@@ -559,6 +559,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Per-parameter metadata survives UI and source changes"),
 		Total && Total->GetMetaData(TEXT("DisplayName")) == TEXT("Points") && Total->HasAnyPropertyFlags(CPF_ReferenceParm) &&
 		Values && CastField<FFloatProperty>(Values->Inner) && Values->GetMetaData(TEXT("DisplayName")) == TEXT("Samples") &&
+		Values->HasAllPropertyFlags(CPF_OutParm | CPF_ReferenceParm) && !Values->HasAnyPropertyFlags(CPF_ConstParm) &&
 		Label && Label->GetMetaData(TEXT("ToolTip")) == TEXT("Final label"))) return false;
 	FString Default;
 	return TestTrue(TEXT("Default as resolved by an actual K2 call node"), Extra &&

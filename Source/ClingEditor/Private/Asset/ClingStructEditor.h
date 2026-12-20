@@ -36,6 +36,7 @@ public:
 
 private:
 	friend class FClingStructViewsTest;
+	friend class FClingStructLibraryTest;
 	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const override;
 	virtual void PostUndo(bool bSuccess) override;
 	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }

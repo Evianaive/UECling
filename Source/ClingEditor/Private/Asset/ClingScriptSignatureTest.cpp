@@ -16,6 +16,7 @@
 #include "K2Node_CallFunction.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
+#include "K2Node_VariableGet.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -194,6 +195,127 @@ static AActor* Spawn(UBlueprint& BP)
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	return GEditor->GetEditorWorldContext().World()->SpawnActor<AActor>(BP.GeneratedClass, Params);
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingArrayPrecisionTest, "UECling.ScriptBlueprint.ArrayPrecision",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingArrayPrecisionTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	using K2 = UEdGraphSchema_K2;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	TStrongObjectPtr<UClingScriptBlueprint> Script(Create());
+	if (!Script) return false;
+	const FString Source = Script->MethodDocument.Replace(TEXT("};"), TEXT(
+		"\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tTArray<float> Singles;\n"
+		"\tUFUNCTION(BlueprintPure)\n"
+		"\tdouble ReadSamples(const TArray<float>& Values) const { return Values.Num() ? Values[0] : -1.0; }\n"
+		"\tUFUNCTION(BlueprintCallable)\n"
+		"\tdouble ChangeSamples(UPARAM(ref, meta=(DisplayName=\"Samples\")) TArray<float>& Values)\n"
+		"\t{\n\t\tif (Values.IsEmpty()) return -1.0;\n\t\tValues[0] += 1.25f;\n\t\treturn Values[0];\n\t}\n"
+		"};"));
+	FString Error;
+	FClingScriptDocument::SetDraft(*Script, Source);
+	if (!ClingScriptMethodEditor::Build(*Script, Error)) { AddError(Error); return false; }
+	UFunction* Read = Script->GeneratedClass->FindFunctionByName(TEXT("ReadSamples"));
+	UFunction* Write = Script->GeneratedClass->FindFunctionByName(TEXT("ChangeSamples"));
+	auto* Input = Read ? FindFProperty<FArrayProperty>(Read, TEXT("Values")) : nullptr;
+	auto* InOut = Write ? FindFProperty<FArrayProperty>(Write, TEXT("Values")) : nullptr;
+	if (!TestTrue(TEXT("Reflection retains the exact array inner and reference flags"), Input && InOut &&
+		Input->Inner->IsA<FFloatProperty>() && InOut->Inner->IsA<FFloatProperty>() &&
+		Input->HasAllPropertyFlags(CPF_ConstParm | CPF_ReferenceParm) &&
+		InOut->HasAllPropertyFlags(CPF_ReferenceParm | CPF_OutParm) && !InOut->HasAnyPropertyFlags(CPF_ConstParm) &&
+		InOut->GetMetaData(TEXT("DisplayName")) == TEXT("Samples"))) return false;
+
+	// An ordinary child Blueprint stores its own double array and inherits a
+	// single-precision array declared in Script Blueprint source.
+	const FName Name(*(TEXT("BP_ClingPrecision_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12)));
+	auto* BP = FKismetEditorUtilities::CreateBlueprint(Script->GeneratedClass, GetTransientPackage(), Name,
+		BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass(), TEXT("ClingArrayPrecision"));
+	FEdGraphPinType Number;
+	Number.PinCategory = K2::PC_Real;
+	Number.PinSubCategory = K2::PC_Double;
+	FEdGraphPinType Array = Number;
+	Array.ContainerType = EPinContainerType::Array;
+	if (!TestTrue(TEXT("Double array authored by K2"), BP && FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("Doubles"), Array)))
+		return false;
+	auto MakeGraph = [&](FName GraphName, FName Member, UFunction* Method, FName Subtype)
+	{
+		auto* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, GraphName, UEdGraph::StaticClass(), K2::StaticClass());
+		FBlueprintEditorUtils::CreateFunctionGraph<UClass>(BP, Graph, true, nullptr);
+		TArray<UK2Node_FunctionEntry*> Entries;
+		Graph->GetNodesOfClass(Entries);
+		if (Entries.Num() != 1) return false;
+		auto* Entry = Entries[0];
+		auto* Exit = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entry);
+		if (!Exit) return false;
+		auto* Result = Exit->CreateUserDefinedPin(K2::PN_ReturnValue, Number, EGPD_Input);
+		FGraphNodeCreator<UK2Node_VariableGet> Getter(*Graph);
+		auto* Variable = Getter.CreateNode();
+		Variable->VariableReference.SetSelfMember(Member);
+		Getter.Finalize();
+		FGraphNodeCreator<UK2Node_CallFunction> Creator(*Graph);
+		auto* Node = Creator.CreateNode();
+		Node->SetFromFunction(Method);
+		Creator.Finalize();
+		auto* From = Variable->FindPin(Member);
+		auto* To = Node->FindPin(TEXT("Values"), EGPD_Input);
+		if (!From || !To || From->PinType.PinSubCategory != Subtype || To->PinType.PinSubCategory != K2::PC_Float ||
+			!From->PinType.IsArray() || !To->PinType.IsArray()) return false;
+		if (Method == Write && To->PinFriendlyName.ToString() != TEXT("Samples")) return false;
+		const auto* Schema = GetDefault<K2>();
+		if (!Schema->TryCreateConnection(From, To) || !Schema->TryCreateConnection(Node->GetReturnValuePin(), Result)) return false;
+		auto* Then = Entry->FindPin(K2::PN_Then);
+		auto* Execute = Exit->FindPin(K2::PN_Execute);
+		if (Method == Write)
+		{
+			Then->BreakAllPinLinks();
+			if (!Schema->TryCreateConnection(Then, Node->GetExecPin()) || !Schema->TryCreateConnection(Node->GetThenPin(), Execute))
+				return false;
+		}
+		else if (Then->LinkedTo.IsEmpty() && !Schema->TryCreateConnection(Then, Execute)) return false;
+		BP->FunctionGraphs.Add(Graph);
+		return true;
+	};
+	if (!TestTrue(TEXT("Ordinary K2 reads convertible input"), MakeGraph(TEXT("ReadConverted"), TEXT("Doubles"), Read, K2::PC_Double)) ||
+		!TestTrue(TEXT("Ordinary K2 writes matching reference"), MakeGraph(TEXT("WriteExact"), TEXT("Singles"), Write, K2::PC_Float)) ||
+		!TestTrue(TEXT("Ordinary K2 connects a double array to a float reference"),
+			MakeGraph(TEXT("WriteConverted"), TEXT("Doubles"), Write, K2::PC_Double))) return false;
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+	if (BP->Status != BS_UpToDate) FKismetEditorUtilities::CompileBlueprint(BP);
+	if (!TestTrue(TEXT("Ordinary K2 compiled all three call sites"), BP->Status != BS_Error)) return false;
+	auto* Actor = Spawn(*BP);
+	if (!TestNotNull(TEXT("Blueprint child instance"), Actor)) return false;
+	ON_SCOPE_EXIT { if (IsValid(Actor)) Actor->Destroy(); };
+	auto* FloatArray = FindFProperty<FArrayProperty>(Actor->GetClass(), TEXT("Singles"));
+	auto* DoubleArray = FindFProperty<FArrayProperty>(Actor->GetClass(), TEXT("Doubles"));
+	if (!TestTrue(TEXT("Inherited and local element types survive class compilation"), FloatArray && DoubleArray &&
+		FloatArray->Inner->IsA<FFloatProperty>() && DoubleArray->Inner->IsA<FDoubleProperty>())) return false;
+	auto& Singles = *FloatArray->ContainerPtrToValuePtr<TArray<float>>(Actor);
+	auto& Doubles = *DoubleArray->ContainerPtrToValuePtr<TArray<double>>(Actor);
+	Singles = {2.5f, 9.0f};
+	Doubles = {16777217.0, 11.0};
+	FCall ConstCall(Actor, TEXT("ReadConverted"));
+	ConstCall.Run();
+	if (!TestEqual(TEXT("Read-only conversion preserves the array size"), Doubles.Num(), 2)) return false;
+	TestEqual(TEXT("The temporary narrows the first element"), ConstCall.Ref<double>(), 16777216.0);
+	TestEqual(TEXT("Read-only conversion preserves the original"), Doubles[0], 16777217.0);
+	FCall Exact(Actor, TEXT("WriteExact"));
+	Exact.Run();
+	if (!TestEqual(TEXT("Exact call preserves the array size"), Singles.Num(), 2)) return false;
+	TestEqual(TEXT("Matching references write to the actual variable"), Singles[0], 3.75f);
+	TestEqual(TEXT("Exact call result"), Exact.Ref<double>(), 3.75);
+	Doubles = {2.5, 16777217.0};
+	FCall Converted(Actor, TEXT("WriteConverted"));
+	Converted.Run();
+	if (!TestEqual(TEXT("Write-back preserves the array size"), Doubles.Num(), 2)) return false;
+	AddInfo(FString::Printf(TEXT("ClingArrayPrecision const=%.10g exact=%.10g returned=%.10g source=%.10g tail=%.10g"),
+		ConstCall.Ref<double>(), Singles[0], Converted.Ref<double>(), Doubles[0], Doubles[1]));
+	TestEqual(TEXT("Converted call received valid single-precision data"), Converted.Ref<double>(), 3.75);
+	TestEqual(TEXT("A converted mutable input writes back to the caller"), Doubles[0], 3.75);
+	TestEqual(TEXT("The inverse array conversion also narrows untouched elements"), Doubles[1], 16777216.0);
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingPinRoundTripTest, "UECling.ScriptBlueprint.PinRoundTrip",

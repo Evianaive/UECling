@@ -9,6 +9,7 @@
 #include "K2Node_FunctionResult.h"
 #include "SKismetInspector.h"
 #include "Styling/AppStyle.h"
+#include "Styling/StyleColors.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SComboButton.h"
@@ -320,13 +321,15 @@ void SClingMethodForm::RebuildParameters()
 			FText Kind = bReturn ? LOCTEXT("Result", "Return") :
 				bOutput ? LOCTEXT("Output", "Output") : LOCTEXT("Input", "Input");
 			FString Cpp = Pin->PinName.ToString();
+			bool bWritesBack = false;
 			if (bValid)
 			{
 				if (bReturn) Cpp = Current.Type;
 				else if (const auto* Param = Current.Parameters.FindByPredicate([&](const auto& P) { return P.Name == Cpp; }))
 				{
 					Cpp = Param->Declaration(true);
-					if (Param->Mode == EClingParameterMode::InOut)
+					bWritesBack = Param->Mode == EClingParameterMode::InOut;
+					if (bWritesBack)
 						Kind = LOCTEXT("InOut", "Input by reference");
 				}
 			}
@@ -372,6 +375,14 @@ void SClingMethodForm::RebuildParameters()
 			const auto& Type = Pin->PinType;
 			if (Type.PinCategory == K2::PC_Real)
 				ParameterRows->AddSlot().AutoHeight().Padding(8, 4)[PrecisionPicker(Pin, false)];
+			if (bWritesBack && Type.IsArray() && Type.PinCategory == K2::PC_Real && Type.PinSubCategory == K2::PC_Float)
+			{
+				ParameterRows->AddSlot().AutoHeight().Padding(8, 2, 8, 4)
+				[
+					SNew(STextBlock).ColorAndOpacity(FStyleColors::Warning).AutoWrapText(true)
+					.Text(LOCTEXT("ArrayWriteBack", "Passing a double array here can round every element to float, even those the function leaves unchanged. Match the caller's precision to avoid this."))
+				];
+			}
 			if (Type.IsMap() && Type.PinValueType.TerminalCategory == K2::PC_Real)
 				ParameterRows->AddSlot().AutoHeight().Padding(8, 4)[PrecisionPicker(Pin, true)];
 			if (!bReturn)

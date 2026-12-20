@@ -785,6 +785,20 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 		return FClingStructDocument::Read(Asset, Document, Error) && TestEqual(TEXT("Lossless reflected method source"), Document, Text);
 	};
 	if (!Apply(*Parent, Base) || !Apply(*Child, Derived)) return false;
+	FString CaptureDir;
+	if (bReload && FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), CaptureDir))
+	{
+		auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+		if (!TestTrue(TEXT("Open the published derived struct"), Editors->OpenEditorForAsset(Child))) return false;
+		ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Child); };
+		auto* Toolkit = Editors->FindEditorForAsset(Child, false);
+		if (!Toolkit || Toolkit->GetEditorName() != TEXT("ClingScriptStructEditor")) return false;
+		auto* View = static_cast<FClingStructEditor*>(Toolkit);
+		View->Switch(true);
+		const auto Tab = View->ActiveTab.Pin();
+		if (!TestTrue(TEXT("Real derived struct with callable methods"), Tab.IsValid() && View->Code &&
+			ClingViewTest::Capture(Tab->GetContent(), CaptureDir, TEXT("struct-library.png")))) return false;
+	}
 	for (const auto& Bad : {
 		Derived.Replace(TEXT("const { return Adjusted"), TEXT("{ return Adjusted")),
 		Derived.Replace(TEXT("void Add("), TEXT("void Score(")),
