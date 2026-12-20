@@ -4,11 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
+import threading
 import time
 import traceback
 
@@ -16,6 +19,125 @@ from BuildIncremental import Build, MissingReadOnlyModule, digest, validate_name
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
 from CreateTypedProfile import create, discover_package
 from FileClone import FileClone, FileClonePool, MISSING_PCM
+
+
+def _open_comparison(name, _flags):
+    # Release the Windows handle as soon as the byte comparison ends.
+    import msvcrt
+    from BinaryUsn import kernel, open_read
+    handle = open_read(name, 1)  # FILE_SHARE_READ
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+
+
+class BinaryBytes:
+    """Keep a bounded set of immutable pages for compiler tools and PCMs in this service."""
+    block = 512 * 1024
+
+    def __init__(self, max_bytes, fallback):
+        self.max_bytes = max_bytes
+        self.fallback = fallback
+        self.entries = {}
+        self.used = 0
+        self.lock = threading.Lock()
+        self.last = set()
+        self.hits = self.misses = self.bypassed = self.compared = 0
+        self.peak = 0
+
+    def clear(self):
+        self.entries.clear()
+        self.last.clear()
+        self.used = 0
+
+    def begin(self):
+        # Called by the service between jobs, never while readers are running.
+        for key in tuple(self.entries):
+            if key not in self.last:
+                self.used -= self.entries.pop(key)[0]
+        self.last.clear()
+        self.hits = self.misses = self.bypassed = self.compared = 0
+
+    def read(self, path):
+        try:
+            with open(path, 'rb', buffering=0, opener=_open_comparison) as src:
+                info = os.fstat(src.fileno())
+                size = info.st_size
+                if stat.S_ISREG(info.st_mode) and 256 * 1024 <= size <= self.max_bytes:
+                    value = self._read(path, src, size)
+                    if value is not None:
+                        return value
+        except (OSError, MemoryError):
+            pass
+        with self.lock:
+            self.bypassed += 1
+        return self.fallback(path)
+
+    def _read(self, path, src, size):
+        with self.lock:
+            # Each key can have just one cached reader per request. Never evict
+            # a pending reader for another large candidate in the same job.
+            if path in self.last:
+                return None
+            self.last.add(path)
+            old = self.entries.pop(path, None)
+            if old is not None and old[0] != size:
+                self.used -= old[0]
+                old = None
+            if old is None:
+                if self.used + size > self.max_bytes:
+                    return None
+                self.used += size
+                self.peak = max(self.peak, self.used)
+
+        saved = False
+        try:
+            if old is not None:
+                if all(src.read(len(page)) == page for page in old[2]) and not src.read(1):
+                    with self.lock:
+                        self.entries[path] = old
+                        saved = True
+                        self.hits += 1
+                        self.compared += size
+                    return old[1]
+                # An equal prefix never licenses a different file. Keep a
+                # single owner and reread from offset zero on this handle.
+                old = None
+                src.seek(0)
+            pages = []
+            remaining = size
+            sha = hashlib.sha256()
+            while remaining:
+                amount = min(self.block, remaining)
+                data = src.read(amount)
+                if len(data) != amount:
+                    return None
+                sha.update(data)
+                pages.append(data)
+                remaining -= amount
+            if src.read(1):
+                return None
+            value = sha.hexdigest()
+            with self.lock:
+                self.entries[path] = (size, value, tuple(pages))
+                saved = True
+                self.misses += 1
+            return value
+        finally:
+            if not saved:
+                with self.lock:
+                    self.used -= size
+
+
+def comparison_cache():
+    # An optional RAM-for-CPU tradeoff on volumes with no usable journal.
+    # Zero and malformed settings disable it. Only automatic builds opt in.
+    value = os.environ.get("UECLING_BYTE_CACHE_MIB", "0")
+    if not re.fullmatch(r"[0-9]{1,4}", value) or not 0 < int(value) <= 1024:
+        return None
+    return BinaryBytes(int(value) * 1024 * 1024, digest)
 
 
 def compiler_slots():
@@ -73,6 +195,7 @@ class EditorBuild(TypedBuild):
         self.new_pcms = set()
         self.cached_pcms = set()
         self.pcm_check_seconds = 0.
+        self.byte_cache = None
         super().__init__(path, profile)
         self.report = self.note
         self.linker = None
@@ -101,17 +224,19 @@ class EditorBuild(TypedBuild):
 
     def _prime_binaries(self, paths, slots):
         # USN state and published hashes belong to the build thread.
-        # Only complete SHA-256 reads on independent paths may overlap.
+        # Only full content checks on independent paths may overlap.
         pending = []
         for path in paths:
             cached = self.binary_cache.digest(path, pending.append)
             if cached is not None:
                 self.hashes[str(path)] = cached
+        cache = getattr(self, "byte_cache", None)
+        read_digest = cache.read if cache else digest
         if len(pending) == 1:
-            self.hashes[str(pending[0])] = digest(pending[0])
+            self.hashes[str(pending[0])] = read_digest(pending[0])
         elif pending:
             with ThreadPoolExecutor(max_workers=min(slots, len(pending))) as pool:
-                values = list(pool.map(digest, pending))
+                values = list(pool.map(read_digest, pending))
             self.hashes.update((str(path), value) for path, value in zip(pending, values))
 
     def snapshot(self, paths):
@@ -242,7 +367,7 @@ class EditorBuild(TypedBuild):
         print(message, file=sys.stderr, flush=True)
 
 
-def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, scan_pool=None):
+def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, scan_pool=None, byte_cache=None):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -275,6 +400,9 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                 build.clone_registration = (build.overlap_registration and isinstance(parent, FileClonePool)
                                             and os.environ.get("UECLING_REGISTRATION_CLONE") != "off")
                 build.batch_reflection = True
+                if byte_cache and not serial:
+                    byte_cache.begin()
+                    build.byte_cache = byte_cache
                 build.track_resolved_native_headers = True
                 companion = profile.get("win64_typed_clone")
                 if (scan_pool and native_search and profile.get("win64_header_journal") is True
@@ -304,6 +432,10 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                 if not result["ok"]:
                     search.rollback()
                     build.note("Native search kept the last successful directory inventories and journal cursors.")
+            if build.byte_cache:
+                c = build.byte_cache
+                build.note(f"binary byte checks hits={c.hits} loaded={c.misses} skipped={c.bypassed} "
+                           f"bytes_checked={c.compared} bytes_held={c.used} peak={c.peak}")
             collect_diagnostics(build, result)
             result["built_actions"] = build.built_actions
             result["pcm_target"] = build.pcm_target
@@ -343,10 +475,14 @@ def serve(project, session, owner, fast):
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     request = session / "request"
+    byte_cache = comparison_cache()
+    last_job = time.monotonic()
     try:
         with file_parents() as parent, FileLinker() as linker, UhtHost() as uht_host, ScanPool() as scans:
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
+                    if byte_cache and byte_cache.used and time.monotonic() - last_job >= 120:
+                        byte_cache.clear()
                     time.sleep(0.015)
                     continue
                 job = request.read_text(encoding="utf-8-sig").strip()
@@ -355,7 +491,8 @@ def serve(project, session, owner, fast):
                     raise ValueError("Invalid job ID")
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
-                run_job(project, root, job, parent, fast, native_search, linker, uht_host, scans)
+                run_job(project, root, job, parent, fast, native_search, linker, uht_host, scans, byte_cache)
+                last_job = time.monotonic()
     finally:
         win.CloseHandle(handle)
 

@@ -4,6 +4,7 @@ Directory hits alone say nothing about contents. The UHT header batch uses
 independent cursors, identities of the files and checks of the bytes read.
 """
 from collections import defaultdict
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -129,7 +130,8 @@ class NativeSearch:
                     raise ValueError("Untracked public header")
         return guard
 
-    def owner(self, index, spelling):
+    def owner(self, index, spelling, *, reader=None):
+        query = index.owner if reader is None else partial(index.owner, reader=reader)
         key = index, spelling
         hit = self.get(key)
         if hit is not None:
@@ -138,13 +140,13 @@ class NativeSearch:
                 self.owners += 1
                 return hit.copy()
             self.partial_owners += 1
-            return index.owner(spelling, checked=checked, match=hit)
+            return query(spelling, checked=checked, match=hit)
 
         # Capture every cursor before probing any root. A missing journal
         # on the project volume does not invalidate independent engine roots.
         for drive in index.root_volumes:
             self.volume(drive)
-        result = index.owner(spelling)
+        result = query(spelling)
         guard = {}
         for drive, roots in index.root_volumes.items():
             if self.cursors[drive]:

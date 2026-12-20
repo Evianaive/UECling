@@ -19,6 +19,45 @@ class MissingPublicHeader(ValueError):
     """A valid relative spelling without a C++ public header match."""
 
 
+_PARALLEL_ROOTS = 256
+
+
+def _existing_headers(roots, path):
+    return [(root, header) for root in roots if (header := root / path).is_file()]
+
+
+def _public_files(roots, path, reader):
+    if reader is not None:
+        roots = tuple(roots)
+        if len(roots) >= _PARALLEL_ROOTS:
+            # Check both halves even when the first contains a match. Process
+            # results on the caller in root order, including any exceptions.
+            middle = len(roots) // 2
+            try:
+                second = reader.submit(_existing_headers, roots[middle:], path)
+            except RuntimeError:
+                pass  # The extra thread is optional. Use the caller below.
+            else:
+                yield from _existing_headers(roots[:middle], path)
+                yield from second.result()
+                return
+    for root in roots:
+        header = root / path
+        if header.is_file():
+            yield root, header
+
+
+def _module_owners(index, missing, search, slots):
+    if not search:
+        return [index.owner(name) for name in missing]
+    if slots <= 1 or len(index.roots) < _PARALLEL_ROOTS:
+        return [search.owner(index, name) for name in missing]
+    # scan_nodes has joined every compiler. The search owns all journal
+    # updates. Its helper can only read paths and is lazy on a journal hit.
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        return [search.owner(index, name, reader=reader) for name in missing]
+
+
 class ModuleIndex:
     def __init__(self, target, manifest):
         if target["Platform"] != "Win64" or target["Configuration"] != "Development":
@@ -58,7 +97,7 @@ class ModuleIndex:
                 for name in binary["Modules"]:
                     self.binaries[name] = Path(binary["File"])
 
-    def owner(self, spelling, *, checked=(), match=None):
+    def owner(self, spelling, *, checked=(), match=None, reader=None):
         """Never choose between two public headers by incidental JSON order."""
         path = Path(spelling)
         if path.anchor or ".." in path.parts:
@@ -70,11 +109,8 @@ class ModuleIndex:
         # interval was validated. Search *all* remaining roots for conflicts.
         roots = self.roots if not checked else (
             root for drive, paths in self.root_volumes.items() if drive not in checked for root in paths)
-        for root in roots:
+        for root, file in _public_files(roots, path, reader):
             names = self.roots[root]
-            file = root / path
-            if not file.is_file():
-                continue
             actual = self.headers.get(file)
             for name in names:
                 if actual is None or actual == name:
@@ -648,7 +684,9 @@ def resolve_modules(build, plan, write_response, dependency_names):
         else:
             items, missing = [], unresolved_names(dependency_names(scan["dependencies"]))
         search = getattr(build, "native_search", None)
-        items.extend(search.owner(index, n) if search else index.owner(n) for n in missing)
+        if missing:
+            slots = getattr(build, "scan_jobs", 1) if automatic else 1
+            items.extend(_module_owners(index, missing, search, slots))
         items = list({Path(item["header"]): item for item in items}.values())
         selected = list(dict.fromkeys(item["module"] for item in items))
         index.expand(node, selected, native_search=search, cache=build.cache)
