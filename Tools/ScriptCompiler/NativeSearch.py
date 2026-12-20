@@ -36,7 +36,7 @@ class NativeSearch:
         self.old_paths, self.paths = self.paths, {}
         self.deltas = {}
         self.info = {}
-        self.owners = self.roots = self.scans = 0
+        self.owners = self.partial_owners = self.roots = self.scans = 0
         self.resolutions = 0
 
     def rollback(self):
@@ -114,33 +114,49 @@ class NativeSearch:
         self.records[key] = guard, result
         return result
 
+    def _guard_matches(self, roots, spelling):
+        parent = Path(spelling).parent
+        guard = self.guard(root / parent for root in roots)
+        # A dangling symlink could become a competing match when a
+        # different directory changes. Never cache such a volume.
+        for root in roots:
+            if self.directory_id(root / parent):
+                try:
+                    info = (root / spelling).stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if info.st_reparse_tag:
+                    raise ValueError("Untracked public header")
+        return guard
+
     def owner(self, index, spelling):
         key = index, spelling
         hit = self.get(key)
         if hit is not None:
-            self.owners += 1
-            return hit.copy()
-        # Start the journal interval before checking *any* candidate. This
-        # includes absent files, since a second match must cause ambiguity.
-        for drive in {path.drive for path in index.roots}:
+            checked = self.records[key][0]
+            if checked.keys() == index.root_volumes.keys():
+                self.owners += 1
+                return hit.copy()
+            self.partial_owners += 1
+            return index.owner(spelling, checked=checked, match=hit)
+
+        # Capture every cursor before probing any root. A missing journal
+        # on the project volume does not invalidate independent engine roots.
+        for drive in index.root_volumes:
             self.volume(drive)
         result = index.owner(spelling)
-        try:
-            parent = Path(spelling).parent
-            guard = self.guard(root / parent for root in index.roots)
-            # A dangling symlink could become a competing match when a
-            # different directory changes. Do not retain such an answer.
-            for root in index.roots:
-                if self.directory_id(root / parent):
-                    try:
-                        info = (root / spelling).stat(follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    if info.st_reparse_tag:
-                        return result
-            self.records[key] = guard, result.copy()
-        except (OSError, ValueError):
-            pass
+        guard = {}
+        for drive, roots in index.root_volumes.items():
+            if self.cursors[drive]:
+                try:
+                    guard.update(self._guard_matches(roots, spelling))
+                except (OSError, ValueError):
+                    pass
+        if guard:
+            # A negative result for the guarded roots matters just as much
+            # as a positive one. Never retain the winner on an untracked drive.
+            match = result.copy() if Path(result["header"]).drive in guard else {}
+            self.records[key] = guard, match
         return result
 
     def resolved_directory(self, path, cache):
@@ -182,7 +198,12 @@ class UhtHeaders:
 
     def reusable(self):
         self.watch.begin()
-        return self.watch.get("headers") or {}
+        # A group is a complete set for one volume. All other files
+        # continue through ordinary hashing, including at final verification.
+        good = {}
+        for drive in self.watch.old:
+            good.update(self.watch.get(drive) or {})
+        return good
 
     @staticmethod
     def _read(path, expected, volume, tracked):
@@ -211,17 +232,38 @@ class UhtHeaders:
         if self.reusable() == expected:
             return True
         self.watch.records.clear()
-        if len(expected) <= 32768:
-            try:
-                paths = [(Path(k), v) for k, v in expected.items()]
-                guard = self.watch.guard({p.parent for p, _ in paths})
-                for p, value in paths:
-                    if not self._read(p, value, self.watch.cursors[p.drive][2], guard[p.drive][0]):
+
+        def matches(items):
+            return all(hashlib.sha256(Path(k).read_bytes()).hexdigest() == v for k, v in items.items())
+
+        if len(expected) > 32768:
+            return matches(expected)
+        groups = defaultdict(dict)
+        for name, value in expected.items():
+            groups[Path(name).drive][name] = value
+
+        # Preserve only groups with exactly the requested names and digests.
+        # Never trust a partial match inside one group's journal interval.
+        tracked = {}
+        for drive, files in groups.items():
+            if self.watch.get(drive) != files:
+                self.watch.records.pop(drive, None)
+                try:
+                    guard = self.watch.guard({Path(k).parent for k in files})
+                    volume = self.watch.cursors[drive][2]
+                    for name, value in files.items():
+                        if not self._read(Path(name), value, volume, guard[drive][0]):
+                            self.watch.records.clear()
+                            return False
+                    self.watch.records[drive] = guard, files
+                except (OSError, ValueError, struct.error):
+                    if not matches(files):
+                        self.watch.records.clear()
                         return False
-                self.watch.records["headers"] = guard, expected.copy()
-                # Also check changes during this multi-file read.
-                if self.reusable() == expected:
-                    return True
-            except (OSError, ValueError, struct.error):
-                self.watch.records.clear()
-        return all(hashlib.sha256(Path(k).read_bytes()).hexdigest() == v for k, v in expected.items())
+                    continue
+            tracked.update(files)
+        # A file on one volume can change while we read another volume.
+        if tracked and self.reusable() != tracked:
+            self.watch.records.clear()
+            return matches(expected)
+        return True

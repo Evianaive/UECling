@@ -99,30 +99,48 @@ class EditorBuild(TypedBuild):
         self.pcm_check_seconds += time.perf_counter() - start
         return value
 
+    def _prime_binaries(self, paths, slots):
+        # USN state and published hashes belong to the build thread.
+        # Only complete SHA-256 reads on independent paths may overlap.
+        pending = []
+        for path in paths:
+            cached = self.binary_cache.digest(path, pending.append)
+            if cached is not None:
+                self.hashes[str(path)] = cached
+        if len(pending) == 1:
+            self.hashes[str(pending[0])] = digest(pending[0])
+        elif pending:
+            with ThreadPoolExecutor(max_workers=min(slots, len(pending))) as pool:
+                values = list(pool.map(digest, pending))
+            self.hashes.update((str(path), value) for path, value in zip(pending, values))
+
+    def snapshot(self, paths):
+        # An automatic scan key includes the two compiler executables and
+        # their paired library. A project on a volume without a journal must
+        # read all three even when the engine has a continuous journal.
+        scanner = getattr(self, "scan_executable", None)
+        if (scanner and self.binary_cache and self.stage == "modules" and self.scan_jobs > 1
+                and str(scanner) not in self.hashes):
+            paths = tuple(paths)
+            tools = (self.worker, self.worker.with_name("clangCppInterOp.dll"), scanner)
+            if all(path in self.binary_paths and path in paths for path in tools):
+                missing = [path for path in dict.fromkeys(tools) if str(path) not in self.hashes]
+                if len(missing) > 1:
+                    self._prime_binaries(missing, min(3, self.scan_jobs))
+        return super().snapshot(paths)
+
     def unchanged(self, previous):
-        # Keep all USN and cache state on the owner thread. On volumes without
-        # a readable journal, independent immutable PCMs still need their full
-        # SHA-256. Only the fallback reads run in parallel, once per job.
         slots = getattr(self, "scan_jobs", 1) - 1  # reserve the registration worker
         if slots > 1 and self.binary_cache:
             names = [key for key in previous if key.endswith(".pcm") and key not in self.hashes]
             if len(names) > 1:
                 start = time.perf_counter()
-                pending = []
-                for name in names:
-                    path = Path(name)
-                    if not path.is_relative_to(self.cache / "pcm") or ".." in path.parts:
-                        continue
-                    cached = self.binary_cache.digest(path, pending.append)
-                    if cached is not None:
-                        self.hashes[name] = cached
-                if pending:
-                    try:
-                        with ThreadPoolExecutor(max_workers=min(slots, len(pending))) as pool:
-                            for path, value in zip(pending, pool.map(digest, pending)):
-                                self.hashes[str(path)] = value
-                    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-                        return False
+                paths = [path for name in names if (path := Path(name)).is_relative_to(self.cache / "pcm")
+                         and ".." not in path.parts]
+                try:
+                    self._prime_binaries(paths, slots)
+                except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                    return False
                 self.pcm_check_seconds += time.perf_counter() - start
         return super().unchanged(previous)
 
@@ -281,7 +299,8 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             if build.native_search:
                 search = build.native_search
                 build.note(f"native search inventory_hits={search.roots} scanned={search.scans} "
-                           f"owner_hits={search.owners} checked_paths={search.resolutions}")
+                           f"owner_hits={search.owners} checked_paths={search.resolutions}"
+                           + (f" partial_owner_hits={search.partial_owners}" if search.partial_owners else ""))
                 if not result["ok"]:
                     search.rollback()
                     build.note("Native search kept the last successful directory inventories and journal cursors.")

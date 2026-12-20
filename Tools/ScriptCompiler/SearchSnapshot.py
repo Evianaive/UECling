@@ -109,11 +109,20 @@ def _decode(raw, build, index, stamp):
         paths[name, build.cache] = root
     drives = {p.drive for p in index.roots}
     for spelling, masks, match in owners:
-        header, relative = Path(match["header"]), Path(spelling)
-        if not relative.name or relative.anchor or ".." in relative.parts:
-            raise ValueError("Invalid include name")
+        relative = Path(spelling)
+        if (not relative.name or relative.anchor or ".." in relative.parts or
+                not isinstance(masks, dict) or not set(masks) <= drives):
+            raise ValueError("Invalid include name or volume")
+        if match == {}:
+            if set(masks) == drives:
+                raise ValueError("Missing header owner")
+            # Only the covered volumes reported no match. The owner must
+            # still be looked up on every other volume, even on a cache hit.
+            records[index, spelling] = guard(masks), {}
+            continue
+        header = Path(match["header"])
         parent = header.parents[len(relative.parts) - 1]
-        if (set(masks) != drives or parent / relative != header or match["module"] not in index.roots[parent]
+        if (header.drive not in masks or parent / relative != header or match["module"] not in index.roots[parent]
                 or match["include"] != spelling.replace("\\", "/") or match["uht"] != (header in index.headers)):
             raise ValueError("Invalid header owner")
         records[index, spelling] = guard(masks), match

@@ -49,19 +49,29 @@ class ModuleIndex:
                     self.roots.setdefault(root, set()).add(name)
                     if root.name in {"Public", "Classes"} and root.parent == Path(module["Directory"]):
                         self.native_roots.setdefault(root, set()).add(name)
+        self.root_volumes = {}
+        for root in self.roots:
+            self.root_volumes.setdefault(root.drive, []).append(root)
         self.binaries = {}
         for binary in target["Binaries"]:
             if binary["Type"] == "DynamicLinkLibrary":
                 for name in binary["Modules"]:
                     self.binaries[name] = Path(binary["File"])
 
-    def owner(self, spelling):
+    def owner(self, spelling, *, checked=(), match=None):
         """Never choose between two public headers by incidental JSON order."""
         path = Path(spelling)
         if path.anchor or ".." in path.parts:
             raise ValueError(f"Unresolved non-module include: {spelling}")
         hits = {}
-        for root, names in self.roots.items():
+        if match:
+            hits[match["module"], Path(match["header"])] = match["uht"]
+        # A cached hit (or miss) covers only the drives whose complete
+        # interval was validated. Search *all* remaining roots for conflicts.
+        roots = self.roots if not checked else (
+            root for drive, paths in self.root_volumes.items() if drive not in checked for root in paths)
+        for root in roots:
+            names = self.roots[root]
             file = root / path
             if not file.is_file():
                 continue

@@ -191,6 +191,82 @@ class BuildOwnershipTests(unittest.TestCase):
         self.assertEqual(seen, ["a", "cached", "b"])
         self.assertEqual(published, ["a", "b"])
 
+    def test_scanner_snapshot_hashes_uncached_tools_together(self):
+        from threading import Barrier
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+        editor.current_stage, editor.scan_jobs, editor.hashes = "modules", 4, {}
+        tools = [root / key for key in ("Compiler.exe", "clangCppInterOp.dll", "Companion.exe")]
+        editor.worker, editor.scan_executable = tools[0], tools[2]
+        editor.binary_paths = set(tools)
+        for i, path in enumerate(tools):
+            path.write_bytes(bytes([i]) * 100)
+        expected = {str(p): BuildIncremental.digest(p) for p in tools}
+        owner = get_ident()
+        seen = []
+        barrier = Barrier(2, timeout=8)
+
+        def check(path, fallback):
+            self.assertEqual(get_ident(), owner)
+            return expected[str(path)] if path == tools[0] else fallback(path)
+
+        def read(path):
+            self.assertNotEqual(get_ident(), owner)
+            seen.append(path)
+            barrier.wait()
+            return BuildIncremental.digest(path)
+
+        editor.binary_cache = unittest.mock.Mock()
+        editor.binary_cache.digest.side_effect = check
+        with patch.object(TypedBuildService, "digest", side_effect=read):
+            self.assertEqual(editor.snapshot(iter([*tools, *tools])), expected)
+            self.assertEqual(editor.snapshot(tools), expected)
+        self.assertCountEqual(seen, tools[1:])
+        self.assertEqual(editor.binary_cache.digest.call_count, 3)
+        editor.hashes.clear()
+        stamp = tools[-1].stat()
+        tools[-1].write_bytes(b"z" * 100)
+        os.utime(tools[-1], ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertNotEqual(editor.snapshot(tools), expected)
+
+    def test_scanner_snapshot_never_fills_missing_files_or_commits_partial_hashes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+        editor.current_stage, editor.scan_jobs, editor.hashes = "modules", 4, {}
+        tools = [root / key for key in ("Compiler.exe", "clangCppInterOp.dll", "Companion.exe")]
+        editor.worker, editor.scan_executable = tools[0], tools[2]
+        editor.binary_paths = set(tools)
+        editor.binary_cache = unittest.mock.Mock()
+        editor.binary_cache.digest.side_effect = lambda path, fallback: fallback(path)
+        for path in tools[:2]:
+            path.write_bytes(b"ok")
+        with self.assertRaises(FileNotFoundError):
+            editor.snapshot(tools)
+        self.assertEqual(editor.hashes, {})
+        # With one file requested, do not probe the other, missing tools.
+        self.assertEqual(editor.snapshot(tools[:1]), {str(tools[0]): BuildIncremental.digest(tools[0])})
+        editor.hashes.clear()
+        tools[-1].write_bytes(b"fixed")
+        expected = {str(p): BuildIncremental.digest(p) for p in tools}
+        with patch.object(TypedBuildService, "ThreadPoolExecutor", side_effect=AssertionError):
+            editor.scan_jobs = 1
+            self.assertEqual(editor.snapshot(tools), expected)
+            editor.hashes.clear()
+            editor.current_stage, editor.scan_jobs = "generate", 4
+            self.assertEqual(editor.snapshot(tools), expected)
+
+    def test_scanner_snapshot_all_journal_hits_skip_executor(self):
+        editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+        editor.current_stage, editor.scan_jobs, editor.hashes = "modules", 4, {}
+        tools = [Path(k) for k in ("Compiler.exe", "clangCppInterOp.dll", "Companion.exe")]
+        editor.worker, editor.scan_executable = tools[0], tools[2]
+        editor.binary_paths = set(tools)
+        editor.binary_cache = unittest.mock.Mock()
+        editor.binary_cache.digest.side_effect = lambda path, fallback: str(path)
+        with patch.object(TypedBuildService, "ThreadPoolExecutor", side_effect=AssertionError):
+            self.assertEqual(editor.snapshot(tools), {str(p): str(p) for p in tools})
+        self.assertEqual(editor.binary_cache.digest.call_count, 3)
+
     def test_parallel_fallback_still_checks_every_pcm(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "pcm").mkdir()
