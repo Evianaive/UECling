@@ -13,6 +13,8 @@
 
 #include "Asset/ClingNotebookAssetTypeActions.h"
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
+#include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingStructEditor.h"
 #include "Asset/ClingTypedScriptAssetTypeActions.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "AssetToolsModule.h"
@@ -52,6 +54,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogClingStartupMap, Log, All);
 DEFINE_LOG_CATEGORY_STATIC(LogClingScriptReinstance, Log, All);
 
 FDelegateHandle StartupMapLoadHandle;
+FDelegateHandle BeforeScriptPlayHandle;
 TUniquePtr<FAutoConsoleCommand> ScriptCacheReinstanceCommand;
 const FName CachedScriptPackage(TEXT("/Script/UEClingCachedScripts"));
 
@@ -446,10 +449,13 @@ void FClingEditorModule::StartupModule()
 			TEXT("Apply a staged UECling script class layout by generation ID. Without an ID, use the published index."),
 			FConsoleCommandWithArgsDelegate::CreateStatic(&ReinstanceScriptCache));
 	}
+	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddStatic(&FClingScriptDocument::BeforePlay);
 	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
 	FClingCodeEditorStyle::Initialize();
 	
 	FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
+	PropertyModule.RegisterCustomClassLayout("MyTestInterpreter", FOnGetDetailCustomizationInstance::CreateStatic(&FClingSnippetDetails::MakeInstance));
+	PropertyModule.RegisterCustomClassLayout("K2Node_ExecuteCppScript", FOnGetDetailCustomizationInstance::CreateStatic(&FClingSnippetDetails::MakeInstance));
 	PropertyModule.RegisterCustomPropertyTypeLayout("CodeString", FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FCodeStringCustomization::MakeInstance));
 	PropertyModule.RegisterCustomPropertyTypeLayout("ClingFunctionSignature", FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FClingFunctionSignatureCustomization::MakeInstance));
 
@@ -478,11 +484,15 @@ void FClingEditorModule::ShutdownModule()
 	ScriptCacheReinstanceCommand.Reset();
 	FEditorDelegates::OnEditorLoadDefaultStartupMap.Remove(StartupMapLoadHandle);
 	StartupMapLoadHandle.Reset();
+	FEditorDelegates::PreBeginPIE.Remove(BeforeScriptPlayHandle);
+	BeforeScriptPlayHandle.Reset();
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
 	UnregisterAssetActions();
 	FPropertyEditorModule* PropertyModule = FModuleManager::GetModulePtr<FPropertyEditorModule>("PropertyEditor");
 	if (PropertyModule)
 	{
+		PropertyModule->UnregisterCustomClassLayout("MyTestInterpreter");
+		PropertyModule->UnregisterCustomClassLayout("K2Node_ExecuteCppScript");
 		PropertyModule->UnregisterCustomPropertyTypeLayout("CodeString");
 		PropertyModule->UnregisterCustomPropertyTypeLayout("ClingFunctionSignature");
 	}
@@ -518,6 +528,10 @@ void FClingEditorModule::RegisterAssetActions()
 	TSharedPtr<IAssetTypeActions> ScriptBlueprintAction = MakeShareable(new FClingScriptBlueprintAssetTypeActions);
 	AssetTools.RegisterAssetTypeActions(ScriptBlueprintAction.ToSharedRef());
 	RegisteredAssetActions.Add(ScriptBlueprintAction);
+
+	TSharedRef<IAssetTypeActions> StructAction = MakeShared<FClingStructActions>();
+	AssetTools.RegisterAssetTypeActions(StructAction);
+	RegisteredAssetActions.Add(StructAction);
 
 	TSharedRef<IAssetTypeActions> TypedScriptAction = MakeShared<FClingTypedScriptAssetTypeActions>();
 	AssetTools.RegisterAssetTypeActions(TypedScriptAction);

@@ -12,6 +12,8 @@ struct FSource
 	TArray<uint8> SavedBytes;
 	bool bExists = false;
 
+	// Ownership follows the saved file even if a draft removes its stamp.
+	bool IsStructMirror() const;
 	bool IsModified() const { return !Text.Equals(SavedText, ESearchCase::CaseSensitive); }
 	bool IsInlineFragment() const { return RelativePath.EndsWith(TEXT(".inl")); }
 };
@@ -21,5 +23,6 @@ bool IsScriptSourceFile(const FString& Path);
 TArray<FString> FindScriptSourceFiles(const FString& Directory);
 bool LoadSource(const FString& RelativePath, FSource& OutSource, FText& OutError);
 bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& OutError, bool bActor);
-bool SaveSources(TArray<FSource>& Sources, FText& OutError);
+enum class ESourceWriter { Editor, ScriptStruct };
+bool SaveSources(TArray<FSource>& Sources, FText& OutError, ESourceWriter Writer = ESourceWriter::Editor);
 }

@@ -3,7 +3,6 @@
 #include "Asset/ClingTypedScriptAsset.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingSourceAccess.h"
-#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Framework/Text/TextLayout.h"
@@ -15,7 +14,7 @@
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "PropertyEditorModule.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Styling/AppStyle.h"
 #include "UObject/Package.h"
 #include "Widgets/Docking/SDockTab.h"
@@ -32,7 +31,6 @@
 #include "Widgets/Text/SMultiLineEditableText.h"
 #include "Asset/ClingCppEditorHost.h"
 #include "Asset/ClingScriptIncludes.h"
-#include "Features/IModularFeatures.h"
 #include "HAL/PlatformProcess.h"
 #include "Containers/Ticker.h"
 
@@ -108,35 +106,21 @@ void FClingTypedScriptEditor::UnregisterTabSpawners(const TSharedRef<FTabManager
 
 TSharedRef<SWidget> FClingTypedScriptEditor::CreateCodeView()
 {
-	const auto Providers = IModularFeatures::Get().GetModularFeatureImplementations<IHostedCppEditorProvider>(
-		IHostedCppEditorProvider::FeatureName());
-	if (Providers.Num() == 1 && !FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor")))
-	{
-		TSharedRef<FCppEditorHost> Callbacks = MakeShared<FCppEditorHost>();
-		Callbacks->OnTextChanged.BindSP(this, &FClingTypedScriptEditor::OnSourceTextChanged);
-		Callbacks->HasUnsavedChanges.BindSP(this, &FClingTypedScriptEditor::HasSourceEdits);
-		Callbacks->OnSave.BindSP(this, &FClingTypedScriptEditor::SaveEditedAsset);
-		Callbacks->OnKeyDown.BindSP(this, &FClingTypedScriptEditor::OnEditorKey);
-		Callbacks->OnNavigate.BindSP(this, &FClingTypedScriptEditor::NavigateToSource);
-		Callbacks->HiddenPrefix.BindSP(this, &FClingTypedScriptEditor::GetHiddenPrefix);
-		Callbacks->ExpandIncludes.BindSP(this, &FClingTypedScriptEditor::ExpandIncludes);
-		FString Clice;
-		FParse::Value(FCommandLine::Get(), TEXT("Clice="), Clice);
-		const FString Workspace = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/FileScripts"));
-		CppEditor = Providers[0]->CreateEditor(Workspace, Clice, Callbacks);
-		SourceEditor = CppEditor->GetTextWidget();
-		return CppEditor->GetWidget();
-	}
-	TSharedRef<SCppMultiLineEditableTextBox> Basic = SNew(SCppMultiLineEditableTextBox)
-		.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForSource())
-		.AutoWrapText(false)
-		.ClearKeyboardFocusOnCommit(false)
-		.OnKeyDownHandler(this, &FClingTypedScriptEditor::OnEditorKey)
-		.IsReadOnly_Lambda([this] { return !Sources.IsValidIndex(SelectedSource); })
-		.HintText(LOCTEXT("SourceHint", "Choose a source file or set its project-relative path in Details."))
-		.OnTextChanged(this, &FClingTypedScriptEditor::OnSourceTextChanged);
-	SourceEditor = Basic->GetTextWidget();
-	return Basic;
+	TSharedRef<FCppEditorHost> Callbacks = MakeShared<FCppEditorHost>();
+	Callbacks->OnTextChanged.BindSP(this, &FClingTypedScriptEditor::OnSourceTextChanged);
+	Callbacks->HasUnsavedChanges.BindSP(this, &FClingTypedScriptEditor::HasSourceEdits);
+	Callbacks->OnSave.BindSP(this, &FClingTypedScriptEditor::SaveEditedAsset);
+	Callbacks->OnKeyDown.BindSP(this, &FClingTypedScriptEditor::OnEditorKey);
+	Callbacks->OnNavigate.BindSP(this, &FClingTypedScriptEditor::NavigateToSource);
+	Callbacks->HiddenPrefix.BindSP(this, &FClingTypedScriptEditor::GetHiddenPrefix);
+	Callbacks->ExpandIncludes.BindSP(this, &FClingTypedScriptEditor::ExpandIncludes);
+	auto View = SNew(SClingCodeEditor)
+		.FileHost(Callbacks)
+		.IsReadOnly_Lambda([this] { return !Sources.IsValidIndex(SelectedSource) || Sources[SelectedSource].IsStructMirror(); })
+		.HintText(LOCTEXT("SourceHint", "Choose a source file or set its project-relative path in Details."));
+	CppEditor = View->GetHosted();
+	SourceEditor = View->GetTextWidget();
+	return View;
 }
 
 bool FClingTypedScriptEditor::NavigateToSource(const FString& Path, int32 Line, int32 Column)
@@ -148,14 +132,7 @@ bool FClingTypedScriptEditor::NavigateToSource(const FString& Path, int32 Line, 
 		Navigate(FTextLocation(FMath::Max(Line, 0), FMath::Max(Column, 0)));
 		return true;
 	}
-	const FString Extension = FPaths::GetExtension(Path).ToLower();
-	if ((Extension == TEXT("h") || Extension == TEXT("hpp") || Extension == TEXT("cpp") || Extension == TEXT("inl")) &&
-		FPaths::FileExists(Path))
-	{
-		FClingSourceAccessModule::EnsureFileOpenInIDE(Path, FMath::Max(0, Line) + 1);
-		return true;
-	}
-	return false;
+	return SClingCodeEditor::OpenExternalSource(Path, Line, Column);
 }
 
 TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
@@ -554,6 +531,11 @@ void FClingTypedScriptEditor::RefreshFileTabs()
 				SNew(STextBlock).Text_Lambda([this, Index]
 				{
 					const ClingTypedScriptAssets::FSource& Source = Sources[Index];
+					if (Source.IsStructMirror())
+					{
+						return FText::Format(LOCTEXT("GeneratedTab", "{0} (Script Struct, read-only)"),
+							FText::FromString(FPaths::GetCleanFilename(Source.RelativePath)));
+					}
 					return FText::FromString(FPaths::GetCleanFilename(Source.RelativePath) +
 						(Conflicts.Contains(Source.RelativePath) ? TEXT(" !") : Source.IsModified() ? TEXT(" *") : TEXT("")));
 				})
@@ -599,6 +581,11 @@ void FClingTypedScriptEditor::SelectSource(int32 Index)
 				CppEditor->ShowHostBuffer(FString(), FString(), FString());
 			}
 			SourceEditor = CppEditor->GetTextWidget();
+			// Hosted.v1 exposes the active widget, but no per-file read-only attribute.
+			if (SourceEditor)
+			{
+				SourceEditor->SetIsReadOnly(!Sources.IsValidIndex(SelectedSource) || Sources[SelectedSource].IsStructMirror());
+			}
 		}
 		else
 		{
@@ -645,6 +632,7 @@ void FClingTypedScriptEditor::OnSourceTextChanged(const FText& Text)
 {
 	if (bSyncingText || !Sources.IsValidIndex(SelectedSource)) return;
 	auto& File = Sources[SelectedSource];
+	if (File.IsStructMirror()) return;
 	// A whole-file paste into a folded view can already contain the preamble.
 	// In this case expose it for editing instead of prepending a second copy.
 	const FString Visible = Text.ToString();

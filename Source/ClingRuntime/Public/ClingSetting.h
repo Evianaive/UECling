@@ -47,6 +47,9 @@ struct FClingPCHProfile
 	UPROPERTY(EditAnywhere, Config, Category = "PCH", meta = (ClampMin = "0", ClampMax = "10"))
 	int32 PoolSize = 1;
 
+	/** Append the profile's headers without requiring a compiled PCH. */
+	CLINGRUNTIME_API void AppendIncludeDirectives(TArray<FString>& Lines, bool bIncludeSlate) const;
+
 	/** Get the PCH header file path for this profile */
 	FString GetPCHHeaderPath(bool bForNativeArtifact = false) const;
 
@@ -188,6 +191,8 @@ public:
 	const FClingPCHProfile& GetProfile(FName ProfileName) const;
 
 	static FString GetGlobalBuildDefinsPath();
+	/** Native module definitions and common includes for source analysis only. */
+	FString GetEditorCommonHeader() const;
 	void RefreshIncludePaths();
 	
 	void AppendCompileArgs(TArray<FString>& InOutCompileArgs);

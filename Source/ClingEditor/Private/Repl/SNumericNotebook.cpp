@@ -6,8 +6,8 @@
 #include "ClingRuntime.h"
 #include "ClingSetting.h"
 #include "Async/Async.h"
-#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "ClingSemanticInfoProvider.h"
+#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 
 #include "Styling/CoreStyle.h"
 #include "Framework/Application/SlateApplication.h"
@@ -25,9 +25,61 @@
 #include "Styling/AppStyle.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Engine/Engine.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Widgets/Images/SThrobber.h"
 #include "Widgets/Input/SCheckBox.h"
+
+namespace
+{
+	// The inline editor and the details panel represent the same logical cell.
+	// Resolve its identity again after cell insertions or deletions.
+	struct FCellSource
+	{
+		TWeakObjectPtr<UClingNotebook> Notebook;
+		FGuid Id;
+		int32 Index;
+
+		FString Key() const { return GetPathNameSafe(Notebook.Get()) + TEXT("/") + Id.ToString(); }
+
+		const FClingNotebookCellData* Get() const
+		{
+			if (!Notebook.IsValid() || !Notebook->Cells.IsValidIndex(Index)) return nullptr;
+			const auto& Cell = Notebook->Cells[Index];
+			return Cell.CellId == Id ? &Cell : nullptr;
+		}
+
+		TAttribute<FText> Text(FClingNotebookCellData* UnboundCell = nullptr) const
+		{
+			return TAttribute<FText>::CreateLambda([Source = *this, UnboundCell, Cached = FText::GetEmpty()]() mutable
+			{
+				const auto* Data = UnboundCell ? UnboundCell : Source.Get();
+				if (!Data) return FText::GetEmpty();
+				if (!Cached.ToString().Equals(Data->Content, ESearchCase::CaseSensitive))
+					Cached = FText::FromString(Data->Content);
+				return Cached;
+			});
+		}
+
+		SClingCodeEditor::FBuildContext Context() const
+		{
+			return SClingCodeEditor::FBuildContext::CreateLambda([Source = *this](FString& Before, FString&)
+			{
+				const auto* Cell = Source.Get();
+				if (!Cell) return;
+				const auto* Book = Source.Notebook.Get();
+				TArray<FString> Headers{TEXT("#include \"CoreMinimal.h\"")};
+				GetDefault<UClingSetting>()->GetProfile(Book->PCHProfile).AppendIncludeDirectives(Headers, true);
+				Before = FString::Join(Headers, TEXT("\n")) + TEXT("\n");
+				if (Cell->bStandaloneWorker) return;
+				for (int32 I = 0; I < Source.Index; ++I)
+				{
+					const auto& Previous = Book->Cells[I];
+					if (!Previous.bStandaloneWorker) Before += Previous.Content + TEXT("\n");
+				}
+			});
+		}
+	};
+}
 
 void SClingNotebookCell::Construct(const FArguments& InArgs)
 {
@@ -58,9 +110,8 @@ void SClingNotebookCell::UpdateCellUI()
 		return;
 	}
 
-	CodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(
-		FSyntaxTextStyle::GetSyntaxTextStyle(), NotebookAsset ? NotebookAsset->SemanticInfoProvider :
-		*FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider());
+	const FCellSource Source{NotebookAsset, CellData->CellId, CellIndex};
+	CodeMarshaller.Reset();
 
 	ChildSlot
 	[
@@ -258,17 +309,25 @@ void SClingNotebookCell::UpdateCellUI()
 			.AutoHeight()
 			.Padding(0, 2)
 			[
-				SAssignNew(CodeTextBox, SCppMultiLineEditableTextBox)
-				.Marshaller(CodeMarshaller)
-				.Text(FText::FromString(CellData->Content))
+				SAssignNew(CodeTextBox, SClingCodeEditor)
+				.DocumentKey(Source.Key())
+				.BuildContext(Source.Context())
+				.Compact(true)
+				.CreateBasicMarshaller_Lambda([this]() -> TSharedPtr<ITextLayoutMarshaller>
+				{
+					CodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(FSyntaxTextStyle::GetSyntaxTextStyle(),
+						NotebookAsset ? NotebookAsset->SemanticInfoProvider : *FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider());
+					return CodeMarshaller;
+				})
+				.Text(Source.Text(NotebookAsset ? nullptr : CellData))
 				//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
-				.OnTextChanged(this, &SClingNotebookCell::OnCodeTextChanged)
+				.OnTextChanged(this, &SClingNotebookCell::OnCodeTextChanged, Source.Id)
 				.Visibility_Lambda([this]() { 
 					const bool bShowInline = NotebookAsset ? NotebookAsset->bShowCodeInline : true;
 					return (bShowInline && CellData->bIsExpanded) ? EVisibility::Visible : EVisibility::Collapsed; 
 				})
-				.IsReadOnly_Lambda([this]() {
-					return NotebookAsset ? NotebookAsset->IsCellReadOnly(CellIndex) : false;
+				.IsReadOnly_Lambda([Source, bBound = NotebookAsset != nullptr]() {
+					return bBound && (!Source.Get() || Source.Notebook->IsCellReadOnly(Source.Index));
 				})
 			]
 			
@@ -404,10 +463,12 @@ FReply SClingNotebookCell::OnToggleExpandClicked()
 	return FReply::Handled();
 }
 
-void SClingNotebookCell::OnCodeTextChanged(const FText& InText)
+void SClingNotebookCell::OnCodeTextChanged(const FText& InText, FGuid ExpectedId)
 {
 	if (NotebookAsset)
 	{
+		if (!NotebookAsset->Cells.IsValidIndex(CellIndex) || NotebookAsset->Cells[CellIndex].CellId != ExpectedId ||
+			NotebookAsset->IsCellReadOnly(CellIndex)) return;
 		NotebookAsset->SetCellContent(CellIndex, InText.ToString());
 	}
 	else
@@ -452,6 +513,7 @@ void SClingNotebookDetailsPanel::InvalidateHighlighting()
 void SClingNotebookDetailsPanel::Refresh()
 {
 	DetailCodeMarshaller.Reset();
+	DetailCodeTextBox.Reset();
 	FClingNotebookCellData* SelectedData = NotebookAsset ? NotebookAsset->GetSelectedCellData() : nullptr;
 
 	if (!SelectedData)
@@ -470,8 +532,7 @@ void SClingNotebookDetailsPanel::Refresh()
 		return;
 	}
 
-	DetailCodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(
-		FSyntaxTextStyle::GetSyntaxTextStyle(), NotebookAsset->SemanticInfoProvider);
+	const FCellSource Source{NotebookAsset, SelectedData->CellId, NotebookAsset->SelectedCellIndex};
 
 	ChildSlot
 	[
@@ -534,26 +595,22 @@ void SClingNotebookDetailsPanel::Refresh()
 				+SVerticalBox::Slot()
 				.FillHeight(0.7f)
 				[
-					SAssignNew(DetailCodeTextBox, SCppMultiLineEditableTextBox)
-					.Marshaller(DetailCodeMarshaller)
-					//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
-					.Text(FText::FromString(SelectedData->Content))
-					.OnTextChanged_Lambda([this, SelectedData](const FText& InText) {
-						if (NotebookAsset)
-						{
-							NotebookAsset->SetCellContent(NotebookAsset->SelectedCellIndex, InText.ToString());
-						}
-						else
-						{
-							SelectedData->Content = InText.ToString();
-						}
+					SAssignNew(DetailCodeTextBox, SClingCodeEditor)
+					.DocumentKey(Source.Key())
+					.BuildContext(Source.Context())
+					.CreateBasicMarshaller_Lambda([this]() -> TSharedPtr<ITextLayoutMarshaller>
+					{
+						DetailCodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(
+							FSyntaxTextStyle::GetSyntaxTextStyle(), NotebookAsset->SemanticInfoProvider);
+						return DetailCodeMarshaller;
 					})
-					.IsReadOnly_Lambda([this]() {
-						if (NotebookAsset)
-						{
-							return NotebookAsset->IsCellReadOnly(NotebookAsset->SelectedCellIndex);
-						}
-						return false;
+					.Text(Source.Text())
+					.OnTextChanged_Lambda([Source](const FText& InText) {
+						if (Source.Get() && !Source.Notebook->IsCellReadOnly(Source.Index))
+							Source.Notebook->SetCellContent(Source.Index, InText.ToString());
+					})
+					.IsReadOnly_Lambda([Source]() {
+						return !Source.Get() || Source.Notebook->IsCellReadOnly(Source.Index);
 					})
 				]
 
@@ -1098,5 +1155,5 @@ void SClingNotebookDetailsPanel::PerformSearch(bool bReverse)
 	}
 
 	ESearchCase::Type SearchCase = bSearchCaseSensitive ? ESearchCase::CaseSensitive : ESearchCase::IgnoreCase;
-	DetailCodeTextBox->BeginSearch(FText::FromString(SearchFilterText), SearchCase, bReverse);
+	DetailCodeTextBox->GetTextWidget()->BeginSearch(FText::FromString(SearchFilterText), SearchCase, bReverse);
 }

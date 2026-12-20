@@ -533,14 +533,13 @@ bool CanApplyDefaults()
 	return !IsGarbageCollecting() && !IsAsyncLoading() && !UE::IsSavingPackage() && !GIsTransacting;
 }
 
-bool ReadTypes(const FJsonObject& Result, const TCHAR* Key, TArray<FSourceClass>& Classes)
+bool ReadTypes(const FJsonObject& Result, const TCHAR* Key, TArray<FSourceClass>& Classes, TSet<FName>& Paths)
 {
 	const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
 	if (!Result.TryGetArrayField(Key, Entries))
 	{
 		return false;
 	}
-	TSet<FName> Paths;
 	for (const TSharedPtr<FJsonValue>& Value : *Entries)
 	{
 		const TSharedPtr<FJsonObject>* Entry = nullptr;
@@ -867,8 +866,9 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		return;
 	}
 	TArray<FSourceClass> Classes, Structs;
-	if (!ReadTypes(Result, TEXT("classes"), Classes) ||
-		(Result.HasField(TEXT("structs")) && !ReadTypes(Result, TEXT("structs"), Structs)) ||
+	TSet<FName> Paths;
+	if (!ReadTypes(Result, TEXT("classes"), Classes, Paths) ||
+		(Result.HasField(TEXT("structs")) && !ReadTypes(Result, TEXT("structs"), Structs, Paths)) ||
 		(Classes.IsEmpty() && Structs.IsEmpty()))
 	{
 		SetStatus(TEXT("build_failed"), TEXT("The builder did not supply valid script type definitions."));
@@ -955,7 +955,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		Separate(TEXT("These defaults belong to a multi-class module. The previous version is still active."));
 		return;
 	}
-	if ((!ChangedDefaults.IsEmpty() || bStructural) &&
+	if ((Classes.IsEmpty() || !ChangedDefaults.IsEmpty() || bStructural) &&
 		(!CanApplyDefaults() || (bStructural && !CanReinstanceTypedScript().Execute())))
 	{
 		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, bStructural});
@@ -1473,7 +1473,7 @@ bool HasInstalledClass()
 {
 	// A struct-only package owns native constructor/destructor callbacks too.
 	// The runtime cannot be unloaded after registering either kind of type.
-	return !Status.ActiveGeneration.IsEmpty() || bCanonicalBlocked || ActiveClass != nullptr;
+	return !AdoptedLibraries.IsEmpty() || !Status.ActiveGeneration.IsEmpty() || bCanonicalBlocked || ActiveClass != nullptr;
 }
 }
 

@@ -2,6 +2,7 @@
 
 #include "Asset/ClingScriptIncludes.h"
 #include "Asset/ClingCppEditorHost.h"
+#include "Asset/ClingScriptStruct.h"
 #include "Asset/ClingTypedScriptAsset.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "ClingCommandExecutor.h"
@@ -208,6 +209,17 @@ bool FClingScriptHelperFilesTest::RunTest(const FString&)
 	FSource Loaded;
 	if (!TestTrue(TEXT("Reopen body"), LoadSource(File, Loaded, Error))) return false;
 	TestEqual(TEXT("Read back text"), Loaded.Text, Files[1].Text);
+	// A mirror can be read for navigation and includes, but only the
+	// owning asset may change it, even if a paste replaces the whole buffer.
+	TestFalse(TEXT("Handwritten helper remains editable"), Files[0].IsStructMirror());
+	Files[0].Text = FString(UClingScriptStruct::HeaderMarker) + TEXT("fixture\n#pragma once\n");
+	if (!TestTrue(TEXT("Asset stages mirror"), SaveSources(Files, Error, ESourceWriter::ScriptStruct))) return false;
+	const FString Mirror = Files[0].Text;
+	TestTrue(TEXT("Generated source is read-only"), Files[0].IsStructMirror());
+	Files[0].Text = TEXT("// remove marker\n");
+	TestFalse(TEXT("Editor cannot overwrite mirror"), SaveSources(Files, Error));
+	TestTrue(TEXT("Mirror bytes kept"), LoadSource(Header, Loaded, Error) && Loaded.Text == Mirror);
+	Files[0] = MoveTemp(Loaded);
 	Files[1].Text += TEXT("// draft\n");
 	if (!FFileHelper::SaveStringToFile(TEXT("// external"), *Full)) return false;
 	TestFalse(TEXT("External edit wins"), SaveSources(Files, Error));

@@ -134,23 +134,32 @@ class TypedBuild(Build):
         return self.publish_headers(declaration, [(header, text)])
 
     def consumer_modules(self, module_map, key, arguments):
-        # The generated include directory changes whenever a script header
-        # appears or disappears. Exclude it only from a separate native TU
-        # that really compiles without it. All script and OBJ checks keep it.
+        # Only isolate maps whose native probe consumed no script headers.
+        # Compile an actual native TU without either script search path.
+        # Script consumers still see the original arguments and inventories.
         names = self.native_module_sets.get(module_map)
-        if not names or not self.script_header_root or not key["include_dirs"] or (
-                Path(key["include_dirs"][0]) != self.script_header_root):
+        if (not names or not self.script_header_root or not key["include_dirs"]
+                or Path(key["include_dirs"][0]) != self.script_header_root
+                or any(not re.fullmatch(r"UE[A-Za-z_][A-Za-z_0-9]*", name) for name in names)):
             return super().consumer_modules(module_map, key, arguments)
-
-        native = {**key, "include_dirs": key["include_dirs"][1:], "native_modules": names}
-        flags = compiler_arguments(native)
+        quotes = key.get("script_quotes", [])
+        flags = iter(key["arguments"])
+        kept = []
+        for flag in flags:
+            if flag == "-iquote" and quotes:
+                folder = next(flags, "")
+                if str(Path(folder)) not in quotes:
+                    kept.extend([flag, folder])
+            else:
+                kept.append(flag)
+        native = dict(key, include_dirs=key["include_dirs"][1:], native_modules=names,
+                      arguments=kept, script_quotes=[])
+        options = compiler_arguments(native)
         try:
-            with self.header_modules(module_map, native, flags) as inputs:
+            with self.header_modules(module_map, native, options) as inputs:
                 if not inputs:
-                    # Only the cache owner builds implicit modules. Ask Clang
-                    # to import exactly the modules in this generated UE map.
-                    cache_option, = [a for a in flags if a.startswith("-fmodules-cache-path=")]
-                    folder = Path(cache_option.split("=", 1)[1])
+                    option, = (a for a in options if a.startswith("-fmodules-cache-path="))
+                    folder = Path(option.split("=", 1)[1])
                     if folder.parent.parent != self.cache / "pcm" or not re.fullmatch("[0-9a-f]{32}", folder.name):
                         raise ValueError("Unexpected path for the native PCM generation")
                     folder.mkdir()
@@ -158,7 +167,7 @@ class TypedBuild(Build):
                     source.write_text("".join(f"#pragma clang module import {name}\n" for name in names),
                                       encoding="utf-8")
                     response = folder / "native.rsp"
-                    write_response(response, [*flags, "-x", "c++", "-fsyntax-only", source.as_posix()])
+                    write_response(response, [*options, "-x", "c++", "-fsyntax-only", source.as_posix()])
                     self.report("Preparing native PCM without script generated headers: " + ", ".join(names))
                     self.run_worker("--compile-only", response, folder / "native.log")
                     files = folder.rglob("*.pcm")
@@ -166,13 +175,14 @@ class TypedBuild(Build):
                     files = (Path(path) for path in inputs if path.endswith(".pcm"))
                 if sorted(p.stem.split("-", 1)[0] for p in files) != sorted(names):
                     raise ValueError("Incomplete native module set")
+            if any(Path(path).is_relative_to(root) for root in [self.script_header_root, *quotes] for path in inputs):
+                raise ValueError("A native module unexpectedly used a script-only header")
         except ValueError as error:
-            # Keep the previous implicit path for maps that cannot be imported
-            # together. Never hand a partially built cache to a script reader.
+            # Never offer a partial native set to a consumer. Keep the
+            # established implicit path for incompatible include graphs.
             self.native_module_sets[module_map] = ()
             self.report(f"Using the script-specific module cache for {module_map}: {error}")
             return super().consumer_modules(module_map, key, arguments)
-
         arguments.extend(readonly_module_args(module_flags(module_map), inputs))
         return nullcontext(inputs)
 
@@ -203,7 +213,8 @@ class TypedBuild(Build):
             index.add_engine_source(implementation)
         user_includes = [self.path(path) for path in implementation.get("include_dirs", [])]
         system_includes = [self.path(path) for path in implementation.get("system_include_dirs", [])]
-        roots = dict.fromkeys([header.parent, *user_includes, *system_includes])
+        quotes = self.script_quote_roots(implementation.get("arguments", []))
+        roots = dict.fromkeys([header.parent, *quotes, *user_includes, *system_includes])
         explicit = [header, Path(__file__).resolve(), GENERATOR.resolve(), DISCOVERY.resolve(),
                     Path(PropertyReload.__file__).resolve()]
         module_map = self.path(implementation["header_module_map"]) if preview and implementation.get("header_module_map") else None
@@ -243,7 +254,8 @@ class TypedBuild(Build):
         # With no preview, later -MG discovery can extend the search
         # roots after the action key was constructed. Treat this like
         # file inputs introduced by a raw driver option.
-        if (modules and not preview) or untracked_file_arguments(implementation.get("arguments", ())):
+        if (modules and not preview) or untracked_file_arguments(
+                implementation.get("arguments", ()), quote_roots=quotes):
             key["untracked_search"] = True
 
         def generate_outputs(destination):
@@ -352,6 +364,7 @@ def read_generated_metadata(path, header, module, additional=()):
     defaults = metadata["defaults"]
     fields = metadata["fields"]
     classes = metadata["classes"]
+    structs = metadata.get("structs", [])
     if (not isinstance(source["path"], str) or Path(source["path"]).resolve() != header
             or type(source["line"]) is not int or source["line"] < 1
             or not isinstance(defaults, dict)
@@ -366,15 +379,14 @@ def read_generated_metadata(path, header, module, additional=()):
         raise ValueError(f"Invalid typed reflection metadata in {path}")
     class_path = re.compile(rf"/Script/{re.escape(module)}\.[A-Za-z_][A-Za-z_0-9]*")
     allowed = {source["path"], *(str(p) for p in additional)}
-    structs = metadata.get("structs", [])
     if not isinstance(classes, list) or not isinstance(structs, list):
-        raise ValueError(f"Invalid reflection type lists in {path}")
+        raise ValueError(f"Invalid typed class or struct list in {path}")
     types = classes + structs
     if (not types or types[0]["source"] != source
             or any(not class_path.fullmatch(entry["path"]) or entry["source"]["path"] not in allowed
                    or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in types)
             or len({entry['path'].casefold() for entry in types}) != len(types)):
-        raise ValueError(f"Invalid typed class list in {path}")
+        raise ValueError(f"Invalid typed class list or struct list in {path}")
     return metadata
 
 
@@ -674,8 +686,8 @@ def script_includes(build, node, header, *, managed_profile):
     roots = [str(build.generated_include)]
     source = build.path(node["source"])
     if managed_profile and source.name == "UEClingHeaderUnit.cpp":
-        # This generated unit only forwards to an absolute header. Its
-        # location under Saved must not create a distinct native PCM set.
+        # Only the generated absolute include can skip the cross-directory
+        # search path. User code with the same basename keeps its normal -I.
         from CreateTypedProfile import header_unit
         anchor, expected = header_unit(build.directory, source.parent.name, header)
         if source == anchor and source.read_bytes() == expected:

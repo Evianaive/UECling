@@ -1,5 +1,6 @@
 #include "Asset/ClingTypedScriptSource.h"
 
+#include "Asset/ClingScriptStruct.h"
 #include "ClingFileScriptWorkspace.h"
 #include "Containers/StringConv.h"
 #include "HAL/FileManager.h"
@@ -286,7 +287,12 @@ bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& O
 	return true;
 }
 
-bool SaveSources(TArray<FSource>& Sources, FText& OutError)
+bool FSource::IsStructMirror() const
+{
+	return SavedText.StartsWith(UClingScriptStruct::HeaderMarker, ESearchCase::CaseSensitive);
+}
+
+bool SaveSources(TArray<FSource>& Sources, FText& OutError, ESourceWriter Writer)
 {
 	struct FPendingWrite
 	{
@@ -313,6 +319,14 @@ bool SaveSources(TArray<FSource>& Sources, FText& OutError)
 		if (!Source.IsModified())
 		{
 			continue;
+		}
+		// The asset generator checks the owner GUID and original checksum
+		// before staging writes. A file editor never owns that transaction.
+		if (Writer == ESourceWriter::Editor && Source.IsStructMirror())
+		{
+			OutError = FText::Format(LOCTEXT("StructMirror", "{0} is generated. Edit the Script Struct asset instead."),
+				FText::FromString(Source.RelativePath));
+			return false;
 		}
 		FString Path;
 		if (!CheckSourcePath(Source.RelativePath, Path, OutError) || WasSourceChanged(Source, Path, OutError))

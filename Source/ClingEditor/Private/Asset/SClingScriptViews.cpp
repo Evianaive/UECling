@@ -1,0 +1,855 @@
+#include "Asset/SClingScriptViews.h"
+#include "Asset/ClingScriptDefaults.h"
+#include "Asset/SClingMethodForm.h"
+#include "Asset/ClingScriptMethodEditor.h"
+#include "ClingScriptBlueprint.h"
+#include "Editor.h"
+#include "EdGraphSchema_K2.h"
+#include "Framework/Application/SlateApplication.h"
+#include "ISinglePropertyView.h"
+#include "IStructureDataProvider.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "PropertyHandle.h"
+#include "SGraphActionMenu.h"
+#include "ScopedTransaction.h"
+#include "SlateWidgets/ClingCodeEditor.h"
+#include "Async/Async.h"
+
+#include "Styling/AppStyle.h"
+#include "StructUtils/PropertyBag.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/StructOnScope.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Input/SButton.h"
+#include "EdGraph/EdGraph.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SSearchBox.h"
+#include "Widgets/Input/SSegmentedControl.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SSplitter.h"
+#include "Widgets/Text/SMultiLineEditableText.h"
+#include "Widgets/Text/STextBlock.h"
+
+#define LOCTEXT_NAMESPACE "ClingScriptViews"
+
+void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAsset)
+{
+	Asset = InAsset;
+	FString RestoreError;
+	if (InAsset && CanEdit()) FClingScriptDocument::RestoreAccepted(*InAsset, RestoreError);
+	FieldType = MakeShared<FClingMethodParameter>();
+	FieldType->Type = TEXT("int32");
+	if (GEditor) GEditor->RegisterForUndo(this);
+
+	ChildSlot
+	[
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(10, 7)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(SSegmentedControl<EView>)
+					.IsEnabled_Lambda([this] { return !MethodForm; })
+					.Value_Lambda([this] { return View; })
+					.OnValueChanged(this, &SClingScriptViews::SwitchTo)
+					.UniformPadding(FMargin(14, 4))
+					+ SSegmentedControl<EView>::Slot(EView::Members)
+						.Text(LOCTEXT("Members", "Members"))
+						.ToolTip(LOCTEXT("MemberHint", "Browse Blueprint variables and edit one C++ method at a time."))
+					+ SSegmentedControl<EView>::Slot(EView::Text)
+						.Text(LOCTEXT("Text", "C++ Source"))
+						.ToolTip(LOCTEXT("TextHint", "Edit all declarations and method bodies in one document."))
+				]
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(15, 0)
+				[
+					SNew(STextBlock)
+					.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+					.Text_Lambda([this]
+					{
+						return Asset.IsValid() && Asset->bHasMethodDraft
+							? LOCTEXT("Draft", "Draft   /   Save keeps unfinished work")
+							: LOCTEXT("Projection", "Script Blueprint");
+					})
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0)
+				[
+					SNew(SButton).Text(LOCTEXT("Revert", "Discard draft"))
+					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+					.Visibility_Lambda([this] { return Asset.IsValid() && Asset->bHasMethodDraft ? EVisibility::Visible : EVisibility::Collapsed; })
+					.ToolTipText(LOCTEXT("RevertHint", "Restore the last accepted source. Undo to recover the draft."))
+					.OnClicked(this, &SClingScriptViews::Revert)
+					.IsEnabled_Lambda([this] { return !MethodForm && CanEdit(); })
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(SButton).Text(LOCTEXT("Compile", "Compile C++"))
+					.ToolTipText(LOCTEXT("CompileHint", "Compile the script (F7)"))
+					.ButtonStyle(FAppStyle::Get(), "PrimaryButton")
+					.ContentPadding(FMargin(14, 5))
+					.IsEnabled_Lambda([this] { return !MethodForm && CanEdit(); })
+					.OnClicked(this, &SClingScriptViews::Compile)
+				]
+			]
+		]
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SHorizontalBox)
+			.Visibility_Lambda([this] { return bFinding && Code ? EVisibility::Visible : EVisibility::Collapsed; })
+			+ SHorizontalBox::Slot().FillWidth(1).Padding(8, 4)
+			[
+				SAssignNew(Search, SSearchBox)
+				.HintText(LOCTEXT("Find", "Find in this view"))
+				.OnTextChanged(this, &SClingScriptViews::UpdateSearch)
+				.OnSearch_Lambda([this](SSearchBox::SearchDirection Direction)
+				{
+					if (Code) Code->GetTextWidget()->AdvanceSearch(Direction == SSearchBox::Previous);
+				})
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0)
+			[SNew(STextBlock).Text_Lambda([this]
+			{
+				return Code ? FText::Format(LOCTEXT("Matches", "{0} of {1}"), Code->GetTextWidget()->GetSearchResultIndex(),
+					Code->GetTextWidget()->GetNumSearchResults()) : FText::GetEmpty();
+			})]
+		]
+		+ SVerticalBox::Slot().FillHeight(1).Padding(0, 2)
+		[SAssignNew(Content, SBox)]
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(10, 6)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+				[
+					SNew(SBox).MaxDesiredHeight(150)
+					[
+						SNew(SScrollBox) + SScrollBox::Slot()
+						[
+							SNew(STextBlock).AutoWrapText(true)
+							.ColorAndOpacity_Lambda([this] { return bError ? FSlateColor(FStyleColors::Error) : FSlateColor::UseForeground(); })
+							.Text_Lambda([this] { return Status; })
+						]
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0)
+				[
+					SNew(SButton).Text(LOCTEXT("GoToError", "Go to error"))
+					.Visibility_Lambda([this] { return ErrorLine > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
+					.OnClicked(this, &SClingScriptViews::GoToError)
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground()).Text_Lambda([this]
+					{
+						if (!Code) return FText::GetEmpty();
+						const auto Cursor = Code->GetCursorLocation();
+						return FText::Format(LOCTEXT("Cursor", "Ln {0}    Col {1}"), Cursor.GetLineIndex() + 1, Cursor.GetOffset() + 1);
+					})
+				]
+			]
+		]
+	];
+	OpenDocument();
+	if (!RestoreError.IsEmpty() && !bError) SetStatus(FText::FromString(RestoreError), true);
+}
+
+SClingScriptViews::~SClingScriptViews()
+{
+	if (GEditor) GEditor->UnregisterForUndo(this);
+}
+
+bool SClingScriptViews::CanEdit() const
+{
+	return Asset.IsValid() && GEditor && !GEditor->PlayWorld;
+}
+
+void SClingScriptViews::SetStatus(const FText& Message, bool bFailure)
+{
+	Status = Message;
+	bError = bFailure;
+	ErrorLine = ErrorColumn = 0;
+	if (!bFailure || !Asset.IsValid()) return;
+	const FString Details = Message.ToString();
+	if (Details.StartsWith(TEXT("Line "))) ErrorLine = FCString::Atoi(*Details + 5);
+	// The Worker uses a #line directive per method. Do not jump to a line
+	// belonging to some included UE header or to the generated wrapper.
+	for (const auto& M : Doc.Members)
+	{
+		if (!M.bMethod || ErrorLine > 0) continue;
+		const FString File = Asset->GetName() + TEXT(".") + M.Name + TEXT(".cpp");
+		const int32 Index = Details.Find(File);
+		if (Index < 0) continue;
+		const TCHAR* Location = *Details + Index + File.Len();
+		if (*Location != ':' && *Location != '(') continue;
+		ErrorLine = FCString::Atoi(++Location);
+		while (FChar::IsDigit(*Location)) ++Location;
+		if (*Location == ':' || *Location == ',') ErrorColumn = FCString::Atoi(Location + 1);
+	}
+}
+
+FReply SClingScriptViews::GoToError()
+{
+	if (MethodForm || ErrorLine <= 0 || !Asset.IsValid()) return FReply::Handled();
+	if (View != EView::Text) ShowText();
+	JumpTo(ErrorLine - 1, ErrorColumn - 1);
+	return FReply::Handled().SetUserFocus(Code->GetTextWidget().ToSharedRef(), EFocusCause::SetDirectly);
+}
+
+bool SClingScriptViews::ReadDraft()
+{
+	if (!Asset.IsValid()) return false;
+	FString Error;
+	if (!FClingScriptDocument::Parse(*Asset, FClingScriptDocument::Read(*Asset), Doc, Error))
+	{
+		SetStatus(FText::FromString(Error), true);
+		return false;
+	}
+	if (!Doc.Find(Selected))
+	{
+		const auto* Method = Doc.Members.FindByPredicate([](const auto& Member) { return Member.bMethod; });
+		Selected = Method ? Method->Name : Doc.Members.IsEmpty() ? FString() : Doc.Members[0].Name;
+	}
+	return true;
+}
+
+void SClingScriptViews::OpenDocument()
+{
+	if (!Asset.IsValid()) return;
+	SetStatus(Asset->bHasMethodDraft ? LOCTEXT("Restored", "Draft restored. Compile to apply changes.")
+		: Asset->HasCompiledMethod() ? LOCTEXT("Live", "Compiled in this Editor session.")
+		: LOCTEXT("Session", "Compile once in this Editor session to run the methods."));
+	if (!ReadDraft() || View == EView::Text) ShowText();
+	else ShowMembers();
+}
+
+void SClingScriptViews::PostUndo(bool bSuccess)
+{
+	if (bSuccess && Asset.IsValid()) OpenDocument();
+}
+
+bool SClingScriptViews::MatchesContext(const FTransactionContext&, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const
+{
+	return Objects.ContainsByPredicate([this](const auto& Object) { return Object.Key == Asset.Get(); });
+}
+
+void SClingScriptViews::UpdateSearch(const FText& Text)
+{
+	if (Code && bFinding) Code->GetTextWidget()->BeginSearch(Text);
+}
+
+FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Event)
+{
+	if (MethodForm && Event.GetKey() == EKeys::Escape) return CancelSignature();
+	if (Event.GetKey() == EKeys::F7 && CanEdit()) return Compile();
+	if (!Code) return FReply::Unhandled();
+	if (Event.GetKey() == EKeys::F && Event.IsControlDown())
+	{
+		bFinding = true;
+		const FText Selection = Code->GetSelectedText();
+		if (!Selection.IsEmpty()) Search->SetText(Selection);
+		else UpdateSearch(Search->GetText());
+		return FReply::Handled().SetUserFocus(Search.ToSharedRef(), EFocusCause::SetDirectly);
+	}
+	if (bFinding && Event.GetKey() == EKeys::Escape)
+	{
+		bFinding = false;
+		Code->GetTextWidget()->SetSearchText(FText::GetEmpty());
+		return FReply::Handled().SetUserFocus(Code->GetTextWidget().ToSharedRef(), EFocusCause::SetDirectly);
+	}
+	if (bFinding && (Event.GetKey() == EKeys::F3 || (Event.GetKey() == EKeys::Enter && Search->HasFocusedDescendants())))
+	{
+		Code->GetTextWidget()->AdvanceSearch(Event.IsShiftDown());
+		return FReply::Handled();
+	}
+	return FReply::Unhandled();
+}
+
+void SClingScriptViews::JumpTo(int32 LineIndex, int32 Column)
+{
+	if (!Code || LineIndex < 0) return;
+	const SMultiLineEditableText& TextWidget = *Code->GetTextWidget();
+	if (LineIndex >= TextWidget.GetTextLineCount()) return;
+	FString Line;
+	TextWidget.GetTextLine(LineIndex, Line);
+	const FTextLocation To(LineIndex, FMath::Clamp(Column, 0, Line.Len()));
+	Code->GoTo(To);
+	Code->ScrollTo(To);
+}
+
+void SClingScriptViews::SwitchTo(EView Target)
+{
+	if (View == Target || !Asset.IsValid()) return;
+	if (MethodForm)
+	{
+		SetStatus(LOCTEXT("FormBusy", "Apply or cancel the signature before leaving this view."), true);
+		return;
+	}
+	const FTextLocation Cursor = Code ? Code->GetCursorLocation() : FTextLocation(0, 0);
+	if (Target == EView::Text)
+	{
+		// Even a temporarily unbalanced body must remain editable as full text.
+		const bool bValid = ReadDraft();
+		ShowText();
+		if (const auto* M = Doc.Find(Selected); bValid && M)
+			JumpTo(M->Line - 1 + (M->bMethod ? Cursor.GetLineIndex() : 0), Cursor.GetOffset());
+		return;
+	}
+	if (!ReadDraft()) return;
+	const auto* M = Doc.AtLine(Cursor.GetLineIndex() + 1);
+	if (M) Selected = M->Name;
+	SetStatus(LOCTEXT("Switched", "Member view uses the same source. Compile to apply edits."));
+	ShowMembers();
+	if (M && M->bMethod && Cursor.GetLineIndex() >= M->Line - 1)
+	{
+		const int32 Row = Cursor.GetLineIndex() - M->Line + 1;
+		JumpTo(Row, Cursor.GetOffset());
+	}
+}
+
+namespace
+{
+	// The asset has no generated.h. These lines are private to the language
+	// server. Self has the same type as in the method compiler.
+	FString ScriptAnalysisPrelude(const UClingScriptBlueprint& Asset)
+	{
+		FString Include;
+		if (const UClass* Parent = Asset.ParentClass) Include = Parent->GetMetaData(TEXT("IncludePath"));
+		if (Include.IsEmpty()) Include = TEXT("GameFramework/Actor.h");
+		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n#undef UCLASS\n#define UCLASS(...)\n")
+			TEXT("#undef GENERATED_BODY\n#define GENERATED_BODY(...) UObject* Self;\n"), *Include);
+		// Match the forward-declared receiver type in other scripts' headers.
+		if (Asset.ParentClass && ClingScriptMethodEditor::IsMemberName(Asset.GetName()))
+		{
+			const TCHAR* Prefix = Asset.ParentClass->GetPrefixCPP();
+			Prelude += FString::Printf(TEXT("#define %sScript %s%s\n"), Prefix, Prefix, *Asset.GetName());
+		}
+		return Prelude;
+	}
+
+	int32 SourceRows(const FString& Text)
+	{
+		int32 Count = 0;
+		for (TCHAR C : Text) if (C == '\n') ++Count;
+		return Count;
+	}
+}
+
+void SClingScriptViews::BuildContext(FString& Before, FString& After) const
+{
+	if (!Asset.IsValid()) return;
+	Before = ScriptAnalysisPrelude(*Asset);
+	if (View == EView::Members)
+	{
+		const auto* M = Doc.Find(Selected);
+		if (!M || !M->bMethod) return;
+		Before += Doc.Text.Left(M->Begin);
+		After = Doc.Text.Mid(M->End);
+	}
+}
+
+bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
+{
+	if (!Asset.IsValid() || !Code || View != EView::Members) return false;
+	const auto* M = Doc.Find(Selected);
+	if (!M || !M->bMethod) return false;
+	Line -= SourceRows(ScriptAnalysisPrelude(*Asset));
+	if (Line < 0) return false;
+	// A one-line declaration may have acquired virtual line breaks on either
+	// side. Translate the suffix position back to the original document.
+	const bool bSplitStart = M->Begin && Doc.Text[M->Begin - 1] != '\n';
+	const bool bSplitEnd = M->End < Doc.Text.Len() && Doc.Text[M->End] != '\n' && Doc.Text[M->End] != '\r';
+	const SMultiLineEditableText& VisibleText = *Code->GetTextWidget();
+	const int32 EndLine = M->Line - 1 + VisibleText.GetTextLineCount() - 1;
+	if (Line > EndLine + int32(bSplitStart))
+	{
+		Line -= int32(bSplitStart) + int32(bSplitEnd);
+		if (bSplitEnd && Line == EndLine)
+		{
+			const FString Text = FClingScriptDocument::Read(*Asset).Left(M->Begin + Code->GetText().ToString().Len());
+			int32 LastBreak = INDEX_NONE;
+			Text.FindLastChar('\n', LastBreak);
+			Column += Text.Len() - LastBreak - 1;
+		}
+	}
+	// Do not destroy the active widget inside its own language-service tick.
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<SClingScriptViews>(SharedThis(this)), From = TWeakPtr<SClingCodeEditor>(Code), Line, Column]
+	{
+		const auto Pinned = Weak.Pin();
+		if (!Pinned) return;
+		auto& Owner = *Pinned;
+		if (!Owner.Asset.IsValid() || !Owner.Code || Owner.Code != From.Pin()) return;
+		Owner.ReadDraft();
+		Owner.ShowText();
+		Owner.JumpTo(Line, Column);
+		FSlateApplication::Get().SetKeyboardFocus(Owner.Code->GetTextWidget());
+	});
+	return true;
+}
+
+void SClingScriptViews::ShowText()
+{
+	TGuardValue<bool> Guard(bUpdating, true);
+	MethodForm.Reset();
+	View = EView::Text;
+	bEditing = bFinding = false;
+	PropertyView.Reset();
+	Right.Reset();
+	Tree.Reset();
+	DefaultEditor.Reset();
+	AddForm.Reset();
+	NewName.Reset();
+	Content->SetContent(
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(12, 7)
+		[
+			SNew(STextBlock)
+			.Text(LOCTEXT("SourceHint", "Script declaration    •    Ctrl+F to find    •    F7 to compile"))
+			.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+		]
+		+ SVerticalBox::Slot().FillHeight(1)
+		[
+			SAssignNew(Code, SClingCodeEditor)
+			.DocumentKey(Asset->GetPathName())
+			.BuildContext(this, &SClingScriptViews::BuildContext)
+			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
+			.Text(FText::FromString(FClingScriptDocument::Read(*Asset)))
+			.OnTextChanged(this, &SClingScriptViews::OnCodeChanged)
+		]);
+	if (const auto* M = Doc.Find(Selected); M && Doc.Text == FClingScriptDocument::Read(*Asset))
+	{
+		Code->GoTo(FTextLocation(M->Line - 1, 0));
+	}
+}
+
+void SClingScriptViews::ShowMembers()
+{
+	TGuardValue<bool> Guard(bUpdating, true);
+	MethodForm.Reset();
+	NewName.Reset();
+	View = EView::Members;
+	Adding = 0;
+	Content->SetContent(
+		SNew(SSplitter)
+		+ SSplitter::Slot().Value(.28f).MinSize(225)
+		[
+			SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(6)
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(5, 4, 5, 8)
+				[
+					SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold"))
+					.Text(LOCTEXT("MyBlueprint", "My Blueprint"))
+				]
+				+ SVerticalBox::Slot().AutoHeight()[SAssignNew(AddForm, SBox)]
+				+ SVerticalBox::Slot().FillHeight(1)
+				[
+					SAssignNew(Tree, SGraphActionMenu)
+					.IsEnabled_Lambda([this] { return !MethodForm; })
+					.AutoExpandActionMenu(true).AlphaSortItems(false).ShowFilterTextBox(true).UseSectionStyling(true)
+					.OnCollectAllActions(this, &SClingScriptViews::Collect)
+					.OnCollectStaticSections_Lambda([](TArray<int32>& Sections) { Sections.Add(Variables); Sections.Add(Functions); Sections.Add(CppFunctions); })
+					.OnGetSectionTitle_Lambda([](int32 Section)
+					{
+						return Section == Variables ? LOCTEXT("Variables", "Variables") : Section == Functions ?
+							LOCTEXT("Functions", "Blueprint functions") : LOCTEXT("Native", "C++ methods");
+					})
+					.OnGetSectionWidget(this, &SClingScriptViews::MakeSection)
+					.OnCreateWidgetForAction(this, &SClingScriptViews::MakeRow)
+					.OnActionMatchesName_Lambda([](FEdGraphSchemaAction* Action, const FName& Name)
+					{
+						return Action && Action->GetMenuDescription().ToString() == Name.ToString();
+					})
+					.OnActionSelected(this, &SClingScriptViews::OnSelected)
+				]
+			]
+		]
+		+ SSplitter::Slot().Value(.72f).MinSize(220)
+		[SAssignNew(Right, SBox)]);
+	Tree->SetSectionExpansion({{Variables, true}, {Functions, true}, {CppFunctions, true}});
+	SelectInTree();
+	ShowSelection();
+}
+
+void SClingScriptViews::Collect(FGraphActionListBuilderBase& Actions)
+{
+	for (const auto& M : Doc.Members)
+	{
+		Actions.AddAction(MakeShared<FEdGraphSchemaAction>(FText::GetEmpty(), FText::FromString(M.Name),
+			FText::FromString(M.Signature()), 0, FText::FromString(M.Type), !M.bMethod ? Variables : M.IsCppOnly() ? CppFunctions : Functions));
+	}
+}
+
+TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const Data)
+{
+	const FText Name = Data->Action->GetMenuDescription();
+	const auto* M = Doc.Find(Name.ToString());
+	if (!M) return SNullWidget::NullWidget;
+	FEdGraphPinType Pin;
+	FString Reason;
+	if (!M->bMethod) ClingScriptMethodEditor::MakeFieldPin(M->Type, Pin, Reason);
+	const auto* Icon = M->bMethod ? FAppStyle::GetBrush("GraphEditor.Function_16x") : FBlueprintEditorUtils::GetIconFromPin(Pin);
+	const auto Color = M->bMethod ? FLinearColor::White : GetDefault<UEdGraphSchema_K2>()->GetPinTypeColor(Pin);
+	return SNew(SHorizontalBox).ToolTipText(FText::FromString(M->Signature()))
+	+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 3, 6, 3)
+	[SNew(SBox).WidthOverride(16).HeightOverride(16)[SNew(SImage).Image(Icon).ColorAndOpacity(Color)]]
+	+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+	[SNew(STextBlock).Text(Name).HighlightText(Data->HighlightText).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]
+	+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4, 0, 7, 0)
+	[SNew(SBox).MaxDesiredWidth(96)[SNew(STextBlock).Text(FText::FromString(M->Type)).OverflowPolicy(ETextOverflowPolicy::Ellipsis).ColorAndOpacity(FSlateColor::UseSubduedForeground())]];
+}
+
+TSharedRef<SWidget> SClingScriptViews::MakeSection(TSharedRef<SWidget>, int32 Section)
+{
+	return SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+	.ToolTipText(Section == Variables ? LOCTEXT("AddVariable", "Add Blueprint variable") : Section == Functions ?
+		LOCTEXT("AddFunction", "Add a Blueprint function") : LOCTEXT("AddCpp", "Add a C++ method without a Blueprint pin signature"))
+	.IsEnabled(this, &SClingScriptViews::CanEdit)
+	.OnClicked(this, &SClingScriptViews::BeginAdd, Section)
+	[SNew(SImage).Image(FAppStyle::GetBrush("Icons.Plus"))];
+}
+
+void SClingScriptViews::SelectInTree()
+{
+	TGuardValue<bool> Guard(bUpdating, true);
+	Tree->SelectItemByName(FName(*Selected), ESelectInfo::Direct);
+}
+
+void SClingScriptViews::OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& Actions, ESelectInfo::Type)
+{
+	if (bUpdating || MethodForm || Actions.IsEmpty() || !Actions[0]) return;
+	const FString Name = Actions[0]->GetMenuDescription().ToString();
+	if (Name == Selected) return;
+	if (!ReadDraft() || !Doc.Find(Name))
+	{
+		SelectInTree();
+		return;
+	}
+	Selected = Name;
+	ShowSelection();
+}
+
+void SClingScriptViews::ShowSelection()
+{
+	TGuardValue<bool> Guard(bUpdating, true);
+	const auto* M = Doc.Find(Selected);
+	bEditing = bFinding = false;
+	Code.Reset();
+	PropertyView.Reset();
+	DefaultEditor.Reset();
+	if (!M)
+	{
+		Right->SetContent(SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Center)
+			[SNew(SButton).Text(LOCTEXT("FirstFunction", "Add a function")).OnClicked(this, &SClingScriptViews::BeginAdd, int32(Functions))]);
+		return;
+	}
+	const FText Value = FText::FromString(Doc.Content(*M));
+	TSharedPtr<SWidget> Editor;
+	if (M->bMethod)
+	{
+		Editor = SAssignNew(Code, SClingCodeEditor)
+			.DocumentKey(Asset->GetPathName())
+			.BuildContext(this, &SClingScriptViews::BuildContext)
+			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
+			.Text(Value).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
+	}
+	else
+	{
+		Editor = SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(16, 12, 16, 4)
+		[SNew(STextBlock).Text(LOCTEXT("Default", "Default value"))]
+		+ SVerticalBox::Slot().AutoHeight().Padding(16, 4)
+		[
+			SNew(SBox).MaxDesiredWidth(640).HAlign(HAlign_Left)
+			[SNew(SBox).MinDesiredWidth(440)[MakeDefaultValue(*M)]]
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(16, 6)
+		[SNew(STextBlock).Text(LOCTEXT("PropertyHint", "EditAnywhere   /   BlueprintReadWrite")).ColorAndOpacity(FSlateColor::UseSubduedForeground())]
+		+ SVerticalBox::Slot().AutoHeight().Padding(16, 22, 16, 4)
+		[SNew(STextBlock).Text(LOCTEXT("Declaration", "C++ declaration"))]
+		+ SVerticalBox::Slot().AutoHeight().Padding(16, 4)
+		[
+			SNew(SBorder).Padding(10).BorderImage(FAppStyle::GetBrush("ToolPanel.DarkGroupBorder"))
+			[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]
+			{
+				const auto* Field = Doc.Find(Selected);
+				return Field && !Field->bMethod ? FText::FromString(Field->Signature() + (DefaultLiteral.IsEmpty()
+					? FString() : TEXT(" = ") + DefaultLiteral) + TEXT(";")) : FText::GetEmpty();
+			})]
+		];
+	}
+	Right->SetContent(
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(12, 9)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+			[SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold")).AutoWrapText(true).Text(FText::FromString(M->Signature()))]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+			[
+				SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
+				.Visibility(M->bMethod ? EVisibility::Visible : EVisibility::Collapsed)
+				.IsEnabled(this, &SClingScriptViews::CanEdit)
+				.OnClicked(this, &SClingScriptViews::EditSignature, false)
+			]
+		]
+		+ SVerticalBox::Slot().FillHeight(1)
+		[Editor.ToSharedRef()]);
+}
+
+TSharedRef<SWidget> SClingScriptViews::MakeDefaultValue(const FClingScriptDocument::FMember& Field)
+{
+	// The standard property widgets work even before the first Blueprint
+	// compilation. The temporary value never aliases the live CDO.
+	using EType = EPropertyBagPropertyType;
+	static const TMap<FString, EType> Kinds = {
+		{TEXT("int32"), EType::Int32}, {TEXT("float"), EType::Float}, {TEXT("double"), EType::Double},
+		{TEXT("bool"), EType::Bool}, {TEXT("FString"), EType::String}, {TEXT("FName"), EType::Name},
+		{TEXT("uint8"), EType::Byte}, {TEXT("int64"), EType::Int64}, {TEXT("FText"), EType::Text},
+		{TEXT("FVector2D"), EType::Struct}, {TEXT("FColor"), EType::Struct},
+		{TEXT("FVector"), EType::Struct}, {TEXT("FRotator"), EType::Struct}, {TEXT("FLinearColor"), EType::Struct}
+	};
+	struct FValueScope final : FStructOnScope
+	{
+		explicit FValueScope(const UPropertyBag* InSchema) : FStructOnScope(InSchema), Schema(InSchema) {}
+		TStrongObjectPtr<const UPropertyBag> Schema;
+	};
+	const FName Key(TEXT("DefaultValue"));
+	const FString Type = Field.Type;
+	DefaultLiteral = Doc.Content(Field);
+	FEdGraphPinType Pin;
+	FString Reason;
+	if (!Kinds.Contains(Type) || !ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason))
+	{
+		return SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("UseDefault", "Uses the UE default. Set instance values in Details or assign them from a method."));
+	}
+	const FPropertyBagPropertyDesc Desc(Key, Kinds.FindChecked(Type), Pin.PinSubCategoryObject.Get());
+	const auto* Schema = UPropertyBag::GetOrCreateFromDescs(MakeArrayView(&Desc, 1));
+	auto Data = MakeShared<FValueScope>(Schema);
+	FProperty* Property = FindFProperty<FProperty>(Schema, Key);
+	FClingScriptDefault Initial;
+	if ((!Field.bHasInitializer || Initial.Parse(Type, DefaultLiteral)) &&
+		Initial.WriteValue(Property, Data->GetStructMemory(), Type))
+	{
+		FSinglePropertyParams Args;
+		Args.NamePlacement = EPropertyNamePlacement::Hidden;
+		Args.bHideResetToDefault = true;
+		auto& Properties = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+		PropertyView = Properties.CreateSingleProperty(MakeShared<FStructOnScopeStructureDataProvider>(Data), Key, Args);
+		if (PropertyView && PropertyView->HasValidProperty())
+		{
+			const TWeakPtr<ISinglePropertyView> Current = PropertyView;
+			const FSimpleDelegate Changed = FSimpleDelegate::CreateSPLambda(this, [this, Data, Property, Type, Current]
+			{
+				if (!PropertyView || PropertyView != Current.Pin() || bUpdating) return;
+				FClingScriptDefault Value;
+				if (Value.ReadValue(Property, Data->GetStructMemory(), Type))
+					OnCodeChanged(FText::FromString(Value.Literal(Type)));
+			});
+			PropertyView->SetOnPropertyValueChanged(Changed);
+			PropertyView->GetPropertyHandle()->SetOnChildPropertyValueChanged(Changed);
+			return PropertyView.ToSharedRef();
+		}
+	}
+	PropertyView.Reset();
+	return SAssignNew(DefaultEditor, SEditableTextBox).Text(FText::FromString(DefaultLiteral))
+		.HintText(LOCTEXT("Initializer", "C++ literal")).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
+}
+
+void SClingScriptViews::OnCodeChanged(const FText& Text)
+{
+	if (bUpdating || !Asset.IsValid()) return;
+	// Slate owns per-keystroke undo. Save one UE undo point for the whole edit
+	// so the user can still undo it after switching to a different widget.
+	FScopedTransaction Edit(LOCTEXT("Change", "Edit Script Blueprint source"), !bEditing);
+	bEditing = true;
+	if (View == EView::Text) FClingScriptDocument::SetDraft(*Asset, Text.ToString());
+	else if (const auto* M = Doc.Find(Selected))
+	{
+		if (!M->bMethod) DefaultLiteral = Text.ToString();
+		FClingScriptDocument::SetDraft(*Asset, Doc.Replace(*M, Text.ToString()));
+	}
+	SetStatus(LOCTEXT("Changed", "Source changed. Compile to apply the draft."));
+}
+
+FReply SClingScriptViews::EditSignature(bool bNew)
+{
+	if (!CanEdit() || !ReadDraft() || !Right || MethodForm) return FReply::Handled();
+	const auto* Member = bNew ? nullptr : Doc.Find(Selected);
+	if (!bNew && (!Member || !Member->bMethod)) return FReply::Handled();
+	if (Member)
+	{
+		if (Member->IsCppOnly())
+		{
+			ShowText();
+			JumpTo(Member->DeclarationLine - 1, 0);
+			SetStatus(LOCTEXT("NativeTip", "Edit this C++ declaration in source. Only UFUNCTION methods have Blueprint pins."));
+			return FReply::Handled();
+		}
+		if (Doc.HasSignatureComments(*Member))
+		{
+			ShowText();
+			JumpTo(Member->DeclarationLine - 1, 0);
+			SetStatus(LOCTEXT("Trivia", "Edit this signature in source to preserve its embedded comments."));
+			return FReply::Handled();
+		}
+	}
+	bNewMethod = bNew;
+	bEditing = bFinding = false;
+	Adding = Functions;
+	AddForm->SetContent(SNullWidget::NullWidget);
+	Code.Reset();
+	DefaultEditor.Reset();
+	PropertyView.Reset();
+	Right->SetContent(
+		SAssignNew(MethodForm, SClingMethodForm)
+		.Method(Member)
+		.LockName(Member && Asset->FunctionGraphs.ContainsByPredicate([Member](const UEdGraph* Graph)
+		{
+			return Graph && Graph->GetFName() == FName(*Member->Name);
+		}))
+		.OnApply(this, &SClingScriptViews::AddMember)
+		.OnCancel(this, &SClingScriptViews::CancelSignature));
+	NewName = MethodForm->NameBox;
+	SetStatus(LOCTEXT("SignatureTip", "Apply the signature or cancel to return to the method body."));
+	return FReply::Handled().SetUserFocus(NewName.ToSharedRef(), EFocusCause::SetDirectly);
+}
+
+FReply SClingScriptViews::CancelSignature()
+{
+	MethodForm.Reset();
+	OpenDocument();
+	return FReply::Handled();
+}
+
+FReply SClingScriptViews::BeginAdd(int32 Section)
+{
+	if (!CanEdit()) return FReply::Handled();
+	if (MethodForm) return FReply::Handled();
+	if (Section == Functions) return EditSignature(true);
+	Adding = Section;
+	AddForm->SetContent(
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(4)
+		[
+			SAssignNew(NewName, SEditableTextBox)
+			.HintText(Section == CppFunctions ? LOCTEXT("CppName", "C++ method name") : LOCTEXT("VariableName", "Variable name"))
+			.OnTextCommitted_Lambda([this](const FText&, ETextCommit::Type Commit) { if (Commit == ETextCommit::OnEnter) AddMember(); })
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(4, 0, 4, 6)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+			[
+				SNew(SBox).Visibility(Section == CppFunctions ? EVisibility::Collapsed : EVisibility::Visible)
+				[SClingMethodForm::FieldPicker(FieldType)]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(4, 0)
+			[SNew(SButton).Text(LOCTEXT("Add", "Add")).OnClicked(this, &SClingScriptViews::AddMember)]
+			+ SHorizontalBox::Slot().AutoWidth()
+			[SNew(SButton).Text(LOCTEXT("Cancel", "Cancel")).OnClicked_Lambda([this]
+			{
+				Adding = 0;
+				AddForm->SetContent(SNullWidget::NullWidget);
+				return FReply::Handled();
+			})]
+		]);
+	return FReply::Handled().SetUserFocus(NewName.ToSharedRef(), EFocusCause::SetDirectly);
+}
+
+FReply SClingScriptViews::AddMember()
+{
+	if (!CanEdit() || !Adding || !ReadDraft()) return FReply::Handled();
+	const FString Name = NewName->GetText().ToString().TrimStartAndEnd();
+	const auto* Edited = MethodForm && !bNewMethod ? Doc.Find(Selected) : nullptr;
+	if (!ClingScriptMethodEditor::IsMemberName(Name) || (Doc.Find(Name) && Doc.Find(Name) != Edited))
+	{
+		SetStatus(LOCTEXT("InvalidName", "Choose a unique C++ member name. Self refers to the current object."), true);
+		return FReply::Handled();
+	}
+	FString Error;
+	FString Updated;
+	FClingMethodSignature Signature;
+	if (MethodForm)
+	{
+		if (!MethodForm->TryRead(Signature, Error))
+		{
+			SetStatus(FText::FromString(Error), true);
+			return FReply::Handled();
+		}
+		for (const auto& Parameter : Signature.Parameters)
+		{
+			const FString* Existing = Doc.Imports.Find(Parameter.Type);
+			if (Existing && !Parameter.ScriptPath.IsEmpty() && *Existing != Parameter.ScriptPath)
+			{
+				SetStatus(FText::Format(LOCTEXT("ImportConflict", "A different script already uses the name {0}. Rename one of the assets first."),
+					FText::FromString(Parameter.Type)), true);
+				return FReply::Handled();
+			}
+		}
+		Updated = Doc.WriteMethod(Edited, Signature);
+	}
+	else if (Adding == CppFunctions)
+	{
+		Updated = Doc.Text.Left(Doc.InsertAt) + TEXT("\n\tvoid ") + Name + TEXT("()\n\t{\n\t\t\n\t}\n") + Doc.Text.Mid(Doc.InsertAt);
+	}
+	else Updated = Doc.AppendField(FieldType->Type.TrimStartAndEnd(), Name);
+	FClingScriptDocument Candidate;
+	if (!FClingScriptDocument::Parse(*Asset, Updated, Candidate, Error))
+	{
+		SetStatus(FText::FromString(Error), true);
+		return FReply::Handled();
+	}
+	// One form represents exactly one declaration. Free-form type and default
+	// entries must not silently reshape the parameter list or the method body.
+	const auto* Result = Candidate.Find(Name);
+	if (!Result || Result->bMethod != (Adding != Variables) || Result->IsCppOnly() != (Adding == CppFunctions) || Candidate.Members.Num() != Doc.Members.Num() + (Edited ? 0 : 1) ||
+		(MethodForm && Result->Parameters.Num() != Signature.Parameters.Num()) ||
+		(Edited && !Candidate.Content(*Result).Equals(Doc.Content(*Edited), ESearchCase::CaseSensitive)))
+	{
+		SetStatus(LOCTEXT("InvalidForm", "Enter one type per row and edit the function body in the code editor."), true);
+		return FReply::Handled();
+	}
+	if (Updated.Equals(FClingScriptDocument::Read(*Asset), ESearchCase::CaseSensitive)) return CancelSignature();
+	Updated = Candidate.WithTypeIncludes(*Result);
+	FScopedTransaction Edit(LOCTEXT("AddMember", "Edit Script Blueprint member"));
+	FClingScriptDocument::SetDraft(*Asset, Updated);
+	Selected = Name;
+	OpenDocument();
+	if (Result->IsCppOnly()) return EditSignature(false);
+	SetStatus(LOCTEXT("Added", "Draft updated. Compile to expose the changes to Blueprints."));
+	return FReply::Handled();
+}
+
+FReply SClingScriptViews::Compile()
+{
+	if (MethodForm)
+	{
+		SetStatus(LOCTEXT("ApplyFirst", "Apply or cancel the function signature before compiling."), true);
+		return FReply::Handled();
+	}
+	if (!CanEdit() || !ReadDraft()) return FReply::Handled();
+	FString Error;
+	bEditing = false;
+	if (FClingScriptDocument::Compile(*Asset, Error))
+		SetStatus(LOCTEXT("Success", "Compiled. Blueprint variables and C++ methods are up to date."));
+	else SetStatus(FText::FromString(Error), true);
+	return FReply::Handled();
+}
+
+FReply SClingScriptViews::Revert()
+{
+	if (CanEdit() && !MethodForm)
+	{
+		FScopedTransaction Edit(LOCTEXT("Restore", "Discard Script Blueprint draft"));
+		FClingScriptDocument::DiscardDraft(*Asset);
+		OpenDocument();
+	}
+	return FReply::Handled();
+}
+
+#undef LOCTEXT_NAMESPACE

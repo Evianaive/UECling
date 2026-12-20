@@ -12,17 +12,14 @@ from BuildIncremental import digest, ue_layout_options, write_json
 from ResolveUeModules import export_digest, load_index
 
 
-def header_unit(project, module, header):
-    path = project / "Saved" / "UECling" / "HeaderUnits" / module / "UEClingHeaderUnit.cpp"
-    return path, f'#include "{(project / header).as_posix()}"\n'.encode("utf-8")
-
-
 def _reflected_headers(directory):
     headers = []
     for header in sorted(directory.rglob("*.h")):
-        if header.name.endswith(".generated.h"):
+        if header.name.casefold().endswith(".generated.h"):
             continue
-        pattern = r'^\s*#\s*include\s*"' + re.escape(header.stem) + r'\.generated\.h"'
+        # UHT accepts both include delimiters and compares the generated filename ignoring case.
+        generated = re.escape(header.stem) + r'\.generated\.h'
+        pattern = rf'^[ \t]*#[ \t]*include[ \t]*(?i:"{generated}"|<[ \t]*{generated}[ \t]*>)'
         if re.search(pattern, header.read_text(encoding="utf-8-sig"), re.M):
             headers.append(header)
     return headers
@@ -50,16 +47,21 @@ def discover_package(directory):
     if not headers:
         header, sources = _single_header(directory, headers)
         return header, sources, []
-    if len({p.stem.casefold() for p in headers}) != len(headers):
-        raise ValueError("Reflected header names must be unique across Scripts for their generated.h files")
+    from NativeUht import validate_header_names
+    validate_header_names(headers)
     from TypedReflectionDiscovery import _tokens
     # Prefer a real implementation TU. A struct-only package has no entry
     # UClass, and an entirely header-only package needs no authored .cpp.
     kinds = {p: {t.text for t in _tokens(p.read_text(encoding="utf-8-sig"))
                  if t.kind == "identifier" and t.text in ("UCLASS", "USTRUCT")} for p in headers}
+    # A generated Blueprint function library must never displace a user's
+    # primary class, including one declared entirely in a header.
+    library = directory / "UEClingGenerated/ClingScriptStructLibrary.h"
+
     def priority(path):
         kind = 0 if "UCLASS" in kinds[path] else 1 if "USTRUCT" in kinds[path] else 2
-        return kind, not path.with_suffix(".cpp").is_file()
+        return kind, path == library, not path.with_suffix(".cpp").is_file()
+
     owner = min(headers, key=priority)
     first = owner.with_suffix(".cpp")
     sources = [p for p in sorted(directory.rglob("*.cpp")) if not p.name.endswith(".generated.cpp")]
@@ -67,6 +69,12 @@ def discover_package(directory):
         sources.remove(first)
         sources.insert(0, first)
     return owner, sources, [p for p in headers if p != owner]
+
+
+def header_unit(project, module, header):
+    """The registration action needs an owner even in a project with no implementation files."""
+    path = project / "Saved" / "UECling" / "HeaderUnits" / module / "UEClingHeaderUnit.cpp"
+    return path, f'#include "{(project / header).as_posix()}"\n'.encode("utf-8")
 
 
 def shared_defines(path, base_modules):
@@ -153,6 +161,10 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
         *shared_defines(definitions, native), "-fno-lto", "-fno-delayed-template-parsing",
     ]
     arguments.extend(ue_layout_options(settings))
+    # Content-backed Script Structs expose "Game/Folder/Name.h" from any TU.
+    # Quoted includes only. Do not add every asset directory to the UE search path.
+    if (project / "Scripts/Game").is_dir() or (project / "Scripts/UEClingStructs").is_dir():
+        arguments.extend(["-iquote", (project / "Scripts").as_posix()])
     if fast:
         arguments.append("-gmodules")
     module = module or project_file.stem + "Scripts"

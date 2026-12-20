@@ -2,9 +2,21 @@
 
 在 UE Editor 中编写、编译和调试 C++ 脚本。这个集成分支面向 **UE 5.9 Win64 Development Editor**，在 CL 61469031 上验证。可从脚本资产、增量 Notebook 或输出日志的 Cling 输入框运行 C++。只热更新项目的脚本，保留引擎和项目原生模块的构建流程。
 
+## 代码保存在什么地方
+
+| 使用方式 | 编辑和保存的位置 | 编译后由谁管理类型 |
+| --- | --- | --- |
+| 文件脚本 | 工程的 `Scripts/` 目录，可用外部 IDE 或 UECling Typed Script 编辑 | 文件编译服务调用 UHT 和独立 Worker，向 UE 注册原生脚本类型 |
+| [Script Struct](Tools/ScriptCompiler/examples/StructMirror/README.zh-CN.md) | Content 下的定义资产，点击 **Compile Script Struct** 生成供 C++ 使用的文件 | 与手写文件共用编译服务，注册 `UScriptStruct` |
+| [Script Blueprint](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md) | Content 下的蓝图资产，保存字段、签名、C++ 方法和草稿 | Kismet 生成蓝图类，Worker 编译 C++ 方法 |
+
+**UECling Typed Script** 资产只记住一个头文件路径和一组实现文件路径。只要在 `Scripts/` 下已有可发现的反射头，自动模式会直接编译文件，无需创建这个资产。复制资产不会复制 C++ 源码。普通模板、辅助函数及非反射类可跟随脚本一起编译。
+
+例如在 Content 的 `Combat/Damage` 里编辑 Script Struct，手写脚本可以直接 `#include "Game/Combat/Damage.h"`。Typed Script 可以打开这个生成头并从中推导 include。带有 Script Struct 生成标记的文件只读，请回到定义资产修改。手写类与生成的蓝图函数库共存时，自动发现优先选择手写类。
+
 ## 先运行一个脚本
 
-准备能正常构建的 C++ 工程。从[预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-api-20261215) 下载 `UECling-UE5.9-Win64.zip`，其中包含插件源码和编译工具。如果已经检出[对应版本的源码](https://github.com/Evianaive/UECling/tree/ue59-llvm22-script-api-20261215)，只需将同一版本的 `clangCppInterOp.zip` 解压到插件根目录。两个包任选一种。
+准备能正常构建的 C++ 工程。使用此分支的完整集成包时，解压后直接使用包内的插件和配套工具。单独检出源码时请按[构建说明](#从源码准备编译工具)准备同代工具。较早的[公开预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-api-20261215)有独立的源码和工具版本，请勿混装。
 
 1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。
@@ -13,7 +25,7 @@
 
 脚本使用普通 C++ 头文件、实现文件和模板。引入 `#include "Blueprint/UserWidget.h"` 等原生头时，插件根据工程目标导出和实际包含关系查找可见模块、头文件与导入库。自动发现模式下无需单独编写脚本 Build.cs、模块列表或逐函数绑定。已有 `Config/UEClingTypedScripts.json` 的项目优先使用手写配置。
 
-[从一行 C++ 到脚本 DLL](Tools/ScriptCompiler/Win64Linking.zh-CN.md) 解释了 Clang、MSVC 工具链、UE 导入库、全局分配器和 TLS 的关系。从上一版升级时请关闭 UE，同步更新插件源码和配套工具，再重建工程的 Editor 目标并重启，以刷新 `ClingLoadModule.lib`。本次更新了实验性 Notebook 内存链接器 `UEClingMemoryLink.dll`，修复静态数据初始化时可能发生的写入异常。默认 DLL 路径无需加载该组件。LLVM、CppInterOp 和两个 Worker 沿用上一版。
+[从一行 C++ 到脚本 DLL](Tools/ScriptCompiler/Win64Linking.zh-CN.md) 解释了 Clang、MSVC 工具链、UE 导入库、全局分配器和 TLS 的关系。从上一版升级时请关闭 UE，同步更新插件源码和配套工具，再重建工程的 Editor 目标并重启，以刷新 `ClingLoadModule.lib`。默认文件脚本使用 DLL，实验性 Notebook 内存链接器单独提供。
 
 ## 在输出日志里快速试一行 C++
 
@@ -37,15 +49,35 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 [跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM。修改布局后，打开 **Script Build Status** 可分别查看最新注册的类型和旧资产正在使用的类型。
 
+## Script Blueprint
+
+在内容浏览器中新建 **Cling Script Blueprint**，从原生父类创建资产。脚本的字段和函数会出现在蓝图里。可用 **Members** 编辑变量、函数签名和 C++ 函数体，也可直接在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。普通蓝图能继承脚本，脚本之间也可以通过显式 include 互相读写字段、调用方法。
+
+详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 UE 5.9 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
+
 ## 可选的 UECppEditor
 
-[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor**。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
+UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingCodeEditor.cpp) 统一创建 C++ 编辑区。文件脚本沿用已发布的文件接口。双视图中的函数体和全文、旧版脚本类、结构体源码、Notebook 行内与详情、蓝图执行节点的头文件和代码都通过片段接口接入。左侧成员列表、属性表和编译按钮仍归 UECling 管理。
+
+| 启用的插件 | 文件脚本 | 资产内的 C++ 代码 |
+| --- | --- | --- |
+| 仅 UECling 或加 `-UEClingBasicEditor` | 内置编辑器 | 内置编辑器 |
+| UECppEditor 0.2.0，仅提供 `Hosted.v1` | SCppEditor | 内置编辑器 |
+| UECppEditor 0.3.0-dev，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
+
+嵌入编辑时只将可见文本写回资产。`Ctrl+S` 仍由资产工具包处理。函数前后的内容只供语言服务分析。跨出可见范围的补全修改会整次拒绝。Notebook 中已锁定的 Cell 保持只读，独立执行的 Cell 不继承前序代码。UE 的 Output Log 命令栏使用引擎提供的单行输入控件。
+
+[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor** 可取得文件编辑功能。要体验所有嵌入编辑区，需要构建支持 `UECppEditor.Fragment.v1` 的配套源码。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
 
 ```powershell
 & .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
 ```
 
-安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。安装 clice、完成首次脚本构建后可用 F12、Alt+方向键与 Ctrl+Space。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。[独立插件](https://github.com/Evianaive/UECppEditor) 和[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。此说明仅涵盖该接口及独立插件。
+安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。装好 clice 后，按 `Ctrl+Space` 请求补全、`F12` 跳转定义。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。[独立插件](https://github.com/Evianaive/UECppEditor) 和[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。此说明仅涵盖该接口及独立插件。
+
+文件脚本继续使用 `Saved/UECling/FileScripts/compile_commands.json` 和自己的多文件草稿。文件编译后会更新这份数据库。资产代码在首次获得焦点或查询时使用项目的 UECling 模块导出、全局宏和头文件目录，不必先编译文件脚本。生成的分析配置在 `Saved/UECling/EditorDocuments`，其中的 `UEClingEnvironment.h` 仅包含公共编译环境。虚拟文档的正文通过 LSP 发送，不生成供编译的脚本文件。更换 UE 或更新原生模块导出后重启编辑器，便可重建分析配置。
+
+同一工程的片段共用一个 clice 客户端。切换焦点会关闭上一个片段的文档。首次打开较大的 UE 头时，分析需要预热。C++ 函数体中跳到同类的其他方法会打开全文。单行 Cell 和节点使用浮动补全列表。片段诊断只覆盖当前可见代码，最终编译结果仍以 UECling 为准。
 
 ## 怎样判断模块缓存是否正常
 

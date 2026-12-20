@@ -156,7 +156,13 @@ int64 FClingRuntimeModule::CompileCppNode(const FString& Source, const FString& 
 void FClingRuntimeModule::LogStartupReady()
 {
 	ClingScriptCache::Install();
-	ClingFileScripts::StartWatching();
+#if WITH_DEV_AUTOMATION_TESTS
+	// Run the asset-only test without building unrelated project file scripts.
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+#endif
+	{
+		ClingFileScripts::StartWatching();
+	}
 	UE_LOG(LogCling, Display, TEXT("startup_editor_ready mode=%s elapsed_ms=%.3f"),
 		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"), (FPlatformTime::Seconds() - GStartTime) * 1000.0);
 }

@@ -1,9 +1,51 @@
-﻿#pragma once
+#pragma once
 
 #include "CoreMinimal.h"
 #include "Engine/Blueprint.h"
+#include "ClingMethodSignature.h"
 #include "ClingScriptBlueprintGeneratedClass.h"
 #include "ClingScriptBlueprint.generated.h"
+
+#if WITH_EDITOR
+// A candidate is prepared by the external compiler before changing the asset.
+// Keep the previous generation callable while the user is typing or fixing errors.
+struct FClingMethodProgram
+{
+	struct FMethod : FClingMethodSignature
+	{
+		FMethod(const FClingMethodSignature& Signature, FString InBody, int32 InLine)
+			: FClingMethodSignature(Signature), Body(MoveTemp(InBody)), Line(InLine) {}
+		FString Body;
+		int32 Line = 1;
+		int32 DeclarationLine = 1;
+	};
+	FString Includes;
+	TArray<TPair<FString, FString>> Fields;
+	TArray<FMethod> Methods;
+	TMap<FString, FClingMethodInterface> Interfaces;
+};
+
+struct FClingMethodBinding
+{
+	// Only pointers to live, initialized values cross the DLL boundary.
+	using FInvoke = void (*)(UObject*, void**, void**, void*);
+	struct FEntry
+	{
+		FClingMethodSignature Signature;
+		FInvoke Invoke = nullptr;
+	};
+	bool bReady = false;
+	FGuid Revision;
+	TMap<FName, FEntry> Entries;
+	// Size and alignment from the actual C++ compiler for every transmitted type.
+	TMap<FString, FIntPoint> Layouts;
+	// The native peer path has no FProperty. Compare the compiler's resolved
+	// type identity as well as size and alignment on the two sides.
+	TMap<FString, FString> NativeTypes;
+	TMap<FString, FClingMethodInterface> Interfaces;
+	TArray<TPair<FName, FString>> Fields;
+};
+#endif
 
 UCLASS(BlueprintType)
 class CLINGRUNTIME_API UClingScriptBlueprint : public UBlueprint
@@ -14,7 +56,37 @@ public:
 	UPROPERTY()
 	FString SourceCode;
 
+	/** Existing assets retain their original full-source save path. */
+	UPROPERTY()
+	bool bNativeMethod = false;
+
+#if WITH_EDITORONLY_DATA
+	/** Exact user text including comments. Empty for the original Evaluate-only assets. */
+	UPROPERTY()
+	FString MethodDocument;
+
+	/** Participates in UE undo/redo. A revision never contains a native address. */
+	UPROPERTY()
+	FGuid MethodRevision;
+
+	/** Saving unfinished work must not overwrite the last accepted declaration or its graphs. */
+	UPROPERTY()
+	FString MethodDraft;
+
+	UPROPERTY()
+	bool bHasMethodDraft = false;
+#endif
+
 #if WITH_EDITOR
+	// A Worker result must not replace code or property storage still borrowed by an active native call.
+	static bool CanCompileMethods(FString& Error);
+	bool CompileMethod(FString& Error);
+	bool PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const;
+	bool PublishMethods(FClingMethodBinding&& Candidate, FString& Error);
+	bool InvokeMethod(UObject* Instance, int32 Value, int32& Result) const;
+	bool InvokeNamedMethod(UObject* Instance, FName Name, int32 Value, int32& Result) const;
+	bool HasCompiledMethod() const { return ActiveBinding() != nullptr; }
+
 	virtual UClass* GetBlueprintClass() const override;
 
 	virtual bool SupportedByDefaultBlueprintFactory() const override
@@ -23,5 +95,19 @@ public:
 	}
 
 	static bool ValidateGeneratedClass(const UClass* InClass);
+
+private:
+	friend class UClingBlueprintFunctionLibrary;
+	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
+		TArray<void*>& Fields, TArray<const FClingMethodBinding::FEntry*>& Functions, FString& Error) const;
+	static bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
+		void** Fields, void** Inputs, void* Result, FString& Error);
+	bool InvokeMethodFrame(UObject* Instance, UFunction* Function, TConstArrayView<FProperty*> Properties,
+		TArrayView<void*> Values, FString& Error) const;
+
+	// Session-only. Never persist a code address or property offsets in an asset.
+	const FClingMethodBinding* ActiveBinding() const;
+	FClingMethodBinding Binding;
+	FClingMethodBinding PreviousBinding;
 #endif
 };

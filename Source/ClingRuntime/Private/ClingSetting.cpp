@@ -501,17 +501,20 @@ void UClingSetting::GeneratePCHHeaderFileForProfile(FName ProfileName, bool bFor
 	WritePCHHeader(ProfileName, bForce, false);
 }
 
-bool UClingSetting::WritePCHHeader(FName ProfileName, bool bForce, bool bForNativeArtifact)
+FString UClingSetting::GetEditorCommonHeader() const
 {
-	TArray<FString> PCHLines;
-	GenerateCommonPCHContent(PCHLines, ModuleBuildInfos, bForNativeArtifact);
+	TArray<FString> Lines;
+	GenerateCommonPCHContent(Lines, ModuleBuildInfos, true);
+	return FString::Join(Lines, TEXT("\n")) + TEXT("\n");
+}
 
-	const FClingPCHProfile& Profile = GetProfile(ProfileName);
-	for (const FString& IncludeFile : Profile.AdditionalIncludeFiles)
+void FClingPCHProfile::AppendIncludeDirectives(TArray<FString>& PCHLines, bool bIncludeSlate) const
+{
+	for (const FString& IncludeFile : AdditionalIncludeFiles)
 	{
 		PCHLines.Add(TEXT("#include \"") + IncludeFile + TEXT("\""));
 	}
-	if (bForNativeArtifact && Profile.bPrecompileSlateHeaders && ModuleBuildInfos.Contains(TEXT("Slate")))
+	if (bIncludeSlate && bPrecompileSlateHeaders)
 	{
 		// Prefix replay starts from a clean compiler. Keep stable Slate
 		// declarations in its PCH for reuse across edits.
@@ -525,6 +528,14 @@ bool UClingSetting::WritePCHHeader(FName ProfileName, bool bForce, bool bForNati
 			TEXT("#include \"Widgets/Text/STextBlock.h\"")
 		});
 	}
+}
+
+bool UClingSetting::WritePCHHeader(FName ProfileName, bool bForce, bool bForNativeArtifact)
+{
+	TArray<FString> PCHLines;
+	GenerateCommonPCHContent(PCHLines, ModuleBuildInfos, bForNativeArtifact);
+	const FClingPCHProfile& Profile = GetProfile(ProfileName);
+	Profile.AppendIncludeDirectives(PCHLines, bForNativeArtifact && ModuleBuildInfos.Contains(TEXT("Slate")));
 
 	const FString Content = FString::Join(PCHLines, TEXT("\n")) + TEXT("\n");
 	const FString PCHPath = Profile.GetPCHHeaderPath(bForNativeArtifact);

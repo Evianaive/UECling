@@ -473,12 +473,12 @@ def scan_identity(source, registration_directory, *, content=None):
         content = source.read_bytes()
     if source.parent == registration_directory:
         return "registration:" + hashlib.sha256(content).hexdigest()
-    return _discovery_input(content, allow_whole_file=True)
+    return _discovery_input(DiscoveryProof.discovery_bytes(source, content), allow_whole_file=True)
 
 
-def has_untracked_search(node):
+def has_untracked_search(node, *, quote_roots=()):
     from BuildIncremental import untracked_file_arguments
-    return untracked_file_arguments(node.get("arguments", ()))
+    return untracked_file_arguments(node.get("arguments", ()), quote_roots=quote_roots)
 
 
 def tracked_queries(path, digest, observed_native):
@@ -498,7 +498,8 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
     name = node["id"]
     source = build.path(node["source"])
     registration_directory = getattr(build, "registration_directory", None)
-    structured = automatic and not has_untracked_search(node)
+    quotes = build.script_quote_roots(node.get("arguments", ())) if getattr(build, "script_header_root", None) else []
+    structured = automatic and not has_untracked_search(node, quote_roots=quotes)
     content = source.read_bytes() if structured else None
     prefix = scan_identity(source, registration_directory, content=content) if structured else None
     proof = {}
@@ -534,7 +535,7 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
         return scan(work)
     # Keep the scan distinct from the OBJ. Function edits can reuse the scan,
     # but new earlier search hits, header edits and changed flags invalidate it.
-    roots = [source.parent, *(build.path(p) for k in ("include_dirs", "system_include_dirs")
+    roots = [source.parent, *quotes, *(build.path(p) for k in ("include_dirs", "system_include_dirs")
                               for p in node.get(k, []))]
     if source.parent == registration_directory:
         roots.extend(getattr(build, "registration_header_roots", ()))
@@ -763,7 +764,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
 
     def request(node, headers):
         args = scan_args(node, build.path)
-        roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
+        quotes = build.script_quote_roots(node.get("arguments", ())) if generated_root else []
+        roots = [*quotes, *(build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, []))]
         # Generated compatibility wrappers are selected by absolute path.
         # Track their sibling names without appending a new -I search path.
         if win32_imports:
@@ -771,7 +773,7 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
                    args=args, directory=str(build.directory),
                    inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
-        untracked = has_untracked_search(node)
+        untracked = has_untracked_search(node, quote_roots=quotes)
         if untracked:
             key["untracked_search"] = True
         identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
@@ -816,7 +818,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             if generated_root:
                 # A native probe that read a script-generated file needs the
                 # original include namespace, even for a positive __has_include.
-                owners["script_headers_read"] = any(path.is_relative_to(generated_root) for path in dependencies)
+                owners["script_headers_read"] = any(path.is_relative_to(root) for path in dependencies
+                                                    for root in [generated_root, *quotes])
             output = build.publish_generated_map(folder, mapping)
             report = folder / "module.owners.json"
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")

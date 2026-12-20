@@ -48,3 +48,25 @@ public:
     virtual TSharedRef<IHostedCppEditor> CreateEditor(const FString& Workspace, const FString& LanguageServer,
                                                     TSharedRef<FCppEditorHost> Host) = 0;
 };
+
+// Additional contract, independent of Hosted.v1. An older plugin can still host
+// normal files. A fragment only owns the text between the two hidden ranges.
+struct FCppEditorFragment
+{
+    TDelegate<bool()> IsReadOnly;
+    // Requested lazily on focus, explicit queries or an active document reload.
+    // The editor inserts line breaks at the visible buffer boundaries.
+    TDelegate<void(FString&, FString&)> BuildContext;
+    // Forward a definition outside the visible fragment to its owner.
+    // The location is relative to the complete analysis document.
+    TDelegate<bool(int32, int32)> OnContextLocation;
+    bool bCompact = false;
+};
+
+class IHostedCppFragmentProvider : public IModularFeature
+{
+public:
+    static FName FeatureName() { return TEXT("UECppEditor.Fragment.v1"); }
+    virtual TSharedRef<IHostedCppEditor> CreateFragment(const FString& Workspace, const FString& LanguageServer,
+        TSharedRef<FCppEditorHost> Host, TSharedRef<FCppEditorFragment> Fragment) = 0;
+};

@@ -49,6 +49,7 @@ public:
 
 private:
 	friend class UClingNotebook;
+	friend class UClingScriptBlueprint;
 	friend class FClingRuntimeModule;
 	FClingInterpreterExecutionResult CheckSource(const FString& Code) const;
 	void* GetArtifactExport(const TCHAR* Name) const;

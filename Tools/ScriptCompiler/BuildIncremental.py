@@ -43,13 +43,18 @@ _FILELESS_VALUE = re.compile(
 )
 
 
-def untracked_file_arguments(arguments):
+def untracked_file_arguments(arguments, *, quote_roots=()):
     """An unknown driver option can change both the include graph and the produced code."""
     args = iter(arguments)
     for arg in args:
         if arg in _FILELESS_FLAGS or _FILELESS_VALUE.fullmatch(arg):
             continue
         if arg == "-Xclang" and next(args, None) == "-fincremental-extensions":
+            continue
+        if arg == "-iquote":
+            # Only accept the managed search directory included in the key.
+            if Path(next(args, "")) not in quote_roots:
+                return True
             continue
         if arg == "-resource-dir":
             # The managed driver has an explicit resource directory but
@@ -440,6 +445,7 @@ class Build:
         self.directory = (plan_path.parent / plan.get("directory", ".")).resolve(strict=True)
         self.resolved = {}
         self.native_search = None
+        self.script_header_root = None
         self.force_link = False
         self.versioned_images = False
         self.cache = self.path(plan["cache"])
@@ -750,6 +756,16 @@ class Build:
         self.hashes.pop(str(path), None)
         return path
 
+    def script_quote_roots(self, arguments):
+        # CreateTypedProfile adds a quoted search root for Content mirrors.
+        # An earlier shadowing header there must invalidate discovery and OBJ
+        # results even if the former dependency still exists unchanged.
+        if self.script_header_root:
+            for i, arg in enumerate(arguments[:-1]):
+                if arg == "-iquote" and Path(arguments[i + 1]) == self.directory / "Scripts":
+                    return [self.directory / "Scripts"]
+        return []
+
     def consumer_modules(self, module_map, key, arguments):
         return self.header_modules(module_map, key, arguments)
 
@@ -763,7 +779,7 @@ class Build:
             "directory": key["directory"], "arguments": key["arguments"],
             "include_dirs": key["include_dirs"], "system_include_dirs": key["system_include_dirs"],
             "search": {root: key["inventory"][root] for root in
-                       key["include_dirs"] + key["system_include_dirs"]},
+                       key["include_dirs"] + key["system_include_dirs"] + key.get("script_quotes", [])},
         }
         # A module map can name headers outside every -I root. Keep
         # their local quoted searches in the native identity as well.
@@ -822,7 +838,8 @@ class Build:
         source = self.path(node["source"])
         user_includes = [self.path(path) for path in node.get("include_dirs", [])]
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
-        roots = dict.fromkeys([source.parent, *user_includes, *system_includes])
+        quotes = self.script_quote_roots(node.get("arguments", []))
+        roots = dict.fromkeys([source.parent, *quotes, *user_includes, *system_includes])
         if source.parent == getattr(self, "registration_directory", None):
             roots.update(dict.fromkeys(self.registration_header_roots))
         local_inputs = [source, *(self.path(path) for path in node.get("inputs", []))]
@@ -854,7 +871,9 @@ class Build:
             "inventory": {str(root): self.inventory(root) for root in roots},
             "inputs": predefined,
         }
-        if untracked_file_arguments(key["arguments"]):
+        if quotes:
+            key["script_quotes"] = list(map(str, quotes))
+        if untracked_file_arguments(key["arguments"], quote_roots=quotes):
             key["untracked_search"] = True
             self.report(f'Checking {node["id"]} without reuse because compiler options may add file inputs.')
         if checkpoint:
@@ -1176,7 +1195,7 @@ def bind_notebook_cell(plan, key, source, cache):
 def initialize_caches(build, plan):
     if plan.get("win64_usn_cache") is True:
         from BinaryUsn import BinaryUsnCache
-        build.binary_cache = BinaryUsnCache(build.cache / "binary-usn-v1.json")
+        build.binary_cache = BinaryUsnCache(build.cache / "binary-usn-v1.json", session=getattr(build, "binary_session", None))
         build.binary_paths.update([build.worker, build.worker.with_name("clangCppInterOp.dll")])
 
 

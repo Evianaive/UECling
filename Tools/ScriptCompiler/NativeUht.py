@@ -51,6 +51,24 @@ def use_uht(header, mode="auto"):
     return False
 
 
+def validate_header_names(headers, modules=()):
+    """UHT looks up a file by its name across the entire target, even if we later select fewer modules."""
+    owners = {}
+    for path in headers:
+        if path.suffix.lower() != ".h" or path.name.lower().endswith(".generated.h"):
+            raise ValueError(f"Each reflected header must have its own unique .h name: {path}")
+        name = path.name.casefold()
+        if name in owners:
+            raise ValueError(f"Reflected header names must be unique across Scripts: {owners[name]} and {path}")
+        owners[name] = path
+    for entry in modules:
+        for key in ("ClassesHeaders", "PublicHeaders", "InternalHeaders", "PrivateHeaders"):
+            for native in entry.get(key, ()):
+                name = str(native).replace("\\", "/").rsplit("/", 1)[-1].casefold()
+                if name in owners:
+                    raise ValueError(f"Reflected header names must be unique across the target: {owners[name]} and {native}")
+
+
 def make_manifest(original, module, header, destination, additional=()):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", module):
         raise ValueError("Invalid script module name")
@@ -64,9 +82,7 @@ def make_manifest(original, module, header, destination, additional=()):
         raise ValueError("Rebuild the Editor target with UECling enabled before running UHT")
     out = destination / "uht"
     headers = [header, *additional]
-    if (len({p.stem.casefold() for p in headers}) != len(headers)
-            or any(p.suffix.lower() != ".h" or p.name.lower().endswith(".generated.h") for p in headers)):
-        raise ValueError("Each reflected header must have its own unique .h name")
+    validate_header_names(headers, original["Modules"])
     root = os.path.commonpath([str(p.parent) for p in headers])
     modules.append(dict(template, Name=module, BaseDirectory=root,
         ModuleType="GameRuntime", IncludePaths=[root], OutputDirectory=str(out),

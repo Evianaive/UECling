@@ -2,7 +2,8 @@
 
 #include "ClingRuntime.h"
 #include "ClingScriptBlueprint.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "Asset/SClingScriptViews.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "UObject/ObjectSaveContext.h"
 #include "UObject/Package.h"
 #include "Widgets/Docking/SDockTab.h"
@@ -67,9 +68,15 @@ void FClingScriptBlueprintEditor::UnregisterTabSpawners(const TSharedRef<FTabMan
 
 TSharedRef<SDockTab> FClingScriptBlueprintEditor::SpawnTab_Source(const FSpawnTabArgs& Args)
 {
+	if (BlueprintAsset && BlueprintAsset->bNativeMethod)
+	{
+		return SNew(SDockTab)[SAssignNew(MethodViews, SClingScriptViews, BlueprintAsset)];
+	}
 	return SNew(SDockTab)
 	[
-		SAssignNew(SourceEditor, SCppMultiLineEditableTextBox)
+		SAssignNew(SourceEditor, SClingCodeEditor)
+		.DocumentKey(GetPathNameSafe(BlueprintAsset))
+		.BuildContext_Lambda([](FString& Before, FString&) { Before = TEXT("#include \"CoreMinimal.h\"\n"); })
 		.Text(BlueprintAsset ? FText::FromString(BlueprintAsset->SourceCode) : FText::GetEmpty())
 		.OnTextChanged(this, &FClingScriptBlueprintEditor::HandleSourceChanged)
 	];
@@ -89,6 +96,11 @@ void FClingScriptBlueprintEditor::HandleSourceChanged(const FText& NewText)
 
 void FClingScriptBlueprintEditor::SaveAsset_Execute()
 {
+	if (BlueprintAsset && BlueprintAsset->bNativeMethod)
+	{
+		FAssetEditorToolkit::SaveAsset_Execute();
+		return;
+	}
 	UPackage* Package = BlueprintAsset ? BlueprintAsset->GetOutermost() : nullptr;
 	const FDelegateHandle Saved = UPackage::PackageSavedWithContextEvent.AddLambda(
 		[this, Package](const FString& Filename, UPackage* SavedPackage, FObjectPostSaveContext Context)

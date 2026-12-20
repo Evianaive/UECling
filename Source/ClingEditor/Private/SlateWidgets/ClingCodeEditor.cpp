@@ -1,0 +1,208 @@
+// Copyright 2026 Evianaive
+// SPDX-License-Identifier: Apache-2.0
+
+#include "ClingCodeEditor.h"
+#include "Asset/ClingCppEditorHost.h"
+#include "ClingSourceAccess.h"
+#include "ClingSetting.h"
+#include "Dom/JsonObject.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/FileHelper.h"
+#include "Serialization/JsonSerializer.h"
+#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
+#include "Features/IModularFeatures.h"
+#include "HAL/FileManager.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Paths.h"
+#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+
+namespace
+{
+	bool WriteIfChanged(const FString& Path, const FString& Value)
+	{
+		FString Previous;
+		if (FFileHelper::LoadFileToString(Previous, *Path) && Previous.Equals(Value, ESearchCase::CaseSensitive)) return true;
+		const FString Temp = FPaths::CreateTempFilename(*FPaths::GetPath(Path), TEXT("UECling"), TEXT(".tmp"));
+		if (FFileHelper::SaveStringToFile(Value, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) &&
+			IFileManager::Get().Move(*Path, *Temp, true, false)) return true;
+		IFileManager::Get().Delete(*Temp, false);
+		return false;
+	}
+
+	// clice guesses flags for an unsaved .cpp from a nearby command. Keep
+	// fragments away from FileScripts, where the nearest TU might only know
+	// Core. One command covers all virtual documents, even in a fresh project.
+	void PrepareFragmentWorkspace(const FString& Workspace)
+	{
+		check(IsInGameThread());
+		static bool bPrepared = false;
+		if (bPrepared) return;
+		auto& Files = IFileManager::Get();
+		if (!Files.DirectoryExists(*Workspace) && !Files.MakeDirectory(*Workspace, true)) return;
+		const FString Database = Workspace / TEXT("compile_commands.json");
+		const FString Environment = Workspace / TEXT("UEClingEnvironment.h");
+		const FString Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"))->GetBaseDir();
+		if (!Files.FileExists(*(Plugin / TEXT("ModuleBuildInfos.json"))) ||
+			!Files.FileExists(*(Plugin / TEXT("GeneratedHeaderPaths.txt"))) ||
+			!Files.FileExists(*UClingSetting::GetGlobalBuildDefinsPath())) return;
+
+		// Reuse the native compiler's module exports and header search order.
+		// A separate snapshot avoids changing a running compiler's settings.
+		UClingSetting* Settings = NewObject<UClingSetting>();
+		Settings->RefreshIncludePaths();
+		if (Settings->ModuleBuildInfos.IsEmpty()) return;
+		TArray<FString> Args{TEXT("clang++"), TEXT("--no-default-config")};
+#if PLATFORM_WINDOWS && PLATFORM_CPU_X86_FAMILY
+		Args.Add(TEXT("--target=x86_64-pc-windows-msvc"));
+#endif
+		Settings->AppendCompileArgs(Args);
+		Args.Append({TEXT("-I"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts"))});
+		// Search the SDK before the thousands of exported UE paths. Preserve
+		// their relative order. This is strictly an analysis command.
+		TSet<FString> Seen;
+		Settings->IterThroughIncludePaths([&](const FString& Root)
+		{
+			if (Seen.Contains(Root)) return;
+			Seen.Add(Root);
+			Args.Append({TEXT("-idirafter"), Root});
+		});
+		const FString Source = Workspace / TEXT("UEClingFragment.cpp");
+		Args.Append({TEXT("-include"), Environment, TEXT("-x"), TEXT("c++"), TEXT("-c"), Source});
+		auto Entry = MakeShared<FJsonObject>();
+		Entry->SetStringField(TEXT("directory"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
+		Entry->SetStringField(TEXT("file"), Source);
+		TArray<TSharedPtr<FJsonValue>> Arguments;
+		Arguments.Reserve(Args.Num());
+		for (const FString& Arg : Args) Arguments.Add(MakeShared<FJsonValueString>(Arg));
+		Entry->SetArrayField(TEXT("arguments"), MoveTemp(Arguments));
+		TArray<TSharedPtr<FJsonValue>> Entries{MakeShared<FJsonValueObject>(Entry)};
+		FString Json;
+		if (FJsonSerializer::Serialize(Entries, TJsonWriterFactory<>::Create(&Json)) &&
+			WriteIfChanged(Environment, Settings->GetEditorCommonHeader()) && WriteIfChanged(Database, Json))
+		{
+			bPrepared = true;
+		}
+	}
+
+	template<class T>
+	T* FindCodeProvider()
+	{
+		const auto Providers = IModularFeatures::Get().GetModularFeatureImplementations<T>(T::FeatureName());
+		return Providers.Num() == 1 ? Providers[0] : nullptr;
+	}
+}
+
+void SClingCodeEditor::Construct(const FArguments& Args)
+{
+	SetCanTick(false);
+	const bool bFile = Args._FileHost.IsValid();
+	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor")))
+	{
+		FString Clice;
+		FParse::Value(FCommandLine::Get(), TEXT("Clice="), Clice);
+		const FString Workspace = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
+			(bFile ? TEXT("UECling/FileScripts") : TEXT("UECling/EditorDocuments")));
+		if (bFile)
+		{
+			if (auto* Provider = FindCodeProvider<IHostedCppEditorProvider>())
+			{
+				Hosted = Provider->CreateEditor(Workspace, Clice, Args._FileHost.ToSharedRef());
+			}
+		}
+		else if (auto* Provider = FindCodeProvider<IHostedCppFragmentProvider>())
+		{
+			auto Host = MakeShared<FCppEditorHost>();
+			Host->OnTextChanged = Args._OnTextChanged;
+			Host->OnKeyDown = Args._OnKeyDownHandler;
+			Host->OnNavigate.BindStatic(&SClingCodeEditor::OpenExternalSource);
+			auto Fragment = MakeShared<FCppEditorFragment>();
+			Fragment->bCompact = Args._Compact;
+			Fragment->BuildContext.BindLambda([Context = Args._BuildContext, Workspace](FString& Before, FString& After)
+			{
+				PrepareFragmentWorkspace(Workspace);
+				Context.ExecuteIfBound(Before, After);
+			});
+			Fragment->OnContextLocation = Args._OnContextLocation;
+			Fragment->IsReadOnly.BindLambda([ReadOnly = Args._IsReadOnly] { return ReadOnly.Get(true); });
+			Hosted = Provider->CreateFragment(Workspace, Clice, Host, Fragment);
+
+			// Only an LSP URI. Do not create a source file or register it for compilation.
+			const FGuid Id = Args._DocumentKey.IsEmpty() ? FGuid::NewGuid() : FGuid::NewDeterministicGuid(Args._DocumentKey);
+			DocumentPath = Workspace / (Id.ToString() + TEXT(".cpp"));
+			const FString Initial = Args._Text.Get().ToString();
+			Hosted->ShowHostBuffer(DocumentPath, Initial, Initial);
+			if (Args._Text.IsBound())
+			{
+				BoundText = Args._Text;
+				LastBoundValue = BoundText.Get();
+				SetCanTick(true);
+			}
+		}
+	}
+	if (Hosted)
+	{
+		ChildSlot[Hosted->GetWidget()];
+		return;
+	}
+
+	TSharedPtr<ITextLayoutMarshaller> Marshaller;
+	if (Args._CreateBasicMarshaller.IsBound()) Marshaller = Args._CreateBasicMarshaller.Execute();
+	if (!Marshaller)
+	{
+		Marshaller = bFile ? FCppRichTextSyntaxHighlightMarshaller::CreateForSource()
+			: FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument();
+	}
+	ChildSlot
+	[
+		SAssignNew(Basic, SCppMultiLineEditableTextBox)
+		.Marshaller(Marshaller)
+		.AutoWrapText(false)
+		.ClearKeyboardFocusOnCommit(false)
+		.OnKeyDownHandler(bFile ? Args._FileHost->OnKeyDown : Args._OnKeyDownHandler)
+		.IsReadOnly(Args._IsReadOnly)
+		.HintText(Args._HintText)
+		.Text(Args._Text)
+		.OnTextChanged(bFile ? Args._FileHost->OnTextChanged : Args._OnTextChanged)
+	];
+}
+
+bool SClingCodeEditor::OpenExternalSource(const FString& Path, int32 Line, int32)
+{
+	const FString Extension = FPaths::GetExtension(Path).ToLower();
+	if ((Extension == TEXT("h") || Extension == TEXT("hpp") || Extension == TEXT("cpp") || Extension == TEXT("inl")) &&
+		FPaths::FileExists(Path))
+	{
+		FClingSourceAccessModule::EnsureFileOpenInIDE(Path, FMath::Max(0, Line) + 1);
+		return true;
+	}
+	return false;
+}
+
+TSharedPtr<SMultiLineEditableText> SClingCodeEditor::GetTextWidget() const
+{
+	// Hosted editors can replace their text widget when the document changes.
+	return Hosted ? Hosted->GetTextWidget() : Basic->GetTextWidget();
+}
+
+void SClingCodeEditor::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
+{
+	SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
+	// A property handle can change through undo or a different details panel.
+	// Loading a bound value must not fire a second property edit.
+	if (Hosted && BoundText.IsBound())
+	{
+		const FText Current = BoundText.Get();
+		if (LastBoundValue.IdenticalTo(Current)) return;
+		LastBoundValue = Current;
+		FString Value = Current.ToString();
+		if (Value.Contains(TEXT("\r")))
+		{
+			Value.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
+			Value.ReplaceInline(TEXT("\r"), TEXT("\n"));
+		}
+		if (!Value.Equals(GetText().ToString(), ESearchCase::CaseSensitive))
+		{
+			Hosted->ShowHostBuffer(DocumentPath, Value, Value);
+		}
+	}
+}

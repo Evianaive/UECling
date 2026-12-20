@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptIncludes.h"
+#include "Asset/ClingScriptStruct.h"
 
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
@@ -272,6 +273,11 @@ TArray<FString> FScriptHeaderIndex::Scan(const FString& Directory)
 	return Paths;
 }
 
+static FScriptHeaderIndex::FHeader DescribeHeader(const FString& Text)
+{
+	return {References(Text).Defined, Text.StartsWith(UClingScriptStruct::HeaderMarker, ESearchCase::CaseSensitive)};
+}
+
 void FScriptHeaderIndex::Refresh(const FString& File)
 {
 	if (Root.IsEmpty() || (!File.EndsWith(TEXT(".h")) && !File.EndsWith(TEXT(".hpp"))) ||
@@ -283,9 +289,21 @@ void FScriptHeaderIndex::Refresh(const FString& File)
 	FString Text;
 	if (FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Text, *Path))
 	{
-		auto Names = References(Text).Defined;
-		if (Names.Num()) ByFile.Add(MoveTemp(Path), MoveTemp(Names));
+		auto Header = DescribeHeader(Text);
+		if (Header.Names.Num()) ByFile.Add(MoveTemp(Path), MoveTemp(Header));
 	}
+}
+
+static const FPublicTypes& PublicTypes()
+{
+	static const FPublicTypes Types;
+	return Types;
+}
+
+FString FindPublicTypeHeader(const FString& Type)
+{
+	const auto& Public = PublicTypes();
+	return Public.Conflicts.Contains(Type) ? FString() : Public.Headers.FindRef(Type);
 }
 
 static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource* Current, const FString& Before, const FString& Now,
@@ -301,18 +319,20 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	const FReferences Old = References(Before);
 	TSet<FString> Added = After.Types.Difference(Old.Types).Difference(After.Declared);
 	if (Added.IsEmpty()) return Edit;
-	static const FPublicTypes Public;
+	const auto& Public = PublicTypes();
 	TSet<FString> Paths;
 	const FString Project = Current ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()) : FString();
 	const auto Absolute = [&Project](const FString& Path) { return FPaths::ConvertRelativePathToFull(Project, Path); };
 	const FString File = Current ? Absolute(Current->RelativePath) : FString();
 	const FString Folder = FPaths::GetPath(File) + TEXT("/");
-	TMap<FString, TSet<FString>> Drafts;
+	const FString Scripts = (Project / TEXT("Scripts")) + TEXT("/");
+	const FString Mirror = Scripts + TEXT("Game/");
+	TMap<FString, FScriptHeaderIndex::FHeader> Drafts;
 	for (const auto& Other : Files)
 	{
 		if (&Other != Current && (Other.RelativePath.EndsWith(TEXT(".h")) || Other.RelativePath.EndsWith(TEXT(".hpp"))))
 		{
-			Drafts.Add(Absolute(Other.RelativePath), References(Other.Text).Defined);
+			Drafts.Add(Absolute(Other.RelativePath), DescribeHeader(Other.Text));
 		}
 	}
 	for (const FString& Name : Added)
@@ -321,9 +341,13 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 		if (const FString* Path = Public.Headers.Find(Name)) Options.Add(*Path);
 		const auto Consider = [&](const auto& Pair)
 		{
-			if (!Pair.Value.Contains(Name) || FPaths::IsSamePath(Pair.Key, File)) return;
+			if (!Pair.Value.Names.Contains(Name) || FPaths::IsSamePath(Pair.Key, File)) return;
 			FString Relative = Pair.Key;
-			if (FPaths::MakePathRelativeTo(Relative, *Folder)) Options.Add(Relative);
+			if (!FPaths::MakePathRelativeTo(Relative, *Folder)) return;
+			// The include shown on the definition is stable for all callers. Respect existing relative includes.
+			if (Pair.Value.bScriptStruct && File.StartsWith(Scripts) && Pair.Key.StartsWith(Mirror) && !Block.Paths.Contains(Relative))
+				Relative = Pair.Key.Mid(Scripts.Len());
+			Options.Add(Relative);
 		};
 		for (const auto& Pair : Drafts) Consider(Pair);
 		if (Index)

@@ -1,0 +1,231 @@
+# 在 Script Blueprint 中写 C++ 方法
+
+适用于 UE 5.9 Win64 Editor。一个 **Cling Script Blueprint** 资产可以同时定义蓝图字段、供蓝图调用的函数和只供 C++ 调用的方法。UE 负责实例、属性、默认值和蓝图函数图。方法体在独立 Worker 中编译，执行时运行在编辑器的游戏线程上。只运行可信 C++ 代码。
+
+## 从空类开始
+
+1. 在内容浏览器新建 **Cling Script Blueprint**。从 UE 父类选择器选择可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
+2. 在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
+3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**，在 **C++ preview** 确认声明，点 **Apply**。
+4. 在右侧输入 `return (Base - Score) * Multiplier;`。成员视图只填写函数体。点 **Compile C++** 或按 **F7**，成功后保存资产。
+5. 在普通蓝图中引用这个实例，调用 `Scale`。只接 `Base = 12` 时应得到 `6`。也可从这个脚本创建普通蓝图子类，覆盖子类默认值或修改实例属性。
+
+切换到 **C++ Source** 可看到同一份声明。例如下面的 Actor 脚本包含一个纯函数和一个有两个输出参数的普通方法。
+
+```cpp
+#include "CoreMinimal.h"
+
+UCLASS()
+class AScript : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    int32 Score = 8;
+
+    UFUNCTION(BlueprintPure, Category="Combat|Score")
+    double Scale(double Base, float Multiplier = 1.5f) const
+    {
+        return (Base - Score) * Multiplier;
+    }
+
+    UFUNCTION(BlueprintCallable)
+    bool BuildLabel(const FString& Prefix, FString& Label,
+                    int64 Hits, uint8 Level, FName& Key)
+    {
+        Label = Prefix + FString::FromInt(Score);
+        Key = FName(TEXT("Critical"));
+        return Hits > 5000000000LL && Level == 7;
+    }
+};
+```
+
+`AScript` 或 `UScript` 是资产内部的逻辑类名。保留新建时生成的类头和父类。该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。需要完整 UHT、原生继承、非反射数据或虚函数覆盖时，使用工程 `Scripts/` 下的文件脚本。
+
+## 两种视图
+
+- **Members** 的左侧分为变量、蓝图函数和 C++ 方法。点函数名，右侧显示函数体。选择蓝图函数的 **Edit signature** 打开 UE 的蓝图函数详情面板，选择 C++ 方法的 **Edit in C++ Source** 定位到完整声明。
+- **Signature** 在独立的临时蓝图图表中编辑输入、输出、名称、类型、顺序、默认值和函数标记。`ReturnValue` 对应 C++ 返回值，其他输出转成 `T&`。按 **Apply** 才写入草稿。按 **Cancel** 或 **Esc** 放弃表单修改。带有行内注释的签名会直接打开源码，避免重排时丢失注释。
+- **C++ Source** 编辑整个文档。切换视图会映射光标和成员。声明未写完时保留全文，先修复提示位置。原生方法体由 Clang 编译，可以使用模板、局部类型和普通控制流。
+- **Ctrl+F** 搜索，**F3** 找下一个。**Go to error** 定位到带行号的脚本诊断。**Ctrl+S** 可以保存未完成的草稿。**Discard draft** 恢复上次编译通过的源码。
+- 两个视图共用 `SClingCodeEditor`。安装并启用带 `UECppEditor.Fragment.v1` 的 UECppEditor 后，重启 UE 即可使用其编辑控件和 clice。缺少该接口时自动使用内置编辑器，也可用 `-UEClingBasicEditor` 主动选择内置控件。两套控件共用同一个文档和编译流程。
+- 在表单中选脚本类型会写入镜像头的 include。能从 UE 反射元数据确定公开头文件的原生类型会在应用表单时补齐 include。手写源码时请显式声明依赖，包括只在方法体中使用的类型。编译不会修改 include。
+
+## 两种函数如何配合
+
+| 成员区 | C++ 声明 | 可以在哪里调用 |
+| --- | --- | --- |
+| **Blueprint functions** | 带 `UFUNCTION(BlueprintCallable)` 或 `UFUNCTION(BlueprintPure)` | UE 生成真正的 `UFunction`，可由普通蓝图节点或脚本 C++ 调用 |
+| **C++ methods** | 不带 `UFUNCTION` 的普通成员函数 | 可在同一脚本中直接调用。能生成跨脚本接口的方法也可由引用方直接调用，不生成蓝图图表或引脚 |
+
+是否生成蓝图函数由声明决定。即使所有参数都可以反射，也可以保留一个只给 C++ 调用的方法。`BlueprintPure` 只控制蓝图节点的纯函数语义。带 `UFUNCTION` 的签名如果无法映射到引脚，编辑器报告具体错误，避免改写已经对蓝图公开的接口。
+
+在 **C++ methods** 旁点加号，命名后编辑器会插入 `void 名称()` 并打开整类源码。下面的两个辅助方法和一个蓝图函数可一起放在 Actor 脚本的 `public:` 下。普通蓝图传入 `Base = 4` 时得到 `16.5`。
+
+```cpp
+template<typename T>
+T Twice(const T& Input) const
+{
+    return Input + Input;
+}
+
+double Factor(const TOptional<double>& N, int32 Extra = (1 + 2)) const noexcept
+{
+    return N.IsSet() ? Twice(N.GetValue()) + Extra : -1;
+}
+
+UFUNCTION(BlueprintPure, Category="Combat|Score",
+    meta=(DisplayName="Score", ToolTip="计算分数", Keywords="score reward",
+          CompactNodeTitle="PTS", AdvancedDisplay="Multiplier", MyFlag, MyValue="1,2=3"))
+double Scale(double Base, float Multiplier = 1.5f) const
+{
+    return Factor(TOptional<double>(Base)) * Multiplier;
+}
+```
+
+在 **C++ Source** 直接改方法声明、模板、默认值或函数体，切回 **Members** 即可看到新分组。反方向在表单修改一项后点 **Apply**，整类源码只更新相关部分。单纯打开和应用未变更的签名会保留原来的字面量、缩进和参数顺序。首次发布前可通过增删 `UFUNCTION` 改变分组。发布后移除原有蓝图函数的标记会被阻止，避免破坏已有引用。
+
+### 参数精度和元数据
+
+在 **Signature** 里增加输入、输出和返回值，设置引用与只读选项。切到 **Parameters & precision** 可以为每个实数引脚选 **float (32-bit)** 或 **double (64-bit)**。数组和集合可选元素精度，映射分别选择键和值。已有的 C++ 声明保留原精度。修改精度会改变公开签名，已有调用方时需要先迁移调用方。
+
+在参数旁用 **+ UPARAM** 添加显示名、提示或自定义键。可写输入引用使用 `UPARAM(ref)`，其他可写引用是输出。返回值的显示名在 **Metadata** 页选 `ReturnDisplayName`。
+
+```cpp
+UFUNCTION(BlueprintCallable, meta=(ReturnDisplayName="Total"))
+double AddScore(
+    UPARAM(ref, meta=(DisplayName="Current score")) double& Score,
+    UPARAM(DisplayName="Bonus") float Extra = 1.5f)
+{
+    Score += Extra;
+    return Score;
+}
+```
+
+普通蓝图调用节点会显示参数标签。参数元数据写入生成类和骨架类中各自的 `FProperty`，只有实际读取该键的 UE 工具才会改变显示或行为。
+
+**数组按引用传入时，请先核对元素精度。** 在 UE 5.9 中，如果普通蓝图把 `double` 数组传给 `const TArray<float>&`，函数读到单精度值，原数组不变。传给 `UPARAM(ref) TArray<float>&` 时，蓝图在调用后把整组结果转回双精度并写回。实测只改了首项，第二项仍从 `16777217` 变成了 `16777216`。参数页会提示这类可写单精度数组的风险。需要保留双精度时，使用 `UPARAM(ref) TArray<double>&`，或者明确复制、转换后只将需要的结果赋回。
+
+### 函数元数据
+
+- 在 **Signature** 编辑 UE 原有的类别、描述、关键字、紧凑标题和弃用信息。在 **Metadata** 可设置 `BlueprintAuthorityOnly`、`BlueprintCosmetic`，从 **+ Metadata** 选择常用键或 **Custom key**，用右侧 × 删除。
+- `Flag` 表示只写键名，例如 `MyFlag`。不勾选时写键值，例如 `MyValue="1,2=3"`。空字符串与标志分开处理。值中的引号、反斜杠及换行会在声明中转义。
+- `AdvancedDisplay` 可用参数名列表或数目。`DefaultToSelf`、`WorldContext`、`AutoCreateRefTerm` 等需要匹配的参数名和类型。`CallInEditor` 只接受没有参数和返回值的函数。自定义键会写进生成的 `UFunction`，具体行为取决于读取该键的 UE 模块或插件。
+- 重复键、与 K2 输入默认值重名的键、无效引脚名和冲突的标记会提示修正。`Latent`、`CustomThunk`、`BlueprintThreadSafe` 等会改变调用约定或执行线程，不能通过填写元数据开启。
+- **C++ preview** 显示准备写入的声明。**Apply** 更新草稿，**Compile C++** 通过后才更新反射信息。只改元数据时保留现有图、节点和图标识。
+
+### C++ 方法的范围
+
+同一资产内可使用方法模板、`auto`、`TOptional` 和普通 C++ 类型，声明与实现写在类中。当前一个成员名对应一个声明，不支持同名重载、手写虚函数和非反射成员变量。函数体可以直接访问本类字段。`const` 或蓝图纯函数只能直接调用可在只读视图执行的方法。
+
+跨资产调用使用具名的普通方法和显式类型。可传值、`const T&`、可写 `T&` 或另一脚本的临时指针。返回值支持 `void` 和能从右值构造、能析构的值类型，包括 `TSharedRef<T>` 和 `TUniquePtr<T>`。调用方提供对齐的存储，被调用方直接构造结果，取回后由调用方销毁临时值。跨脚本原生值返回依赖脚本编译器的 C++ 异常支持，未启用时请用输出引用。不能把它们声明为蓝图参数或非反射数据成员。
+
+例如 `Weapon->DamageFor(this, 21).GetValue()`。方法模板、静态方法、推导返回值、引用返回和无法安全表达的复杂声明仅供本类调用。只改实现时调用方可继续运行。修改被调用方的声明或类型后重新编译引用方。双方的原生类型及头文件必须一致，接口检查无法证明任意 C++ 类型的内部布局相同。
+
+## 蓝图接口
+
+| 声明 | 对应行为 |
+| --- | --- |
+| `void Reset()`、`float Weight() const` | 可无参数、无返回值，可同时有多个方法。新类不预置 `Evaluate` |
+| `T Input`、`const T& Input` | 值输入、只读引用输入 |
+| `T& Output` | 蓝图输出引脚，可与返回值及其他输出并存 |
+| `UPARAM(ref) T& InOut` | 可写引用输入，例如 `int64 Increment(UPARAM(ref) int64& Counter, int32 Amount)` |
+| `UFUNCTION(BlueprintCallable)` | 有执行引脚 |
+| `UFUNCTION(BlueprintPure)` | 至少有一个返回值或输出，不接受可写输入。自身字段按只读方式提供 |
+| `const` | 自身字段只读，不能直接调用同一实例的可写方法 |
+| `Category="Combat\|Score"` | 使用竖线分级，见上面的 C++ 示例 |
+
+蓝图函数的默认参数必须放在尾部，使用类型匹配的字面量。支持数值、布尔、字符串、名字、`FText::FromString`、支持的向量与颜色构造式、可见原生枚举项和对象空指针。输出参数与可写引用没有默认值。蓝图中参数名大小写不区分，方法按名字唯一。禁止同名重载、冲突的父类成员、返回引用、随意的指针和不可反射的模板参数。参数数量及对齐后的总存储受 K2 自身的 `NumParms` 和 `ParmsSize` 限制。
+
+| 可反射类型 | 规则 |
+| --- | --- |
+| `bool`、`uint8`、`int32`、`int64`、`float`、`double`、`FName`、`FString`、`FText` | 支持参数、返回值和字段 |
+| `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor`、`FTransform` 等 | 可解析已加载、名字唯一且有原生 C++ 操作的蓝图结构体 |
+| 原生枚举 | 蓝图允许的 `enum class`，底层为 `uint8` |
+| `UObject*`、`AActor*` 等 | 原生对象参数、返回值。字段用 `TObjectPtr<AActor>` 等由 UE 跟踪的引用 |
+| `TSubclassOf<T>`、`TSoftObjectPtr<T>`、`TSoftClassPtr<T>` | 原生类及软引用，目标类需可用于蓝图 |
+| `TArray<T>`、`TSet<T>`、`TMap<K, V>` | 单层容器。集合元素和映射键要可哈希。对象元素用 `TObjectPtr<T>`，如 `TArray<TObjectPtr<AActor>>` |
+| 另一脚本类 | 作为带具体蓝图类型的指针输入，在当前同步调用中访问它的字段和方法 |
+
+字段使用 `UPROPERTY(EditAnywhere, BlueprintReadWrite)`。上表第一行的九种类型和 `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor` 共 14 种提供字面默认值与属性编辑控件。其他字段省略初值，由 UE 初始化，可在实例的 Details 面板或方法内赋值。文本字面量按字符串处理，不能用来声明本地化键。普通蓝图用户定义结构体没有对应的原生 C++ 布局。另见 [Script Struct 镜像和注册](examples/StructMirror/README.zh-CN.md)，文件脚本类型需单独确认其注册、头文件和 Worker 可见性。
+
+## 玩家和武器互相调用
+
+在 `/Game/Combat` 创建两个 Actor 脚本。先编译并保存 `BP_ScriptWeapon` 的字段和 `CalculateDamage`，再编译玩家，最后给武器添加 `DamageFor` 及玩家的 include。两份脚本使用上面相同的类头，以下只列出各自的 include 和放在 `public:` 下的成员。反向依赖只读取对方已接受的接口。
+
+`BP_ScriptWeapon` 使用 `#include "ScriptBlueprint/Game/Combat/BP_ScriptPlayer.h"`。
+
+```cpp
+UPROPERTY(EditAnywhere, BlueprintReadWrite)
+int32 Power = 20;
+
+UFUNCTION(BlueprintPure, Category="Combat")
+int32 CalculateDamage(int32 Bonus) const
+{
+    return Power + Bonus;
+}
+
+UFUNCTION(BlueprintCallable, Category="Combat")
+int32 DamageFor(ABP_ScriptPlayer* Player)
+{
+    if (!Player) return 0;
+    return CalculateDamage(Player->GetAttackBonus());
+}
+```
+
+`BP_ScriptPlayer` 使用 `#include "ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h"`。
+
+```cpp
+UPROPERTY(EditAnywhere, BlueprintReadWrite)
+int32 Strength = 3;
+
+UFUNCTION(BlueprintPure, Category="Combat")
+int32 GetAttackBonus() const
+{
+    return Strength * 2;
+}
+
+UFUNCTION(BlueprintCallable, Category="Combat")
+int32 Attack(ABP_ScriptWeapon* Weapon, int32 Bonus = 0)
+{
+    if (!Weapon) return 0;
+    Weapon->Power += 1;
+    return Weapon->CalculateDamage(GetAttackBonus() + Bonus);
+}
+```
+
+普通蓝图给 `Attack` 的 Weapon 引脚连接武器实例。第一次默认返回 `27`。武器的 `Power` 已变为 `21`，它再调用 `DamageFor(Player)` 也得到 `27`。当武器已经发布 `DamageFor`，可以直接将玩家最后一行换成 `return Weapon->DamageFor(this) + Bonus;`，让一次攻击经过玩家、武器再回到玩家。
+
+- 资产 `/Game/Combat/BP_ScriptWeapon` 对应 `ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h`，类型名为父类前缀加资产名。请使用可作为 C++ 标识符的资产名。同一编译单元中不能导入两个同名脚本类型。移动或重命名资产后，更新引用方的显式 include 并重新编译。
+- `Saved/UECling/EditorDocuments/ScriptBlueprint/` 下的镜像头供代码分析使用。Worker 根据引用资产的已接受声明构造接口。修改生成文件不会改变实际执行的代码。
+- `Self` 为当前真实的 `UObject*`，只读方法中是 `const UObject*`。需要引擎父类方法时先包含对应头，再使用 `Cast<AActor>(Self)` 等原生写法。`this` 和脚本类型参数是此调用内的 C++ 视图，字段引用指向真实实例。传给另一个脚本时，接收方根据真实 UObject 重新核对接口。
+- 不要把视图或字段引用保存到全局、异步任务、计时器、委托或下一帧。跨帧引用应由 UE 属性、弱引用或实际对象的生命周期机制管理。不要把视图强转为 UObject。不能通过视图返回或存储另一个脚本类指针。
+- 普通蓝图可继承脚本并调用公开函数。脚本间的直接方法调用使用本机函数表，不经过蓝图事件派发。对普通蓝图覆写、事件和其他纯蓝图接口，请用 UE 自身的反射调用。跨脚本同步调用沿用引擎的 `bp.ScriptRecurseLimit`。同一方法体里的原生 C++ 代码仍由作者保证安全。
+
+## 编辑、发布与恢复
+
+1. **保存草稿**。源码和最后一次编译通过的声明分开保存。切换视图或保存草稿不会替换正在使用的实现。签名表单需要先 **Apply** 才会进入草稿。
+2. **编译**。外部 Worker 按资产编译同步方法，编辑器核对参数、容器内层类型、大小及对齐后再发布。代码或链接失败会保留草稿和上次有效实现。只改函数体时保留现有图、UFunction 和实例。正在执行方法时禁止重入编译。
+3. **变更接口**。可添加字段或方法、调整字段初值、重排源码。已发布蓝图函数和字段的删除、改名和字段改型需要显式迁移。没有引用者的自有方法可改签名并保留图标识。已有引用、存在自定义图节点或资产扫描未完成时，编译可能拒绝改签名。先添加新方法并迁移使用方。变更字段或图的形状可能触发 UE 重建实例。不要在 PIE 中修改类布局。
+4. **重启**。打开脚本资产或进入 PIE 前，UECling 根据项目 `Saved/UECling/ScriptBlueprint/Accepted` 下的本地记录重新编译并绑定已接受的源码，同时检查依赖。未完成的草稿保持原样。记录不包含 DLL、代码地址或跨进程指针。恢复仍需 Worker、编译环境及头文件，首次可能较慢。换机器、清空 Saved 或变更资产路径后，请先手动编译依赖和当前资产。使用 `-NoClingMethodRestore` 可关闭自动恢复。
+5. **旧资产**。旧版 `int32 Evaluate(int32 Value)`、已有蓝图调用节点及兼容入口保留。旧整段源码资产仍沿用原来的编辑流程。未绑定或接口不兼容时，调用将记录诊断。先修复编译错误并重新编译相关资产。
+
+这项功能覆盖 Win64 编辑器内的同步方法。未提供 RPC、潜伏节点、任意 UHT 宏、全局状态迁移、Cook 或 Shipping 运行支持。自动恢复仅覆盖打开资产和进入 PIE 时已加载的相关类，不承诺早期地图加载或任意运行时动态加载。编译在外部进程进行，已编译的 C++ 方法仍能影响 UE 进程。
+
+## 复测
+
+在隔离工程使用匹配版本的 UECling 和 Worker。运行 `UnrealEditor-Cmd.exe <项目.uproject> -Unattended -NullRHI -NoSound -CoreLimit=4 -ClingScriptMethodTest -ClingViewTestUndo -ExecCmds="Automation RunTests UECling.ScriptBlueprint." -TestExit="Automation Test Queue Empty"`。集成测试必须传 `-ClingScriptMethodTest`。
+
+| 参数 | 验证内容 |
+| --- | --- |
+| `-ClingKindsSave`、`-ClingKindsReload=<对象路径>` | 保存混合函数示例。在新 Editor 中复开并用普通蓝图调用，核对元数据和模板方法的结果 |
+| `-ClingPairSave` | 新建并保存一对互相引用的玩家和武器。日志输出 `ClingPairFixture` 所在目录 |
+| `-ClingPairReload=/Game/ClingCombat_…` | 新进程加载两份资产，验证循环依赖恢复、单方编译和传递 `this`。配合 `-NoClingMethodRestore` 验证手动编译 |
+| `-ClingPlayFixture=/Game/ClingCombat_…` | 在新进程单独运行 `UECling.Play.ScriptBlueprint`。使用已保存示例，请求一次实际 PIE，检查两个方向的调用后自动结束 PIE |
+| `-ClingSignaturesSave`、`-ClingSignaturesReload=<对象路径>` | 在专用测试工程保存带未完成草稿的多签名资产，再用新进程核实已接受版本和草稿各自保留 |
+| `-ClingViewExample`、`-ClingViewSave`、`-ClingViewReload=<对象路径>` | 分别保存双视图示例、保存测试草稿、再打开。重开示例时同时使用 `-ClingViewExample` |
+| `-ClingMethodSave`、`-ClingMethodReload=<对象路径>`、`-ClingMethodUI` | 原有单方法资产的保存、复开和面板检查 |
+| `-ClingViewScreenshots=<绝对目录>` | 以 `-RenderOffscreen -d3d11` 替换 `-NullRHI`，采集真实 Slate 视图 |
+
+测试断言见 [方法和签名](../../Source/ClingEditor/Private/Asset/ClingScriptSignatureTest.cpp)、[双视图](../../Source/ClingEditor/Private/Asset/ClingScriptViewsTest.cpp) 和 [声明读取](../../Source/ClingEditor/Private/Asset/ClingScriptDocumentTest.cpp)。
