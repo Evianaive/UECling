@@ -68,6 +68,28 @@ struct FFieldRange
 	FString DeclaredType() const { return bArray ? TEXT("TArray<") + Element + TEXT(">") : Element; }
 };
 
+// A missing initializer uses the same value as a new field in Details.
+// Recognize previously exported constants without executing C++ in the editor.
+static bool ParseLiteral(const FString& Type, const FString& Text, FClingScriptDefault& Out)
+{
+	Out = {};
+	if (Text.IsEmpty() || (Type == TEXT("FVector") && Text == TEXT("FVector::ZeroVector")) ||
+		(Type == TEXT("FRotator") && Text == TEXT("FRotator::ZeroRotator")) ||
+		(Type == TEXT("FLinearColor") && Text == TEXT("FLinearColor::Black")))
+	{
+		if (Type == TEXT("FLinearColor")) Out.Number[3] = 1.0;
+		return true;
+	}
+	if (Type == TEXT("int64") && Text == TEXT("MIN_int64"))
+	{
+		Out.Integer = MIN_int64;
+		return true;
+	}
+	if (!Out.Parse(Type, Text)) return false;
+	if (Type == TEXT("FName") && Out.String.Equals(TEXT("None"), ESearchCase::IgnoreCase)) Out.String.Reset();
+	return true;
+}
+
 struct FReader : FClingMethodDeclarationReader
 {
 	using FClingMethodDeclarationReader::FClingMethodDeclarationReader;
@@ -240,25 +262,31 @@ struct FReader : FClingMethodDeclarationReader
 			else Value.Struct.Reset();
 
 			const FString Literal = Item.Initializer.Value(Source);
-			if (!Value.bArray && (Value.Type == EClingStructField::Int32 || Value.Type == EClingStructField::String))
+			if (Value.bArray || Value.Type == EClingStructField::ScriptStruct)
 			{
-				FClingScriptDefault Parsed;
-				if (Item.bDefault && !Parsed.Parse(Item.Element, Literal))
-					return Fail(TEXT("Expected a literal for ") + Name);
-				if (Value.Type == EClingStructField::Int32) Value.InitialInteger = static_cast<int32>(Parsed.Number[0]);
-				else Value.InitialString = MoveTemp(Parsed.String);
+				if (Item.bDefault) return Fail(TEXT("Arrays and nested structures use their native defaults: ") + Name);
 			}
 			else
 			{
-				// The original definition stores only int32 and FString defaults.
-				// For every other kind require the actual exported initializer.
-				FString Element = Item.Element;
-				FString Canonical = FieldDeclaration(Value, Element);
-				FString ParseError;
-				FReader Single(Canonical, ParseError);
-				FFieldRange Expected;
-				if (!Single.ReadField(Expected) || (Item.bDefault && (!Expected.bDefault || Expected.Initializer.Value(Canonical) != Literal)))
-					return Fail(TEXT("Keep the exported initializer for ") + Name + TEXT(". Editable defaults are int32 and FString."));
+				FClingScriptDefault Parsed;
+				if ((Item.bDefault && Literal.IsEmpty()) || !ParseLiteral(Item.Element, Literal, Parsed))
+					return Fail(TEXT("Expected a ") + Item.Element + TEXT(" literal for ") + Name);
+				const double* N = Parsed.Number;
+				switch (Value.Type)
+				{
+				case EClingStructField::Int32: Value.InitialInteger = static_cast<int32>(N[0]); break;
+				case EClingStructField::Int64: Value.InitialInt64 = Parsed.Integer; break;
+				case EClingStructField::Float: Value.InitialFloat = static_cast<float>(N[0]); break;
+				case EClingStructField::Double: Value.InitialDouble = N[0]; break;
+				case EClingStructField::Bool: Value.bInitialBool = N[0] != 0.; break;
+				case EClingStructField::String: Value.InitialString = MoveTemp(Parsed.String); break;
+				case EClingStructField::Name: Value.InitialName = FName(*Parsed.String); break;
+				case EClingStructField::Text: Value.InitialText = MoveTemp(Parsed.String); break;
+				case EClingStructField::Vector: Value.InitialVector = FVector(N[0], N[1], N[2]); break;
+				case EClingStructField::Rotator: Value.InitialRotator = FRotator(N[0], N[1], N[2]); break;
+				case EClingStructField::LinearColor: Value.InitialColor = FLinearColor(float(N[0]), float(N[1]), float(N[2]), float(N[3])); break;
+				default: return Fail(TEXT("Unsupported default type: ") + Item.Element);
+				}
 			}
 			Proposed.Add(FName(*Name), Item.DeclaredType());
 			Values.Add(MoveTemp(Value));
@@ -277,21 +305,19 @@ static FString ProjectField(const FString& Old, const FFieldRange& Before, const
 	{
 		Result = Result.Left(Range.Start - Base) + Value + Result.Mid(Range.End - Base);
 	};
-	if (Before.bDefault && After.bDefault)
+	auto SameValue = [&]()
 	{
-		const FString Original = Before.Initializer.Value(Old);
-		const FString NewLiteral = After.Initializer.Value(New);
+		if (Before.DeclaredType() != After.DeclaredType()) return false;
 		FClingScriptDefault A, B;
-		if (Before.Element != After.Element || !A.Parse(Before.Element, Original) || !B.Parse(After.Element, NewLiteral) ||
-			A.Literal(Before.Element) != B.Literal(After.Element))
-			Patch(Before.Initializer, NewLiteral);
-	}
-	else if (Before.bDefault)
+		return ParseLiteral(Before.Element, Before.Initializer.Value(Old), A) &&
+			ParseLiteral(After.Element, After.Initializer.Value(New), B) &&
+			A.Literal(Before.Element).Equals(B.Literal(After.Element), ESearchCase::CaseSensitive);
+	};
+	if ((Before.bDefault || After.bDefault) && !SameValue())
 	{
-		FClingScriptDefault Parsed;
-		const bool bEmptyString = Before.DeclaredType() == TEXT("FString") && After.DeclaredType() == TEXT("FString") &&
-			Parsed.Parse(Before.Element, Before.Initializer.Value(Old)) && Parsed.String.IsEmpty();
-		if (!bEmptyString)
+		if (Before.bDefault && After.bDefault)
+			Patch(Before.Initializer, After.Initializer.Value(New));
+		else if (Before.bDefault)
 		{
 			FString Unused;
 			FReader Position(Old, Unused);
@@ -299,10 +325,8 @@ static FString ProjectField(const FString& Old, const FFieldRange& Before, const
 			Position.Skip();
 			Patch({Position.At, Before.Initializer.End}, FString());
 		}
+		else Patch({Before.Name.End, Before.Name.End}, TEXT(" = ") + After.Initializer.Value(New));
 	}
-	else if (After.bDefault && (Before.DeclaredType() != After.DeclaredType() ||
-		(After.Element == TEXT("int32") && After.Initializer.Value(New) != TEXT("0")) || After.Element == TEXT("FString")))
-		Patch({Before.Name.End, Before.Name.End}, TEXT(" = ") + After.Initializer.Value(New));
 
 	if (Before.Name.Value(Old) != After.Name.Value(New)) Patch(Before.Name, After.Name.Value(New));
 	if (Before.DeclaredType() != After.DeclaredType()) Patch(Before.Type, After.Type.Value(New));

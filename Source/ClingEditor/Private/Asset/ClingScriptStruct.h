@@ -57,6 +57,34 @@ struct FClingStructField
 	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Int32", EditConditionHides))
 	int32 InitialInteger = 0;
 
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Int64", EditConditionHides))
+	int64 InitialInt64 = 0;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Float", EditConditionHides, DisplayName = "Default (float, 32-bit)"))
+	float InitialFloat = 0.f;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Double", EditConditionHides, DisplayName = "Default (double, 64-bit)"))
+	double InitialDouble = 0.;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Bool", EditConditionHides))
+	bool bInitialBool = false;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Name", EditConditionHides))
+	FName InitialName;
+
+	/** FText values here are source string literals. Localization identities are not inferred. */
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Text", EditConditionHides))
+	FString InitialText;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Vector", EditConditionHides))
+	FVector InitialVector = FVector::ZeroVector;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::Rotator", EditConditionHides))
+	FRotator InitialRotator = FRotator::ZeroRotator;
+
+	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::LinearColor", EditConditionHides))
+	FLinearColor InitialColor = FLinearColor::Black;
+
 	UPROPERTY(EditAnywhere, Category = "Field", meta = (EditCondition = "!bArray && Type == EClingStructField::String", EditConditionHides))
 	FString InitialString;
 };

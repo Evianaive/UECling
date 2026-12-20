@@ -15,8 +15,18 @@ static bool ParseNumber(FString Token, bool bFloat, double& Out)
 	if (Token.RemoveFromStart(TEXT("+")) && Token.StartsWith(TEXT("-"))) return false;
 	const auto Bytes = StringCast<ANSICHAR>(*Token);
 	const ANSICHAR* End = Bytes.Get() + Bytes.Length();
+	if (bFloat)
+	{
+		// Round once at the declared precision. A round-trippable decimal
+		// for FLT_MAX can be slightly larger than FLT_MAX as a double.
+		float Value = 0.f;
+		const auto Single = std::from_chars(Bytes.Get(), End, Value);
+		if (Single.ec != std::errc{} || Single.ptr != End || !FMath::IsFinite(Value)) return false;
+		Out = Value;
+		return true;
+	}
 	const auto Parsed = std::from_chars(Bytes.Get(), End, Out);
-	return Parsed.ec == std::errc{} && Parsed.ptr == End && FMath::IsFinite(Out) && (!bFloat || FMath::Abs(Out) <= MAX_flt);
+	return Parsed.ec == std::errc{} && Parsed.ptr == End && FMath::IsFinite(Out);
 }
 
 static bool ParseString(const FString& Literal, FString& Out)

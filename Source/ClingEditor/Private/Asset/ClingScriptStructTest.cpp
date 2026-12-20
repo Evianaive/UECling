@@ -578,6 +578,61 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructLiteralTest, "UECling.ScriptStruct.FieldDefaults",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructLiteralTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	const FString Key = TEXT("ClingScalar") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12);
+	auto* Asset = ClingStructTest::Make(*(TEXT("/Game/Ability/") + Key));
+	if (!TestNotNull(TEXT("Default fixture"), Asset)) return false;
+	FString Input = TEXT("USTRUCT(BlueprintType)\nstruct F") + Key + TEXT("\n{\n    GENERATED_BODY()\n");
+	for (const TCHAR* Declaration : {
+		TEXT("float Ratio = 0.1f;"), TEXT("double Radius = 1.0000000000000002;"),
+		TEXT("int64 Count = 9007199254740993LL;"), TEXT("bool bReady = true;"),
+		TEXT("FName Label = FName(TEXT(\"Alpha\"));"), TEXT("FText Caption = FText::FromString(TEXT(\"Hello\"));"),
+		TEXT("FVector Offset = FVector(1.0, 2, -3.0);"), TEXT("FRotator Heading = FRotator(5, 45, -5);"),
+		TEXT("FLinearColor Tint = FLinearColor(0.1f, 0.2f, 0.3f, 1.f);"), TEXT("float Unset;"),
+		TEXT("TArray<float> Samples;"), TEXT("TArray<double> Spectrum;"), TEXT("float Maximum = 3.40282347e+38f;")})
+	{
+		Input += FString(TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    ")) + Declaration + TEXT("\n");
+	}
+	Input += TEXT("};\n");
+	FString Actual, Error;
+	auto Apply = [&](const FString& Draft)
+	{
+		FClingStructDocument::Edit(*Asset, Draft);
+		if (FClingStructDocument::Apply(*Asset, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	if (!Apply(Input) || !TestEqual(TEXT("Literal count"), Asset->Fields.Num(), 13)) return false;
+	auto& Fields = Asset->Fields;
+	if (!TestTrue(TEXT("Defaults retain precision and value"),
+		Fields[0].InitialFloat == 0.1f && Fields[1].InitialDouble == 1.0000000000000002 &&
+		Fields[2].InitialInt64 == 9007199254740993LL && Fields[3].bInitialBool && Fields[4].InitialName == TEXT("Alpha") &&
+		Fields[5].InitialText == TEXT("Hello") && Fields[6].InitialVector == FVector(1., 2., -3.) &&
+		Fields[7].InitialRotator == FRotator(5., 45., -5.) && Fields[8].InitialColor == FLinearColor(.1f, .2f, .3f, 1.f) &&
+		Fields[9].InitialFloat == 0.f && Fields[10].bArray && Fields[10].Type == EClingStructField::Float &&
+		Fields[11].bArray && Fields[11].Type == EClingStructField::Double && Fields[12].InitialFloat == MAX_flt)) return false;
+	if (!FClingStructDocument::Read(*Asset, Actual, Error) || !TestEqual(TEXT("Kept exact initializer spelling"), Actual, Input)) return false;
+	Fields[9].InitialFloat = -0.125f;
+	Fields[2].InitialInt64 = MIN_int64;
+	Fields[7].InitialRotator = FRotator::ZeroRotator;
+	if (!FClingStructDocument::Read(*Asset, Actual, Error) || !TestTrue(TEXT("Details project changed values only"),
+		Actual.Contains(TEXT("Unset = -0.125f;")) && Actual.Contains(TEXT("Count = MIN_int64;")) &&
+		Actual.Contains(TEXT("FRotator::ZeroRotator")) && Actual.Contains(TEXT("Ratio = 0.1f;"))) ||
+		!Apply(Actual) || Fields[2].InitialInt64 != MIN_int64) return false;
+	for (const TCHAR* Bad : { TEXT("1e100f"), TEXT("1e-100f"), TEXT("NAN"), TEXT("Compute()") })
+	{
+		FClingStructDocument::Edit(*Asset, Actual.Replace(TEXT("0.1f;"), *(FString(Bad) + TEXT(";"))));
+		if (!TestFalse(TEXT("Invalid literal stays a draft"), FClingStructDocument::Apply(*Asset, Error))) return false;
+		FClingStructDocument::Discard(*Asset);
+	}
+	return TestTrue(TEXT("Rejected defaults keep the last applied field values"), Fields[0].InitialFloat == 0.1f);
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructMethodsTest, "UECling.ScriptStruct.InheritanceAndMethods",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

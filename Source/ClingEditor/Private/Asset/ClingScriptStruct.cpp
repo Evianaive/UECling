@@ -1,5 +1,6 @@
 #include "Asset/ClingScriptStruct.h"
 #include "Asset/ClingStructDocument.h"
+#include "Asset/ClingScriptDefaults.h"
 #include "CppHighLight/ClingScriptKeywords.h"
 
 #include "Asset/ClingTypedScriptSource.h"
@@ -107,27 +108,57 @@ FString Stamp(const FGuid& Owner, const FString& Body)
 FString FieldDeclaration(const FClingStructField& Field, FString& Type)
 {
 	FString Default;
+	FClingScriptDefault Literal;
+	auto Real = [](double Value, bool bSingle)
+	{
+		FString Text = bSingle ? FString::Printf(TEXT("%.9g"), Value) : FString::Printf(TEXT("%.17g"), Value);
+		if (!Text.Contains(TEXT(".")) && !Text.Contains(TEXT("e"))) Text += bSingle ? TEXT(".") : TEXT(".0");
+		if (bSingle) Text += TEXT("f");
+		return Text;
+	};
 	switch (Field.Type)
 	{
 	case EClingStructField::Int32: Type = TEXT("int32"); Default = FString::FromInt(Field.InitialInteger); break;
-	case EClingStructField::Int64: Type = TEXT("int64"); Default = TEXT("0"); break;
-	case EClingStructField::Float: Type = TEXT("float"); Default = TEXT("0.f"); break;
-	case EClingStructField::Double: Type = TEXT("double"); Default = TEXT("0.0"); break;
-	case EClingStructField::Bool: Type = TEXT("bool"); Default = TEXT("false"); break;
-	case EClingStructField::Name: Type = TEXT("FName"); break;
-	case EClingStructField::String:
-		Type = TEXT("FString");
-		if (!Field.InitialString.IsEmpty())
-		{
-			const FString Escaped = Field.InitialString.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""))
-				.Replace(TEXT("\r"), TEXT("\\r")).Replace(TEXT("\n"), TEXT("\\n")).Replace(TEXT("\t"), TEXT("\\t"));
-			Default = TEXT("TEXT(\"") + Escaped + TEXT("\")");
-		}
+	case EClingStructField::Int64:
+		Type = TEXT("int64");
+		Default = Field.InitialInt64 == MIN_int64 ? TEXT("MIN_int64") : LexToString(Field.InitialInt64);
 		break;
-	case EClingStructField::Text: Type = TEXT("FText"); break;
-	case EClingStructField::Vector: Type = TEXT("FVector"); Default = TEXT("FVector::ZeroVector"); break;
-	case EClingStructField::Rotator: Type = TEXT("FRotator"); Default = TEXT("FRotator::ZeroRotator"); break;
-	case EClingStructField::LinearColor: Type = TEXT("FLinearColor"); Default = TEXT("FLinearColor::Black"); break;
+	case EClingStructField::Float: Type = TEXT("float"); Default = Real(Field.InitialFloat, true); break;
+	case EClingStructField::Double: Type = TEXT("double"); Default = Real(Field.InitialDouble, false); break;
+	case EClingStructField::Bool: Type = TEXT("bool"); Default = Field.bInitialBool ? TEXT("true") : TEXT("false"); break;
+	case EClingStructField::Name:
+		Type = TEXT("FName");
+		Literal.String = Field.InitialName.ToString();
+		if (!Field.InitialName.IsNone()) Default = Literal.Literal(Type);
+		break;
+	case EClingStructField::String:
+	case EClingStructField::Text:
+		Type = Field.Type == EClingStructField::String ? TEXT("FString") : TEXT("FText");
+		Literal.String = Field.Type == EClingStructField::String ? Field.InitialString : Field.InitialText;
+		if (!Literal.String.IsEmpty()) Default = Literal.Literal(Type);
+		break;
+	case EClingStructField::Vector:
+		Type = TEXT("FVector");
+		Literal.Number[0] = Field.InitialVector.X;
+		Literal.Number[1] = Field.InitialVector.Y;
+		Literal.Number[2] = Field.InitialVector.Z;
+		Default = Field.InitialVector == FVector::ZeroVector ? TEXT("FVector::ZeroVector") : Literal.Literal(Type);
+		break;
+	case EClingStructField::Rotator:
+		Type = TEXT("FRotator");
+		Literal.Number[0] = Field.InitialRotator.Pitch;
+		Literal.Number[1] = Field.InitialRotator.Yaw;
+		Literal.Number[2] = Field.InitialRotator.Roll;
+		Default = Field.InitialRotator == FRotator::ZeroRotator ? TEXT("FRotator::ZeroRotator") : Literal.Literal(Type);
+		break;
+	case EClingStructField::LinearColor:
+		Type = TEXT("FLinearColor");
+		Literal.Number[0] = Field.InitialColor.R;
+		Literal.Number[1] = Field.InitialColor.G;
+		Literal.Number[2] = Field.InitialColor.B;
+		Literal.Number[3] = Field.InitialColor.A;
+		Default = Field.InitialColor == FLinearColor::Black ? TEXT("FLinearColor::Black") : Literal.Literal(Type);
+		break;
 	case EClingStructField::ScriptStruct: break;
 	default: return {};
 	}
