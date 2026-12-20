@@ -818,13 +818,16 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 		ParentFiles.Num() == 4 && ParentFiles[2].Equals(Files[4], ESearchCase::CaseSensitive))) return false;
 	const bool bBroken = FParse::Param(FCommandLine::Get(), TEXT("ClingStructBrokenBody"));
 	const bool bHot = bBroken || FParse::Param(FCommandLine::Get(), TEXT("ClingStructLibraryHot"));
+	int32 Pairs = 1;
+	FParse::Value(FCommandLine::Get(), TEXT("ClingStructHotPairs="), Pairs);
 	const double Deadline = FPlatformTime::Seconds() + 300.;
-	AddCommand(new FFunctionLatentCommand([this, Deadline, bHot, bBroken, Derived, Files,
+	AddCommand(new FFunctionLatentCommand([this, Deadline, bHot, bBroken, Derived, Files, Pairs,
 		Asset = TStrongObjectPtr<UClingScriptStruct>(Child), Instance = TWeakObjectPtr<AActor>(),
-		Generation = FString(), Step = 0]() mutable
+		Generation = FString(), Step = 0, Before = 13, Round = 0, Started = 0.]() mutable
 	{
 		auto Edit = [&](const FString& Source)
 		{
+			Started = FPlatformTime::Seconds();
 			FClingStructDocument::Edit(*Asset, Source);
 			FString Reason;
 			if (!FClingStructDocument::Apply(*Asset, Reason)) { AddError(Reason); return false; }
@@ -837,11 +840,26 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 			return true;
 		};
 		const auto State = ClingFileScripts::GetStatus();
+		auto RunActor = [&](const TCHAR* Action, int32 Extra)
+		{
+			CheckCompiledActor(*this, Instance.Get(), Before, Extra);
+			const double Ms = (FPlatformTime::Seconds() - Started) * 1000.;
+			AddInfo(FString::Printf(TEXT("ScriptStructEditToActor action=%s pair=%d ms=%.3f active=%s"),
+				Action, Round + 1, Ms, *State.ActiveGeneration));
+			Before += 5;
+		};
+		auto ChangeBody = [&]()
+		{
+			Step = 1;
+			Generation = State.ActiveGeneration;
+			const FString Replacement = FString::Printf(TEXT("Adjusted() * Scale + %d;"), 100 + Round);
+			return Edit(Derived.Replace(TEXT("Adjusted() * Scale;"), *Replacement));
+		};
 		if (Step == 2 && State.Phase == TEXT("build_failed"))
 		{
 			TestTrue(TEXT("Diagnosed the deliberately broken method"), State.Message.Contains(TEXT("ClingMissingInput")));
 			TestEqual(TEXT("Failed compilation kept the previous generation"), State.ActiveGeneration, Generation);
-			CheckCompiledActor(*this, Instance.Get(), 18, 100);
+			RunActor(TEXT("failed"), 100 + Round);
 			Step = 3;
 			if (Edit(Derived)) return false;
 		}
@@ -851,17 +869,15 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 			{
 				if (!CallStructFunctions(*this, bHot ? &Instance : nullptr)) { AddError(TEXT("Ordinary Blueprint struct call failed.")); return true; }
 				if (!bHot) return true;
-				Step = 1;
-				Generation = State.ActiveGeneration;
-				if (Edit(Derived.Replace(TEXT("Adjusted() * Scale;"), TEXT("Adjusted() * Scale + 100;")))) return false;
+				if (ChangeBody()) return false;
 			}
 			else if (Step == 1)
 			{
 				TestNotEqual(TEXT("Changed only the method body"), State.ActiveGeneration, Generation);
-				CheckCompiledActor(*this, Instance.Get(), 13, 100);
+				RunActor(TEXT("change"), 100 + Round);
 				Generation = State.ActiveGeneration;
-				Step = bBroken ? 2 : 3;
-				if (Edit(bBroken ? Derived.Replace(TEXT("Adjusted() * Scale;"), TEXT("Adjusted() * Scale + ClingMissingInput;")) : Derived)) return false;
+				Step = bBroken && Round == 0 ? 2 : 3;
+				if (Edit(Step == 2 ? Derived.Replace(TEXT("Adjusted() * Scale;"), TEXT("Adjusted() * Scale + ClingMissingInput;")) : Derived)) return false;
 			}
 			else if (Step == 2)
 			{
@@ -871,7 +887,8 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 			else
 			{
 				TestNotEqual(TEXT("Restored the original method body"), State.ActiveGeneration, Generation);
-				CheckCompiledActor(*this, Instance.Get(), bBroken ? 23 : 18, 0);
+				RunActor(TEXT("restore"), 0);
+				if (++Round < Pairs && ChangeBody()) return false;
 			}
 			if (Instance.IsValid()) Instance->Destroy();
 			return true;
@@ -880,6 +897,145 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 			State.Phase != TEXT("configuration_required") && State.Phase != TEXT("restart_required")) return false;
 		if (Instance.IsValid()) Instance->Destroy();
 		if (Step == 1 || Step == 2) Edit(Derived);
+		AddError(State.Phase + TEXT(" ") + State.Message);
+		return true;
+	}));
+	return true;
+}
+
+namespace ClingStructTest
+{
+static bool CheckSignatureTypes(FAutomationTestBase& Test)
+{
+	const FString Package = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
+	auto* Library = FindObject<UClass>(nullptr, *(Package + FClingStructLibrary::Stem));
+	auto* Left = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingLeft")));
+	auto* Right = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingRight")));
+	auto* Point = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingPoint")));
+	if (!Test.TestTrue(TEXT("All signature dependencies registered in one batch"), Library && Left && Right && Point)) return false;
+	auto* Combine = Library->FindFunctionByName(TEXT("FClingLeft_Combine"));
+	auto* Sum = Library->FindFunctionByName(TEXT("FClingLeft_Sum"));
+	auto* Lookup = Library->FindFunctionByName(TEXT("FClingLeft_Lookup"));
+	auto* Offset = Library->FindFunctionByName(TEXT("FClingRight_Offset"));
+	if (!Test.TestTrue(TEXT("The two method owners have their own wrappers"), Combine && Sum && Lookup && Offset)) return false;
+
+	auto* Receiver = FindFProperty<FStructProperty>(Combine, TEXT("Target"));
+	auto* Peer = FindFProperty<FStructProperty>(Combine, TEXT("Other"));
+	auto* Output = CastField<FStructProperty>(Combine->GetReturnProperty());
+	auto* Score = FindFProperty<FIntProperty>(Left, TEXT("Score"));
+	auto* Value = FindFProperty<FIntProperty>(Right, TEXT("Value"));
+	auto* Reverse = FindFProperty<FStructProperty>(Offset, TEXT("Input"));
+	if (!Test.TestTrue(TEXT("Typed receiver, peer, reverse reference and self result"), Receiver && Receiver->Struct == Left &&
+		Peer && Peer->Struct == Right && Peer->HasAllPropertyFlags(CPF_ConstParm | CPF_ReferenceParm) &&
+		Reverse && Reverse->Struct == Left && Output && Output->Struct == Left && Score && Value)) return false;
+	FStructOnScope Call(Combine);
+	uint8* Target = Receiver->ContainerPtrToValuePtr<uint8>(Call.GetStructMemory());
+	Score->SetPropertyValue_InContainer(Target, 5);
+	Value->SetPropertyValue_InContainer(Peer->ContainerPtrToValuePtr<uint8>(Call.GetStructMemory()), 7);
+	Library->GetDefaultObject()->ProcessEvent(Combine, Call.GetStructMemory());
+	if (!Test.TestEqual(TEXT("Direct C++ calls Left -> Right -> Left return a copy"), Score->GetPropertyValue_InContainer(
+		Output->ContainerPtrToValuePtr<uint8>(Call.GetStructMemory())), 17) ||
+		!Test.TestEqual(TEXT("const receiver is unchanged"), Score->GetPropertyValue_InContainer(Target), 5)) return false;
+
+	auto* Array = FindFProperty<FArrayProperty>(Sum, TEXT("Items"));
+	auto* Map = FindFProperty<FMapProperty>(Lookup, TEXT("Items"));
+	auto* Element = Array ? CastField<FStructProperty>(Array->Inner) : nullptr;
+	auto* Mapped = Map ? CastField<FStructProperty>(Map->ValueProp) : nullptr;
+	auto* Amount = FindFProperty<FIntProperty>(Point, TEXT("Amount"));
+	auto* Result = CastField<FIntProperty>(Sum->GetReturnProperty());
+	if (!Test.TestTrue(TEXT("Data-only struct is reflected in the array and map"), Amount && Result &&
+		Element && Element->Struct == Point && Mapped && Mapped->Struct == Point)) return false;
+	FStructOnScope Params(Sum);
+	FScriptArrayHelper Values(Array, Array->ContainerPtrToValuePtr<uint8>(Params.GetStructMemory()));
+	Values.Resize(2);
+	Amount->SetPropertyValue_InContainer(Values.GetRawPtr(0), 3);
+	Amount->SetPropertyValue_InContainer(Values.GetRawPtr(1), 9);
+	Library->GetDefaultObject()->ProcessEvent(Sum, Params.GetStructMemory());
+	const int32 Total = Result->GetPropertyValue_InContainer(Params.GetStructMemory());
+	Test.AddInfo(FString::Printf(TEXT("ScriptStructTypes Left=5 Right=7 Combined=17 Items=[3,9] Sum=%d"), Total));
+	return Test.TestEqual(TEXT("Read native array through const reference"), Total, 12);
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructSignatureTypesTest, "UECling.ScriptStruct.SignatureTypes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructSignatureTypesTest::RunTest(const FString&)
+{
+	using namespace ClingStructTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	const bool bSave = FParse::Param(FCommandLine::Get(), TEXT("ClingStructSignatureSave"));
+	const bool bReload = FParse::Param(FCommandLine::Get(), TEXT("ClingStructSignatureReload"));
+	const FString Suffix = bSave || bReload ? FString() : TEXT("_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(10);
+	auto MakeAsset = [&](const FString& Name)
+	{
+		const FString Package = TEXT("/Game/SignatureTypes/") + Name + Suffix;
+		auto* Asset = bReload ? LoadObject<UClingScriptStruct>(nullptr, *(Package + TEXT(".") + Name + Suffix)) : Make(*Package);
+		if (Asset && !bReload) Asset->CppType = TEXT("F") + Name + Suffix;
+		return Asset;
+	};
+	auto* Left = MakeAsset(TEXT("ClingLeft"));
+	auto* Right = MakeAsset(TEXT("ClingRight"));
+	auto* Point = MakeAsset(TEXT("ClingPoint"));
+	if (!TestTrue(TEXT("Three Script Struct assets"), Left && Right && Point)) return false;
+	FString Reason;
+	auto Apply = [&](UClingScriptStruct& Asset, const FString& Body)
+	{
+		FString Text = TEXT("USTRUCT(BlueprintType)\nstruct ") + Asset.CppType +
+			TEXT("\n{\n    GENERATED_BODY()\n    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    ") + Body + TEXT("\n};\n");
+		if (!bReload)
+		{
+			FClingStructDocument::Edit(Asset, Text);
+			if (!FClingStructDocument::Apply(Asset, Reason)) { AddError(Reason); return false; }
+		}
+		FString Actual;
+		return FClingStructDocument::Read(Asset, Actual, Reason) && TestEqual(TEXT("Signature text round-trip"), Actual, Text);
+	};
+	// Start with the caller. The other assets have names but no registered UScriptStruct objects yet.
+	if (!Apply(*Left, FString(TEXT("int32 Score = 5;\n    int32 Read() const { return Score; }\n    UFUNCTION(BlueprintPure)\n    ")) +
+		Left->CppType + TEXT(" Combine(const ") + Right->CppType +
+		TEXT("& Other) const { auto Copy = *this; Copy.Score += Other.Offset(*this); return Copy; }\n")
+		TEXT("    UFUNCTION(BlueprintPure)\n    int32 Sum(const TArray<") + Point->CppType +
+		TEXT(">& Items) const { int32 Total = 0; for (const auto& Item : Items) Total += Item.Amount; return Total; }\n")
+		TEXT("    UFUNCTION(BlueprintPure)\n    int32 Lookup(const TMap<FName, ") + Point->CppType +
+		TEXT(">& Items) const { return Items.Num(); }")) ||
+		!Apply(*Right, FString(TEXT("int32 Value = 7;\n    UFUNCTION(BlueprintPure)\n    int32 Offset(const ")) + Left->CppType +
+			TEXT("& Input) const { return Value + Input.Read(); }")) ||
+		!Apply(*Point, TEXT("int32 Amount = 3;"))) return false;
+
+	TArray<FString> Files;
+	FText Error;
+	if (!Left->PreviewHeadersForTest(Files, Error)) { AddError(Error.ToString()); return false; }
+	const FString Other = TEXT("#include \"Game/SignatureTypes/ClingRight") + Suffix + TEXT(".h\"");
+	const FString Data = TEXT("#include \"Game/SignatureTypes/ClingPoint") + Suffix + TEXT(".h\"");
+	if (!TestTrue(TEXT("No include cycle, complete definitions in both translation unit and wrapper"),
+		Files.Num() == 7 && Files[0].Contains(TEXT("struct ") + Right->CppType + TEXT(";")) &&
+		!Files[0].Contains(Other) && Files[1].Contains(Other) && Files[1].Contains(Data) &&
+		Files[5].Contains(Data) && Files[5].Contains(Other) && Files[5].Contains(Right->CppType + TEXT("_Offset(")))) return false;
+	FClingStructLibrary Check;
+	FString Marker, Body;
+	if (!TestTrue(TEXT("A signature-only dependency survives a library update"),
+		Files[5].Split(TEXT("\n"), &Marker, &Body) && Check.Restore(Body))) return false;
+
+	FString Original;
+	if (!FClingStructDocument::Read(*Left, Original, Reason)) return false;
+	FClingStructDocument::Edit(*Left, Original.Replace(*Right->CppType, TEXT("FClingUnknownSignatureType")));
+	if (!TestFalse(TEXT("Unknown peer rejected before UHT"), FClingStructDocument::Apply(*Left, Reason))) return false;
+	FClingStructDocument::Discard(*Left);
+	if (!bSave && !bReload) return true;
+	if (!Left->GenerateHeaders(Error)) { AddError(Error.ToString()); return false; }
+	if (bSave && (!Save(Left) || !Save(Right) || !Save(Point))) return false;
+	const double Deadline = FPlatformTime::Seconds() + 300.;
+	AddCommand(new FFunctionLatentCommand([this, Deadline]()
+	{
+		const auto State = ClingFileScripts::GetStatus();
+		if (State.Phase == TEXT("active"))
+		{
+			if (!CheckSignatureTypes(*this)) AddError(TEXT("Failed to invoke the registered struct signatures."));
+			return true;
+		}
+		if (FPlatformTime::Seconds() < Deadline && !State.Phase.EndsWith(TEXT("_failed")) &&
+			State.Phase != TEXT("configuration_required") && State.Phase != TEXT("restart_required")) return false;
 		AddError(State.Phase + TEXT(" ") + State.Message);
 		return true;
 	}));

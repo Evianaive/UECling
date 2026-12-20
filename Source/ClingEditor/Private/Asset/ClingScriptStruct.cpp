@@ -185,10 +185,12 @@ struct FClingStructExport
 		TMap<FName, FString> FieldTypes;
 		FString ParentIdentity;
 		FString Wrappers;
+		TArray<FString> SignatureIncludes;
 	};
 	TMap<const UClingScriptStruct*, FOutput> Finished;
 	TSet<const UClingScriptStruct*> Visiting;
 	TArray<UClingScriptStruct*> Dependencies;
+	TArray<UClingScriptStruct*> SignatureDependencies;
 	TSet<FString> Paths;
 	TArray<ClingTypedScriptAssets::FSource> Sources;
 	FText Error;
@@ -202,6 +204,16 @@ struct FClingStructExport
 	bool CheckProject()
 	{
 		using namespace ClingScriptStructPrivate;
+		// Field and parent dependencies must be acyclic. Signatures use
+		// forward declarations. Finish each data layout before traversing
+		// additional signature edges, including mutually referring types.
+		for (int32 I = 0; I < SignatureDependencies.Num(); ++I)
+		{
+			auto* Peer = SignatureDependencies[I];
+			if (Finished.Contains(Peer)) continue;
+			if (!Visit(*Peer)) return false;
+			Dependencies.Add(Peer);
+		}
 		TMap<FString, FString> Headers, Types;
 		bool bLibrary = false;
 		if (!StageLibrary(bLibrary)) return false;
@@ -362,7 +374,7 @@ struct FClingStructExport
 			const FString Id = Pair.Key->GetDefinitionId().ToString(EGuidFormats::Digits);
 			bNeeded |= Library.Sections.Remove(Id) != 0;
 			if (!Pair.Value.Wrappers.IsEmpty())
-				Library.Sections.Add(Id, FClingStructLibrary::FSection{Pair.Value.Include, Pair.Value.Wrappers});
+				Library.Sections.Add(Id, FClingStructLibrary::FSection{Pair.Value.Include, Pair.Value.Wrappers, Pair.Value.SignatureIncludes});
 		}
 		if (!bNeeded) return true;
 		// Stage the snapshot we read. SaveSources verifies the original bytes
@@ -473,9 +485,27 @@ struct FClingStructExport
 		if (!Parent.Include.IsEmpty()) Includes.AddUnique(Parent.Include);
 		if (Includes.Contains(Include)) return Fail(Package + TEXT(" cannot include itself."));
 
+		FString Forward, Implementation = TEXT("#include \"") + Include + TEXT("\"\n");
+		TArray<FString> SignatureIncludes;
+		Methods.SignatureTypes.KeySort([](const FString& A, const FString& B) { return A < B; });
+		for (const auto& Pair : Methods.SignatureTypes)
+		{
+			auto* Peer = Pair.Value.LoadSynchronous();
+			if (!Peer || Peer == &Asset) return Fail(Package + TEXT(" has an invalid method type: ") + Pair.Key);
+			const FString PeerPackage = Peer->GetPackage()->GetName();
+			if ((Peer->CppType.IsEmpty() ? SuggestedType(PeerPackage) : Peer->CppType) != Pair.Key)
+				return Fail(Package + TEXT(" needs the current name of ") + PeerPackage);
+			SignatureDependencies.AddUnique(Peer);
+			const FString Header = PeerPackage.Mid(1) + TEXT(".h");
+			if (Includes.Contains(Header)) continue;
+			Forward += TEXT("struct ") + Pair.Key + TEXT(";\n");
+			Implementation += TEXT("#include \"") + Header + TEXT("\"\n");
+			SignatureIncludes.Add(Header);
+		}
+		if (!Forward.IsEmpty()) Forward += TEXT("\n");
 		FString Native = TEXT("#pragma once\n#include \"CoreMinimal.h\"\n");
 		for (const FString& Child : Includes) Native += TEXT("#include \"") + Child + TEXT("\"\n");
-		Native += TEXT("#include \"") + Asset.GetName() + TEXT(".generated.h\"\n\nUSTRUCT(BlueprintType)\nstruct ")
+		Native += TEXT("#include \"") + Asset.GetName() + TEXT(".generated.h\"\n\n") + Forward + TEXT("USTRUCT(BlueprintType)\nstruct ")
 			+ Type + (Parent.Type.IsEmpty() ? FString() : TEXT(" : public ") + Parent.Type)
 			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Methods.Declarations + TEXT("};\n");
 		if (!Stage(Asset.DefinitionId, TEXT("Scripts/") + Include, Native)) return false;
@@ -484,7 +514,7 @@ struct FClingStructExport
 		const FString Unit = TEXT("Scripts/UEClingGenerated/ClingMethods_") + Type + TEXT(".cpp");
 		if (!Methods.Definitions.IsEmpty())
 		{
-			if (!Stage(Asset.DefinitionId, Unit, TEXT("#include \"") + Include + TEXT("\"\n") + Methods.Definitions)) return false;
+			if (!Stage(Asset.DefinitionId, Unit, Implementation + Methods.Definitions)) return false;
 		}
 		else if (Asset.bPublished && !Stage(Asset.DefinitionId, Unit, TEXT("// No out-of-line methods.\n"), true)) return false;
 		if (Asset.bPublished)
@@ -499,7 +529,8 @@ struct FClingStructExport
 			// Pre-mirror prototypes put the definition here. Retire that UHT input only if it is still ours.
 			if (!Stage(Asset.DefinitionId, TEXT("Scripts/UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
 		}
-		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity), MoveTemp(Methods.Wrappers)});
+		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity),
+			MoveTemp(Methods.Wrappers), MoveTemp(SignatureIncludes)});
 		Visiting.Remove(&Asset);
 		return true;
 	}

@@ -13,6 +13,9 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
 
 	TMap<FString, FString> Imports;
+	// A Script Struct can refer to a reflected type in the same UHT batch,
+	// before that type has a registered object from which to make a K2 pin.
+	TFunction<bool(const FString&, FString&)> TypeResolver;
 	bool ReadValue(FString& Out)
 	{
 		Skip();
@@ -133,6 +136,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		}
 		if (Type == TEXT("void")) return bReturn || Fail(TEXT("Only a function result can be void. Use () for no arguments."));
 		FString Reason;
+		if (TypeResolver) return TypeResolver(Type, Reason) || Fail(Reason);
 		FEdGraphPinType Pin;
 		return ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason) || Fail(Reason);
 	}

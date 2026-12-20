@@ -101,6 +101,51 @@ struct FReader : FClingMethodDeclarationReader
 	TArray<FClingScriptDocument::FMember> Methods;
 	TSet<FName> MethodNames;
 	TSet<FName> ReflectedNames;
+	TMap<FString, TSoftObjectPtr<UClingScriptStruct>> SignatureTypes;
+
+	bool ResolveMethodType(const FString& Spelling, FString& Reason)
+	{
+		// Distinguish signature references from by-value data dependencies.
+		// A script receiver can return itself. Peers are also available on
+		// the very first compile, without a stale registered class or struct.
+		FString Element = Spelling, Key;
+		if (Spelling.StartsWith(TEXT("TArray<"), ESearchCase::CaseSensitive) && Spelling.EndsWith(TEXT(">")))
+			Element = Spelling.Mid(7, Spelling.Len() - 8);
+		else if (Spelling.StartsWith(TEXT("TMap<"), ESearchCase::CaseSensitive) && Spelling.EndsWith(TEXT(">")))
+		{
+			if (!Spelling.Mid(5, Spelling.Len() - 6).Split(TEXT(", "), &Key, &Element))
+			{
+				Reason = TEXT("TMap requires a key and a value type.");
+				return false;
+			}
+		}
+		FEdGraphPinType Pin;
+		if (Element.StartsWith(TEXT("F"), ESearchCase::CaseSensitive) && IsIdentifier(Element))
+		{
+			bool bKnown = Element == Type.Value(Source) || SignatureTypes.Contains(Element);
+			if (!bKnown)
+			{
+				TSoftObjectPtr<UClingScriptStruct> Target;
+				bool bMissing = false;
+				FString Issue;
+				if (ResolveNested(Element, Target, Issue, &bMissing))
+				{
+					SignatureTypes.Add(Element, Target);
+					bKnown = true;
+				}
+				else if (!bMissing)
+				{
+					Reason = MoveTemp(Issue);
+					return false;
+				}
+			}
+			// Keep K2's key validation, including its hashability check, when
+			// only the value type is waiting for UHT.
+			if (bKnown) return Key.IsEmpty() ||
+				ClingScriptMethodEditor::MakeMethodPin(TEXT("TMap<") + Key + TEXT(", int32>"), Pin, Reason);
+		}
+		return ClingScriptMethodEditor::MakeMethodPin(Spelling, Pin, Reason);
+	}
 
 	bool ReadMethod(int32 Start)
 	{
@@ -194,6 +239,7 @@ struct FReader : FClingMethodDeclarationReader
 		Type.Start = At;
 		Identifier();
 		Type.End = At;
+		TypeResolver = [this](const FString& Spelling, FString& Reason) { return ResolveMethodType(Spelling, Reason); };
 		if (Accept(TEXT(":")))
 		{
 			if (!Expect(TEXT("public"))) return false;
@@ -537,6 +583,7 @@ bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, const 
 	if (!Reader.Parse()) return false;
 	Out.Includes = MoveTemp(Reader.Includes);
 	Out.Names = MoveTemp(Reader.MethodNames);
+	Out.SignatureTypes = MoveTemp(Reader.SignatureTypes);
 	for (const auto& Method : Reader.Methods)
 	{
 		const FString& Source = Asset.Declaration;

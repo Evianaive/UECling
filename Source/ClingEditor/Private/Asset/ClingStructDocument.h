@@ -45,6 +45,7 @@ struct FClingStructDocument
 	{
 		TSet<FName> Names;
 		TArray<FString> Includes;
+		TMap<FString, TSoftObjectPtr<UClingScriptStruct>> SignatureTypes;
 		FString Declarations;
 		FString Definitions;
 		FString Wrappers;

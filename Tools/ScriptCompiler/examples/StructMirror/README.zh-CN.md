@@ -94,6 +94,34 @@ struct FAbilityStats : public FAbilityBase
 - 有蓝图方法时，可独立编译的方法体位于 `Scripts/UEClingGenerated/ClingMethods_FAbilityStats.cpp`。仅改变方法体通常可以复用原注册信息。模板、需要可见定义的辅助方法和只有普通 C++ 方法的结构体保留头内定义，改动可能触发依赖方重编。类型布局、继承或反射签名改变时，以构建状态给出的重启提示为准。
 - 请在资产里修改定义。镜像头和 `Scripts/UEClingGenerated` 中的文件带有所有权及内容校验。检测到手工改动时导出器会停止。编译失败时，已激活的上一版仍可用。请修正草稿后重新编译。
 
+### 两个类型互相调用
+
+先在 Content 创建两份定义，分别把类型名设为 `FClingLeft` 和 `FClingRight`，再编写方法。两边都应用草稿后，选择其中一份编译。只在参数或返回值中引用另一份 Script Struct 时，导出器会生成前置声明和实现文件所需的 include。新类型可以返回自己，可以作为 `TArray` 的元素或 `TMap` 的值。映射键仍须满足蓝图的哈希要求。
+
+```cpp
+// FClingLeft 中，Score 是初值为 5 的 int32 反射属性。
+int32 Read() const { return Score; }
+
+UFUNCTION(BlueprintPure)
+FClingLeft Combine(const FClingRight& Other) const
+{
+    auto Copy = *this;
+    Copy.Score += Other.Offset(*this);
+    return Copy;
+}
+```
+
+```cpp
+// FClingRight 中，Value 是初值为 7 的 int32 反射属性。
+UFUNCTION(BlueprintPure)
+int32 Offset(const FClingLeft& Input) const
+{
+    return Value + Input.Read();
+}
+```
+
+`Left.Combine(Right)` 返回的新值中 `Score` 为 17，原值保持 5。这里的依赖来自方法签名。两个结构体直接互相包含对方的值字段，或互相作为基类，仍会被拒绝。仅在普通 C++ 辅助代码里出现的类型需要按 C++ 规则提供相应声明或头文件。
+
 ### 文件镜像示例
 
 | Content 资产 | 字段 | 脚本中使用的头 | C++ 类型 |
@@ -164,5 +192,7 @@ Hit.Amount += Display.Count;
 运行 `UECling.ScriptStruct.FieldDefaults` 和 `UECling.ScriptStruct.InheritanceAndMethods` 可以检查初值、单继承、方法和草稿保护。继承用例加 `-ClingStructMethodsSave` 首次发布，在新进程改用 `-ClingStructMethodsReload` 验证注册。
 
 运行 `UECling.ScriptStruct.BlueprintMethods` 时，首次加 `-ClingStructLibrarySave` 生成两份测试资产和共享函数库。新进程用 `-ClingStructLibraryReload -ClingStructLibraryHot` 验证同一个蓝图 Actor 在修改和恢复函数体后仍保留值。加 `-ClingStructBrokenBody` 可在中间故意写入一个错误，验证上一代可继续调用。测试需要独立工程。
+
+`-ClingStructHotPairs=3` 在同一个 Actor 上重复三轮修改与恢复。`ScriptStructEditToActor` 从修改资产文本计到执行完成，包括预览校验、生成、编译、链接和切换。`UECling.ScriptStruct.SignatureTypes` 配合 `-ClingStructSignatureSave` 和下一次进程的 `-ClingStructSignatureReload` 验证上例及第三种数据类型在数组和映射中使用的场景。
 
 原有镜像自动化入口为 `UECling.ScriptStruct.Mirror`。仅在专用空白工程中传入 `-ClingStructMirrorTest`，测试会创建上述资产及 `/Game/Proof/BP_StructHolder`。第二次加 `-ClingStructReload` 复验持久化。放入示例源码后再加 `-ClingStructConsumer` 检查跨文件调用和反射调用。使用 `-ClingStructEditor` 还会打开和关闭资产编辑器并检查编译按钮。涉及改名和保存新布局的实验使用独立工程快照。
