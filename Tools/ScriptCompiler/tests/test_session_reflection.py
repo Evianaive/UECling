@@ -1,0 +1,271 @@
+"""Contracts for independent registration, read-only compilation and cache ownership."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from threading import Event, get_ident
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import BuildIncremental
+from BuildTypedScripts import TypedBuild
+import NativeUht
+import PropertyReload
+import ResolveUeModules
+import TypedBuildService
+from CreateTypedProfile import discover_package
+
+
+class SessionRegistrationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.header = self.root / "Points.h"
+        self.header.write_text('#include "Points.generated.h"\nUSTRUCT()\nstruct FPoint { GENERATED_BODY() };\n',
+                               encoding="utf-8")
+        self.init = '''
+static FPackageRegistrationInfo Z_Registration_Info_UPackage__Script_Scripts;
+static const UECodeGen_Private::FPackageParams PackageParams = {
+    "/Script/Scripts", nullptr, 0
+};
+static FRegisterCompiledInInfo Z_CompiledInDeferPackage_Probe(Z_Construct_UPackage__Script_Scripts, TEXT("/Script/Scripts"), info);
+'''
+        self.cpp = '''
+#include "Points.h"
+extern UScriptStruct* Z_Construct_UScriptStruct_FImported();
+#define UHT_STATICS Z_CompiledInDeferFile_FID_Test_Statics
+static constexpr FStructRegisterCompiledInInfo ScriptStructInfo[] = {
+    { Z_Construct_UScriptStruct_FPoint, MakeOps, TEXT("Point"), &Reg, CONSTRUCT_RELOAD_VERSION_INFO(FStructReloadVersionInfo, sizeof(FPoint), 1U) },
+};
+static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Test{
+    TEXT("/Script/Scripts"), nullptr, 0, UHT_STATICS::ScriptStructInfo, 1 };
+'''
+
+    def test_struct_only_needs_no_authored_cpp_or_dummy_class(self):
+        self.assertEqual(discover_package(self.root), (self.header, [], []))
+        self.assertTrue(NativeUht.use_uht(self.header))
+        structs = []
+        code, classes = NativeUht._adapt("Scripts", [(self.header, "", self.cpp)], self.init, "", structures=structs)
+        self.assertEqual(classes, [])
+        self.assertEqual(structs, [dict(path="/Script/Scripts.Point", source=dict(path=str(self.header), line=3))])
+        self.assertIn("UEClingInstallScriptStructs()", code)
+        self.assertNotIn("UEClingInstallTypedScript()", code)
+        self.assertIn("UEClingSelectSessionPackage", code)
+        self.assertIn("UEClingPackage_Scripts::Ansi, nullptr", code)
+        self.assertIn("Z_Construct_UPackage__Script_Scripts, UEClingPackage_Scripts::Wide", code)
+        self.assertIn("UEClingPackage_Scripts::Wide, nullptr, 0", code)
+        self.assertIn("ProcessNewlyLoadedUObjects(FName(UEClingPackage_Scripts::Wide + 8))", code)
+        self.assertEqual(list(self.root.iterdir()), [self.header])
+
+    def test_unknown_registration_shapes_fail_before_dll_creation(self):
+        for init, body in ((self.init.replace("FPackageParams", "FNewParams"), self.cpp),
+                           (self.init, self.cpp.replace("MakeOps, TEXT", "MakeOps, NEW_TEXT")),
+                           (self.init, self.cpp.replace('TEXT("/Script/Scripts")', "OtherPackage"))):
+            with self.subTest(init=init, body=body), self.assertRaises(ValueError):
+                NativeUht._adapt("Scripts", [(self.header, "", body)], init, "")
+
+    def test_only_generated_package_uses_are_redirected(self):
+        metadata = 'const char* Meta[] = {\n    "/Script/Scripts", "Value" };\n'
+        literal = 'const TCHAR* Other = TEXT("/Script/Scripts");'
+        code, _ = NativeUht._adapt("Scripts", [(self.header, "", self.cpp + metadata + literal)], self.init, "")
+        self.assertIn(metadata + literal, code)
+        declaration = '    DECLARE_CLASS2(UProbe, UObject, 0, 0, TEXT("/Script/Scripts"), Factory)'
+        header = PropertyReload.package_header(declaration + "\n" + literal, "Scripts")
+        self.assertIn("0, 0, UEClingPackage_Scripts::Wide, Factory", header)
+        self.assertIn(literal, header)
+        with self.assertRaises(ValueError):
+            PropertyReload.package_header(declaration.replace("Scripts", "Unknown"), "Scripts")
+
+    def test_class_header_has_priority_over_sibling_struct(self):
+        cls = self.root / "ZClass.h"
+        cls.write_text('#include "ZClass.generated.h"\nUCLASS() class UZClass : public UObject {};\n', encoding="utf-8")
+        self.assertEqual(discover_package(self.root), (cls, [], [self.header]))
+        src = cls.with_suffix(".cpp")
+        src.touch()
+        self.assertEqual(discover_package(self.root), (cls, [src], [self.header]))
+
+
+class BuildOwnershipTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_only_native_pcm_can_ignore_the_generated_include_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, native, cache = root / "Scripts", root / "Native", root / "Cache"
+            for path in (source, native, cache):
+                path.mkdir()
+            header = native / "Native.h"
+            header.write_text("#pragma once\nconstexpr int NativeValue = 1;\n")
+            mapping = native / "module.modulemap"
+            mapping.write_text('module UESample { header "Native.h" export * }\n')
+            profile = dict(version=1, directory=str(source), cache=str(cache), worker=os.environ["UECLING_TEST_WORKER"])
+            body = source / "Script.cpp"
+
+            def build(suffix, *, eligible=True, option="1"):
+                generated = cache / "typed-current" / suffix
+                generated.mkdir(parents=True, exist_ok=True)
+                (generated / "Sample.generated.h").write_text(f"constexpr int Sample = {len(suffix)};\n")
+                body.write_text('#include "Native.h"\n#include "Sample.generated.h"\n'
+                                'int Compute() { return NativeValue + Sample; }\n')
+                compiler = TypedBuild(root / "plan.json", profile)
+                compiler.generated_include = compiler.script_header_root = generated
+                if eligible:
+                    compiler.native_module_sets[mapping] = ("UESample",)
+                item = dict(source=str(body), id="Script", arguments=["-std=c++20", "-DABI=" + option],
+                            header_module_map=str(mapping), include_dirs=[str(generated), str(native)])
+                obj = compiler.compile(item, None, "obj")
+                context = json.loads(compiler.file_contexts["Script"].read_text(encoding="utf-8"))
+                self.assertIn(generated.as_posix(), context["arguments"])
+                if eligible:
+                    self.assertEqual(context["arguments"], BuildIncremental.readonly_module_args(
+                        context["arguments"], context["pcm"]))
+                    self.assertEqual(context["arguments"].count("-fno-implicit-modules"), 1)
+                    self.assertEqual(sum(x.startswith("-fmodule-file=UESample=") for x in context["arguments"]), 1)
+                    self.assertFalse(any(x.startswith("-fmodules-cache-path=") for x in context["arguments"]))
+                pcm, = map(Path, context["pcm"])
+                return obj, (pcm, pcm.stat().st_mtime_ns, BuildIncremental.digest(pcm))
+
+            first, shared = build("a")
+            second, same = build("abc")
+            self.assertNotEqual(first, second)
+            self.assertEqual(shared, same)
+            self.assertNotIn("typed-current", (shared[0].parents[1] / "native.rsp").read_text(encoding="utf-8"))
+            other, other_pcm = build("abc", option="2")
+            self.assertNotEqual(shared, other_pcm)
+            self.assertEqual((other, other_pcm), build("abc", option="2"))
+            stamp = header.stat()
+            header.write_text("#pragma once\nconstexpr int NativeValue = 2;\n")
+            os.utime(header, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            rebuilt, updated = build("abc", option="2")
+            self.assertNotEqual(other, rebuilt)
+            self.assertNotEqual(other_pcm, updated)
+            self.assertNotEqual(build("a", eligible=False)[1], build("abc", eligible=False)[1])
+
+    def test_fold_only_verified_physical_pcm_aliases(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        logical, physical = root / "pcm", root / "backing"
+        logical.mkdir()
+        physical.mkdir()
+        source, other, changed = (physical / n for n in ("Source.h", "Other.pcm", "Changed.pcm"))
+        real, alias = physical / "Core.pcm", logical / "Core.pcm"
+        for file in (real, source, other, changed, logical / changed.name):
+            file.write_bytes(b"same bytes")
+        alias.hardlink_to(real)
+        (logical / "Source.h").hardlink_to(source)
+        (logical / other.name).hardlink_to(other)
+        dependencies = {real, source, other, changed}
+        inputs = {str(alias): "one", str(logical / changed.name): "two", str(logical / source.name): "three"}
+        BuildIncremental.bind_pcm_paths(dependencies, inputs, logical, physical)
+        self.assertEqual(dependencies, {alias, source, other, changed})
+
+    def test_scan_submission_overlaps_workers_but_publishes_in_plan_order(self):
+        main, seen, published = get_ident(), [], []
+        gate = Event()
+        class Compiler:
+            scan_jobs = 4
+            def add_engine_source(self, node):
+                seen.append(node["id"])
+        def submit(build, node, work, automatic, writer, reader, pool):
+            key = node["id"]
+            def read():
+                if key == "a":
+                    self.assertTrue(gate.wait(3))
+                else:
+                    gate.set()
+                return key, get_ident()
+            if key == "cached":
+                return key
+            pending = pool.submit(read)
+            def publish():
+                name, thread = pending.result()
+                self.assertNotEqual(thread, main)
+                self.assertEqual(get_ident(), main)
+                published.append(name)
+                return name
+            return publish
+        compiler = Compiler()
+        nodes = [dict(id=n) for n in ("a", "cached", "b")]
+        with patch.object(ResolveUeModules, "scan_entries", side_effect=submit):
+            self.assertEqual(ResolveUeModules.scan_nodes(compiler, compiler, nodes, None, True, None, None),
+                             ["a", "cached", "b"])
+        self.assertEqual(seen, ["a", "cached", "b"])
+        self.assertEqual(published, ["a", "b"])
+
+    def test_parallel_fallback_still_checks_every_pcm(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "pcm").mkdir()
+        editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+        editor.scan_jobs, editor.cache, editor.hashes, editor.pcm_check_seconds = 4, root, {}, 0.
+        owner = get_ident()
+        files = [root / "pcm" / f"module{i}.pcm" for i in range(4)]
+        for i, path in enumerate(files):
+            path.write_bytes(bytes([i]) * 100)
+        expected = {str(f): BuildIncremental.digest(f) for f in files}
+        def check(path, fallback):
+            self.assertEqual(get_ident(), owner)
+            return expected[str(path)] if path == files[0] else fallback(path)
+        editor.binary_cache = unittest.mock.Mock()
+        editor.binary_cache.digest.side_effect = check
+        self.assertTrue(editor.unchanged(expected))
+        self.assertEqual(editor.hashes, expected)
+        self.assertEqual(editor.binary_cache.digest.call_count, 4)
+        editor.hashes.clear()
+        files[-1].write_bytes(b"X" * 100)
+        self.assertFalse(editor.unchanged(expected))
+        editor.hashes.clear()
+        files[-1].unlink()
+        self.assertFalse(editor.unchanged(expected))
+
+    def test_duplicate_object_ids_fail_before_scheduling(self):
+        editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+        editor.overlap_registration = True
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            editor.objects([dict(id="Registration"), dict(id="registration", header_module_map="a")], {})
+
+    def test_registration_missing_pcm_retries_but_a_cpp_error_propagates(self):
+        nodes = [dict(id="Body"), dict(id="registration", header_module_map="a")]
+        missing = ("fatal error: module 'NewDependency' is needed but has not been provided, "
+                   "and implicit use of module files is disabled")
+        for failure in (None, missing, "error: undeclared identifier"):
+            with self.subTest(failure=failure):
+                main = get_ident()
+                entered, release = Event(), Event()
+                editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+                editor.overlap_registration = True
+                editor.note = lambda line: None
+                logs, actions = [], []
+                editor.record_log = logs.append
+
+                def worker(response, log):
+                    self.assertNotEqual(main, get_ident())
+                    entered.set()
+                    self.assertTrue(release.wait(3))
+                    if failure:
+                        raise ValueError(failure)
+                    return 1.
+
+                def compile_unit(node, parent, suffix, *, overlap=None):
+                    self.assertEqual(main, get_ident())
+                    if node["id"] == "registration":
+                        try:
+                            overlap("reader.rsp", "reader.log")
+                        except BuildIncremental.MissingReadOnlyModule:
+                            actions.append("writer")
+                    else:
+                        self.assertTrue(entered.wait(3))
+                        actions.append(node["id"])
+                        release.set()
+                    return node["id"] + ".obj"
+                editor.compile = compile_unit
+                editor.compile_registration = worker
+                if failure and failure != missing:
+                    with self.assertRaisesRegex(ValueError, "undeclared identifier"):
+                        editor.objects(nodes, {})
+                else:
+                    self.assertEqual(editor.objects(nodes, {}), {"Body": "Body.obj", "registration": "registration.obj"})
+                self.assertEqual(actions, ["Body", "writer"] if failure == missing else ["Body"])
+                self.assertEqual(logs, [] if failure == missing else ["reader.log"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -87,8 +87,10 @@ def _defer(code, kind, suffix=""):
     return code[:m.start()] + f"static void UEClingRegister{kind}{suffix}()\n{{\n" + m[0] + "\n}\n" + code[m.end():]
 
 
-def _adapt(module, units, init, bridge):
+def _adapt(module, units, init, bridge, *, structures=None):
     package = "Z_Registration_Info_UPackage__Script_" + module
+    if structures is None:
+        structures = []
     names, ordered = {}, []
     for header, generated, cpp in units:
         local = dict(re.findall(r"\bDECLARE_CLASS2?\(\s*(\w+)\s*,\s*(\w+)\s*,", generated))
@@ -98,9 +100,20 @@ def _adapt(module, units, init, bridge):
         names.update(local)
         tokens = list(_tokens(header.read_text(encoding="utf-8-sig")))
         ordered.extend((name, header, tokens, cpp) for name in order)
+        # R.Name in the local table is authoritative. A generated file also
+        # contains extern declarations for imported native and sibling types.
+        for table in re.findall(r'\bFStructRegisterCompiledInInfo\s+ScriptStructInfo\[\]\s*=\s*\{(.*?)\};', cpp, re.S):
+            entries = re.findall(r'\{\s*Z_Construct_UScriptStruct_(\w+)\s*,[^,]*,\s*TEXT\("(\w+)"\)', table)
+            if not entries or len(entries) != table.count('CONSTRUCT_RELOAD_VERSION_INFO'):
+                raise ValueError(f"{header}:1: unsupported UHT struct registration format")
+            for cpp_name, short_name in entries:
+                line = next((t.line for t in tokens if t.text == cpp_name and t.kind == "identifier"), None)
+                if not line:
+                    raise ValueError(f"{header}:1: cannot locate declaration for {cpp_name}")
+                structures.append(dict(path=f"/Script/{module}.{short_name}", source=dict(path=str(header), line=line)))
     classes, bindings, checks, class_entries = [], [], [], []
-    if package not in init or not ordered or ordered[0][1] != units[0][0]:
-        raise ValueError(f"{units[0][0]}:1: expected a script UCLASS and a UE 5.9 Params registration")
+    if package not in init or not (ordered or structures) or (ordered and ordered[0][1] != units[0][0]):
+        raise ValueError(f"{units[0][0]}:1: expected a script UCLASS or USTRUCT and a UE 5.9 Params registration")
     for n, (name, header, tokens, cpp) in enumerate(ordered):
         if not re.fullmatch(r"[AU][A-Za-z0-9_]+", name):
             raise ValueError(f"Unsupported UHT class name {name}")
@@ -168,6 +181,19 @@ def _adapt(module, units, init, bridge):
             schema_bindings.append(loop + skip + bind + "\n    }")
     if len(units) > 1:
         parts.append("static void UEClingRegisterFile()\n{\n" + "\n".join(calls) + "\n}")
+    if not ordered:
+        parts.append(f'''
+extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
+{{
+    if (!IsInGameThread() || IsGarbageCollecting() || FindPackage(nullptr, TEXT("/Script/{module}")))
+        return false;
+    UEClingRegisterPackage();
+    UEClingRegisterFile();
+    ProcessNewlyLoadedUObjects(FName(TEXT("{module}")));
+    return {package}.OuterSingleton != nullptr;
+}}
+''')
+        return PropertyReload.package_source("\n".join(parts), module, package), classes
     primary = ordered[0][0]
     for tag, value in dict(MODULE=module, PRIMARY="Z_Registration_Info_UClass_"+primary,
                            NAME=primary[1:], PACKAGE=package, CHECKS="\n".join(checks),
@@ -179,7 +205,7 @@ def _adapt(module, units, init, bridge):
                                      type_bindings="\n".join(bindings[len(classes):]))
     if struct_tables and any("UEClingSchemaOnly" in h.read_text(encoding="utf-8-sig") for h, _, _ in units):
         bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries)
-    return "\n".join([*parts, bridge]), classes
+    return PropertyReload.package_source("\n".join([*parts, bridge]), module, package), classes
 
 
 @lru_cache(maxsize=1)
@@ -305,18 +331,20 @@ def generate(build, declaration, header, modules, additional=()):
         def read(name):
             return (folder/name).read_text(encoding="utf-8-sig")
         units = [(p, read(p.stem+".generated.h"), read(p.stem+".gen.cpp")) for p in headers]
-        cpp, classes = _adapt(module, units, read(module+".init.gen.cpp"), bridge.read_text(encoding="utf-8"))
+        structs = []
+        cpp, classes = _adapt(module, units, read(module+".init.gen.cpp"), bridge.read_text(encoding="utf-8"),
+                              structures=structs)
         (destination/"include").mkdir()
         outputs = {}
         for i, (path, generated, _) in enumerate(units):
             inc = destination/"include"/(path.stem+".generated.h")
-            inc.write_text(generated, encoding="utf-8", newline="\n")
+            inc.write_text(PropertyReload.package_header(generated, module), encoding="utf-8", newline="\n")
             outputs["header" if not i else f"header{i}"] = inc
         source = destination/"registration"/(header.stem+".generated.cpp")
         source.parent.mkdir()
         source.write_text(cpp, encoding="utf-8", newline="\n")
         metadata = destination/"metadata.json"
-        metadata.write_text(json.dumps(dict(classes=classes, source=classes[0]["source"], defaults={},
+        metadata.write_text(json.dumps(dict(classes=classes, structs=structs, source=(classes or structs)[0]["source"], defaults={},
             fields=[], additive_base_header_sha256="", compatibility_header_sha256=key["inputs"][str(header)],
             glue_abi_sha256=hashlib.sha256(cpp.encode("utf-8")).hexdigest())), encoding="utf-8")
         return dict(source=source, metadata=metadata, **outputs), inputs

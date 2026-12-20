@@ -6,6 +6,86 @@ import re
 from TypedReflectionDiscovery import _tokens
 
 
+def _package_storage(module):
+    """The buffers belong to this DLL, including inline StaticPackage() in user TUs."""
+    return f'''
+#ifndef UECLING_SCRIPT_PACKAGE_{module}
+#define UECLING_SCRIPT_PACKAGE_{module}
+namespace UEClingPackage_{module}
+{{
+    inline TCHAR Wide[256] = TEXT("/Script/{module}");
+    inline ANSICHAR Ansi[256] = "/Script/{module}";
+}}
+#endif
+'''
+
+
+def package_header(text, module):
+    # Change only the generated class macro, never authored includes or metadata.
+    pattern = r'(?m)^[ \t]*DECLARE_CLASS2?\([^\n]+'
+    if not re.search(pattern, text):
+        return text
+    def rewrite(match):
+        if match[0].count(f'TEXT("/Script/{module}")') != 1:
+            raise ValueError("Unsupported script class package declaration")
+        return match[0].replace(f'TEXT("/Script/{module}")', f'UEClingPackage_{module}::Wide')
+    return ('#include "CoreTypes.h"\n' + _package_storage(module)
+            + re.sub(pattern, rewrite, text))
+
+
+def package_source(text, module, package_info):
+    """Choose a session package before the first registrar runs, never after.
+
+    The editor may retain the live ABI and request a separate reflection graph
+    from this same build. Ordinary installs keep the normal /Script path.
+    """
+    scope = f'UEClingPackage_{module}'
+    # The FPackageParams ANSI name, wide registrars and the module passed to
+    # ProcessNewlyLoadedUObjects must agree. Do not rewrite user string literals.
+    literal = re.escape(f'"/Script/{module}"')
+    text, count = re.subn(r'(\bFPackageParams\s+\w+\s*=\s*\{\s*)' + literal + r'(?=\s*,)',
+                          lambda m: m[1] + scope + '::Ansi', text)
+    if count != 1:
+        raise ValueError("Unsupported script FPackageParams name")
+    registrar = r'\bFRegisterCompiledInInfo\s+Z_CompiledInDefer(?:File|Package)_\w+'
+    text, count = re.subn('(' + registrar + r'\s*[({]\s*(?:Z_Construct_UPackage__Script_\w+\s*,\s*)?)'
+                          + r'TEXT\(' + literal + r'\)', lambda m: m[1] + scope + '::Wide', text)
+    if count != len(re.findall(registrar, text)):
+        raise ValueError("Unsupported UHT registration package name")
+    text = text.replace(f'FindPackage(nullptr, TEXT("/Script/{module}"))',
+                        f'FindPackage(nullptr, {scope}::Wide)')
+    if f'FindPackage(nullptr, {scope}::Wide)' not in text or f'ProcessNewlyLoadedUObjects(FName(TEXT("{module}")))' not in text:
+        raise ValueError("Missing script installation guard or registry finalizer")
+    text = text.replace(f'ProcessNewlyLoadedUObjects(FName(TEXT("{module}")))',
+                        f'ProcessNewlyLoadedUObjects(FName({scope}::Wide + 8))')
+    return '#include "CoreTypes.h"\n' + _package_storage(module) + text + f'''
+#if WITH_EDITOR
+extern "C" __declspec(dllexport) bool UEClingSelectSessionPackage(const TCHAR* Path)
+{{
+    static bool bSelected = false;
+    if (bSelected || !IsInGameThread() || IsGarbageCollecting() || !Path ||
+        {package_info}.OuterSingleton || FCString::Strncmp(Path, TEXT("/Script/UEClingSession_"), 23) != 0)
+        return false;
+    const int32 Length = FCString::Strlen(Path);
+    if (Length != 23 + 32 || Length >= UE_ARRAY_COUNT({scope}::Wide)) return false;
+    for (int32 I = 23; I < Length; ++I)
+    {{
+        const TCHAR Ch = Path[I];
+        if (!((Ch >= '0' && Ch <= '9') || (Ch >= 'a' && Ch <= 'f'))) return false;
+    }}
+    if (FindPackage(nullptr, Path)) return false;
+    for (int32 I = 0; I <= Length; ++I)
+    {{
+        {scope}::Wide[I] = Path[I];
+        {scope}::Ansi[I] = static_cast<ANSICHAR>(Path[I]);
+    }}
+    bSelected = true;
+    return true;
+}}
+#endif
+'''
+
+
 def _hash(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 

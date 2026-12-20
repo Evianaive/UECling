@@ -184,15 +184,21 @@ class EditorWorkflow(unittest.TestCase):
         # the field initializers, types, markers and author-written methods.
         includes = self.root / "UObject"
         includes.mkdir()
+        (self.root / "CoreTypes.h").write_text(
+            "#pragma once\nusing TCHAR = wchar_t;\nusing ANSICHAR = char;\n#define TEXT(Literal) L##Literal\n")
         (includes / "ScriptMacros.h").touch()
         (includes / "ObjectMacros.h").write_text(
+            'static_assert(sizeof(SCRIPT_PATH) == sizeof("C:/Sample Dir/Head"));\n'
             "using int32 = int;\nstruct UObject { using ThisClass = UObject; };\n"
             "struct UClass;\nenum class ETypeConstructPhase;\n"
             "#define UCLASS(...)\n#define GENERATED_BODY(...)\n#define UPROPERTY(...)\n#define UFUNCTION(...)\n"
             "namespace std { template<class T, class U> inline constexpr bool is_base_of_v = __is_base_of(T, U);\n"
             "template<class T, class U> inline constexpr bool is_same_v = __is_same(T, U); }\n")
         flags = self.root / "flags.json"
-        flags.write_text(json.dumps(["-std=c++20", "-I", self.root.as_posix()]))
+        # TypedAst uses Windows tokenization, --compile-only uses driver
+        # escaping. Backslashes must survive exactly once in both paths.
+        flags.write_text(json.dumps(["-std=c++20", "-I", self.root.as_posix(),
+                                     r'-DSCRIPT_PATH="C:\\Sample Dir\\Head"']))
         for mode in ("old", "batch"):
             out = self.root / mode
             args = [sys.executable, str(TOOLS / "GenerateTypedReflection.py"),

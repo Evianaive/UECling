@@ -85,15 +85,66 @@ FString UScriptGreeting::Greet(const FString& Name) const
 
 已开始构建的自动脚本在切换设置后会排队使用新模式。无需重启 Editor。第一次切到另一种模式可能需要创建一套 PCM，这段时间仍可使用当前已加载的脚本。切回后可以复用匹配的 PCM。缓存目录为 `Saved/UECling/TypedActions-<包名>/pcm/Win64_Editor-<配置摘要>/`。请勿将这份 Editor 缓存用于游戏打包。
 
+自动配置下，新增或改名一个反射头会切换生成头目录，防止已经删除的 `.generated.h` 残留。原生依赖探测确认未读脚本生成头时，Worker 单独构建 UE 模块，这个编译单元没有脚本生成头搜索路径。脚本和注册代码仍保留完整的搜索顺序，只读导入已校验的 PCM。若新头引入了不同的原生模块、修改了宏或改变了原生搜索范围，仍可能需要新建 PCM。原生依赖读到了脚本生成头或无法统一导入时，使用包含脚本目录的独立模块缓存。
+
 ## 反射生成与热更新
 
 - 单个简单的 UObject 头仍可走已有生成器，保留它支持的整数默认值更新和受限字段迁移。复杂反射签名、其他基类和多个反射头交由目标引擎的 UnrealHeaderTool（UHT）解析。手写配置的一个注册项可选择 `reflection` 为 `auto`、`uht` 或 `typed`。原生 UHT 路径需要匹配的 `win64_ue_modules` 目标导出和 UE 5.9 的 Params 生成格式。
-- 使用多文件时，至少保留一对含 UCLASS 的同名 `.h` 和 `.cpp`。每个反射头最后 include 自己的 `.generated.h`，各文件夹的反射头基本名必须唯一，各 .cpp 的基本名也要唯一。类之间写正常的 include。脚本仍属同一个包和 DLL。自动模式会重新发现这些文件，修改文件集合后在资产中重新加载。手写计划可在同一个 `typed_headers[0]` 里用 `additional_headers` 列出附加头文件，并声明对应对象和链接输入。
+- 自动配置支持只有 `USTRUCT` 的脚本包和完全在头文件里实现的类。项目中可以没有手写的 `.cpp`。缺少配对实现时，插件把内部编译单元写在 `Saved/UECling/HeaderUnits/`。每个反射头最后 include 自己的 `.generated.h`，各文件夹的反射头基本名必须唯一，各 .cpp 的基本名也要唯一。类之间写正常的 include。脚本仍属同一个包和 DLL。自动模式会重新发现这些文件，修改文件集合后在资产中重新加载。手写计划可在同一个 `typed_headers[0]` 里用 `additional_headers` 列出附加头文件，并声明对应对象和链接输入。
 - UHT 在独立的 .NET 进程使用引擎的 `UhtSession.Run`。每次生成使用新的会话，复用已加载的 UHT 程序集、类型表和配置。宿主不可用时尝试引擎自带的 UBT UHT 模式。临时清单只允许脚本模块写出生成代码，原目标模块只读。目标依赖索引失配时使用完整目标。若需强制完整目标进行对照，在启动 Editor 前设置环境变量 `UECLING_UHT_FULL_TARGET=1`。
 - 生成位置由临时清单的 `OutputDirectory` 和 `GeneratedCPPFilenameBase` 指定。按需在 `Saved/UECling/TypedActions-<包名>/generate-registration/<代次>/<core|indexed|target>/uht/` 生成每个头自己的 `.generated.h` 和 `.gen.cpp`、每个包的 `.init.gen.cpp` 等文件。稳定头文件搜索位置为同一缓存的 `typed-current/<指纹>/`。不要把生成文件复制到 Scripts，或提交构建缓存。
 - UHT 可以只写一个脚本头的结果，同时需要理解父类和属性所依赖的 UE 类型。配套依赖索引从原目标选出这些输入。多个反射头共用一次生成，注册代码作为单独的编译单元与各自的实现对象链接。只改 .cpp 通常复用整份注册和已有的原生 PCM。
 - 首次安装由 UECling 在游戏线程登记类型。兼容的方法更新会维护现有类和实例，并更新反射函数入口。已构造对象的普通 C++ 虚表、构造默认值、未反射的状态等没有通用迁移保证。属性变化能否在线应用请看下文。UECling 不热更原生 UE 模块。
 - 编译器、UHT 和链接器在进程外运行。通过检查的本机脚本代码最终在 UE 内执行。只运行可信脚本，避免在 DLL 静态初始化阶段创建 UObject 或做持久性操作。编译失败不会替换正在使用的上一版。插件没有为任意脚本运行错误提供隔离。
+
+### 取得刚编译的类和结构体
+
+Win64 Editor 在注册完成后发布一组类型。打开 **Script Build Status** 可分别查看资产正在用的类、最近成功注册的类型及实际包路径。
+
+| 状态 | 本次结果 | 旧对象和资产 |
+|---|---|---|
+| `active` | 正式路径已安装新定义，或源码与现有版本一致 | 使用正式包。发生重实例化时需重新取得对象、类型和字段指针 |
+| `migration_required` | 编译成功，新类型已在临时包注册 | 仍按原布局运行。处理提示中的迁移障碍后可以重试 |
+| `build_failed`、`load_failed` | 本次没有发布新类型 | 先检查诊断。修正后重新保存 |
+
+例如，项目名为 `PlainGame`，文件 `Scripts/Point.h` 可以单独存在。
+
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "Point.generated.h"
+
+USTRUCT(BlueprintType)
+struct FScriptPoint
+{
+    GENERATED_BODY()
+    UPROPERTY(EditAnywhere, Category = "Point")
+    float Radius = 6.25f;
+};
+```
+
+在依赖 `ClingRuntime` 的宿主代码中，用声明时的路径查询。只在游戏线程调用这些接口。
+
+```cpp
+#include "ClingFileScriptWorkspace.h"
+#include "UObject/StructOnScope.h"
+
+void PreviewPoint()
+{
+    if (UScriptStruct* Type = ClingFileScripts::FindLatestStruct(
+        TEXT("/Script/PlainGameScripts.ScriptPoint")))
+    {
+        FStructOnScope Point(Type);
+        // 用 Type 读取 Point.GetStructMemory()。两者必须属于同一版本。
+    }
+}
+```
+
+类使用 `FindLatestClass`。反射名去掉 C++ 的 `F`、`U` 或 `A` 前缀。普通 C++ 管理器也能订阅 `OnReflectionChanged()`，通知后从 `GetLatestReflection()` 读取清单，按各自的生命周期注销监听。此通知只表示可查询新定义。存量模板、外部容器和业务缓存的转换由持有者决定。
+
+如果不能安全重建旧对象，UECling 会将候选 DLL 的独立副本注册到 `/Script/UEClingSession_<ID>`。旧实例继续使用原来的类型和销毁代码。临时路径只在本次进程内有效，不能保存到资产，也不会自动切换蓝图父类、注册子系统或替换普通 C++ 指针。不要把临时类型的实例强转为旧布局。通过正式路径调用 `FindObject` 仍会取得原来的类型。
+
+已注册的映像会驻留到进程结束。不同版本会占用额外内存，文件级状态、函数内 `static` 和 TLS 可能各有一份。持久业务状态应由版本之外的宿主管理。编译器与 UE 进程隔离，脚本自身的构造函数、静态初始化和业务代码依然在 UE 进程执行。
 
 ### 在同一次 Editor 会话更新属性
 
@@ -110,7 +161,7 @@ int32 Extra = 23;
 - 一次只更新一个类的属性。自定义构造函数、未反射成员、原生派生类、同头的多个类和不明确的声明会限制重建。其他类的布局需保持不变。手写配置仍走原来更窄的兼容性检查。
 - 新增字段不能与已加载的蓝图子类成员同名。如果已加载的蓝图变量节点还在读写要删除或改类型的字段，先修改对应节点并编译蓝图。提示会列出冲突蓝图和成员，或直接列出引用节点。
 - 删除字段、改名或改类型前先处理旧值。改名按删除和新增处理。`int32` 与 `float` 间可精确转换的已加载自定义值能保留。无法保留时会显示 `migration_required`，旧版仍可调用。在原有类上迁移或恢复受影响的值，再保存更正后的代码，或重新发起构建。检查仅覆盖当前加载的对象，无法替你迁移未打开的磁盘资产。
-- `build_failed` 时修正源码即可。`blueprint_errors` 表示原生类已经换新，依赖蓝图需要修正，先别保存出错资产。只有进入原生注册后无法确认结果等异常才会禁止继续装载，保留日志排查。
+- `build_failed` 时修正源码即可。`blueprint_errors` 表示原生类已经换新，依赖蓝图需要修正，先别保存出错资产。`registration_incomplete` 表示 UE 已进入正式注册但结果未能确认。此时保留日志，后续构建仅尝试独立会话包。
 - 加载新版脚本 DLL 可能重新初始化文件级变量和函数内 `static`。缓存命中相同的 OBJ 也会出现这种情况。需要跨版本保留的业务状态优先放在可迁移的属性或生命周期独立的对象中。
 
 ### 仅作列定义的结构体扩展（实验性）

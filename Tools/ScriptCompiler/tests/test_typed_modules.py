@@ -123,6 +123,17 @@ class TypedModulesTests(unittest.TestCase):
         self.assertEqual(script_includes(build, owner, self.header, managed_profile=False), conventional)
         for node in (dict(source="sub/Helper.cpp"), dict(source="Types.cpp", include_dirs=[str(self.root)])):
             self.assertEqual(script_includes(build, node, self.header, managed_profile=True), conventional)
+        from CreateTypedProfile import header_unit
+        unit, contents = header_unit(build.directory, "ExampleScripts", self.header)
+        unit.parent.mkdir(parents=True)
+        unit.write_bytes(contents)
+        node = dict(source=str(unit))
+        self.assertEqual(script_includes(build, node, self.header, managed_profile=True), [generated])
+        self.assertEqual(script_includes(build, node, self.header, managed_profile=False), conventional)
+        explicit = dict(node, include_dirs=[str(self.root)])
+        self.assertEqual(script_includes(build, explicit, self.header, managed_profile=True), conventional)
+        unit.write_bytes(contents + b'#include "Extra.h"\n')
+        self.assertEqual(script_includes(build, node, self.header, managed_profile=True), conventional)
 
     def test_managed_registration_includes_the_declaring_file_directly(self):
         path = self.root / "script files" / "Types.h"

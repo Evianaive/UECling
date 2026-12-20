@@ -11,7 +11,8 @@ TIMEOUT = 180
 
 
 def environment(dotnet):
-    return {**os.environ, "DOTNET_ROOT": str(dotnet.parent), "DOTNET_PROCESSOR_COUNT": "4",
+    cores = min(4, max(1, (os.cpu_count() or 1) - 2))
+    return {**os.environ, "DOTNET_ROOT": str(dotnet.parent), "DOTNET_PROCESSOR_COUNT": str(cores),
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1"}
 
 

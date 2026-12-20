@@ -1,5 +1,6 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingFileScriptWorkspace.h"
+#include "ClingScriptReflection.h"
 #include "Misc/Paths.h"
 
 FString ClingFileScripts::GetProfilePath()
@@ -171,7 +172,10 @@ TOptional<FStructuralProfile> ActiveSchemaLayout;
 // updates may use other DLLs. AdoptedLibraries pins the registration records.
 TMap<FString, const FClassRegistrationInfo*> PropertyOwners;
 UClass* ActiveClass = nullptr;
-bool bRegistrationNeedsRestart = false;
+// After partial native registration the old registry can no longer be used
+// as a migration source. Fresh session packages remain independently usable.
+bool bCanonicalBlocked = false;
+FReflection ActiveDefinitions;
 // UE keeps pointers to native class, CDO and function code after registration.
 // Keep every adopted DLL mapped until the process exits.
 TArray<void*> AdoptedLibraries;
@@ -529,10 +533,10 @@ bool CanApplyDefaults()
 	return !IsGarbageCollecting() && !IsAsyncLoading() && !UE::IsSavingPackage() && !GIsTransacting;
 }
 
-bool ReadClasses(const FJsonObject& Result, TArray<FSourceClass>& Classes)
+bool ReadTypes(const FJsonObject& Result, const TCHAR* Key, TArray<FSourceClass>& Classes)
 {
 	const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
-	if (!Result.TryGetArrayField(TEXT("classes"), Entries) || Entries->IsEmpty())
+	if (!Result.TryGetArrayField(Key, Entries))
 	{
 		return false;
 	}
@@ -820,7 +824,7 @@ bool IsAdditiveStructure(const TOptional<FStructuralProfile>& Candidate, const T
 void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 {
 	const double AdoptionStart = FPlatformTime::Seconds();
-	const bool bFirstInstall = ActiveClass == nullptr;
+	const bool bFirstInstall = Status.ActiveGeneration.IsEmpty();
 	const FJsonObject& Result = Candidate.Get();
 	FString Generation, Compatibility, Dll;
 	const TSharedPtr<FJsonObject>* Links = nullptr;
@@ -851,25 +855,44 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		(!Result.TryGetStringField(TEXT("allocation_library"), CandidateLibrary) ||
 		 !CandidateLibrary.Equals(FPaths::GetCleanFilename(AllocationLibrary), ESearchCase::IgnoreCase)))
 	{
-		SetStatus(TEXT("build_failed"), TEXT("This script build did not select the UE allocator. Update the UECling tools and restart the Editor."));
+		SetStatus(TEXT("build_failed"), TEXT("This script build did not select the UE allocator. Check the script tools and rebuild with the matching UE allocation library."));
 		return;
 	}
 	Status.CandidateGeneration = Generation;
-	if (bRegistrationNeedsRestart)
+	if (!bCanonicalBlocked && Generation == Status.ActiveGeneration)
 	{
-		SetStatus(TEXT("restart_required"), TEXT("The previous registration failed. Restart the Editor before loading another candidate."));
-		return;
-	}
-	if (Generation == Status.ActiveGeneration)
-	{
+		Reflection::Publish(FReflection(ActiveDefinitions));
 		PublishEnvironment(Result);
 		SetStatus(TEXT("active"), TEXT("The current generation already matches the sources."));
 		return;
 	}
-	TArray<FSourceClass> Classes;
-	if (!ReadClasses(Result, Classes))
+	TArray<FSourceClass> Classes, Structs;
+	if (!ReadTypes(Result, TEXT("classes"), Classes) ||
+		(Result.HasField(TEXT("structs")) && !ReadTypes(Result, TEXT("structs"), Structs)) ||
+		(Classes.IsEmpty() && Structs.IsEmpty()))
 	{
-		SetStatus(TEXT("build_failed"), TEXT("The builder did not supply a valid list of compiled script classes."));
+		SetStatus(TEXT("build_failed"), TEXT("The builder did not supply valid script type definitions."));
+		return;
+	}
+	const FReflection Definitions{Generation, FString(), Classes, Structs};
+	auto Separate = [&](FString Reason)
+	{
+		if (!CanApplyDefaults() || (CanReinstanceTypedScript().IsBound() && !CanReinstanceTypedScript().Execute()))
+		{
+			DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, true});
+			SetStatus(TEXT("waiting_for_safe_update"), TEXT("Waiting for a safe editor state to register session types."));
+			return;
+		}
+		FString Detail;
+		const bool bReady = Reflection::InstallSession(Dll, Definitions, Detail);
+		SetStatus(bReady ? TEXT("migration_required") : TEXT("load_failed"), Detail + TEXT(" ") + Reason);
+		UE_LOG(LogCling, Display, TEXT("file_script adoption=session generation=%s game_thread_ms=%.3f"),
+			*Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
+	};
+	if (bCanonicalBlocked || (!bFirstInstall && (!ActiveClass || Classes.IsEmpty())))
+	{
+		Separate(bCanonicalBlocked ? TEXT("Canonical registration is incomplete. Only session types can be installed.")
+			: TEXT("Existing native types retain their previous layouts."));
 		return;
 	}
 	TMap<FName, int32> Defaults;
@@ -900,7 +923,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			ActivePropertyLayout || PropertyLayout || ActiveSchemaLayout || SchemaLayout || !IsAdditiveStructure(Structure, Defaults)))))
 	{
 		const bool bSchemaChanged = ActiveSchemaLayout && SchemaLayout && ActiveSchemaLayout->Fields != SchemaLayout->Fields;
-		SetStatus(TEXT("migration_required"), bSchemaChanged
+		Separate(bSchemaChanged
 			? TEXT("Only add scalar columns to the marked schema. Keep existing columns, classes and other inputs unchanged. The previous script remains active.")
 			: TEXT("Update one class's reflected properties at a time. Other declarations, untracked members and build inputs must stay unchanged. The previous script remains active."));
 		return;
@@ -910,7 +933,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	{
 		if (Defaults.Num() != ActiveDefaults.Num())
 		{
-			SetStatus(TEXT("migration_required"), TEXT("The candidate has a different set of script defaults. The previous version is still active."));
+			Separate(TEXT("The candidate has a different set of script defaults. The previous version is still active."));
 			return;
 		}
 		for (const auto& Entry : ActiveDefaults)
@@ -918,7 +941,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			const int32* NewValue = Defaults.Find(Entry.Key);
 			if (!NewValue)
 			{
-				SetStatus(TEXT("migration_required"), TEXT("The candidate has a different set of script defaults. The previous version is still active."));
+				Separate(TEXT("The candidate has a different set of script defaults. The previous version is still active."));
 				return;
 			}
 			if (*NewValue != Entry.Value)
@@ -929,7 +952,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	}
 	if (Classes.Num() > 1 && !ChangedDefaults.IsEmpty())
 	{
-		SetStatus(TEXT("migration_required"), TEXT("These defaults belong to a multi-class module. Restore them or migrate the classes together. The previous version is still active."));
+		Separate(TEXT("These defaults belong to a multi-class module. The previous version is still active."));
 		return;
 	}
 	if ((!ChangedDefaults.IsEmpty() || bStructural) &&
@@ -944,7 +967,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		FString Reason;
 		if (!CanMigratePropertyValues(EditedClass, PropertyLayout.GetValue(), Reason))
 		{
-			SetStatus(TEXT("migration_required"), MoveTemp(Reason));
+			Separate(MoveTemp(Reason));
 			return;
 		}
 	}
@@ -953,7 +976,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		FString Reason;
 		if (SchemaHasValueUsers(Schema, Reason))
 		{
-			SetStatus(TEXT("migration_required"), MoveTemp(Reason));
+			Separate(MoveTemp(Reason));
 			return;
 		}
 	}
@@ -1002,13 +1025,13 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			if (bEnteredRegistration)
 			{
 				AdoptedLibraries.Add(Handle);
-				bRegistrationNeedsRestart = true;
-				SetStatus(TEXT("restart_required"), TEXT("UE did not confirm the registered schema. Further loads are disabled."));
+				bCanonicalBlocked = true;
+				SetStatus(TEXT("registration_incomplete"), TEXT("UE did not confirm the registered schema. Subsequent builds use session types."));
 			}
 			else
 			{
 				FPlatformProcess::FreeDllHandle(Handle);
-				SetStatus(TEXT("migration_required"), TEXT("Cannot extend the schema safely. The previous script remains active."));
+				Separate(TEXT("Cannot extend the schema safely. The previous script remains active."));
 			}
 			return;
 		}
@@ -1029,7 +1052,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			? (!InstallProperties || !PropertyOwner || PropertyOwner->OuterSingleton != Target) : !Install))
 		{
 			FPlatformProcess::FreeDllHandle(Handle);
-			SetStatus(TEXT("migration_required"), TEXT("The candidate cannot safely replace the active native class. The previous version is still active."));
+			Separate(TEXT("The candidate cannot safely replace the active native class. The previous version is still active."));
 			return;
 		}
 		UClass* Replacement = nullptr;
@@ -1045,13 +1068,13 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 			if (bEnteredRegistration)
 			{
 				AdoptedLibraries.Add(Handle);
-				bRegistrationNeedsRestart = true;
-				SetStatus(TEXT("restart_required"), TEXT("UE entered native registration without confirming the replacement class. Further loads are disabled."));
+				bCanonicalBlocked = true;
+				SetStatus(TEXT("registration_incomplete"), TEXT("UE could not confirm the replacement class. Subsequent builds use session types."));
 			}
 			else
 			{
 				FPlatformProcess::FreeDllHandle(Handle);
-				SetStatus(TEXT("migration_required"), TEXT("The Editor rejected the update before registration. The previous script remains active."));
+				Separate(TEXT("The Editor rejected the update before registration. The previous script remains active."));
 			}
 			return;
 		}
@@ -1079,33 +1102,34 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		if (!bApplied)
 		{
 			FPlatformProcess::FreeDllHandle(Handle);
-			SetStatus(TEXT("migration_required"), TEXT("The candidate did not match the active native class. The previous version is still active."));
+			Separate(TEXT("The candidate did not match the active native class. The previous version is still active."));
 			return;
 		}
 	}
 	else
 	{
 		using FInstall = UClass* (*)();
+		using FInstallStructs = bool (*)();
 		const FInstall Install = reinterpret_cast<FInstall>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingInstallTypedScript")));
-		if (!Install)
+		const FInstallStructs InstallStructs = reinterpret_cast<FInstallStructs>(
+			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingInstallScriptStructs")));
+		if (Classes.IsEmpty() ? !InstallStructs : !Install)
 		{
 			FPlatformProcess::FreeDllHandle(Handle);
 			SetStatus(TEXT("load_failed"), TEXT("The DLL does not export a typed-script registration entry point."));
 			return;
 		}
-		ActiveClass = Install();
-		if (!ActiveClass || ActiveClass->GetPathName() != Classes[0].ClassPath || Classes.ContainsByPredicate([](const FSourceClass& Entry)
-		{
-			const UClass* Registered = FindObjectSafe<UClass>(nullptr, *Entry.ClassPath);
-			return !Registered || !Registered->HasAllClassFlags(CLASS_Native | CLASS_Constructed);
-		}))
+		UClass* InstalledClass = Classes.IsEmpty() ? nullptr : Install();
+		const bool bInstalled = Classes.IsEmpty() ? InstallStructs() : InstalledClass && InstalledClass->GetPathName() == Classes[0].ClassPath;
+		if (!bInstalled || !Reflection::Validate(Definitions))
 		{
 			// Once called, the installer may have entered UE's compiled-in registry.
 			AdoptedLibraries.Add(Handle);
-			bRegistrationNeedsRestart = true;
-			SetStatus(TEXT("load_failed"), TEXT("UE did not return a registered script class. Restart the Editor before retrying."));
+			bCanonicalBlocked = true;
+			SetStatus(TEXT("registration_incomplete"), TEXT("UE did not confirm all script types. Subsequent builds use session types."));
 			return;
 		}
+		ActiveClass = InstalledClass;
 	}
 	if (!ChangedDefaults.IsEmpty())
 	{
@@ -1141,16 +1165,21 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	PublishEnvironment(Result);
 	const bool bEntryChanged = bStructural || Status.Classes != Classes;
 	Status.Classes = MoveTemp(Classes);
-	Status.ClassPath = Status.Classes[0].ClassPath;
-	Status.SourceFile = Status.Classes[0].SourceFile;
-	Status.SourceLine = Status.Classes[0].SourceLine;
+	Status.ClassPath = Status.Classes.IsEmpty() ? FString() : Status.Classes[0].ClassPath;
+	const FSourceClass& First = Status.Classes.IsEmpty() ? Structs[0] : Status.Classes[0];
+	Status.SourceFile = First.SourceFile;
+	Status.SourceLine = First.SourceLine;
+	ActiveDefinitions = Definitions;
+	Reflection::Publish(FReflection(Definitions));
 	if (bBlueprintErrors)
 	{
 		SetStatus(TEXT("blueprint_errors"), TEXT("The new script class is installed. Fix the dependent Blueprints in the Output Log before saving them."));
 	}
 	else
 	{
-		SetStatus(TEXT("active"), Status.Classes.Num() == 1
+		SetStatus(TEXT("active"), Status.Classes.IsEmpty()
+			? FString::Printf(TEXT("%d script structs are active."), Structs.Num())
+			: Status.Classes.Num() == 1
 			? FString::Printf(TEXT("%s is active."), *Status.ClassPath)
 			: FString::Printf(TEXT("%d script classes are active."), Status.Classes.Num()));
 	}
@@ -1385,7 +1414,7 @@ void RequestBuild()
 
 void RequestDebugReload()
 {
-	if (!Status.ActiveGeneration.IsEmpty() && !bRegistrationNeedsRestart)
+	if (!Status.ActiveGeneration.IsEmpty() || bCanonicalBlocked)
 	{
 		bDebugReload = true;
 		RequestBuild();
@@ -1442,7 +1471,9 @@ bool HasBuildWork()
 
 bool HasInstalledClass()
 {
-	return ActiveClass != nullptr || bRegistrationNeedsRestart;
+	// A struct-only package owns native constructor/destructor callbacks too.
+	// The runtime cannot be unloaded after registering either kind of type.
+	return !Status.ActiveGeneration.IsEmpty() || bCanonicalBlocked || ActiveClass != nullptr;
 }
 }
 

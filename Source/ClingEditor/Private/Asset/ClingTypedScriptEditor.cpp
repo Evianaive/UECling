@@ -984,6 +984,11 @@ FText FClingTypedScriptEditor::BuildStatusText() const
 		return FText::Format(LOCTEXT("BuildRunning", "Building   ·   {0}   ·   {1} ms"),
 			FText::FromString(Status.BuildStage), FMath::RoundToInt(Status.ElapsedMs));
 	}
+	if (Status.Phase == TEXT("migration_required"))
+	{
+		return FText::Format(LOCTEXT("NewTypesReady", "New types ready   ·   Assets still use {0}   ·   {1} ms"),
+			FText::FromString(Status.ActiveGeneration.Left(8)), FMath::RoundToInt(Status.ElapsedMs));
+	}
 	if (Status.Phase.EndsWith(TEXT("failed")) && !Status.ActiveGeneration.IsEmpty())
 	{
 		return FText::Format(LOCTEXT("PreviousStillActive", "Build failed   ·   {0} is still active   ·   {1} ms"),

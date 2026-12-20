@@ -92,11 +92,26 @@ void ShowBuildStatus()
 			BlueprintAssets = DisplayValue(FString::Join(Paths, TEXT("\n")));
 		}
 	}
-	const FText Summary = FText::Format(LOCTEXT("StatusSummary",
-		"Build state\n{0}\n\nLoaded generation\n{1}\n\nCandidate generation\n{2}\n\nLoaded script classes\n{3}"
-		"\n\nRebuilt actions\n{4}\n\nBuild log\n{5}\n\nLoaded Blueprint assets using these classes\n{6}"),
+	const auto& Latest = ClingFileScripts::GetLatestReflection();
+	TArray<FString> Reflected;
+	const auto AddType = [&](const TCHAR* Kind, const FString& DeclaredPath, const UStruct* Type)
+	{
+		Reflected.Add(FString::Printf(TEXT("%s   %s"), Kind, Type ? *Type->GetPathName() : *DeclaredPath));
+	};
+	for (const auto& Entry : Latest.Classes)
+	{
+		AddType(TEXT("UClass"), Entry.ClassPath, ClingFileScripts::FindLatestClass(Entry.ClassPath));
+	}
+	for (const auto& Entry : Latest.Structs)
+	{
+		AddType(TEXT("UScriptStruct"), Entry.ClassPath, ClingFileScripts::FindLatestStruct(Entry.ClassPath));
+	}
+	const FText Summary = FText::Format(LOCTEXT("StatusSummaryWithReflection",
+		"Build state\n{0}\n\nActive generation for assets\n{1}\n\nCandidate generation\n{2}\n\nActive script classes for assets\n{3}"
+		"\n\nLatest registered types ({7})\n{8}\n\nRebuilt actions\n{4}\n\nBuild log\n{5}\n\nLoaded Blueprint assets using the active classes\n{6}"),
 		DisplayValue(Status.Phase), DisplayValue(Status.ActiveGeneration), DisplayValue(Status.CandidateGeneration),
-		DisplayValue(FString::Join(ClassPaths, TEXT("\n"))), DisplayValue(Status.Affected), DisplayValue(Status.LogPath), BlueprintAssets);
+		DisplayValue(FString::Join(ClassPaths, TEXT("\n"))), DisplayValue(Status.Affected), DisplayValue(Status.LogPath), BlueprintAssets,
+		DisplayValue(Latest.Generation.Left(12)), DisplayValue(FString::Join(Reflected, TEXT("\n"))));
 	const FText Message = FText::Format(LOCTEXT("StatusWithTiming", "{0}\n{1}   ·   {2}   ·   {3} ms\n\n{4}"),
 		FText::FromString(Status.Message), FText::FromString(Status.DebugInfo), FText::FromString(Status.BuildStage),
 		FMath::RoundToInt(Status.ElapsedMs), Summary);

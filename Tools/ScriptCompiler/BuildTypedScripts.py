@@ -18,12 +18,14 @@ from BuildIncremental import (
     Build,
     affected_actions,
     canonical_json,
+    compiler_arguments,
     configure_dynamic_crt,
     configure_ue_layout,
     dependency_names,
     digest,
     initialize_caches,
     locked_cache,
+    module_flags,
     prepare_file_inputs,
     read_dependencies,
     readonly_module_args,
@@ -57,6 +59,7 @@ class TypedBuild(Build):
         self.logs = []
         self.built_actions = []
         self.generated_include = None
+        self.script_header_root = None
         self.registration_directory = None
         self.batch_reflection = False
         self.target_exports = {}
@@ -121,6 +124,49 @@ class TypedBuild(Build):
 
     def publish_header(self, declaration, header, text):
         return self.publish_headers(declaration, [(header, text)])
+
+    def consumer_modules(self, module_map, key, arguments):
+        # The generated include directory changes whenever a script header
+        # appears or disappears. Exclude it only from a separate native TU
+        # that really compiles without it. All script and OBJ checks keep it.
+        names = self.native_module_sets.get(module_map)
+        if not names or not self.script_header_root or not key["include_dirs"] or (
+                Path(key["include_dirs"][0]) != self.script_header_root):
+            return super().consumer_modules(module_map, key, arguments)
+
+        native = {**key, "include_dirs": key["include_dirs"][1:], "native_modules": names}
+        flags = compiler_arguments(native)
+        try:
+            with self.header_modules(module_map, native, flags) as inputs:
+                if not inputs:
+                    # Only the cache owner builds implicit modules. Ask Clang
+                    # to import exactly the modules in this generated UE map.
+                    cache_option, = [a for a in flags if a.startswith("-fmodules-cache-path=")]
+                    folder = Path(cache_option.split("=", 1)[1])
+                    if folder.parent.parent != self.cache / "pcm" or not re.fullmatch("[0-9a-f]{32}", folder.name):
+                        raise ValueError("Unexpected path for the native PCM generation")
+                    folder.mkdir()
+                    source = folder / "native.cpp"
+                    source.write_text("".join(f"#pragma clang module import {name}\n" for name in names),
+                                      encoding="utf-8")
+                    response = folder / "native.rsp"
+                    write_response(response, [*flags, "-x", "c++", "-fsyntax-only", source.as_posix()])
+                    self.report("Preparing native PCM without script generated headers: " + ", ".join(names))
+                    self.run_worker("--compile-only", response, folder / "native.log")
+                    files = folder.rglob("*.pcm")
+                else:
+                    files = (Path(path) for path in inputs if path.endswith(".pcm"))
+                if sorted(p.stem.split("-", 1)[0] for p in files) != sorted(names):
+                    raise ValueError("Incomplete native module set")
+        except ValueError as error:
+            # Keep the previous implicit path for maps that cannot be imported
+            # together. Never hand a partially built cache to a script reader.
+            self.native_module_sets[module_map] = ()
+            self.report(f"Using the script-specific module cache for {module_map}: {error}")
+            return super().consumer_modules(module_map, key, arguments)
+
+        arguments.extend(readonly_module_args(module_flags(module_map), inputs))
+        return nullcontext(inputs)
 
     def publish_headers(self, declaration, headers):
         from GenerateTypedReflection import replace_if_changed
@@ -211,7 +257,7 @@ class TypedBuild(Build):
                 compiler_key = {**key, "arguments": node.get("arguments", []),
                                 "include_dirs": list(map(str, user_includes)),
                                 "system_include_dirs": list(map(str, system_includes))}
-                context = self.header_modules(module_map, compiler_key, flags)
+                context = self.consumer_modules(module_map, compiler_key, flags)
             with context as module_inputs:
                 arguments.write_text(json.dumps([
                     *flags, "-MD", "-MV", "-fmodule-file-deps", "-MT", DEP_TARGET[:-1],
@@ -305,10 +351,14 @@ def read_generated_metadata(path, header, module, additional=()):
         raise ValueError(f"Invalid typed reflection metadata in {path}")
     class_path = re.compile(rf"/Script/{re.escape(module)}\.[A-Za-z_][A-Za-z_0-9]*")
     allowed = {source["path"], *(str(p) for p in additional)}
-    if (not isinstance(classes, list) or not classes or classes[0]["source"] != source
+    structs = metadata.get("structs", [])
+    if not isinstance(classes, list) or not isinstance(structs, list):
+        raise ValueError(f"Invalid reflection type lists in {path}")
+    types = classes + structs
+    if (not types or types[0]["source"] != source
             or any(not class_path.fullmatch(entry["path"]) or entry["source"]["path"] not in allowed
-                   or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in classes)
-            or len({entry['path'].casefold() for entry in classes}) != len(classes)):
+                   or type(entry["source"]["line"]) is not int or entry["source"]["line"] < 1 for entry in types)
+            or len({entry['path'].casefold() for entry in types}) != len(types)):
         raise ValueError(f"Invalid typed class list in {path}")
     return metadata
 
@@ -607,7 +657,15 @@ def script_includes(build, node, header, *, managed_profile):
     # via -I would also put every new sibling into the native PCM key.
     # Keep explicit search paths and the legacy cross-directory lookup.
     roots = [str(build.generated_include)]
-    if not managed_profile or build.path(node["source"]).parent != header.parent:
+    source = build.path(node["source"])
+    if managed_profile and source.name == "UEClingHeaderUnit.cpp":
+        # This generated unit only forwards to an absolute header. Its
+        # location under Saved must not create a distinct native PCM set.
+        from CreateTypedProfile import header_unit
+        anchor, expected = header_unit(build.directory, source.parent.name, header)
+        if source == anchor and source.read_bytes() == expected:
+            source = header
+    if not managed_profile or source.parent != header.parent:
         roots.append(str(header.parent))
     return list(dict.fromkeys([*roots, *node.get("include_dirs", [])]))
 
@@ -673,6 +731,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if not preview and not native_uht:
             generated = build.generate(declaration, implementation, parent, modules)
             build.generated_include = generated["header"].parent
+        if managed_profile and build.generated_include.parent == build.cache / "typed-current":
+            build.script_header_root = build.path(build.generated_include)
         authored_nodes = [
             {**node, "include_dirs": script_includes(build, node, header, managed_profile=managed_profile)}
             if managed_profile or node["id"] in authored_ids else node
@@ -767,6 +827,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         "ok": True, "stage": "complete", "generation": generation, "compatibility": compatibility,
         "links": links, "graph": str(build.graph_path),
         "source": metadata["source"], "defaults": metadata["defaults"], "classes": metadata["classes"],
+        "structs": metadata.get("structs", []),
         "structural": structural,
     })
 

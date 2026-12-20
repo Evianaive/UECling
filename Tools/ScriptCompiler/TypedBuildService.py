@@ -1,5 +1,6 @@
 """Serialized Editor-side build queue. This process owns the disposable TU parent."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from ctypes import wintypes
@@ -11,10 +12,10 @@ import sys
 import time
 import traceback
 
-from BuildIncremental import write_json
+from BuildIncremental import Build, MissingReadOnlyModule, digest, validate_names, write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
 from CreateTypedProfile import create, discover_package
-from FileClone import FileClone
+from FileClone import FileClone, MISSING_PCM
 
 
 def read(path):
@@ -34,11 +35,11 @@ def ensure_profile(project, job_root, fast):
         return manual
     scripts = project.parent / "Scripts"
     if not scripts.is_dir():
-        raise ValueError(f"Create a script header and implementation under {scripts}")
+        raise ValueError(f"Create a script header under {scripts}")
     header, sources, additional = discover_package(scripts)
     tools = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo"
     worker = tools / "UEClingScriptCompiler.exe"
-    profile = create(project, worker, header, sources, fast=fast, additional_headers=additional)
+    profile = create(project, worker, header, sources, fast=fast, additional_headers=additional, automatic=True)
     profile["directory"] = str(project.parent)
     clone = tools / "UEClingFileCompileCloneWorker.exe"
     if clone.is_file():
@@ -57,6 +58,7 @@ class EditorBuild(TypedBuild):
         self.events = []
         self.new_pcms = set()
         self.cached_pcms = set()
+        self.pcm_check_seconds = 0.
         super().__init__(path, profile)
         self.report = self.note
         self.linker = None
@@ -67,6 +69,91 @@ class EditorBuild(TypedBuild):
             self.linker.link(self, response, log)
             return
         super().run_worker(mode, response, log)
+
+    def submit_dependency_scan(self, pool, response, log):
+        self.record_log(log)
+        return pool.submit(Build.run_worker, self, "--compile-only", response, log)
+
+    def file_hash(self, path):
+        if path.suffix != ".pcm" or str(path) in self.hashes:
+            return super().file_hash(path)
+        start = time.perf_counter()
+        value = super().file_hash(path)
+        self.pcm_check_seconds += time.perf_counter() - start
+        return value
+
+    def unchanged(self, previous):
+        # Keep all USN and cache state on the owner thread. On volumes without
+        # a readable journal, independent immutable PCMs still need their full
+        # SHA-256. Only the fallback reads run in parallel, once per job.
+        slots = getattr(self, "scan_jobs", 1) - 1  # reserve the registration worker
+        if slots > 1 and self.binary_cache:
+            names = [key for key in previous if key.endswith(".pcm") and key not in self.hashes]
+            if len(names) > 1:
+                start = time.perf_counter()
+                pending = []
+                for name in names:
+                    path = Path(name)
+                    if not path.is_relative_to(self.cache / "pcm") or ".." in path.parts:
+                        continue
+                    cached = self.binary_cache.digest(path, pending.append)
+                    if cached is not None:
+                        self.hashes[name] = cached
+                if pending:
+                    try:
+                        with ThreadPoolExecutor(max_workers=min(slots, len(pending))) as pool:
+                            for path, value in zip(pending, pool.map(digest, pending)):
+                                self.hashes[str(path)] = value
+                    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                        return False
+                self.pcm_check_seconds += time.perf_counter() - start
+        return super().unchanged(previous)
+
+    def compile_registration(self, response, log):
+        start = time.perf_counter()
+        Build.run_worker(self, "--compile-only", response, log)
+        return (time.perf_counter() - start) * 1000
+
+    def compile(self, node, parent, suffix, action_kind=None, *, overlap=None):
+        start = time.perf_counter()
+        output = super().compile(node, parent, suffix, action_kind, overlap=overlap)
+        if suffix == "obj" and node["id"] == "registration" and not overlap:
+            self.note(f"registration serial action_ms={(time.perf_counter()-start)*1000:.3f}")
+        return output
+
+    def objects(self, nodes, layers):
+        if (not getattr(self, "overlap_registration", False) or layers or len(nodes) < 2
+                or nodes[-1]["id"] != "registration" or not nodes[-1].get("header_module_map")):
+            return super().objects(nodes, layers)
+        validate_names(nodes, "object")
+        authored = {}
+
+        def overlap(response, log):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                start = time.perf_counter()
+                reader = pool.submit(self.compile_registration, response, log)
+                authored.update(TypedBuild.objects(self, nodes[:-1], layers))
+                elapsed = (time.perf_counter() - start) * 1000
+                try:
+                    registration_ms = reader.result()
+                except ValueError as error:
+                    if MISSING_PCM.search(str(error)) or "not found with -fno-implicit-modules" in str(error):
+                        # Preserve the raw log on disk but only surface the
+                        # final compiler diagnostics after a serialized retry.
+                        self.note("Registration needs another PCM. Retrying with serialized module writes.")
+                        raise MissingReadOnlyModule(str(error)) from error
+                    self.record_log(log)
+                    raise
+                self.record_log(log)
+                self.note(f"registration overlap authored_ms={elapsed:.3f} "
+                          f"registration_ms={registration_ms:.3f} "
+                          f"wall_ms={(time.perf_counter()-start)*1000:.3f}")
+
+        registration = self.compile(nodes[-1], None, "obj", overlap=overlap)
+        if not authored:
+            # Registration cache hit or cold module writer.
+            authored = super().objects(nodes[:-1], layers)
+        return {**authored, "registration": registration}
 
     @property
     def stage(self):
@@ -134,6 +221,12 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                 build.linker = linker
                 build.uht_host = uht_host
                 build.versioned_images = True
+                # Only independent scans, and a read-only registration compiler
+                # alongside the authored TUs, can overlap. The cache, clone
+                # parent, UHT and link service each have one owner.
+                serial = os.environ.get("UECLING_SERIAL_BUILD") == "1"
+                build.scan_jobs = 1 if serial else min(4, max(1, (os.cpu_count() or 1) - 2))
+                build.overlap_registration = build.scan_jobs > 1
                 build.batch_reflection = True
                 build.track_resolved_native_headers = True
             if native_search and profile.get("win64_header_journal") is True:
@@ -157,6 +250,8 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             result["pcm_target"] = build.pcm_target
             result["pcm_cache"] = {"created": sorted(build.new_pcms), "cached": sorted(build.cached_pcms)}
             result["logs"] = [{"stage": stage, "path": str(path)} for stage, path in build.logs]
+            if build.cached_pcms or build.new_pcms:
+                build.note(f"PCM file checks pcm_check_ms={build.pcm_check_seconds*1000:.3f}")
             result["events"] = build.events
             result["timings"] = build.times
             if build.graph_path.is_file():

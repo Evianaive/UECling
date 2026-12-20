@@ -18,7 +18,7 @@
 | `FScriptScoreSummary` | 带 `USTRUCT` 的值类型，注册成 `UScriptStruct`，其中 `Total` 对蓝图可见 | [ScoreBoard.h](ScoreBoard.h) |
 | `FScoreLedger` | 组件按值持有的普通 C++ 类。内部 `TArray<int32>` 记录每次得分 | [ScoreLedger.h](ScoreLedger.h)、[ScoreLedger.cpp](ScoreLedger.cpp)、[ScorePreview.cpp](ScorePreview.cpp) |
 
-普通成员的状态由 C++ 管理。修改方法体并在同一对象上切换实现时，已有历史可以继续使用。不要依赖 UE 自动序列化、复制或迁移这个数组。普通成员里保存 UObject 引用时需要单独考虑 GC 的引用跟踪。修改成员布局、继承或虚表时按重启提示处理。
+普通成员的状态由 C++ 管理。修改方法体并在同一对象上切换实现时，已有历史可以继续使用。不要依赖 UE 自动序列化、复制或迁移这个数组。普通成员里保存 UObject 引用时需要单独考虑 GC 的引用跟踪。修改布局后若出现 `migration_required`，可在同一个 Editor 中[查询新类型](../../ScriptClasses.zh-CN.md)。原计分板仍使用旧布局，已有得分历史需要由业务代码迁移。
 
 ## 怎样缩小模板改动的范围
 

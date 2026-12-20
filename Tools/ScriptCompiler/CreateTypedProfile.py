@@ -12,6 +12,11 @@ from BuildIncremental import digest, ue_layout_options, write_json
 from ResolveUeModules import export_digest, load_index
 
 
+def header_unit(project, module, header):
+    path = project / "Saved" / "UECling" / "HeaderUnits" / module / "UEClingHeaderUnit.cpp"
+    return path, f'#include "{(project / header).as_posix()}"\n'.encode("utf-8")
+
+
 def _reflected_headers(directory):
     headers = []
     for header in sorted(directory.rglob("*.h")):
@@ -42,22 +47,25 @@ def _single_header(directory, headers):
 def discover_package(directory):
     """One DLL and registration unit, potentially several UHT headers."""
     headers = _reflected_headers(directory)
-    if len(headers) < 2:
+    if not headers:
         header, sources = _single_header(directory, headers)
         return header, sources, []
     if len({p.stem.casefold() for p in headers}) != len(headers):
         raise ValueError("Reflected header names must be unique across Scripts for their generated.h files")
     from TypedReflectionDiscovery import _tokens
-    # A header containing only USTRUCTs or UENUMs can precede the first
-    # class. It contributes to the package but cannot be the entry UClass.
-    owner = next((p for p in headers if p.with_suffix(".cpp").is_file() and
-                  any(t.kind == "identifier" and t.text == "UCLASS"
-                      for t in _tokens(p.read_text(encoding="utf-8-sig")))), None)
-    if owner is None:
-        raise ValueError(f"Expected a UCLASS header and matching .cpp in {directory}")
+    # Prefer a real implementation TU. A struct-only package has no entry
+    # UClass, and an entirely header-only package needs no authored .cpp.
+    kinds = {p: {t.text for t in _tokens(p.read_text(encoding="utf-8-sig"))
+                 if t.kind == "identifier" and t.text in ("UCLASS", "USTRUCT")} for p in headers}
+    def priority(path):
+        kind = 0 if "UCLASS" in kinds[path] else 1 if "USTRUCT" in kinds[path] else 2
+        return kind, not path.with_suffix(".cpp").is_file()
+    owner = min(headers, key=priority)
     first = owner.with_suffix(".cpp")
-    sources = [first, *(p for p in sorted(directory.rglob("*.cpp"))
-                        if p != first and not p.name.endswith(".generated.cpp"))]
+    sources = [p for p in sorted(directory.rglob("*.cpp")) if not p.name.endswith(".generated.cpp")]
+    if first in sources:
+        sources.remove(first)
+        sources.insert(0, first)
     return owner, sources, [p for p in headers if p != owner]
 
 
@@ -100,7 +108,7 @@ def editor_target(export):
     return Path(target["ProjectFile"]), target["Name"]
 
 
-def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=()):
+def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=(), automatic=False):
     project_file = project_file.resolve(strict=True)
     project = project_file.parent
     plugin = project / "Plugins/UECling"
@@ -151,6 +159,15 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     if not re.fullmatch(r"[A-Za-z_]\w*", module):
         raise ValueError("Invalid script package name")
     header = (project / header).resolve(strict=True).relative_to(project)
+    anchor = None
+    if (automatic or not sources) and not (project / header).with_suffix(".cpp").is_file():
+        # Only the driver owns this TU. Do not create, alter or watch a file
+        # in Scripts for a declaration that has no implementation file.
+        anchor, content = header_unit(project, module, header)
+        anchor.parent.mkdir(parents=True, exist_ok=True)
+        if not anchor.exists() or anchor.read_bytes() != content:
+            anchor.write_bytes(content)
+        sources = [anchor, *(sources or ())]
     objects = []
     for path in sources or [header.with_suffix(".cpp")]:
         path = (project / path).resolve(strict=True).relative_to(project)
@@ -165,7 +182,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     if additional:
         registration["additional_headers"] = [p.as_posix() for p in additional]
     watched = dict.fromkeys([header.parent, *(p.parent for p in additional),
-                             *(Path(n["source"]).parent for n in objects)])
+                             *(Path(n["source"]).parent for n in objects if project / n["source"] != anchor)])
     return dict(
         version=1, directory="..", python=sys.executable, worker=str(worker.resolve()),
         cache=f"Saved/UECling/TypedActions-{module}", watch=True, source_roots=[v.as_posix() for v in watched],
@@ -186,7 +203,7 @@ def main():
     parser.add_argument("project", type=Path)
     parser.add_argument("--worker", type=Path, required=True)
     inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--header", type=Path, help="choose a project-relative UCLASS header")
+    inputs.add_argument("--header", type=Path, help="choose a project-relative UCLASS or USTRUCT header")
     inputs.add_argument("--scripts", type=Path, default=Path("Scripts"), help="discover a script package in this folder")
     parser.add_argument("--source", type=Path, action="append", help="implementation first, then optional extra sources")
     parser.add_argument("--module", help="script package name, defaults to <Project>Scripts")
@@ -203,12 +220,13 @@ def main():
     if args.source and not args.header:
         parser.error("--source requires --header")
     additional = []
-    if not args.header:
+    automatic = not args.header
+    if automatic:
         directory = (args.project.resolve().parent / args.scripts).resolve(strict=True)
         directory.relative_to(args.project.resolve().parent)
         args.header, args.source, additional = discover_package(directory)
     profile = create(args.project, args.worker, args.header, args.source, module=args.module, fast=args.fast_debug,
-                     additional_headers=additional)
+                     additional_headers=additional, automatic=automatic)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, profile)
     print(path)

@@ -563,6 +563,19 @@ struct FSaveReloadTestState
 				return false;
 			}
 			Test.TestEqual(TEXT("Removing a field retains the last active generation"), Status.ActiveGeneration, EditedGeneration);
+			if (bManaged)
+			{
+				const auto& Types = ClingFileScripts::GetLatestReflection();
+				Test.TestEqual(TEXT("Rejected migration still registered the compiled types"), Types.Generation, Status.CandidateGeneration);
+				Test.TestFalse(TEXT("A separate package protects old instances"), Types.SessionPackage.IsEmpty());
+				UClass* PendingClass = ClingFileScripts::FindLatestClass(ScriptPath);
+				if (Test.TestNotNull(TEXT("The session class can be resolved by its declared path"), PendingClass))
+				{
+					Test.TestTrue(TEXT("The session class is separate and transient"),
+						PendingClass->HasAnyFlags(RF_Transient) && PendingClass != FindObjectSafe<UClass>(nullptr, *ScriptPath));
+					Test.TestNull(TEXT("The session class has the edited layout"), PendingClass->FindPropertyByName(TEXT("ReloadBonus")));
+				}
+			}
 			if (UObject* Object = ReloadReferences->ReferencedObjects[0].Get(); IsValid(Object))
 			{
 				const FIntProperty* Added = FindFProperty<FIntProperty>(Object->GetClass(), TEXT("ReloadBonus"));
@@ -591,6 +604,9 @@ struct FSaveReloadTestState
 			if (UClass* Class = FindObjectSafe<UClass>(nullptr, *ScriptPath))
 			{
 				Test.TestNull(TEXT("Reset and retry removes the field in the same Editor"), Class->FindPropertyByName(TEXT("ReloadBonus")));
+				Test.TestTrue(TEXT("Resolution returned to the canonical class after retry"),
+					ClingFileScripts::GetLatestReflection().SessionPackage.IsEmpty() &&
+					ClingFileScripts::FindLatestClass(ScriptPath) == Class);
 				ExpectedFunction = Class->FindFunctionByName(TEXT("Compute"));
 				const auto& Objects = ReloadReferences->ReferencedObjects;
 				for (int32 Index = 0; Index < Objects.Num(); ++Index)

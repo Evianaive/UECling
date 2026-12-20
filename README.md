@@ -35,7 +35,7 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 资产内外都编辑工程 `Scripts` 里的同一批源码。**Show includes** 展开原文，**Fold includes** 折叠文件开头的 include。**Auto include** 在编辑时为唯一可定位的 UE、项目反射类型和脚本类型补全头文件。保存时写出完整源码，编译不补写用户文件。
 
-[跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM，修改类布局通常需要重启。
+[跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM。修改布局后，打开 **Script Build Status** 可分别查看最新注册的类型和旧资产正在使用的类型。
 
 ## 可选的 UECppEditor
 
@@ -82,9 +82,9 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 
 ## 使用边界
 
-- 自动发现支持一个带反射的头文件，里面可以有多个类，配套同名实现文件和其他文件名各异的普通 .cpp。反射生成器支持的字段与方法签名见[脚本示例](Tools/ScriptCompiler/AuthoringTypedScript.md)。非反射代码仍可使用原生 C++。
+- 自动发现支持多个反射头、纯 `USTRUCT` 和只有头文件的实现。反射头的文件基本名须各不相同，多个 .cpp 的文件基本名也须各不相同。反射生成器支持的字段与方法签名见[脚本示例](Tools/ScriptCompiler/AuthoringTypedScript.md)。非反射代码仍可使用原生 C++。
 - 独立 Worker 负责脚本编译。文件脚本按依赖重建对象文件并生成一代 DLL/PDB。Notebook 使用独立的增量会话。两者可以共享经过验证的原生头模块。脚本原生代码在 UE 中执行，只运行可信源码。
-- 修改方法体通常可以保留已有实例。改变类布局、声明依赖、编译环境或仍被持有的原生回调可能需要重启。普通 C++ 成员没有通用的自动状态迁移机制。
+- 修改方法体通常可以保留已有实例。若布局变更无法安全迁移，`migration_required` 表示新定义已在当前进程的临时包注册。宿主可用 [FindLatestClass 和 FindLatestStruct](Tools/ScriptCompiler/ScriptClasses.zh-CN.md) 查询新类型。旧资产和实例继续使用原类型。普通 C++ 成员和外部回调由持有者管理，临时包路径不能保存到资产。
 - 自动配置默认开启快速调试信息。如需更完整的 UE 类型，启动时指定 `-UEClingFullDebug`。Notebook 内存链接由 `-UEClingExperimentalMemoryLink` 单独开启，默认用普通 DLL。
 
 更多细节见[编辑器和调试](Tools/ScriptCompiler/TypedProfile.md)、[编译器与缓存](Tools/ScriptCompiler/README.md)及[驱动测试](Tools/ScriptCompiler/tests)。

@@ -66,7 +66,7 @@ def generated_header(scans, module):
     path = scans[0]['path']
     file_id = f'FID_{module}_{path.stem}_h'
     classes = '\n'.join(generated_class_header(scan, file_id, module) for scan in scans)
-    return f'''#pragma once
+    return PropertyReload.package_header(f'''#pragma once
 
 #include "UObject/ObjectMacros.h"
 #if __has_include("UObject/ReflectedTypeAccessors.h")
@@ -77,7 +77,7 @@ def generated_header(scans, module):
 {classes}
 #undef CURRENT_FILE_ID
 #define CURRENT_FILE_ID {file_id}
-'''
+''', module)
 
 
 def function_flags(method):
@@ -695,7 +695,8 @@ def generate_cpp(scan, module, managed_load=False, normalize_default_values=Fals
         registration = f'namespace {{ namespace {group_scope} {{\n{class_registration}\n}} }}'
 
     if local_base:
-        base_lookup = f'FindObject<UClass>(nullptr, TEXT("/Script/{module}.{base[1:]}"))'
+        base_lookup = (f'FindObject<UClass>(FindPackage(nullptr, {name}::StaticPackage()), '
+                       f'TEXT("{base[1:]}"))')
     else:
         base_lookup = f'{base}::StaticClass()'
     native_super = f'''UClass* ResolveTypedScriptSuper()
@@ -870,6 +871,11 @@ extern "C" __declspec(dllexport) UClass* UEClingReinstanceTypedScript(UClass*)
 
 
 def generate_module_cpp(scans, module, managed_load=False, normalize_default_values=False):
+    code = _module_cpp(scans, module, managed_load, normalize_default_values)
+    return PropertyReload.package_source(code, module, "PackageRegistration") if managed_load else code
+
+
+def _module_cpp(scans, module, managed_load, normalize_default_values):
     primary = scans[0]
     if len(scans) == 1:
         source = generate_cpp(primary, module, managed_load, normalize_default_values)
@@ -966,7 +972,12 @@ def main():
                 command = ['--compile-only', str(response)]
                 invocation += ['-Xclang', '-ast-dump=json', '-Xclang', f'-ast-dump-filter={group[0]["class_name"]}']
             invocation.append(source.as_posix())
-            response.write_text('\n'.join(map(quote_response, invocation)), encoding='utf-8')
+            # TypedAst.cpp calls LLVM's TokenizeWindowsCommandLine directly.
+            # Driver-style escaping would double each backslash in explicit
+            # PCM bindings, loading an indirect import under a second name.
+            text = (subprocess.list2cmdline(invocation) if args.typed_ast
+                    else '\n'.join(map(quote_response, invocation)))
+            response.write_text(text, encoding='utf-8')
             result = subprocess.run([str(args.worker.resolve()), *command],
                                     capture_output=True, encoding='utf-8', errors='replace')
             sys.stderr.write(result.stderr)

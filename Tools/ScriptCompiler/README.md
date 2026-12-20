@@ -1,5 +1,7 @@
 # UECling Win64 script compiler
 
+The automatic Win64 Editor workflow supports header-only USTRUCTs. It reports successful type registration separately from migration of existing objects. See [accessing the latest types](TypedProfile.md#scope-and-maintenance) and [the Chinese authoring guide](ScriptClasses.zh-CN.md#取得刚编译的类和结构体) for the lookup API, lifetime rules and session-only paths.
+
 For C++ script assets start with [the Editor workflow](TypedProfile.md) and [an example](AuthoringTypedScript.md). The Win64 Editor discovers the sources and native dependencies, owns a serialized build service and adopts compatible script DLLs. A project with a built target needs no handwritten script build manifest.
 
 Build the tools with matching Win64 LLVM, Clang and LLD 22.1.1 packages and the paired `CPPINTEROP_ARTIFACT_ROOT`. For the 22.1.1 interpreter, [apply the failed-input cleanup fix](patches/llvm22-using-directive-cleanup.patch) before rebuilding clangInterpreter and these tools. Keep the import library, headers, Clang resource directory and adjacent CppInterOp DLL from the matching SDK. The script compiler, clone worker and optional in-memory linker belong to one build.

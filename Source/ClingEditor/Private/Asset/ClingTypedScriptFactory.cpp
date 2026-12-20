@@ -22,27 +22,35 @@ void UseProjectSources(UClingTypedScriptAsset& Asset)
 		TArray<FString> Files;
 		IFileManager::Get().FindFilesRecursive(Files, *Folder, TEXT("*.h"), true, false);
 		Files.Sort();
-		FString Pair;
+		FString Header;
+		int32 BestRank = MAX_int32;
 		for (const FString& File : Files)
 		{
 			FString Text;
 			FString Relative;
 			if (ClingTypedScriptAssets::MakeProjectRelativeSourcePath(File, Folder, Relative) &&
-				FPaths::FileExists(FPaths::ChangeExtension(File, TEXT("cpp"))) &&
 				FFileHelper::LoadFileToString(Text, *File) && Text.Contains(FPaths::GetBaseFilename(File) + TEXT(".generated.h\"")))
 			{
-				if (Text.Contains(TEXT("UCLASS")))
+				// Match the automatic compiler's preference. A wholly inline
+				// script or a struct definition has no implementation tab.
+				const int32 Kind = Text.Contains(TEXT("UCLASS")) ? 0 : Text.Contains(TEXT("USTRUCT")) ? 1 : 2;
+				const int32 Rank = Kind * 2 + (FPaths::FileExists(FPaths::ChangeExtension(File, TEXT("cpp"))) ? 0 : 1);
+				if (Rank < BestRank)
 				{
-					Pair = Relative;
-					break;
+					Header = Relative;
+					BestRank = Rank;
 				}
-				if (Pair.IsEmpty()) Pair = Relative;
+				if (BestRank == 0) break;
 			}
 		}
-		if (!Pair.IsEmpty())
+		if (!Header.IsEmpty())
 		{
-			Asset.HeaderPath = Pair;
-			Asset.ImplementationPaths.Add(FPaths::ChangeExtension(Pair, TEXT("cpp")));
+			Asset.HeaderPath = Header;
+			const FString Implementation = FPaths::ChangeExtension(Header, TEXT("cpp"));
+			if (FPaths::FileExists(FPaths::ProjectDir() / Implementation))
+			{
+				Asset.ImplementationPaths.Add(Implementation);
+			}
 			Files.Reset();
 			IFileManager::Get().FindFilesRecursive(Files, *Folder, TEXT("*.cpp"), true, false);
 			Files.Sort();

@@ -32,6 +32,10 @@ internal sealed class NativeUhtHost : ILogger
         var tables = new UhtTables();
         var config = new UhtConfigImpl(options);
         config.ProjectSpecificConfigs(directory);
+        // Use UE's parallel header walks inside a fresh session. The launcher
+        // caps Environment.ProcessorCount and the requests themselves stay serial.
+        bool parallel = Environment.ProcessorCount > 1 &&
+            Environment.GetEnvironmentVariable("UECLING_SERIAL_BUILD") != "1";
         string? manifest;
         while ((manifest = Console.ReadLine()) != null)
         {
@@ -40,7 +44,7 @@ internal sealed class NativeUhtHost : ILogger
             {
                 Tables = tables, Config = config, FileManager = new UhtStdFileManager(),
                 EngineDirectory = Unreal.EngineDirectory.FullName,
-                ProjectFile = project, ProjectDirectory = directory, GoWide = false
+                ProjectFile = project, ProjectDirectory = directory, GoWide = parallel
             };
             session.Run(manifest, options);
             session.LogMessages();

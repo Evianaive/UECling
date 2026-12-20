@@ -2,7 +2,10 @@
 import hashlib
 import json
 import re
+import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 
@@ -361,7 +364,7 @@ def unresolved_names(names):
     return tuple(dict.fromkeys(n for n in names if not Path(n).is_absolute()))
 
 
-def scan_entries(build, node, work, automatic, write_response, dependency_names):
+def scan_entries(build, node, work, automatic, write_response, dependency_names, pool=None):
     name = node["id"]
     source = build.path(node["source"])
     registration_directory = getattr(build, "registration_directory", None)
@@ -377,8 +380,16 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names)
         write_response(response, args + [
             "-x", "c++", "-M", "-MG", "-MV", "-MT", "UEClingDependencies",
             "-MF", depfile.as_posix(), source.as_posix()])
-        build.run_worker("--compile-only", response, trace)
-        return {"dependencies": depfile, "trace": trace}
+        outputs = {"dependencies": depfile, "trace": trace}
+        if pool is None:
+            build.run_worker("--compile-only", response, trace)
+            return outputs
+        pending = build.submit_dependency_scan(pool, response, trace)
+
+        def finish():
+            pending.result()
+            return outputs
+        return finish
 
     if not prefix:
         return scan(work)
@@ -390,14 +401,34 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names)
                search={str(r): build.inventory(r) for r in roots},
                compiler=build.snapshot([*build.global_inputs, Path(__file__).resolve()]))
 
-    def cached_scan(folder):
-        files = scan(folder)
+    def checked(files):
         paths = {Path(s) for s in dependency_names(files["dependencies"]) if Path(s).is_absolute()}
         if source not in paths or scan_identity(source, registration_directory) != prefix:
             raise ValueError(f"Unstable discovery input: {source}")
         return files, (paths - {source}).union(build.global_inputs)
 
-    return build.action("include-scan-" + name, key, cached_scan)
+    action = "include-scan-" + name
+    if pool is None:
+        return build.action(action, key, lambda folder: checked(scan(folder)))
+    cached, destination, publish = build.prepare_action(action, key)
+    if cached is not None:
+        return cached
+    finish = scan(destination)
+    return lambda: publish(*checked(finish()))
+
+
+def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_names):
+    # A -M -MG job writes only its own trace and depfile. No PCM is built at
+    # this stage. Keep inventory, USN, diagnostics and cache commits ordered.
+    concurrency = min(4, len(nodes), getattr(build, "scan_jobs", 1)) if automatic else 1
+    pending = []
+    with (ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else nullcontext()) as pool:
+        for node in nodes:
+            if node.get("pch") or (automatic and node.get("header_module_map")):
+                raise ValueError(f"Expected a standalone file object: {node['id']}")
+            index.add_engine_source(node)
+            pending.append(scan_entries(build, node, work, automatic, write_response, dependency_names, pool))
+        return [item() if callable(item) else item for item in pending]
 
 
 def check_ufunction_layout(index, nodes):
@@ -449,12 +480,13 @@ def resolve_modules(build, plan, write_response, dependency_names):
     libraries = {}
     work = build.cache / "module-discovery"
     work.mkdir(exist_ok=True)
-    for node in plan["objects"]:
+    start = time.perf_counter()
+    scans = scan_nodes(build, index, plan["objects"], work, automatic, write_response, dependency_names)
+    if automatic and hasattr(build, "scan_jobs"):
+        build.report(f"include scans jobs={min(len(scans), build.scan_jobs)} "
+                     f"scan_wall_ms={(time.perf_counter()-start)*1000:.3f}")
+    for node, scan in zip(plan["objects"], scans):
         key = node["id"]
-        if node.get("pch") or (automatic and node.get("header_module_map")):
-            raise ValueError(f"Expected a standalone file object: {key}")
-        index.add_engine_source(node)
-        scan = scan_entries(build, node, work, automatic, write_response, dependency_names)
         # -MG keeps missing includes as written, including those in local headers.
         # Source and search paths above are absolute. A relative name here is
         # unresolved even when an unrelated file exists in the worker's cwd.
@@ -487,7 +519,7 @@ def resolve_modules(build, plan, write_response, dependency_names):
     return summary, index
 
 
-def native_probe_headers(record, owner=None):
+def native_probe_headers(record, owner=None, registration_headers=()):
     # An implementation can start referring to its script class after its
     # first build. Use the declaration TU's UObject prelude for consumers
     # already using CoreUObject, so this edit doesn't reshuffle an otherwise
@@ -499,6 +531,13 @@ def native_probe_headers(record, owner=None):
                 "UObject/ObjectMacros.h", "UObject/ReflectedTypeAccessors.h", "UObject/ScriptMacros.h"}
         headers.extend(Path(item["header"]) for item in owner["matches"]
                        if item["module"] == "CoreUObject" and item["include"] in base)
+        if registration_headers and "Core" in record["modules"]:
+            # These headers are already part of the reflection map. Trace
+            # their dependencies in the same order even with just one script
+            # header, before registration grows its own dependency scan.
+            headers.extend(Path(item["header"]) for item in owner["matches"]
+                           if item["module"] == "Core" and item["include"] == "CoreTypes.h")
+            headers.extend(registration_headers)
     headers.extend(Path(item["header"]) for item in record["matches"])
     return list(dict.fromkeys(headers))
 
@@ -515,9 +554,16 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         tools.append(MSVC_WINDOWS)
         windows_header = Path(index.modules["Core"]["Directory"]) / "Public/Microsoft/MinimalWindowsApi.h"
     inputs = [*build.global_inputs, *tools, build.path(config["ubt"]), build.path(config["uht"])]
+    generated_root = getattr(build, "script_header_root", None)
+    registration_headers = []
+    if generated_root and reflection_owner and "CoreUObject" in index.modules:
+        public = Path(index.modules["CoreUObject"]["Directory"]) / "Public" / "UObject"
+        for name in ("GarbageCollection.h", "Reload.h", "GeneratedCppIncludes.h"):
+            if (public / name).is_file():
+                registration_headers.append(public / name)
     for node in plan["objects"]:
         record = summary[node["id"]]
-        headers = native_probe_headers(record, summary.get(reflection_owner))
+        headers = native_probe_headers(record, summary.get(reflection_owner), registration_headers)
         if not headers:
             continue
         def probe(folder):
@@ -547,6 +593,10 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             # Extra reflection and compatibility headers may not occur in the
             # sampled trace. Recreate the map if any of its header inputs change.
             dependencies.update(Path(path) for entries in owners["entries"].values() for path in entries)
+            if generated_root:
+                # A native probe that read a script-generated file needs the
+                # original include namespace, even for a positive __has_include.
+                owners["script_headers_read"] = any(path.is_relative_to(generated_root) for path in dependencies)
             output = build.publish_generated_map(folder, mapping)
             report = folder / "module.owners.json"
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
@@ -599,6 +649,13 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
             build.generated_map_declarations[str(result["map"])] = owners["declarations_sha256"]
+            if generated_root:
+                module_map = build.path(result["map"])
+                # A shared map is eligible only if every probe agrees.
+                if owners.get("script_headers_read") is False:
+                    build.native_module_sets.setdefault(module_map, tuple("UE" + name for name in owners["entries"]))
+                else:
+                    build.native_module_sets[module_map] = ()
             record["header_sizes"] = owners["header_sizes"]
             record["pcm_target"] = build.pcm_target
             if "Core" in record["pcm_candidates"]:

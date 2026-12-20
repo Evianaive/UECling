@@ -256,6 +256,20 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(native_probe_headers(ui, owner), [Path(widget["header"])])
         self.assertEqual(plain["matches"], [package, widget])
 
+    def test_second_script_header_keeps_the_reflection_probe(self):
+        names = ["GarbageCollection.h", "Reload.h", "GeneratedCppIncludes.h"]
+        registered = [dict(module="CoreUObject", include="UObject/" + h, header="UE/UObject/" + h) for h in names]
+        prelude = [Path(item["header"]) for item in registered]
+        obj = dict(module="CoreUObject", include="UObject/Object.h", header="UE/UObject/Object.h")
+        types = dict(module="Core", include="CoreTypes.h", header="Core/CoreTypes.h")
+        base = dict(module="Core", include="CoreMinimal.h", header="Core/CoreMinimal.h")
+        owner = dict(modules=["Core", "CoreUObject"], matches=[base, obj, types])
+        registration = dict(owner, matches=[types, *registered, base, obj])
+        self.assertEqual(native_probe_headers(owner, owner, prelude),
+                         native_probe_headers(registration, owner, prelude))
+        self.assertEqual(native_probe_headers(dict(modules=["Core"], matches=[base]), owner, prelude),
+                         [Path(base["header"])])
+
     def test_binary_and_target_checks(self):
         self.module("Alpha")
         self.uht["TargetName"] = "OtherEditor"

@@ -19,6 +19,22 @@ struct FSourceClass
 	bool operator==(const FSourceClass&) const = default;
 };
 
+/** Last successfully registered definitions. A session package does not
+ * redirect assets, register subsystems or migrate existing instances. */
+struct FReflection
+{
+	FString Generation;
+	FString SessionPackage;
+	TArray<FSourceClass> Classes;
+	TArray<FSourceClass> Structs;
+};
+
+/** Game thread only. Pass the declared /Script/<module>.<type> path. */
+CLINGRUNTIME_API const FReflection& GetLatestReflection();
+CLINGRUNTIME_API UClass* FindLatestClass(const FString& DeclaredPath);
+CLINGRUNTIME_API UScriptStruct* FindLatestStruct(const FString& DeclaredPath);
+CLINGRUNTIME_API FSimpleMulticastDelegate& OnReflectionChanged();
+
 struct FDiagnostic
 {
 	FString File;
