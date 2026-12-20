@@ -294,6 +294,39 @@ _PREFIX_TOKEN = re.compile(
     rb'|[ \t\r\n]+|//[^\r\n]*|/\*.*?\*/', re.S)
 
 
+_BODY_GUARD = re.compile(
+    rb'[ \t]*#[ \t]*(?:(if|elif)[ \t]+!?[ \t]*[A-Za-z_]\w*'
+    rb'|(ifdef|ifndef)[ \t]+[A-Za-z_]\w*|(else|endif))[ \t]*(?://[^#\r\n]*)?')
+
+
+def code_guards_only(body):
+    """A conditional in code after the last include need not rerun Clang -M."""
+    if b"#" not in body:
+        return True
+    # Never interpret macro values. Only balanced guards over ordinary
+    # identifiers are eligible. Reject every other '#' even in disabled code.
+    # The caller already rejects splices, digraphs and trigraphs.
+    seen_else = []
+    for line in body.splitlines():
+        if b"#" not in line:
+            continue
+        match = _BODY_GUARD.fullmatch(line)
+        if not match:
+            return False
+        token = match[1] or match[2] or match[3]
+        if token in (b"if", b"ifdef", b"ifndef"):
+            seen_else.append(False)
+        elif not seen_else:
+            return False
+        elif token == b"endif":
+            seen_else.pop()
+        elif seen_else[-1]:
+            return False
+        elif token == b"else":
+            seen_else[-1] = True
+    return not seen_else
+
+
 def plain_prefix(source):
     """Conservative cache eligibility only. Clang still resolves every include."""
     data = source.read_bytes().removeprefix(b"\xef\xbb\xbf")
@@ -306,7 +339,7 @@ def plain_prefix(source):
         pos = match.end()
         if match.lastgroup == "header":
             end = pos
-    if end and b"#" not in data[end:]:
+    if end and code_guards_only(data[end:]):
         try:
             return data[:end].decode("utf-8")
         except UnicodeDecodeError:
@@ -407,6 +440,9 @@ def resolve_modules(build, plan, write_response, dependency_names):
     if plan.get("pch_layers") or plan.get("win64_clone"):
         raise ValueError("Automatic UE modules currently require standalone file objects")
     index = target_index(build, config)
+    # ModuleIndex has validated the Win64 Development export and matching
+    # Editor manifest. Keep the complete compiler/search identity as well.
+    build.pcm_target = "Win64_Editor"
     check_ufunction_layout(index, plan["objects"])
     textual_win32 = not automatic and uses_win32_imports(index.target, build)
     summary = {}
@@ -470,6 +506,9 @@ def native_probe_headers(record, owner=None):
 def prepare_header_modules(build, plan, index, summary, write_response, read_dependencies, *, reflection_owner=None):
     """Cache a native-only probe independently of script bodies and paths."""
     config = plan["win64_ue_modules"]
+    header_sizes = config.get("header_sizes", build.use_header_sizes)
+    if not isinstance(header_sizes, bool):
+        raise ValueError("win64_ue_modules.header_sizes must be a boolean")
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
     win32_imports = uses_win32_imports(index.target, build)
     if win32_imports:
@@ -504,7 +543,10 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             if win32_imports and windows_header in dependencies and "Core" not in modules:
                 modules.insert(0, "Core")
             mapping, owners = generate(index.target, modules, [trace], transitive=True,
-                                       win32_imports=win32_imports, automatic=True)
+                                       win32_imports=win32_imports, automatic=True, header_sizes=header_sizes)
+            # Extra reflection and compatibility headers may not occur in the
+            # sampled trace. Recreate the map if any of its header inputs change.
+            dependencies.update(Path(path) for entries in owners["entries"].values() for path in entries)
             output = build.publish_generated_map(folder, mapping)
             report = folder / "module.owners.json"
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
@@ -518,7 +560,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         while True:
             args = scan_args(node, build.path)
             roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
-            key = dict(headers=list(map(str, headers)), args=args, directory=str(build.directory),
+            key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
+                       args=args, directory=str(build.directory),
                        inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
             identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
             result = build.action("native-map-" + identity, key, probe)
@@ -555,5 +598,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         record["pcm_candidates"] = list(owners["entries"])
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
+            build.generated_map_declarations[str(result["map"])] = owners["declarations_sha256"]
+            record["header_sizes"] = owners["header_sizes"]
+            record["pcm_target"] = build.pcm_target
             if "Core" in record["pcm_candidates"]:
                 record["windows_api"] = "win32" if win32_imports else "core"

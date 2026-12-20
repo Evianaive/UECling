@@ -128,6 +128,9 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             # Legacy profiles can point at earlier compiler binaries. Keep
             # their one-shot linker unless this is a plugin-owned profile.
             if profile_path.parent == job_root:
+                # Each request snapshots the Editor setting before submission.
+                # The Python service and compiler subprocess can outlive the job.
+                build.use_header_sizes = not (directory / "plain-module-headers").is_file()
                 build.linker = linker
                 build.uht_host = uht_host
                 build.versioned_images = True
@@ -151,6 +154,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                            f"owner_hits={search.owners} checked_paths={search.resolutions}")
             collect_diagnostics(build, result)
             result["built_actions"] = build.built_actions
+            result["pcm_target"] = build.pcm_target
             result["pcm_cache"] = {"created": sorted(build.new_pcms), "cached": sorted(build.cached_pcms)}
             result["logs"] = [{"stage": stage, "path": str(path)} for stage, path in build.logs]
             result["events"] = build.events

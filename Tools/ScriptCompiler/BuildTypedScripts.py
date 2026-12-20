@@ -339,7 +339,11 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
     context["owner"] = owner
     context["link"] = {k: v for k, v in link.items() if k != "objects"}
     if module_map:
-        context["map"] = build.file_hash(build.path(module_map))
+        # A lookup hint changes the map/PCM/OBJ cache keys, not the installed
+        # class ABI. Use the ordered declarations of maps we generated ourselves.
+        # Explicit maps and all actual header digests remain fully checked.
+        context["map"] = (build.generated_map_declarations.get(str(module_map))
+                          or build.file_hash(build.path(module_map)))
     inputs = build.snapshot([Path(__file__).with_name("BuildIncremental.py").resolve(),
                              *(build.path(lib) for lib in link.get("libraries", []))])
     outputs = set(generation["outputs"].values())

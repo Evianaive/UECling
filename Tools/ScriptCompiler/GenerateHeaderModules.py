@@ -179,8 +179,22 @@ def select_textual_modules(target, entries, includes):
         # textually, possibly connecting two remaining modules.
 
 
+def render_map(entries, deps, *, header_sizes):
+    lines = []
+    for name, headers in entries.items():
+        lines.append(f"module UE{name} {{")
+        lines.extend(f"  use UE{other}" for other in deps[name])
+        for path in headers:
+            # Clang can defer speculative file lookups. These are byte counts,
+            # never a substitute for the driver's content dependency checks.
+            attr = f" {{ size {Path(path).stat().st_size} }}" if header_sizes else ""
+            lines.append(f'  header "{path}"{attr}')
+        lines.extend(["  export *", "}"])
+    return "\n".join(lines) + "\n"
+
+
 def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None,
-             automatic=False):
+             automatic=False, header_sizes=True):
     """Use Clang -H -fshow-skipped-includes from a textual compile, without PCH."""
     selected = {}
     roots = {}
@@ -257,7 +271,10 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
         # The single-class defaults path also instantiates templates from
         # these headers. Keep the actual registration prelude in the same
         # module as Class.h, including on projects that never include UMG.
-        for filename in ("GeneratedCppIncludes.h", "GarbageCollection.h", "Reload.h",
+        # GeneratedCppIncludes also sees Object.h. Claim it explicitly so that
+        # a consumer reached through private dependencies (e.g. EditorSubsystem)
+        # imports the same declaration instead of textually redeclaring UObject.
+        for filename in ("GeneratedCppIncludes.h", "Object.h", "GarbageCollection.h", "Reload.h",
                          "PropertyAccessUtil.h", "UObjectHash.h"):
             header = public / "UObject" / filename
             if filename != "GeneratedCppIncludes.h" and not header.is_file():
@@ -283,16 +300,13 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
         for path in candidates[name]:
             excluded.setdefault(path.as_posix(), reason)
     deps = {name: [d for d in deps[name] if d in entries] for name in entries}
-    lines = []
-    for name, headers in entries.items():
-        lines.append(f"module UE{name} {{")
-        lines.extend(f"  use UE{other}" for other in deps[name])
-        lines.extend(f'  header "{path}"' for path in headers)
-        lines.extend(["  export *", "}"])
+    plain = render_map(entries, deps, header_sizes=False)
+    mapping = render_map(entries, deps, header_sizes=True) if header_sizes else plain
     info = dict(target=target["Name"], platform=target["Platform"],
                 configuration=target["Configuration"], public_dependencies=deps,
+                header_sizes=header_sizes, declarations_sha256=hashlib.sha256(plain.encode("utf-8")).hexdigest(),
                 entries=entries, textual=excluded, textual_modules=omitted)
-    return "\n".join(lines) + "\n", info
+    return mapping, info
 
 
 def main():
@@ -307,11 +321,14 @@ def main():
                             help="Require CoreUObject and its reflection header (automatic with CoreUObject)")
     reflection.add_argument("--without-ue-reflection", dest="with_ue_reflection", action="store_false",
                             help="Use only observed entries for module boundary experiments")
+    parser.add_argument("--header-sizes", action=argparse.BooleanOptionalAction, default=True,
+                        help="Provide byte sizes for lazy Clang header lookup (default: enabled)")
     parser.add_argument("--output", type=Path, required=True, help="module.modulemap")
     args = parser.parse_args()
     target = json.loads(args.ubt.read_text(encoding="utf-8-sig"))
     mapping, report = generate(target, args.modules, args.traces,
-                               with_ue_reflection=args.with_ue_reflection, transitive=args.transitive)
+                               with_ue_reflection=args.with_ue_reflection, transitive=args.transitive,
+                               header_sizes=args.header_sizes)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for path, content in [(args.output, mapping),
                           (args.output.with_suffix(".owners.json"), json.dumps(report, indent=2) + "\n")]:

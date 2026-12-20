@@ -2,6 +2,7 @@
 
 
 #include "ClingSetting.h"
+#include "ClingFileScriptWorkspace.h"
 #include "ClingRuntime.h"
 #include "ClingInterpreterWorker.h"
 
@@ -130,7 +131,15 @@ void UClingSetting::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 	}
 
 	const FName MemberName = PropertyChangedEvent.GetMemberPropertyName();
-	if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, DefaultPCHProfile))
+	if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, bLazyModuleHeaderLookup))
+	{
+		if (!ClingFileScripts::GetStatus().JobId.IsEmpty() &&
+			!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))
+		{
+			ClingFileScripts::RequestBuild();
+		}
+	}
+	else if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, DefaultPCHProfile))
 	{
 		const bool bRenamed = PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(FClingPCHProfile, ProfileName);
 		FClingRuntimeModule::Get().InvalidatePCHProfile(bRenamed ? NAME_None : DefaultPCHProfile.ProfileName);

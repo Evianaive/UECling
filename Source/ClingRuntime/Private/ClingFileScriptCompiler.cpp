@@ -404,6 +404,15 @@ bool LaunchBuild()
 		SetStatus(TEXT("build_failed"), TEXT("Could not request a new DLL for the debugger."));
 		return false;
 	}
+	// Capture the setting for this job before notifying the long-lived compiler.
+	// Plugin-managed profiles default to lazy lookup. A custom profile owns its map policy.
+	if (!GetDefault<UClingSetting>()->bLazyModuleHeaderLookup &&
+		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")) &&
+		!FFileHelper::SaveStringToFile(Status.JobId, *(Directory / TEXT("plain-module-headers"))))
+	{
+		SetStatus(TEXT("build_failed"), TEXT("Could not set the module header lookup mode."));
+		return false;
+	}
 	// Keep one debug format per Editor session. Changing the format also
 	// changes the PCM configuration. A manual profile always owns its flags.
 	static const bool bFast = !FParse::Param(FCommandLine::Get(), TEXT("UEClingFullDebug")) &&

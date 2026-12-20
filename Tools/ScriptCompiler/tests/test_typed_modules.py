@@ -217,7 +217,8 @@ class TypedModulesTests(unittest.TestCase):
 
     def compatibility(self, *, managed=True, extra=False, folder="one", pcm="Core", map_text="module Core",
                       header_key="class", glue_key="fields", extra_arg=None, dependency="stable",
-                      owner_sees_template=False, template="v1", omit_header=False, target="a", additive=None):
+                      owner_sees_template=False, template="v1", omit_header=False, target="a", additive=None,
+                      declarations=None):
         plan = json.loads(self.plan.read_text())
         plan["target_inputs"] = {"target": target}
         if extra:
@@ -233,6 +234,8 @@ class TypedModulesTests(unittest.TestCase):
             return str(path)
 
         native_map = emit(f"cache/native-map-{folder}/module.modulemap", map_text)
+        if declarations is not None:
+            build.generated_map_declarations[native_map] = declarations
         module = emit(f"cache/pcm/{folder}/{pcm}-TMP.pcm", folder)
         library_header = emit("Base.h", dependency)
         private = emit("Template.h", template)
@@ -259,6 +262,14 @@ class TypedModulesTests(unittest.TestCase):
         self.assertNotEqual(self.compatibility(managed=False), self.compatibility(managed=False, template="v2"))
         self.assertIsNotNone(self.compatibility(additive="base")[1])
         self.assertIsNone(self.compatibility(extra=True, additive="base")[1])
+
+    def test_generated_header_lookup_hints_do_not_change_registered_types(self):
+        before = self.compatibility(declarations="core")
+        hints = dict(map_text='module Core { header "A.h" { size 42 } }', folder="two")
+        self.assertEqual(before, self.compatibility(declarations="core", **hints))
+        self.assertNotEqual(before, self.compatibility(declarations="other", **hints))
+        self.assertNotEqual(before, self.compatibility(declarations="core", dependency="modified", **hints))
+        self.assertNotEqual(self.compatibility(), self.compatibility(**hints))
 
     def test_registration_still_guards_layout_target_modules_and_clang_options(self):
         first = self.compatibility()

@@ -336,6 +336,9 @@ class Build:
         self.header_journal = None
         self.header_prefixes = ()
         self.track_resolved_native_headers = False
+        self.pcm_target = None
+        self.generated_map_declarations = {}
+        self.use_header_sizes = False  # Explicit profiles keep their existing policy.
         self.warm = warm
         self.file_parent = None
         self.file_contexts = {}
@@ -598,7 +601,8 @@ class Build:
             "search": {root: key["inventory"][root] for root in
                        key["include_dirs"] + key["system_include_dirs"]},
         }
-        folder = self.cache / "pcm" / hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
+        token = hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
+        folder = self.cache / "pcm" / (f"{self.pcm_target}-{token}" if self.pcm_target else token)
         folder.mkdir(parents=True, exist_ok=True)
         index = folder / "current.json"
         try:

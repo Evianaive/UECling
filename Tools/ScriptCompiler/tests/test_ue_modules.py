@@ -418,6 +418,26 @@ class ModuleTests(unittest.TestCase):
             src.write_bytes((prefix + body).encode("utf-8-sig"))
             self.assertEqual(plain_prefix(src), prefix)
 
+    def test_scan_prefix_accepts_only_simple_body_guards(self):
+        src = self.root / "Preview.cpp"
+        prefix = '#include "Preview.h"\n'
+        for body in ('#if WITH_EDITORONLY_DATA\n    bIsEditorOnlyActor = true;\n#endif\n',
+                     'void Tick() {\n #ifdef PLATFORM_WINDOWS\n#if !WITH_EDITOR\nf();\n'
+                     '#elif ENABLE_DEBUG\nh();\n#else\ng();\n#endif\n#endif // windows\n}\n'):
+            src.write_bytes((prefix + body).encode())
+            self.assertEqual(plain_prefix(src), prefix)
+        for body in ('#if WITH_EDITOR\n#include "X.h"\n#endif\n',
+                     '#ifdef WITH_EDITOR\n#include M\n#endif\n',
+                     '#if __has_include("X.h")\n#endif\n',
+                     '#if WITH_EDITOR\n#define M 1\n#endif\n',
+                     '#if WITH_EDITOR\n#pragma once\n#endif\n',
+                     '#if WITH_EDITOR\n%:include "X.h"\n#endif\n',
+                     '#if WITH_EDITOR\n#endif // hi\n#include "Y.h"\n',
+                     '#if WITH_EDITOR\n', '#endif\n', '#if A\n#else\n#else\n#endif\n',
+                     '#if A\n#else\n#elif B\n#endif\n', '#ifndef X\n#line 42\n#endif\n'):
+            src.write_bytes((prefix + body).encode())
+            self.assertIsNone(plain_prefix(src), body)
+
     def test_scan_prefix_keeps_comment_bytes_and_all_literal_includes(self):
         src = self.root / "test.cpp"
         prefix = ('// 说明\n#include "X.h" // first\n'
@@ -554,6 +574,22 @@ class ModuleTests(unittest.TestCase):
         log = []
         build_plan(plan, None, None, log.append)
         self.assertEqual(sum(line.startswith("reused native-map-") for line in log), 3)
+        self.assertEqual(entry["pcm_target"], "Win64_Editor")
+        self.assertFalse(entry["header_sizes"])  # Explicit profiles keep the original default.
+        self.assertNotIn("{ size ", Path(entry["header_module_map"]).read_text())
+        cfg = json.loads(plan.read_text())
+        cfg["win64_ue_modules"]["header_sizes"] = "false"
+        plan.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "header_sizes must be a boolean"):
+            build_plan(plan, None, None, log.append)
+        cfg["win64_ue_modules"]["header_sizes"] = True
+        plan.write_text(json.dumps(cfg))
+        lazy = build_plan(plan, None, None, log.append)["ue_modules"]["Use"]
+        self.assertTrue(lazy["header_sizes"])
+        self.assertEqual(lazy["pcm_candidates"], entry["pcm_candidates"])
+        self.assertNotEqual(lazy["header_module_map"], entry["header_module_map"])
+        self.assertIn("{ size ", Path(lazy["header_module_map"]).read_text())
+        self.assertTrue(list((self.root / "cache/pcm").glob("Win64_Editor-*/**/*.pcm")))
         (shadow / "Leaf.h").write_text("#pragma once\nconstexpr int N = 7;\n")
         with self.assertRaisesRegex(ValueError, "Ambiguous UE include"):
             build_plan(plan, None, None, log.append)
@@ -613,6 +649,7 @@ class ModuleTests(unittest.TestCase):
         prefix = '#include "Widget.h"\n'
         node = dict(id="Lookup", source="Lookup.cpp", arguments=["-std=c++20"])
         cfg = dict(ubt="../target.json", uht="../uht.json", header_modules=True)
+        cfg["header_sizes"] = True
         plan = self.root / "plan.json"
         data = dict(version=1, directory="Scripts", cache="../cache",
                     worker=os.environ["UECLING_TEST_WORKER"], objects=[node], win64_ue_modules=cfg)
@@ -655,6 +692,13 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(Path(updated["header_module_map"]), old_map)
         self.assertEqual(old_map.stat().st_mtime_ns, stamp)
         self.assertIn("reused obj-Lookup", log)
+        self.assertEqual(module_files(), initial)
+
+        # Code-only guards require recompiling the object but introduce no new includes.
+        src.write_text(prefix + 'int f(){\n#if WITH_EDITORONLY_DATA\nreturn N+1;\n#else\nreturn N+2;\n#endif\n}\n')
+        _, log = run()
+        self.assertIn("reused include-scan-Lookup", log)
+        self.assertIn("built obj-Lookup", log)
         self.assertEqual(module_files(), initial)
 
         (scripts / "NewHelper.h").write_text("#pragma once\nconstexpr int Extra = 3;\n")

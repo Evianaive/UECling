@@ -14,6 +14,33 @@ from GenerateHeaderModules import generate, parse_includes
 
 
 class HeaderModuleTests(unittest.TestCase):
+    def test_lazy_header_sizes_are_optional_byte_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp).resolve() / "Core"
+            public = module / "Public"
+            public.mkdir(parents=True)
+            target = dict(Name="Sample", Platform="Win64", Configuration="Development",
+                          Modules={"Core": dict(Type="CPlusPlus", Directory=str(module),
+                                                PublicIncludePaths=[str(public)], PublicDependencyModules=[])})
+            entry = public / "Tiny.h"
+            entry.write_bytes("#pragma once\r\n// \u03bb\n".encode())
+            trace = module / "includes.log"
+            trace.write_text(f". {entry}\n", encoding="utf-8")
+            args = target, ["Core"], [trace]
+            lazy, report = generate(*args)
+            plain, old = generate(*args, header_sizes=False)
+            attr = f" {{ size {len(entry.read_bytes())} }}"
+            self.assertIn(f'header "{entry.as_posix()}"{attr}', lazy)
+            self.assertEqual(lazy.replace(attr, ""), plain)
+            self.assertTrue(report["header_sizes"])
+            self.assertFalse(old["header_sizes"])
+            self.assertEqual(report["entries"], old["entries"])
+            self.assertEqual(report["declarations_sha256"], old["declarations_sha256"])
+            entry.write_bytes(entry.read_bytes() + b"// new\n")
+            changed, _ = generate(*args)
+            self.assertNotEqual(changed, lazy)
+            self.assertIn(f"{{ size {entry.stat().st_size} }}", changed)
+
     def test_resolve_real_relative_script_includes_without_relaxing_maps(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -80,6 +107,37 @@ class HeaderModuleTests(unittest.TestCase):
             self.assertEqual(mapping.count("GeneratedCppIncludes.h"), 1)
             self.assertEqual(set(report["entries"]["CoreUObject"][reflection.as_posix()]),
                              {"<TU>", "<UE reflection>"})
+
+    def test_reflection_owns_object_through_a_private_module_dependency(self):
+        # EditorSubsystem exposes an Engine base in its public header, yet all
+        # three dependencies are private in its UE 5.9 Build.cs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            core = root / "CoreUObject" / "Public"
+            editor = root / "EditorSubsystem" / "Public"
+            types = core / "UObject"
+            types.mkdir(parents=True)
+            editor.mkdir(parents=True)
+            macros = types / "ObjectMacros.h"
+            obj = types / "Object.h"
+            sub = editor / "EditorSubsystem.h"
+            bridge = root / "Engine" / "Public" / "Subsystems" / "Subsystem.h"
+            bridge.parent.mkdir(parents=True)
+            for path in (macros, obj, sub, bridge, types / "GeneratedCppIncludes.h"):
+                path.write_text("#pragma once\n")
+            modules = {p.parent.name: dict(Type="CPlusPlus", Directory=str(p.parent),
+                                            PublicIncludePaths=[str(p)], PublicDependencyModules=[])
+                       for p in (core, editor)}
+            target = dict(Name="Sample", Platform="Win64", Configuration="Development", Modules=modules)
+            trace = root / "includes.log"
+            trace.write_text(f". {macros}\n. {sub}\n.. {bridge}\n... {obj}\n", encoding="utf-8")
+            mapping, report = generate(target, list(modules), [trace], transitive=True, automatic=True)
+            self.assertEqual(mapping.count(obj.as_posix()), 1)
+            self.assertIn(obj.as_posix(), report["entries"]["CoreUObject"])
+            self.assertEqual(report["public_dependencies"]["EditorSubsystem"], [])
+            self.assertNotIn(bridge.as_posix(), mapping)
+            plain, _ = generate(target, list(modules), [trace], automatic=True, with_ue_reflection=False)
+            self.assertNotIn(obj.as_posix(), plain)
 
     def test_dependency_inventory_matches_resolved_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

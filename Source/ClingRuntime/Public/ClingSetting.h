@@ -149,6 +149,9 @@ public:
 	/** Use module debug information for automatic Win64 script profiles. Turn off to emit more standalone type information in the PDB. */
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Fast Script Debug Info"))
 	bool bFastScriptDebugInfo = true;
+	/** Let Clang defer file queries by storing header sizes in generated module maps. Changing this rebuilds the affected cached inputs. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (DisplayName = "Lazy Module Header Lookup"))
+	bool bLazyModuleHeaderLookup = true;
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winvalid-offsetof (Enable warning when using offsetof macro on non-standard-layout (non-POD) types, which is undefined behavior per C++ standard)")
 	bool bEnableInvalidOffsetOf{false};
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winconsistent-missing-override (Enable warning when some overrides of a virtual function use override keyword while others omit it in the same inheritance hierarchy)")

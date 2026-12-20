@@ -79,6 +79,12 @@ FString UScriptGreeting::Greet(const FString& Name) const
 
 不加 `-WithClice` 仍可用增强文本视图。语言功能依赖外部 clice 和首次成功构建生成的 `Saved/UECling/FileScripts/compile_commands.json`。可通过 `UECPPEDITOR_CLICE` 或 `-Clice="D:/Tools/clice/bin/clice.exe"` 指向已有程序。用 **F12** 跳转定义，**Alt+左/右** 往返，**Ctrl+Space** 请求补全。参考 [UECppEditor 安装与许可说明](https://github.com/Evianaive/UECppEditor/blob/v0.2.0-ue59/README.md)。
 
+## 头模块缓存
+
+在项目设置中搜索 **Lazy Module Header Lookup**。自动管理的文件脚本默认勾选。工具在生成的模块清单里写入头文件字节数，Clang 可以推迟查找尚未用到的头。候选头仍按实际依赖选择，宏和内容校验继续生效。手写配置可在启用自动头模块后设置布尔值 `win64_ue_modules.header_sizes`，省略时保留原行为。
+
+已开始构建的自动脚本在切换设置后会排队使用新模式。无需重启 Editor。第一次切到另一种模式可能需要创建一套 PCM，这段时间仍可使用当前已加载的脚本。切回后可以复用匹配的 PCM。缓存目录为 `Saved/UECling/TypedActions-<包名>/pcm/Win64_Editor-<配置摘要>/`。请勿将这份 Editor 缓存用于游戏打包。
+
 ## 反射生成与热更新
 
 - 单个简单的 UObject 头仍可走已有生成器，保留它支持的整数默认值更新和受限字段迁移。复杂反射签名、其他基类和多个反射头交由目标引擎的 UnrealHeaderTool（UHT）解析。手写配置的一个注册项可选择 `reflection` 为 `auto`、`uht` 或 `typed`。原生 UHT 路径需要匹配的 `win64_ue_modules` 目标导出和 UE 5.9 的 Params 生成格式。
@@ -90,6 +96,8 @@ FString UScriptGreeting::Greet(const FString& Name) const
 - 编译器、UHT 和链接器在进程外运行。通过检查的本机脚本代码最终在 UE 内执行。只运行可信脚本，避免在 DLL 静态初始化阶段创建 UObject 或做持久性操作。编译失败不会替换正在使用的上一版。插件没有为任意脚本运行错误提供隔离。
 
 ### 同一个对象会调到哪一版
+
+自动文件脚本在本次 Editor 进程首次成功后才有可用的原生类。重启时即使留有上次的 OBJ、PCM 和 DLL，也要等本次类型注册成功，再打开依赖该类型的资产。旧版目录式 ScriptCache 的 `current` 和 `previous` 回退只处理它自身的类型。若资产因缺类而读错，避免保存，待脚本激活后从磁盘重新加载相关资产和关卡。
 
 用一个脚本 Actor 在同一 Editor 连续编译三个版本，令各版分别返回 1、2、3。在这个测试里，函数体可以更新，保存的地址有独立的生命周期。
 

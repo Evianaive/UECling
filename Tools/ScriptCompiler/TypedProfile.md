@@ -38,6 +38,12 @@ Automatic Win64 profiles read the target's layout settings from the UBT shared r
 - Automatic profiles default to **Fast Script Debug Info** (`-gmodules` with CodeView). Some UE type information can be absent from a standalone PDB. For fuller type information, turn that setting off and restart, or launch with `-UEClingFullDebug`. This switch overrides `-UEClingFastDebug`. **Tools → UECling → Reload Scripts for Debugger** requests a fresh DLL/PDB pair and can reuse valid objects. The active script's source breakpoints use the DLL path. In-memory Notebook delivery has separate debug support.
 - Compilation failures are isolated in external processes. Loaded native script code, constructors and callbacks execute inside UE and must be trusted. Notebook uses a separate incremental session. Its experimental `-UEClingExperimentalMemoryLink` option transfers a COFF object over shared memory and links it in the Editor. Ordinary DLL delivery is the default. Neither path restores a full compiler process image.
 
+### Module header lookup
+
+Automatic file scripts enable **Lazy Module Header Lookup** in Project Settings. The generated map supplies byte sizes so Clang can defer looking up unused headers. A change queues another build for active automatic scripts. A new mode can require a cold PCM build. The Win64 Development Editor cache uses a `pcm/Win64_Editor-<digest>/` directory per compatible configuration. This setting preserves the selected modules and header validation. It does not enable every engine header.
+
+Manual profiles that opt into automatic header modules can set `win64_ue_modules.header_sizes` to a JSON boolean. The manual default stays false. Explicit module map files remain unchanged.
+
 ## Scope and maintenance
 
 Automatic profiles track implementation work separately from the declarations already loaded in UE. Adding a plain helper .cpp or editing a template used only by implementations rebuilds affected objects and relinks the script DLL. A helper can include the reflected header using the same generated declarations. The registration check includes the actual declaration dependencies, compiler options, native module map contents, generated interface and reflection glue. A change in those inputs may still require an Editor restart. The restricted field migration protocol remains limited to one implementation. Hand-authored profiles retain the conservative whole-profile check.
