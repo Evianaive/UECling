@@ -56,6 +56,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 
 #include "ClingLog/ClingLog.h"
 #include "ClingAllocationProvider.h"
+#include "ClingFileScriptStartup.h"
 #include "ClingSavedScriptCompiler.h"
 #include "ClingSetting.h"
 #include "ClingTypedBuildService.h"
@@ -75,6 +76,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/ScopedSlowTask.h"
 #include "Modules/ModuleManager.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -175,6 +177,8 @@ UClass* ActiveClass = nullptr;
 // After partial native registration the old registry can no longer be used
 // as a migration source. Fresh session packages remain independently usable.
 bool bCanonicalBlocked = false;
+FName StartupPackage;
+bool bWaitingOnImport = false;
 FReflection ActiveDefinitions;
 // UE keeps pointers to native class, CDO and function code after registration.
 // Keep every adopted DLL mapped until the process exits.
@@ -820,7 +824,7 @@ bool IsAdditiveStructure(const TOptional<FStructuralProfile>& Candidate, const T
 	return !HasNativeDescendants(ActiveClass);
 }
 
-void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
+void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText, bool bRestoring = false)
 {
 	const double AdoptionStart = FPlatformTime::Seconds();
 	const bool bFirstInstall = Status.ActiveGeneration.IsEmpty();
@@ -955,7 +959,9 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 		Separate(TEXT("These defaults belong to a multi-class module. The previous version is still active."));
 		return;
 	}
-	if ((Classes.IsEmpty() || !ChangedDefaults.IsEmpty() || bStructural) &&
+	// OnImportScriptPackage is specifically allowed to install a module
+	// during load. Never run a migration or change existing defaults there.
+	if (((Classes.IsEmpty() && !(bFirstInstall && bWaitingOnImport)) || !ChangedDefaults.IsEmpty() || bStructural) &&
 		(!CanApplyDefaults() || (bStructural && !CanReinstanceTypedScript().Execute())))
 	{
 		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, bStructural});
@@ -1171,6 +1177,10 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText)
 	Status.SourceLine = First.SourceLine;
 	ActiveDefinitions = Definitions;
 	Reflection::Publish(FReflection(Definitions));
+	if (!bRestoring && !bBlueprintErrors)
+	{
+		Startup::Remember(JobRoot(), Status.JobId, ProfileText, Result);
+	}
 	if (bBlueprintErrors)
 	{
 		SetStatus(TEXT("blueprint_errors"), TEXT("The new script class is installed. Fix the dependent Blueprints in the Output Log before saving them."));
@@ -1244,7 +1254,7 @@ void FinishBuild(FJob& Finished, const FString& Text)
 	}
 }
 
-bool Tick(float)
+bool AdvanceBuild()
 {
 	if (Job.IsSet())
 	{
@@ -1328,6 +1338,12 @@ bool Tick(float)
 			return true;
 		}
 	}
+	return false;
+}
+
+bool Tick(float)
+{
+	if (AdvanceBuild()) return true;
 	Ticker.Reset();
 	return false;
 }
@@ -1421,6 +1437,69 @@ void RequestDebugReload()
 	}
 }
 
+FName GetStartupPackage()
+{
+	return StartupPackage;
+}
+
+bool HasCanonicalTypes()
+{
+	return !Status.ActiveGeneration.IsEmpty() && !bCanonicalBlocked;
+}
+
+bool EnsureStartupTypes()
+{
+	check(IsInGameThread());
+	if (HasCanonicalTypes()) return true;
+	if (StartupPackage.IsNone() || bCanonicalBlocked || bWaitingOnImport ||
+		IsGarbageCollecting() || UE::IsSavingPackage() || GIsTransacting ||
+		ClingSavedScriptCompiler::HasBuildWork() || (!Job && RequestedSerial == StartedSerial))
+	{
+		return false;
+	}
+	// The map or package loader needs native types now. No recursive engine
+	// tick, no waiting on unrelated work and no retry of a failed generation.
+	TGuardValue<bool> Waiting(bWaitingOnImport, true);
+	const double Start = FPlatformTime::Seconds();
+	FScopedSlowTask Progress(0, NSLOCTEXT("UECling", "WaitingForStartupScripts", "Preparing C++ script types for asset loading…"));
+	Progress.MakeDialogDelayed(1.0f, true);
+	UE_LOG(LogCling, Display, TEXT("file_script startup=waiting package=%s"), *StartupPackage.ToString());
+	CompileAfter = 0;
+	while (!IsEngineExitRequested() && FPlatformTime::Seconds() - Start < 600.0 &&
+		!HasCanonicalTypes() && !bCanonicalBlocked && !ClingSavedScriptCompiler::HasBuildWork())
+	{
+		if (!AdvanceBuild() || DeferredAdoption.IsSet() || HasCanonicalTypes()) break;
+		Progress.EnterProgressFrame(0);
+		if (Progress.ShouldCancel()) break;
+		FPlatformProcess::Sleep(0.02f);
+	}
+	UE_LOG(LogCling, Display, TEXT("file_script startup=%s wait_ms=%.3f"),
+		HasCanonicalTypes() ? TEXT("ready") : TEXT("unavailable"), (FPlatformTime::Seconds() - Start) * 1000.);
+	return HasCanonicalTypes();
+}
+
+static void StartFileScripts()
+{
+	StartupPackage = Startup::PackageName();
+	const double Start = FPlatformTime::Seconds();
+	FString Profile;
+	if (const auto Installed = Startup::Restore(JobRoot(), Profile))
+	{
+		Adopt(Installed.ToSharedRef(), Profile, true);
+	}
+	UE_LOG(LogCling, Display, TEXT("file_script startup=%s package=%s elapsed_ms=%.3f"),
+		HasCanonicalTypes() ? TEXT("restored") : TEXT("miss"), *StartupPackage.ToString(),
+		(FPlatformTime::Seconds() - Start) * 1000.);
+	// Always validate the current sources, also when the last build restored.
+	RequestBuild();
+	// Overlap a cold build with the remainder of editor initialization.
+	// Only a hard dependency will need to wait for its result.
+	if (!HasCanonicalTypes() && RequestedSerial != StartedSerial && !Job && !ClingSavedScriptCompiler::HasBuildWork())
+	{
+		LaunchBuild();
+	}
+}
+
 void StartWatching()
 {
 	if (!GIsEditor || IsRunningCommandlet())
@@ -1429,26 +1508,31 @@ void StartWatching()
 	}
 	if (FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))
 	{
-		RequestBuild();
+		StartFileScripts();
 		return;
 	}
 	const FString Folder = ProjectPath(TEXT("Scripts"));
-	if (!FPaths::DirectoryExists(Folder))
-	{
-		return;
-	}
+	const bool bHasFolder = FPaths::DirectoryExists(Folder);
 	TArray<FString> Headers;
-	IFileManager::Get().FindFilesRecursive(Headers, *Folder, TEXT("*.h"), true, false);
+	if (bHasFolder) IFileManager::Get().FindFilesRecursive(Headers, *Folder, TEXT("*.h"), true, false);
 	for (const FString& File : Headers)
 	{
 		FString Text;
 		if (FFileHelper::LoadFileToString(Text, *File) && Text.Contains(FPaths::GetBaseFilename(File) + TEXT(".generated.h\"")))
 		{
-			RequestBuild();
+			StartFileScripts();
 			return;
 		}
 	}
+	// Do not resurrect removed scripts. A previously built project can
+	// still have serialized imports if a source checkout is incomplete.
+	if (Startup::HasReceipt() || FPaths::FileExists(ProfilePath()))
+	{
+		StartupPackage = Startup::PackageName();
+		SetStatus(TEXT("configuration_required"), TEXT("No reflected script headers were found. Restore the script sources before opening dependent assets."));
+	}
 	// An empty Scripts folder is valid before the first asset is saved.
+	if (!bHasFolder) return;
 	FProfile Profile;
 	Profile.Roots.Add(Folder);
 	WatchProfile(Profile);
@@ -1456,6 +1540,7 @@ void StartWatching()
 
 void StopWatching()
 {
+	StartupPackage = NAME_None;
 	ClearWatches();
 	DeferredAdoption.Reset();
 	FTSTicker::RemoveTicker(Ticker);
@@ -1486,6 +1571,9 @@ bool ClingFileScripts::PrepareWorkspace(FString&, FString& OutError)
 }
 
 ClingFileScripts::FStatus ClingFileScripts::GetStatus() { return {}; }
+FName ClingFileScripts::GetStartupPackage() { return NAME_None; }
+bool ClingFileScripts::HasCanonicalTypes() { return false; }
+bool ClingFileScripts::EnsureStartupTypes() { return false; }
 void ClingFileScripts::RequestBuild() {}
 void ClingFileScripts::RequestDebugReload() {}
 void ClingFileScripts::StartWatching() {}

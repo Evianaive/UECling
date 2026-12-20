@@ -34,6 +34,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/NamePermissionList.h"
 #include "Misc/PackageName.h"
 #include "Misc/Parse.h"
 #include "PropertyEditorModule.h"
@@ -42,6 +43,7 @@
 #include "UObject/Class.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/GarbageCollectionGlobals.h"
+#include "UObject/LinkerLoad.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/Package.h"
@@ -54,6 +56,11 @@ DEFINE_LOG_CATEGORY_STATIC(LogClingStartupMap, Log, All);
 DEFINE_LOG_CATEGORY_STATIC(LogClingScriptReinstance, Log, All);
 
 FDelegateHandle StartupMapLoadHandle;
+FDelegateHandle FileScriptMapHandle;
+FDelegateHandle FileScriptImportHandle;
+FDelegateHandle FileScriptPackageHandle;
+const FName SaveGuardOwner(TEXT("UEClingMissingScriptTypes"));
+TSet<FName> IncompletePackages;
 FDelegateHandle BeforeScriptPlayHandle;
 TUniquePtr<FAutoConsoleCommand> ScriptCacheReinstanceCommand;
 const FName CachedScriptPackage(TEXT("/Script/UEClingCachedScripts"));
@@ -356,7 +363,7 @@ FString GetDefaultStartupMapPackage(ELoadLevelAtStartup::Type StartupMode)
 	return StartupMap;
 }
 
-FName FindCachedScriptReferencer(IAssetRegistry& Registry, FName StartupMap)
+FName FindScriptReferencer(IAssetRegistry& Registry, FName StartupMap, FName ScriptPackage)
 {
 	using namespace UE::AssetRegistry;
 
@@ -390,7 +397,7 @@ FName FindCachedScriptReferencer(IAssetRegistry& Registry, FName StartupMap)
 			Registry.GetDependencies(Package, Dependencies, EDependencyCategory::Package, EDependencyQuery::Hard);
 			for (FName Dependency : Dependencies)
 			{
-				if (Dependency == CachedScriptPackage)
+				if (Dependency == ScriptPackage)
 				{
 					return Package;
 				}
@@ -422,12 +429,74 @@ void GuardDefaultStartupMap(FCanLoadMap& CanLoadMap)
 	{
 		return;
 	}
-	const FName Referencer = FindCachedScriptReferencer(*Registry, FName(*StartupMap));
+	const FName Referencer = FindScriptReferencer(*Registry, FName(*StartupMap), CachedScriptPackage);
 	if (!Referencer.IsNone())
 	{
 		CanLoadMap.SetFalse();
 		UE_LOG(LogClingStartupMap, Warning, TEXT("script_cache startup_map=blocked map=%s dependency=%s importer=%s"),
 			*StartupMap, *CachedScriptPackage.ToString(), *Referencer.ToString());
+	}
+}
+
+// Both the configured startup map and an explicit command-line map pass
+// through OnMapLoad. The latter skips OnEditorLoadDefaultStartupMap.
+void GuardFileScriptMap(const FString& File, FCanLoadMap& CanLoadMap)
+{
+	const FName Script = ClingFileScripts::GetStartupPackage();
+	if (!CanLoadMap.Get() || Script.IsNone() || ClingFileScripts::HasCanonicalTypes()) return;
+	FString Map;
+	if (!FPackageName::TryConvertToMountedPath(File, nullptr, &Map, nullptr, nullptr, nullptr)) return;
+	IAssetRegistry* Registry = IAssetRegistry::Get();
+	const FName Referencer = Registry ? FindScriptReferencer(*Registry, FName(*Map), Script) : FName(*Map);
+	if (Referencer.IsNone()) return;
+	const bool bReady = ClingFileScripts::EnsureStartupTypes();
+	if (!bReady) CanLoadMap.SetFalse();
+	UE_LOG(LogClingStartupMap, Display, TEXT("file_script startup_map=%s map=%s dependency=%s importer=%s"),
+		bReady ? TEXT("ready") : TEXT("blocked"), *Map, *Script.ToString(), *Referencer.ToString());
+	if (!bReady)
+	{
+		UE_LOG(LogClingStartupMap, Warning, TEXT("Skipped %s to protect its script data. Fix the script build and reopen the map."), *Map);
+	}
+}
+
+void OnFileScriptImport(FName Package)
+{
+	if (!Package.IsNone() && Package == ClingFileScripts::GetStartupPackage() &&
+		!ClingFileScripts::EnsureStartupTypes())
+	{
+		UE_LOG(LogClingStartupMap, Warning, TEXT("file_script import=unavailable dependency=%s. Reload affected assets after fixing the build."), *Package.ToString());
+	}
+}
+
+// An ordinary LoadPackage has no veto like OnMapLoad. Protect only packages
+// which actually imported the missing module, using the editor's existing
+// save filter. A successful build alone cannot repair a deserialized object.
+void GuardIncompleteScriptPackages(const FEndLoadPackageContext& Context)
+{
+	const FName Script = ClingFileScripts::GetStartupPackage();
+	const bool bReady = ClingFileScripts::HasCanonicalTypes();
+	if (Script.IsNone() || (bReady && IncompletePackages.IsEmpty())) return;
+	for (UPackage* Package : Context.LoadedPackages)
+	{
+		if (!Package) continue;
+		const FName Name = Package->GetFName();
+		if (bReady && !IncompletePackages.Contains(Name)) continue;
+		const FLinkerLoad* Linker = Package->GetLinker();
+		if (!Linker) continue;
+		const bool bImports = Linker->ImportMap.ContainsByPredicate([Script](const FObjectImport& Import)
+		{
+			return (Import.OuterIndex.IsNull() && Import.ObjectName == Script) || Import.ClassPackage == Script;
+		});
+		if (!bReady && bImports && !IncompletePackages.Contains(Name))
+		{
+			IncompletePackages.Add(Name);
+			FAssetToolsModule::GetModule().Get().GetWritableFolderPermissionList()->AddDenyListItem(SaveGuardOwner, Name);
+			UE_LOG(LogClingStartupMap, Warning, TEXT("file_script save=blocked package=%s. Reload it after fixing the build."), *Name.ToString());
+		}
+		else if (bReady && IncompletePackages.Remove(Name))
+		{
+			FAssetToolsModule::GetModule().Get().GetWritableFolderPermissionList()->RemoveDenyListItem(SaveGuardOwner, Name);
+		}
 	}
 }
 }
@@ -451,6 +520,9 @@ void FClingEditorModule::StartupModule()
 	}
 	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddStatic(&FClingScriptDocument::BeforePlay);
 	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
+	FileScriptMapHandle = FEditorDelegates::OnMapLoad.AddStatic(&GuardFileScriptMap);
+	FileScriptImportHandle = FCoreUObjectDelegates::OnImportScriptPackage.AddStatic(&OnFileScriptImport);
+	FileScriptPackageHandle = FCoreUObjectDelegates::OnEndLoadPackage.AddStatic(&GuardIncompleteScriptPackages);
 	FClingCodeEditorStyle::Initialize();
 	
 	FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
@@ -484,6 +556,14 @@ void FClingEditorModule::ShutdownModule()
 	ScriptCacheReinstanceCommand.Reset();
 	FEditorDelegates::OnEditorLoadDefaultStartupMap.Remove(StartupMapLoadHandle);
 	StartupMapLoadHandle.Reset();
+	FEditorDelegates::OnMapLoad.Remove(FileScriptMapHandle);
+	FCoreUObjectDelegates::OnImportScriptPackage.Remove(FileScriptImportHandle);
+	FCoreUObjectDelegates::OnEndLoadPackage.Remove(FileScriptPackageHandle);
+	if (auto* Tools = FModuleManager::GetModulePtr<FAssetToolsModule>(TEXT("AssetTools")))
+	{
+		Tools->Get().GetWritableFolderPermissionList()->UnregisterOwner(SaveGuardOwner);
+	}
+	IncompletePackages.Reset();
 	FEditorDelegates::PreBeginPIE.Remove(BeforeScriptPlayHandle);
 	BeforeScriptPlayHandle.Reset();
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);

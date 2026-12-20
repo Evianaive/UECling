@@ -73,6 +73,10 @@ struct FStatus
 
 CLINGRUNTIME_API bool PrepareWorkspace(FString& OutPath, FString& OutError);
 CLINGRUNTIME_API FStatus GetStatus();
+/** Game thread. Only for uncooked imports and the editor's pre-map check. */
+CLINGRUNTIME_API FName GetStartupPackage();
+CLINGRUNTIME_API bool HasCanonicalTypes();
+CLINGRUNTIME_API bool EnsureStartupTypes();
 DECLARE_MULTICAST_DELEGATE_OneParam(FSourceChanged, const FString&);
 CLINGRUNTIME_API FSourceChanged& OnSourceChanged();
 CLINGRUNTIME_API FSimpleMulticastDelegate& OnBuildStatusChanged();
