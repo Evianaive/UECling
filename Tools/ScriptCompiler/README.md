@@ -153,6 +153,8 @@ The Editor's managed file-build service can also reuse results **within that ser
 
 The service checks public-header candidates separately on each drive. Drives without continuous journal history are searched again. Matches from every drive participate in the ambiguity check. For generated Script Struct implementations, the include scanner can reuse a simple include prefix when only the body and its checksum changed. Object compilation still checks the complete source.
 
+For managed UHT profiles the driver probes native includes in the real script environment first. When native headers do not consume script headers, a dedicated Clang translation unit builds the UE modules without the private generated-header directory and the quoted Scripts directory. The script and registration TUs bind the verified PCMs read-only. Adding a reflected script header can then reuse the same UE modules while UHT, discovery and object checks still see the new header set. A native probe that sees a script header, an incompatible module set or a failed native preparation keeps the script-specific cache path. This is local to the project's build cache. A different module map, compiler environment or native input can still require cold compilation.
+
 To reuse native header digests, independently select stable directories already declared in `include_dirs` or `system_include_dirs`. For example, the following plan field selects two engine include roots.
 
 ```json

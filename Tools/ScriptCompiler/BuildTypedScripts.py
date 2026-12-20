@@ -16,12 +16,14 @@ from BuildIncremental import (
     Build,
     affected_actions,
     canonical_json,
+    compiler_arguments,
     configure_dynamic_crt,
     configure_ue_layout,
     dependency_names,
     digest,
     initialize_caches,
     locked_cache,
+    module_flags,
     prepare_file_inputs,
     read_dependencies,
     readonly_module_args,
@@ -119,6 +121,59 @@ class TypedBuild(Build):
 
     def publish_header(self, declaration, header, text):
         return self.publish_headers(declaration, [(header, text)])
+
+    def consumer_modules(self, module_map, key, arguments):
+        # Only isolate maps whose native probe consumed no script headers.
+        # Compile an actual native TU without either script search path.
+        # Script consumers still see the original arguments and inventories.
+        names = self.native_module_sets.get(module_map)
+        if (not names or not self.script_header_root or not key["include_dirs"]
+                or Path(key["include_dirs"][0]) != self.script_header_root
+                or any(not re.fullmatch(r"UE[A-Za-z_][A-Za-z_0-9]*", name) for name in names)):
+            return super().consumer_modules(module_map, key, arguments)
+        quotes = key.get("script_quotes", [])
+        flags = iter(key["arguments"])
+        kept = []
+        for flag in flags:
+            if flag == "-iquote" and quotes:
+                folder = next(flags, "")
+                if str(Path(folder)) not in quotes:
+                    kept.extend([flag, folder])
+            else:
+                kept.append(flag)
+        native = dict(key, include_dirs=key["include_dirs"][1:], native_modules=names,
+                      arguments=kept, script_quotes=[])
+        options = compiler_arguments(native)
+        try:
+            with self.header_modules(module_map, native, options) as inputs:
+                if not inputs:
+                    option, = (a for a in options if a.startswith("-fmodules-cache-path="))
+                    folder = Path(option.split("=", 1)[1])
+                    if folder.parent.parent != self.cache / "pcm" or not re.fullmatch("[0-9a-f]{32}", folder.name):
+                        raise ValueError("Unexpected path for the native PCM generation")
+                    folder.mkdir()
+                    source = folder / "native.cpp"
+                    source.write_text("".join(f"#pragma clang module import {name}\n" for name in names),
+                                      encoding="utf-8")
+                    response = folder / "native.rsp"
+                    write_response(response, [*options, "-x", "c++", "-fsyntax-only", source.as_posix()])
+                    self.report("Preparing native PCM without script generated headers: " + ", ".join(names))
+                    self.run_worker("--compile-only", response, folder / "native.log")
+                    files = folder.rglob("*.pcm")
+                else:
+                    files = (Path(path) for path in inputs if path.endswith(".pcm"))
+                if sorted(p.stem.split("-", 1)[0] for p in files) != sorted(names):
+                    raise ValueError("Incomplete native module set")
+            if any(Path(path).is_relative_to(root) for root in [self.script_header_root, *quotes] for path in inputs):
+                raise ValueError("A native module unexpectedly used a script-only header")
+        except ValueError as error:
+            # Never offer a partial native set to a consumer. Keep the
+            # established implicit path for incompatible include graphs.
+            self.native_module_sets[module_map] = ()
+            self.report(f"Using the script-specific module cache for {module_map}: {error}")
+            return super().consumer_modules(module_map, key, arguments)
+        arguments.extend(readonly_module_args(module_flags(module_map), inputs))
+        return nullcontext(inputs)
 
     def publish_headers(self, declaration, headers):
         from GenerateTypedReflection import replace_if_changed
@@ -596,6 +651,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if not preview and not native_uht:
             generated = build.generate(declaration, implementation, parent, modules)
             build.generated_include = generated["header"].parent
+        if managed_profile and native_uht and build.generated_include.parent == build.cache / "typed-current":
+            build.script_header_root = build.path(build.generated_include)
         authored_nodes = [
             {**node, "include_dirs": script_includes(build, node, header, managed_profile=managed_profile)}
             if managed_profile or node["id"] in authored_ids else node

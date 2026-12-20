@@ -4,13 +4,17 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from BuildIncremental import affected_actions, build_plan, configure_ue_layout, locked_cache, ue_layout_options, ue_packing_option
+from BuildIncremental import (affected_actions, build_plan, configure_ue_layout, locked_cache, read_dependencies,
+                              ue_layout_options, ue_packing_option, write_response)
 from BuildTypedScripts import TypedBuild, build_candidate, build_compatibility, database_flags, script_includes
 from CreateTypedProfile import discover_package, discover_sources, sdk_paths, shared_defines
 from GenerateTypedReflection import cpp_prelude
+from ResolveUeModules import prepare_header_modules
 
 
 class TypedModulesTests(unittest.TestCase):
@@ -99,6 +103,96 @@ class TypedModulesTests(unittest.TestCase):
         (nested / other.name).write_text(other.read_text())
         with self.assertRaisesRegex(ValueError, "unique"):
             discover_package(self.root)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_native_modules_survive_script_type_add_remove_and_quotes(self):
+        native = self.root / "Native"
+        script = self.root / "Scripts"
+        native.mkdir()
+        script.mkdir()
+        mapping = native / "module.modulemap"
+        mapping.write_text('module UECore { header "Stable.h" export * }\n')
+        header = native / "Stable.h"
+        header.write_text('#pragma once\nconstexpr int value = 1;\n')
+        self.data["worker"] = os.environ["UECLING_TEST_WORKER"]
+        source = script / "Main.cpp"
+        source.write_text('#include "Stable.h"\n#include "Types.generated.h"\n'
+                          '#if __has_include("Extra.generated.h")\n#include "Extra.generated.h"\n#endif\n'
+                          'int run() { return value + SCRIPT; }\n')
+
+        def compile_one(extra):
+            build = TypedBuild(self.plan, self.data)
+            inputs = [(self.header, "#define SCRIPT 3\n")]
+            if extra:
+                inputs.append((self.root / "Extra.h", "#undef SCRIPT\n#define SCRIPT 4\n"))
+            build.publish_headers(self.data["typed_headers"][0], inputs)
+            build.script_header_root = build.generated_include
+            build.native_module_sets[mapping] = ("UECore",)
+            node = dict(id="Main", source=str(source), header_module_map=str(mapping),
+                        include_dirs=[str(build.generated_include), str(native)],
+                        arguments=["-std=c++20", "-iquote", script.as_posix()])
+            obj = build.compile(node, None, "obj")
+            context = json.loads(build.file_contexts["Main"].read_text())
+            self.assertEqual(len(context["pcm"]), 1)
+            self.assertIn("-fno-implicit-modules", context["arguments"])
+            return obj, Path(context["pcm"][0])
+
+        first, pcm = compile_one(False)
+        previous = pcm.stat()
+        second, again = compile_one(True)
+        self.assertNotEqual(first, second)
+        self.assertEqual(pcm, again)
+        self.assertEqual(previous.st_mtime_ns, again.stat().st_mtime_ns)
+        third, after = compile_one(False)
+        self.assertEqual(pcm, after)
+        self.assertNotEqual(second, third)
+        # Keep every native input check, even with restored size and time.
+        original = header.stat()
+        header.write_text('#pragma once\nconstexpr int value = 2;\n')
+        os.utime(header, ns=(original.st_atime_ns, original.st_mtime_ns))
+        _, replaced = compile_one(False)
+        self.assertNotEqual(pcm, replaced)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_native_probe_preserves_positive_has_include_and_script_shadowing(self):
+        native, scripts = self.root / "Public", self.root / "Scripts"
+        native.mkdir()
+        scripts.mkdir()
+        header = native / "Probe.h"
+        header.write_text('#pragma once\n#if __has_include("Overlay.generated.h")\n'
+                          'constexpr int Mode = 1;\n#elif __has_include("Extra.h")\n'
+                          '#include "Extra.h"\n#else\nconstexpr int Mode = 0;\n#endif\n')
+        mapping = f'module UECore {{ header "{header.as_posix()}" export * }}\n'
+        owners = {"entries": {"Core": {header.as_posix(): []}}}
+        index = SimpleNamespace(target={"Modules": {}}, pcm_candidates=lambda trace: ["Core"])
+        self.data["worker"] = os.environ["UECLING_TEST_WORKER"]
+        self.data["win64_ue_modules"] = dict(ubt=str(self.plan), uht=str(self.plan))
+
+        def check(expected):
+            self.source.write_text(f'#include "Probe.h"\nstatic_assert(Mode == {expected});\n')
+            build = TypedBuild(self.plan, self.data)
+            inputs = [(self.header, "// current\n")]
+            if expected == 1:
+                inputs.append((self.root / "Overlay.h", "// optional\n"))
+            build.publish_headers(self.data["typed_headers"][0], inputs)
+            build.script_header_root = build.generated_include
+            plan = dict(self.data, objects=[dict(id="Types", source=str(self.source),
+                        include_dirs=[str(build.generated_include), str(native)],
+                        arguments=["-std=c++20", "-iquote", scripts.as_posix()])])
+            summary = {"Types": dict(matches=[dict(header=str(header))], modules=["Core"])}
+            with patch("ResolveUeModules.generate", return_value=(mapping, dict(owners))):
+                prepare_header_modules(build, plan, index, summary, write_response, read_dependencies)
+            node = plan["objects"][0]
+            self.assertEqual(bool(build.native_module_sets[Path(node["header_module_map"])]), expected == 0)
+            self.assertTrue(build.compile(node, None, "obj").is_file())
+
+        check(0)
+        check(1)
+        check(0)
+        (scripts / "Extra.h").write_text('constexpr int Mode = 2;\n')
+        check(2)
+        (scripts / "Extra.h").unlink()
+        check(0)
 
     def test_generated_set_removal_cannot_leak_stale_includes(self):
         build = TypedBuild(self.plan, self.data)

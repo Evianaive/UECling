@@ -316,6 +316,8 @@ class Build:
         self.directory = (plan_path.parent / plan.get("directory", ".")).resolve(strict=True)
         self.resolved = {}
         self.native_search = None
+        self.native_module_sets = {}
+        self.script_header_root = None
         self.force_link = False
         self.versioned_images = False
         self.cache = self.path(plan["cache"])
@@ -586,6 +588,19 @@ class Build:
         self.hashes.pop(str(path), None)
         return path
 
+    def script_quote_roots(self, arguments):
+        # CreateTypedProfile adds a quoted search root for Content mirrors.
+        # An earlier shadowing header there must invalidate discovery and OBJ
+        # results even if the former dependency still exists unchanged.
+        if self.script_header_root:
+            for i, arg in enumerate(arguments[:-1]):
+                if arg == "-iquote" and Path(arguments[i + 1]) == self.directory / "Scripts":
+                    return [self.directory / "Scripts"]
+        return []
+
+    def consumer_modules(self, module_map, key, arguments):
+        return self.header_modules(module_map, key, arguments)
+
     @contextmanager
     def header_modules(self, module_map, key, arguments):
         # Verify PCM inputs separately from ordinary TU inputs. Clang can
@@ -596,8 +611,10 @@ class Build:
             "directory": key["directory"], "arguments": key["arguments"],
             "include_dirs": key["include_dirs"], "system_include_dirs": key["system_include_dirs"],
             "search": {root: key["inventory"][root] for root in
-                       key["include_dirs"] + key["system_include_dirs"]},
+                       key["include_dirs"] + key["system_include_dirs"] + key.get("script_quotes", [])},
         }
+        if "native_modules" in key:
+            identity["native_modules"] = key["native_modules"]
         folder = self.cache / "pcm" / hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
         folder.mkdir(parents=True, exist_ok=True)
         index = folder / "current.json"
@@ -614,9 +631,7 @@ class Build:
             known = {Path(p) for p in saved["inputs"] if p.endswith(".pcm")}
             if known == set(previous.rglob("*.pcm")) and self.unchanged(saved["inputs"]):
                 generation, inputs = previous, saved["inputs"]
-        arguments.extend(["-fmodules", "-fcxx-modules", "-fno-implicit-module-maps",
-                          "-fmodule-map-file=" + module_map.as_posix(),
-                          "-fmodules-cache-path=" + generation.as_posix()])
+        arguments.extend([*module_flags(module_map), "-fmodules-cache-path=" + generation.as_posix()])
         yield inputs
         # Under locked_cache, inspect only new PCMs. A normal script header
         # edit should invalidate its OBJ without invalidating native modules.
@@ -641,7 +656,8 @@ class Build:
         source = self.path(node["source"])
         user_includes = [self.path(path) for path in node.get("include_dirs", [])]
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
-        roots = dict.fromkeys([source.parent, *user_includes, *system_includes])
+        quotes = self.script_quote_roots(node.get("arguments", []))
+        roots = dict.fromkeys([source.parent, *quotes, *user_includes, *system_includes])
         local_inputs = [source, *(self.path(path) for path in node.get("inputs", []))]
         module_map = self.path(node["header_module_map"]) if node.get("header_module_map") else None
         if module_map:
@@ -670,11 +686,13 @@ class Build:
             "inventory": {str(root): self.inventory(root) for root in roots},
             "inputs": predefined,
         }
+        if quotes:
+            key["script_quotes"] = list(map(str, quotes))
         if checkpoint:
             key["notebook_checkpoint"] = str(checkpoint)
         if module_map:
             key["header_module_map"] = str(module_map)
-            key["module_context"] = 1
+            key["module_context"] = 2 if self.native_module_sets.get(module_map) else 1
         if clone:
             key["file_clone"] = [str(self.clone_worker), str(self.clone_header)]
 
@@ -683,14 +701,7 @@ class Build:
             depfile = destination / "dependencies.d"
             response = destination / "compile.rsp"
             language = "c++-header" if suffix == "pch" else "c++"
-            arguments = [
-                "clang", "--no-default-config", "-nostdinc", "-fpch-validate-input-files-content",
-                *key["arguments"],
-            ]
-            for include in user_includes:
-                arguments.extend(["-I", include.as_posix()])
-            for include in system_includes:
-                arguments.extend(["-isystem", include.as_posix()])
+            arguments = compiler_arguments(key)
             warm_inputs = {path: value for path, value in predefined.items() if path != str(source)}
             if checkpoint and self.warm.compile(self, [*arguments[1:], "-include-pch", checkpoint.as_posix()],
                                                 checkpoint, source, output, warm_inputs):
@@ -703,7 +714,7 @@ class Build:
                     "-x", language, "-MD", "-MV", "-fmodule-file-deps", "-MT", DEP_TARGET[:-1],
                     "-MF", depfile.as_posix(), "-o", output.as_posix(), source.as_posix(),
                 ]
-                modules = self.header_modules(module_map, key, arguments) if module_map else nullcontext()
+                modules = self.consumer_modules(module_map, key, arguments) if module_map else nullcontext()
                 with modules as module_inputs:
                     discovered = None
                     # Never let a bounded child create large cold modules. A
@@ -732,7 +743,7 @@ class Build:
                 if module_map:
                     # The incremental interpreter's dependency collector may omit
                     # lazily loaded PCM inputs. Track them on the OBJ as well.
-                    if clone:
+                    if clone or "-fno-implicit-modules" in arguments:
                         discovered.update(map(Path, module_inputs))
                     context = destination / "module-context.json"
                     write_json(context, {"arguments": arguments[1:],
@@ -863,15 +874,32 @@ class Build:
         return graph
 
 
+def compiler_arguments(key):
+    args = ["clang", "--no-default-config", "-nostdinc", "-fpch-validate-input-files-content",
+            *key["arguments"]]
+    for kind, option in (("include_dirs", "-I"), ("system_include_dirs", "-isystem")):
+        for path in key[kind]:
+            args.extend([option, Path(path).as_posix()])
+    return args
+
+
+def module_flags(module_map):
+    return ["-fmodules", "-fcxx-modules", "-fno-implicit-module-maps",
+            "-fmodule-map-file=" + module_map.as_posix()]
+
+
 def readonly_module_args(arguments, inputs):
     """Bind a verified generation without granting the client an implicit writer."""
     args = [a for a in arguments if not a.startswith("-fmodules-cache-path=")]
-    args.append("-fno-implicit-modules")
+    if "-fno-implicit-modules" not in args:
+        args.append("-fno-implicit-modules")
     for pcm in sorted(p for p in inputs if p.endswith(".pcm")):
         name = Path(pcm).stem.split("-")[0]
         # Match the native spelling Clang records for indirect imports. A
         # direct import followed by a transitive one must see a single PCM.
-        args.append(f"-fmodule-file={name}={Path(pcm)}")
+        binding = f"-fmodule-file={name}={Path(pcm)}"
+        if binding not in args:
+            args.append(binding)
     return args
 
 

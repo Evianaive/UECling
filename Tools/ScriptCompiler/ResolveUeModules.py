@@ -370,7 +370,8 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names)
         return scan(work)
     # Keep the scan distinct from the OBJ. Function edits can reuse the scan,
     # but new earlier search hits, header edits and changed flags invalidate it.
-    roots = [source.parent, *(build.path(p) for k in ("include_dirs", "system_include_dirs")
+    quotes = build.script_quote_roots(args) if getattr(build, "script_header_root", None) else []
+    roots = [source.parent, *quotes, *(build.path(p) for k in ("include_dirs", "system_include_dirs")
                               for p in node.get(k, []))]
     key = dict(source=str(source), directory=str(build.directory), prefix=prefix, args=args,
                search={str(r): build.inventory(r) for r in roots},
@@ -489,6 +490,7 @@ def native_probe_headers(record, owner=None):
 def prepare_header_modules(build, plan, index, summary, write_response, read_dependencies, *, reflection_owner=None):
     """Cache a native-only probe independently of script bodies and paths."""
     config = plan["win64_ue_modules"]
+    generated_root = getattr(build, "script_header_root", None)
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
     win32_imports = uses_win32_imports(index.target, build)
     if win32_imports:
@@ -524,6 +526,12 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
                 modules.insert(0, "Core")
             mapping, owners = generate(index.target, modules, [trace], transitive=True,
                                        win32_imports=win32_imports, automatic=True)
+            if generated_root:
+                # Record dependencies of the real search order. A module
+                # including a project mirror cannot be built in isolation.
+                dependencies.update(Path(path) for entries in owners["entries"].values() for path in entries)
+                owners["script_headers_read"] = any(p.is_relative_to(root) for p in dependencies
+                                                    for root in [generated_root, *quotes])
             output = build.publish_generated_map(folder, mapping)
             report = folder / "module.owners.json"
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
@@ -536,7 +544,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         expanded = set(record["modules"])
         while True:
             args = scan_args(node, build.path)
-            roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
+            quotes = build.script_quote_roots(args) if generated_root else []
+            roots = [*quotes, *(build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, []))]
             key = dict(headers=list(map(str, headers)), args=args, directory=str(build.directory),
                        inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
             identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
@@ -574,5 +583,12 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         record["pcm_candidates"] = list(owners["entries"])
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
+            if generated_root:
+                # Every probe sharing a map must be independent of scripts.
+                module_map = build.path(result["map"])
+                if owners.get("script_headers_read") is False:
+                    build.native_module_sets.setdefault(module_map, tuple("UE" + name for name in owners["entries"]))
+                else:
+                    build.native_module_sets[module_map] = ()
             if "Core" in record["pcm_candidates"]:
                 record["windows_api"] = "win32" if win32_imports else "core"
