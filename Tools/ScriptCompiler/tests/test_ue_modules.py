@@ -19,6 +19,212 @@ from ResolveUeModules import (ModuleIndex, check_ufunction_layout, native_probe_
                               scan_args, scan_identity, unresolved_names)
 
 
+class ExplicitSearchTests(unittest.TestCase):
+    def test_unstructured_file_options_do_not_borrow_an_inventory(self):
+        from ResolveUeModules import has_untracked_search
+        managed = ["-std=c++20", "-Wno-unused-value", "-Xclang", "-fincremental-extensions",
+                   "-fms-runtime-lib=dll", "-fpack-struct=8", "-D", "CORE_API=__declspec(dllimport)",
+                   "-resource-dir", str(Path(__file__).resolve().parent)]
+        self.assertFalse(has_untracked_search(dict(arguments=managed)))
+        for extra in (["-I", "more"], ["--include-directory=more"], ["--include-directory-after", "more"],
+                      ["--include-prefix=other", "--include-with-prefix-after", "more"],
+                      ["-cxx-isystem", "more"], ["-stdlib++-isystem", "more"], ["--include", "Header.h"],
+                      ["--imacros=Choices.h"], ["--config", "paths.cfg"], ["@inputs.rsp"],
+                      ["-Xclang", "-internal-isystem", "-Xclang", "more"], ["-Xclang"],
+                      ["-Wp,-I,more"], ["-D", "@more"], ["-resource-dir"], ["-fnew-unknown-input"]):
+            with self.subTest(extra=extra):
+                self.assertTrue(has_untracked_search(dict(arguments=managed + extra)))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_new_header_outside_the_inventory_invalidates_object_and_pcm(self):
+        # A new optional file is absent from the previous .d file. Changing
+        # the main file too ensures this also catches a hit on just the PCM.
+        for mode in ("object", "module", "module-and-source-edit"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for sub in ("src", "headers", "external"):
+                    (root / sub).mkdir()
+                source = root / "src" / "Client.cpp"
+                source.write_text('#include "Gate.h"\nint Value = 1;\n')
+                (root / "headers" / "Gate.h").write_text(
+                    "#pragma once\n#if __has_include(<Optional.h>)\n#error UnexpectedOldResult\n#endif\n")
+                (root / "headers" / "test.modulemap").write_text(
+                    'module UEClingFileInputs { header "Gate.h" export * }\n')
+                node = dict(id="Client", source=source.name, include_dirs=["../headers"],
+                            arguments=["-std=c++20", "--include-directory=" + (root / "external").as_posix()])
+                if mode != "object":
+                    node["header_module_map"] = "../headers/test.modulemap"
+                plan = dict(version=1, directory="src", cache="../out", worker=os.environ["UECLING_TEST_WORKER"])
+
+                def build():
+                    job = Build(root / "plan.json", plan, None, lambda message: None)
+                    with locked_cache(job.cache):
+                        return job.compile(node, None, "obj")
+
+                self.assertTrue(build().is_file())
+                if mode != "object":
+                    self.assertTrue(list((root / "out").rglob("*.pcm")))
+                optional = root / "external" / "Optional.h"
+                optional.write_text("#pragma once\n")
+                if mode == "module-and-source-edit":
+                    source.write_text(source.read_text() + "int Other;\n")
+                with self.assertRaises(ValueError):
+                    build()
+                self.assertTrue(any("UnexpectedOldResult" in p.read_text(errors="replace")
+                                    for p in (root / "out").rglob("worker.log")))
+                optional.unlink()
+                self.assertTrue(build().is_file())
+
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_wrapper_local_search_without_changing_include_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for sub in ("src", "common", "wrappers"):
+                (root / sub).mkdir()
+            wrapper = root / "wrappers" / "Gate.h"
+            wrapper.write_text('#include "Detail.h"\ninline constexpr int N = VALUE;\n')
+            (root / "common" / "Detail.h").write_text("#define VALUE 1\n")
+            module = root / "common" / "test.modulemap"
+            module.write_text(f'module Wrapper {{ header "{wrapper.as_posix()}" export * }}\n')
+            src = root / "src" / "Client.cpp"
+            src.write_text(f'#include "{wrapper.as_posix()}"\nstatic_assert(N == 1, "RecheckSibling");\n')
+            node = dict(id="Client", source=src.name, include_dirs=["../common"],
+                        arguments=["-std=c++20"], header_module_map=str(module))
+            plan = dict(version=1, directory="src", cache="../out", worker=os.environ["UECLING_TEST_WORKER"])
+
+            def build():
+                job = Build(root / "plan.json", plan, None, lambda message: None)
+                job.module_header_roots[module] = (wrapper.parent,)
+                with locked_cache(job.cache):
+                    return job.compile(node, None, "obj")
+
+            first = build()
+            # Model a verified pre-upgrade index with no lookup certificate.
+            obj_index = root / "out" / "obj-Client" / "current.json"
+            pcm_index, = (root / "out" / "pcm").glob("*/current.json")
+            for index in (obj_index, pcm_index):
+                record = json.loads(index.read_text())
+                record.pop("lookup_proof")
+                index.write_text(json.dumps(record))
+            self.assertEqual(first, build())
+            self.assertIn("lookup_proof", json.loads(obj_index.read_text()))
+            self.assertEqual(len(list((root / "out").rglob("*.pcm"))), 1)
+            src.write_text(src.read_text() + "int More;\n")
+            self.assertNotEqual(first, build())
+            self.assertIn("lookup_proof", json.loads(pcm_index.read_text()))
+            self.assertEqual(len(list((root / "out").rglob("*.pcm"))), 1)
+            (wrapper.parent / "Detail.h").write_text("#define VALUE 2\n")
+            with self.assertRaises(ValueError):
+                build()
+            self.assertTrue(any("RecheckSibling" in p.read_text(errors="replace")
+                                for p in (root / "out").rglob("worker.log")))
+
+    def test_escaped_header_path_with_spaces_or_a_macro_argument(self):
+        from BuildIncremental import lookup_supported, untracked_file_arguments
+        self.assertTrue(untracked_file_arguments(["-DROOT=<../outside/Public.h>"]))
+        self.assertTrue(untracked_file_arguments(["-D", 'ROOT="../outside/Public.h"']))
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "Untracked.h"
+            header.write_text('#include "Space Here/../../Outside/Option.h"\n')
+            self.assertFalse(lookup_supported(str(header), digest(header), False, False))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_typed_ast_rechecks_optional_files_before_returning_metadata(self):
+        from BuildTypedScripts import TypedBuild
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            src = root / "src"
+            (src / "UObject").mkdir(parents=True)
+            (root / "extra").mkdir()
+            (src / "CoreTypes.h").write_text(
+                "#pragma once\nusing TCHAR=char;\nusing ANSICHAR=char;\nusing int32=int;\n#define TEXT(x) x\n"
+                "#define UCLASS(...)\n#define UPROPERTY(...)\n#define GENERATED_BODY()\n"
+                "class UObject { public: using ThisClass=UObject; };\nclass UClass;\nenum ETypeConstructPhase : int;\n"
+                "namespace std {\n"
+                "template<class A, class B> constexpr bool is_base_of_v = __is_base_of(A,B);\n"
+                "template<class A, class B> constexpr bool is_same_v = __is_same(A,B);\n}\n")
+            for name in ("ObjectMacros.h", "ScriptMacros.h"):
+                (src / "UObject" / name).write_text("#pragma once\n")
+            (src / "Probe.h").write_text(
+                '#pragma once\n#include "Gate.h"\n#include "Probe.generated.h"\n'
+                'UCLASS()\nclass UProbe : public UObject\n{\n    GENERATED_BODY()\npublic:\n'
+                '    UPROPERTY(EditAnywhere)\n    int32 Value = 17;\n};\n')
+            (src / "Gate.h").write_text('#if __has_include("../extra/Option.h")\n#error IncludeNoticed\n#endif\n')
+            (src / "Probe.cpp").write_text('#include "Probe.h"\n')
+            node = dict(id="Probe", source="Probe.cpp", include_dirs=["."], arguments=["-std=c++20"])
+            declaration = dict(id="registration", header="Probe.h", module="ProbeScript")
+            plan = dict(version=1, directory="src", cache="../out", worker=os.environ["UECLING_TEST_WORKER"])
+
+            def generate():
+                job = TypedBuild(root / "plan.json", plan)
+                job.batch_reflection = True
+                with locked_cache(job.cache):
+                    return job.generate(declaration, node, None)
+
+            self.assertTrue(generate()["metadata"].is_file())
+            (root / "extra" / "Option.h").write_text("#pragma once\n")
+            with self.assertRaises(ValueError):
+                generate()
+            self.assertTrue(any("IncludeNoticed" in p.read_text(errors="replace")
+                                for p in (root / "out").rglob("generator.log")))
+
+    def test_saved_proof_is_bound_to_inputs_and_configuration(self):
+        from BuildIncremental import covered_queries
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "Public.h"
+            header.write_text('#if __has_include("Optional.h")\n#endif\n')
+            record = dict(inputs={str(header): digest(header)})
+            self.assertTrue(covered_queries(record, "root", [directory], (), ()))
+            self.assertIn("lookup_proof", record)
+            with patch("BuildIncremental.lookup_supported", side_effect=AssertionError("unexpected read")):
+                self.assertTrue(covered_queries(record, "root", [directory], (), ()))
+            self.assertFalse(covered_queries(record, "other", [], (), ()))
+            header.write_text('#if __has_include("../other/Optional.h")\n#endif\n')
+            record["inputs"][str(header)] = digest(header)
+            self.assertFalse(covered_queries(record, "root", [directory], (), ()))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_source_only_edit_rechecks_hidden_lookups_in_modules(self):
+        for method in ("paste", "shadow"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for sub in ("src", "headers", "external"):
+                    (root / sub).mkdir()
+                source = root / "src" / "Client.cpp"
+                source.write_text('#include "Gate.h"\nint Value = 1;\n')
+                gate = root / "headers" / "Gate.h"
+                if method == "paste":
+                    gate.write_text('#define JOIN(a,b) a##b\n#if JOIN(__has_,include)("../external/New.h")\n'
+                                    '#error StaleHeader\n#endif\n')
+                else:
+                    indirect = root / "external" / "Indirect.h"
+                    gate.write_text(f'#include "{indirect.as_posix()}"\n')
+                    (root / "headers" / "New.h").write_text("#define NEW_FILE 0\n")
+                    indirect.write_text('#define WHICH "New.h"\n#include WHICH\n#if NEW_FILE\n'
+                                        '#error StaleHeader\n#endif\n')
+                (root / "headers" / "test.modulemap").write_text(
+                    'module UEClingHiddenProbe { header "Gate.h" export * }\n')
+                node = dict(id="Client", source=source.name, include_dirs=["../headers"],
+                            arguments=["-std=c++20"], header_module_map="../headers/test.modulemap")
+                plan = dict(version=1, directory="src", cache="../out", worker=os.environ["UECLING_TEST_WORKER"])
+
+                def build():
+                    job = Build(root / "plan.json", plan, None, lambda message: None)
+                    with locked_cache(job.cache):
+                        return job.compile(node, None, "obj")
+
+                self.assertTrue(build().is_file())
+                self.assertTrue(list((root / "out").rglob("*.pcm")))
+                (root / "external" / "New.h").write_text("#define NEW_FILE 1\n")
+                for edit in ("", "int More;\n"):
+                    source.write_text(source.read_text() + edit)
+                    with self.assertRaises(ValueError):
+                        build()
+                logs = list((root / "out").rglob("worker.log"))
+                self.assertEqual(sum("StaleHeader" in p.read_text(errors="replace") for p in logs), 2)
+
+
 class NativeProbeTests(unittest.TestCase):
     """Exercise real action publication with a deterministic fake -M -MG -H tool."""
 
@@ -131,6 +337,11 @@ class NativeProbeTests(unittest.TestCase):
         self.failure = None
         self.check()
         self.assertEqual(len(self.submitted), 4)
+
+    def test_unknown_driver_input_always_probes_with_a_fresh_worker(self):
+        for _ in range(2):
+            self.check("A", jobs=1, flags=["--include-directory=extra"])
+        self.assertEqual(self.submitted, [("A", True), ("A", True)])
 
     def test_bounded_single_and_serial_paths(self):
         self.check("A", jobs=1)
@@ -680,13 +891,33 @@ class ModuleTests(unittest.TestCase):
         def step():
             return self.discover(src, registration_headers=(scripts,))
 
+        def compile_registration():
+            plan = dict(version=1, directory="Scripts", cache="../cache", worker=os.environ["UECLING_TEST_WORKER"])
+            job = Build(self.root / "plan.json", plan, None, lambda message: None)
+            job.registration_directory = generated
+            job.registration_header_roots = (scripts,)
+            node = dict(id="Registration", source=str(src), arguments=["-std=c++20"])
+            with locked_cache(job.cache):
+                return job.compile(node, None, "obj")
+
         self.assertIn("built include-scan-Registration", step()[0])
         self.assertIn("reused include-scan-Registration", step()[0])
+        self.assertEqual(compile_registration(), compile_registration())
+        (scripts / "Script.cpp").write_text("int Other;\n")
+        second = compile_registration()
+        (scripts / "Script.cpp").write_text("int Other = 2;\n")
+        self.assertEqual(second, compile_registration())
         local = scripts / "Ready.h"
         local.write_text("#pragma once\n")
         events, paths = step()
         self.assertIn("built include-scan-Registration", events)
         self.assertIn(local, paths)
+        self.assertNotEqual(second, compile_registration())
+        local.write_text("#error RegistrationMustSeeSibling\n")
+        with self.assertRaises(ValueError):
+            compile_registration()
+        local.unlink()
+        self.assertTrue(compile_registration())
 
     @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
     def test_local_switch_cache_rechecks_macro_and_real_header(self):
@@ -775,6 +1006,20 @@ class ModuleTests(unittest.TestCase):
                     "-working-directory", "-fmodule-map-file=m.map", "-Wp,-include,a.h", "@nested.rsp",
                     "-DCHECK=__has_include", "-DJOIN(a,b)=a##b", "-trigraphs"):
             self.assertTrue(has_untracked_search(dict(arguments=[arg])), arg)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER for Win64")
+    def test_driver_alias_cannot_hide_a_new_header(self):
+        (self.root / "Scripts").mkdir()
+        extra = self.root / "extra"
+        extra.mkdir()
+        main = self.root / "Scripts" / "Leaf.cpp"
+        main.write_text("#if __has_include(<Extra.h>)\n#include <Extra.h>\n#endif\nint i=0;\n")
+        flags = ["--include-directory=" + extra.as_posix()]
+        self.assertNotIn("Extra.h", {p.name for p in self.discover(main, flags)[1]})
+        (extra / "Extra.h").write_text("#pragma once\n")
+        events, paths = self.discover(main, flags)
+        self.assertNotIn("reused include-scan-Leaf", events)
+        self.assertIn("Extra.h", {p.name for p in paths})
 
     def test_untracked_query_syntax_does_not_publish_a_scan(self):
         from ResolveUeModules import tracked_queries

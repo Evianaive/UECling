@@ -44,6 +44,8 @@ Automatic file scripts enable **Lazy Module Header Lookup** in Project Settings.
 
 Manual profiles that opt into automatic header modules can set `win64_ue_modules.header_sizes` to a JSON boolean. The manual default stays false. Explicit module map files remain unchanged.
 
+For custom profiles, put search paths in `include_dirs` or `system_include_dirs`. Raw file options and searches outside these roots may require fresh compilation even when an earlier build succeeded. Automatic profiles need no additional setup.
+
 ## Scope and maintenance
 
 An automatic package may consist of a single USTRUCT header. A fully inline class also needs no authored implementation file. UECling writes the compiler's internal translation unit under `Saved/UECling/HeaderUnits/` when needed. Each reflected header still ends its include list with its own `.generated.h`. Keep header stems unique across the package.

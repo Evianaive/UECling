@@ -264,6 +264,12 @@ With the two paths alone the driver discovers missing includes only. A host can 
 
 This mode targets modular Win64 x64 Development Editor binaries, matching import libraries and ordinary file objects. It cannot infer headers hidden behind an inactive `__has_include` branch, or every link dependency of inline code. It does not load dynamic modules or evaluate arbitrary UBT rules. Discovery is incompatible with manual `win64_clone` plans, PCH layers and Notebook cells. The managed service can use file clones after discovery and PCM preparation.
 
+### Search paths and optional headers
+
+Declare directories with `include_dirs` and `system_include_dirs`. The automatic Editor profile already does this. Paths hidden in raw arguments such as `--include-directory`, a response file or `--config` can introduce new headers without changing the old dependency list. Unknown driver options still go to Clang. For these actions the compiler avoids cached discovery, native maps, object/PCH results, PCM generations and warm frontends. Keep optional project headers under a declared root when possible.
+
+A successful dependency list omits negative probes such as a false `__has_include`. Reusing typed Clang metadata, an object or a PCM also checks the previous headers and the actual search inventory. Parent paths, indirect project probes and quoted searches beside an untracked header can require fresh work. The lookup check is saved with verified inputs to avoid re-reading unchanged headers at Editor startup. A validated older index can be upgraded without rewriting the object or PCM. A newly tracked wrapper or script header directory can cause a one-time rebuild. For both a single class and a multi-header UHT registration, header directories are watched for sibling lookups without adding compiler search paths. The lexical checks are conservative for macro-heavy headers. Native SDKs should use ordinary search paths, with optional headers inside their declared directories.
+
 ### Editor comparison switches
 
 Set these environment variables before starting the Editor. They affect the automatic file-build service. Notebook and manual file-server plans keep their own scheduling.

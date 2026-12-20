@@ -25,6 +25,115 @@ NAME_PATTERN = re.compile(r"[a-zA-Z0-9_-]+")
 DEP_TOKEN = re.compile(r'\s*(?:"([^"\n]+)"|([^\s"]+))(?=\s|$)')
 
 
+# With -nostdinc, these options do not add external files to a managed
+# compilation. Everything else still goes to Clang, but without a cache hit.
+# Checking for -I alone misses --include-directory, --config and other ways
+# to add a previously absent header without changing an existing input.
+_FILELESS_FLAGS = frozenset({
+    "-fms-compatibility", "-fms-extensions", "-fdeclspec", "-fdelayed-template-parsing",
+    "-fno-delayed-template-parsing", "-fthreadsafe-statics", "-fno-threadsafe-statics",
+    "-fno-lto", "-frtti", "-fno-rtti", "-fexceptions", "-fno-exceptions",
+    "-fcxx-exceptions", "-fno-cxx-exceptions", "-fno-inline", "-fno-inline-functions",
+    "-g", "-g0", "-g1", "-g2", "-g3", "-gcodeview", "-gmodules", "-gline-tables-only",
+    "-fincremental-extensions", "-nostdinc", "-nostdinc++", "-w", "-pedantic", "-pedantic-errors",
+})
+_FILELESS_VALUE = re.compile(
+    r"-(?:std=(?:gnu|c)\+\+[0-9a-z]+|march=[A-Za-z0-9_+.-]+|W[A-Za-z0-9=_-]+|O[0-3sgz]|"
+    r"fpack-struct=[0-9]+|fms-runtime-lib=(?:dll|static)(?:_dbg)?|fms-compatibility-version=[0-9.]+)"
+)
+
+
+def untracked_file_arguments(arguments):
+    """An unknown driver option can change both the include graph and the produced code."""
+    args = iter(arguments)
+    for arg in args:
+        if arg in _FILELESS_FLAGS or _FILELESS_VALUE.fullmatch(arg):
+            continue
+        if arg == "-Xclang" and next(args, None) == "-fincremental-extensions":
+            continue
+        if arg == "-resource-dir":
+            # The managed driver has an explicit resource directory but
+            # disables automatic builtin/system includes with -nostdinc.
+            if not Path(next(args, "")).is_absolute():
+                return True
+            continue
+        if arg.startswith(("-D", "-U")):
+            value = arg[2:] or next(args, "")
+            if (not value or value.startswith(("@", "-")) or "\n" in value or "\r" in value
+                    or "__has_" in value or "include_alias" in value
+                    or re.search(r"\.\.[/\\]|##|%:%:|\?\?[=/]|\b(?:import|_Pragma|__pragma)\b", value)):
+                return True
+            continue
+        return True
+    return False
+
+
+_FILE_QUERY = re.compile(rb"__has_(?:include(?:_next)?|embed)\b")
+_LOCAL_QUERY = re.compile(rb'[ \t]*\([ \t]*(?:<[\w./-]+>|"[\w./-]+")[ \t]*\)')
+_SPLICE = re.compile(rb"\\[ \t\v\f]*(?:\r\n|\n\r|[\r\n])")
+_INDIRECT = re.compile(rb"##|%:%:|\?\?[=/]|\b(?:import|_Pragma|__pragma)\b")
+# Only a direct absolute or angle include can skip the including file's directory.
+_LOCAL_INCLUDE = re.compile(rb'(?:#|%:)\s*(?:include(?:_next)?|import|embed)\b'
+                            rb'(?![ \t]*(?:<|"(?:[A-Za-z]:[/\\]|[/\\])))')
+# Include spellings and macro definitions may contain spaces. A
+# component-by-component whitelist can miss "A B/../../new.h".
+_PARENT_PATH = re.compile(rb'(?:#|%:)[^\r\n]*\.\.[/\\]')
+_ABSOLUTE_PROBE = re.compile(rb'(?:#|%:)\s*(?:(?:if|elif)\b[^\r\n]*["<](?:[A-Za-z]:)?[/\\]'
+                             rb'|define\s+\w+\s+["<](?:[A-Za-z]:[/\\]|/|\\\\))')
+
+
+@lru_cache(maxsize=16384)
+def lookup_supported(name, expected, native, outside, *, discovery=False):
+    """Check lookups a .d file cannot record, including optional files absent in a PCM."""
+    data = Path(name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Unstable discovery input: {name}")
+    if b"\\" in data:
+        data = _SPLICE.sub(b"", data)
+    # Project headers can synthesize __has_include by token pasting. Even
+    # an SDK macro might be invoked with a path outside the inventoried roots.
+    if (b"include_alias" in data or b"??/" in data or b"??=" in data
+            or b".." in data and _PARENT_PATH.search(data)
+            or (b':/' in data or b':\\' in data or b'"/' in data or b'"\\' in data)
+            and _ABSOLUTE_PROBE.search(data)
+            or not native and (b"##" in data or b"%:%:" in data
+                               or discovery and _INDIRECT.search(data))):
+        return False
+    if outside and _LOCAL_INCLUDE.search(data):
+        return False
+    if b"__has_" in data:
+        for query in _FILE_QUERY.finditer(data):
+            arg = _LOCAL_QUERY.match(data, query.end())
+            if (not arg or b".." in arg[0] or re.search(rb'["<]/', arg[0])
+                    or outside and b'"' in arg[0]):
+                return False
+    return True
+
+
+def covered_queries(record, identity, roots, excluded, native):
+    """Use only after all file digests and the exact directory inventories match.
+
+    Persist the decision with the action to avoid reading thousands of
+    journal-verified headers again when the Editor reopens. A new context,
+    missing proof or old record must pass the checks before it can be reused.
+    """
+    inputs = record["inputs"]
+    proof = hashlib.sha256(canonical_json([2, identity, sorted(native), inputs]).encode()).hexdigest()
+    if record.get("lookup_proof") == proof:
+        return True
+    prefixes = tuple(os.path.join(str(root), "") for root in roots)
+    for name, checksum in inputs.items():
+        if name.endswith((".pcm", ".pch")):
+            continue
+        if name in excluded and name.lower().endswith((".exe", ".dll", ".rsp", ".json", ".uhtmanifest", ".py")):
+            continue
+        outside = not name.startswith(prefixes)
+        if not lookup_supported(name, checksum, not outside and name.startswith(native), outside):
+            return False
+    record["lookup_proof"] = proof
+    return True
+
+
 @lru_cache(maxsize=16384)
 def _input_path(name):
     # Cache only pathlib's immutable parsing work, never file state or bytes.
@@ -354,6 +463,8 @@ class Build:
         self.pcm_target = None
         self.generated_map_declarations = {}
         self.native_module_sets = {}
+        self.module_header_roots = {}
+        self.extra_lookup_prefixes = ()
         self.use_header_sizes = False  # Explicit profiles keep their existing policy.
         self.warm = warm
         self.file_parent = None
@@ -557,6 +668,18 @@ class Build:
             return cached
         return publish(*build_outputs(destination))
 
+    def lookup_prefixes(self):
+        return self.header_prefixes + self.extra_lookup_prefixes
+
+    def covered_inputs(self, name, key, record):
+        if name.startswith("native-map-"):
+            return covered_queries(record, record["key"], key["search"], key["inputs"], self.lookup_prefixes())
+        if isinstance(key, dict) and "inventory" in key:
+            # Standalone typed AST generation has its own arguments and
+            # outputs. Its cached metadata still depends on header lookup.
+            return covered_queries(record, record["key"], key["inventory"], key["inputs"], self.lookup_prefixes())
+        return True
+
     def prepare_action(self, name, key, source=None, *, accept_outputs=None):
         """Check and publish on the owning thread, optionally run the tool in between."""
         if not NAME_PATTERN.fullmatch(name):
@@ -569,13 +692,22 @@ class Build:
             previous = json.loads(index.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
             previous = {}
-        if (not (self.force_link and name.startswith("link-"))
+        old_proof = previous.get("lookup_proof") if isinstance(previous, dict) else None
+        # Still publish the outputs for this request and its graph. The next
+        # request has no evidence for the paths hidden in the raw arguments.
+        if (not (isinstance(key, dict) and key.get("untracked_search"))
+                and not (self.force_link and name.startswith("link-"))
                 and isinstance(previous, dict) and previous.get("format") == CACHE_FORMAT
                 and previous.get("key") == key_digest
                 and all(isinstance(previous.get(field), dict) and previous[field]
                         for field in ("inputs", "outputs", "paths"))
                 and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])
+                and self.covered_inputs(name, key, previous)
                 and (accept_outputs is None or accept_outputs(previous["paths"]))):
+            if old_proof != previous.get("lookup_proof"):
+                # Upgrade the locked index only after checking all old inputs
+                # and outputs. Do not rewrite any immutable build artifacts.
+                write_json(index, previous, compact=True)
             self.record_action(name, source, previous)
             self.report(f"reused {name}")
             return {kind: Path(path) for kind, path in previous["paths"].items()}, None, None
@@ -589,6 +721,8 @@ class Build:
                 "outputs": self.snapshot(outputs.values()),
                 "paths": {kind: str(path) for kind, path in outputs.items()},
             }
+            if not (isinstance(key, dict) and key.get("untracked_search")):
+                self.covered_inputs(name, key, record)
             write_json(index, record, compact=True)
             self.record_action(name, source, record)
             self.report(f"built {name}")
@@ -631,6 +765,10 @@ class Build:
             "search": {root: key["inventory"][root] for root in
                        key["include_dirs"] + key["system_include_dirs"]},
         }
+        # A module map can name headers outside every -I root. Keep
+        # their local quoted searches in the native identity as well.
+        for root in self.module_header_roots.get(module_map, ()):
+            identity["search"][str(root)] = self.inventory(root)
         if "native_modules" in key:
             identity["native_modules"] = key["native_modules"]
         token = hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
@@ -642,14 +780,19 @@ class Build:
         except (FileNotFoundError, json.JSONDecodeError):
             saved = {}
         generation, inputs = folder / uuid.uuid4().hex, {}
-        if (isinstance(saved, dict) and isinstance(saved.get("generation"), str)
+        if (not key.get("untracked_search")
+                and isinstance(saved, dict) and isinstance(saved.get("generation"), str)
                 and re.fullmatch("[a-f0-9]{32}", saved["generation"])
                 and isinstance(saved.get("inputs"), dict) and saved["inputs"]):
             previous = folder / saved["generation"]
+            old_proof = saved.get("lookup_proof")
             # Reject unindexed PCMs left by failed or interrupted compiles.
             known = {Path(p) for p in saved["inputs"] if p.endswith(".pcm")}
-            if known == set(previous.rglob("*.pcm")) and self.unchanged(saved["inputs"]):
+            if (known == set(previous.rglob("*.pcm")) and self.unchanged(saved["inputs"])
+                    and covered_queries(saved, token, identity["search"], (), self.lookup_prefixes())):
                 generation, inputs = previous, saved["inputs"]
+                if old_proof != saved.get("lookup_proof"):
+                    write_json(index, saved)
         arguments.extend(module_flags(module_map))
         arguments.append("-fmodules-cache-path=" + generation.as_posix())
         yield inputs
@@ -670,13 +813,18 @@ class Build:
             inputs.update(self.snapshot(paths | {pcm}))
             changed = True
         if changed:
-            write_json(index, {"generation": generation.name, "inputs": inputs})
+            record = {"generation": generation.name, "inputs": inputs}
+            if not key.get("untracked_search"):
+                covered_queries(record, token, identity["search"], (), self.lookup_prefixes())
+            write_json(index, record)
 
     def compile(self, node, parent, suffix, action_kind=None, *, overlap=None):
         source = self.path(node["source"])
         user_includes = [self.path(path) for path in node.get("include_dirs", [])]
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
         roots = dict.fromkeys([source.parent, *user_includes, *system_includes])
+        if source.parent == getattr(self, "registration_directory", None):
+            roots.update(dict.fromkeys(self.registration_header_roots))
         local_inputs = [source, *(self.path(path) for path in node.get("inputs", []))]
         module_map = self.path(node["header_module_map"]) if node.get("header_module_map") else None
         if module_map:
@@ -685,6 +833,7 @@ class Build:
                     for arg in node.get("arguments", [])):
                 raise ValueError("header_module_map needs a standalone object without PCH or module flags")
             local_inputs.append(module_map)
+            roots.update(dict.fromkeys(self.module_header_roots.get(module_map, ())))
         clone = suffix == "obj" and node["id"] in self.clone_objects
         if clone:
             roots.setdefault(self.clone_header.parent)
@@ -705,6 +854,9 @@ class Build:
             "inventory": {str(root): self.inventory(root) for root in roots},
             "inputs": predefined,
         }
+        if untracked_file_arguments(key["arguments"]):
+            key["untracked_search"] = True
+            self.report(f'Checking {node["id"]} without reuse because compiler options may add file inputs.')
         if checkpoint:
             key["notebook_checkpoint"] = str(checkpoint)
         if module_map:
@@ -732,8 +884,9 @@ class Build:
             language = "c++-header" if suffix == "pch" else "c++"
             arguments = compiler_arguments(key)
             warm_inputs = {path: value for path, value in predefined.items() if path != str(source)}
-            if checkpoint and self.warm.compile(self, [*arguments[1:], "-include-pch", checkpoint.as_posix()],
-                                                checkpoint, source, output, warm_inputs):
+            if (checkpoint and not key.get("untracked_search")
+                    and self.warm.compile(self, [*arguments[1:], "-include-pch", checkpoint.as_posix()],
+                                          checkpoint, source, output, warm_inputs)):
                 # The native path only emits code if the child read no new files.
                 discovered = {source}
             else:
@@ -751,7 +904,7 @@ class Build:
                     typed_clone = clone and bool(getattr(self, "typed_clones", False))
                     if typed_clone and not module_inputs:
                         self.report(f'building cold modules before cloning {node["id"]}')
-                    elif clone:
+                    elif clone and not key.get("untracked_search"):
                         clone_args = arguments
                         if typed_clone:
                             clone_args = readonly_module_args(arguments, module_inputs)
@@ -1053,14 +1206,20 @@ def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=Non
         cache = str(build.cache).casefold() + os.sep
         roots = {build.path(p) for node in plan["objects"]
                  for field in ("include_dirs", "system_include_dirs") for p in node.get(field, ())}
-        extra = set()
+        extra, unjournaled = set(), set()
         for root in roots:
             prefix = str(root) + os.sep
             lower = prefix.casefold()
-            if (root.drive in build.header_journal.cursors and not lower.startswith(project)
-                    and not project.startswith(lower) and not cache.startswith(lower) and not lower.startswith(cache)):
-                extra.add(prefix)
+            if (not lower.startswith(project) and not project.startswith(lower)
+                    and not cache.startswith(lower) and not lower.startswith(cache)):
+                if root.drive in build.header_journal.cursors:
+                    extra.add(prefix)
+                else:
+                    # Volume capabilities affect digest reuse only. SDK
+                    # headers still get their full file and inventory checks.
+                    unjournaled.add(prefix)
         build.header_prefixes += tuple(sorted(extra.difference(build.header_prefixes)))
+        build.extra_lookup_prefixes = tuple(sorted(unjournaled.difference(build.header_prefixes)))
     if build.binary_cache:
         build.binary_paths.update(build.path(lib) for node in link_nodes
                                   for lib in node.get("libraries", []) if Path(lib).suffix.lower() == ".lib")

@@ -441,50 +441,15 @@ def scan_identity(source, registration_directory, *, content=None):
 
 
 def has_untracked_search(node):
-    # Only the structured search paths below have inventories. With e.g.
-    # '-include Force.h', Clang can write a real header as a *relative* name
-    # in -M output. That name is absent from checked()'s absolute input set.
-    for arg in node.get("arguments", []):
-        if arg.startswith(("-I", "-i", "-F", "/I", "/FI", "-Wp,", "-Xpreprocessor",
-                           "-working-directory", "--sysroot", "-vfsoverlay", "-fmodule-", "@",
-                           "-trigraphs", "-ftrigraphs", "/clang:")):
-            return True
-        # A -D (including the separate-argument form) can supply syntax
-        # which never occurs in a file. This is a veto, not a macro parser.
-        if "__has_" in arg or "include_alias" in arg or _INDIRECT.search(arg.encode("utf-8")):
-            return True
-    return False
+    from BuildIncremental import untracked_file_arguments
+    return untracked_file_arguments(node.get("arguments", ()))
 
 
-_FILE_QUERY = re.compile(rb"__has_(?:include(?:_next)?|embed)\b")
-_LOCAL_QUERY = re.compile(rb'[ \t]*\([ \t]*(?:<[\w./-]+>|"[\w./-]+")[ \t]*\)')
-_INDIRECT = re.compile(rb"##|%:%:|\?\?[=/]|\b(?:import|_Pragma|__pragma)\b")
-_SPLICE = re.compile(rb"\\[ \t\v\f]*(?:\r\n|\n\r|[\r\n])")
-
-
-@lru_cache(maxsize=8192)
 def tracked_queries(path, digest, observed_native):
-    """Veto unsupported probes. A .d file has no entry for failed __has_include."""
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError(f"Unstable discovery input: {path}")
-    # A query, import or pragma name may span physical lines. Refuse
-    # indirect constructions in project headers rather than guessing which
-    # identifiers they might synthesize with ## or its digraph.
-    if b"\\" in data:
-        data = _SPLICE.sub(b"", data)
-    if b"include_alias" in data:
-        return False
-    # A stable SDK header can still define a macro that the next edit
-    # invokes for the first time. Require the Clang witness for such roots.
-    if not observed_native and _INDIRECT.search(data):
-        return False
-    if b"__has_" in data:
-        for query in _FILE_QUERY.finditer(data):
-            name = _LOCAL_QUERY.match(data, query.end())
-            if not name or b".." in name[0] or re.search(rb'["<]/', name[0]):
-                return False
-    return True
+    # A stable SDK may define a macro expanded for the first time on the
+    # next edit. Only the Clang witness permits the relaxed SDK rule here.
+    from BuildIncremental import lookup_supported
+    return lookup_supported(str(path), digest, observed_native, False, discovery=True)
 
 
 def unresolved_names(names):
@@ -537,7 +502,8 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
                               for p in node.get(k, []))]
     if source.parent == registration_directory:
         roots.extend(getattr(build, "registration_header_roots", ()))
-    compiler = [*build.global_inputs, Path(__file__).resolve(), Path(DiscoveryProof.__file__).resolve()]
+    compiler = [*build.global_inputs, Path(__file__).resolve(), Path(DiscoveryProof.__file__).resolve(),
+                Path(__file__).with_name("BuildIncremental.py").resolve()]
     if getattr(build, "scan_pool", None) is not None:
         compiler.extend((build.scan_executable, Path(__file__).with_name("ScanService.py").resolve()))
     lookup = DiscoveryProof.lookup_prefix(prefix) if getattr(build, "scan_pool", None) is not None else prefix
@@ -760,9 +726,16 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
     def request(node, headers):
         args = scan_args(node, build.path)
         roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
+        # Generated compatibility wrappers are selected by absolute path.
+        # Track their sibling names without appending a new -I search path.
+        if win32_imports:
+            roots.append(MSVC_WINDOWS.parent)
         key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
                    args=args, directory=str(build.directory),
                    inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
+        untracked = has_untracked_search(node)
+        if untracked:
+            key["untracked_search"] = True
         identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
         if identity in pending:
             return pending[identity]
@@ -779,7 +752,7 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             build.run_worker("--compile-only", rsp, trace)
             task = None
         else:
-            task = build.submit_dependency_scan(pool, rsp, trace, one_shot=has_untracked_search(node))
+            task = build.submit_dependency_scan(pool, rsp, trace, one_shot=untracked)
 
         def collect():
             missing = []
@@ -869,6 +842,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
             build.generated_map_declarations[str(result["map"])] = owners["declarations_sha256"]
+            if win32_imports and "Core" in owners["entries"]:
+                build.module_header_roots[build.path(result["map"])] = (MSVC_WINDOWS.parent,)
             if generated_root:
                 module_map = build.path(result["map"])
                 # A shared map is eligible only if every probe agrees.

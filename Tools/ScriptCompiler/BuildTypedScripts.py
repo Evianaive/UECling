@@ -32,6 +32,7 @@ from BuildIncremental import (
     readonly_module_args,
     replace_file,
     save_caches,
+    untracked_file_arguments,
     validate_names,
     write_response,
 )
@@ -208,6 +209,7 @@ class TypedBuild(Build):
         module_map = self.path(implementation["header_module_map"]) if preview and implementation.get("header_module_map") else None
         if module_map:
             explicit.append(module_map)
+            roots.update(dict.fromkeys(self.module_header_roots.get(module_map, ())))
         if modules:
             explicit.extend([self.path(modules["ubt"]), self.path(modules["uht"]),
                              GENERATOR.with_name("ResolveUeModules.py").resolve()])
@@ -237,6 +239,12 @@ class TypedBuild(Build):
             "inventory": {str(path): self.inventory(path) for path in roots},
             "inputs": predefined,
         }
+
+        # With no preview, later -MG discovery can extend the search
+        # roots after the action key was constructed. Treat this like
+        # file inputs introduced by a raw driver option.
+        if (modules and not preview) or untracked_file_arguments(implementation.get("arguments", ())):
+            key["untracked_search"] = True
 
         def generate_outputs(destination):
             node = implementation
@@ -755,13 +763,14 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         # Reuse its resolved search order, macros and module cache verbatim.
         link_inputs = [name for name in link["objects"] if name != declaration["id"]]
         discovery = list(authored_nodes)
+        # Both the single-header generator and UHT can include a declaration
+        # by absolute path. Check its siblings for quoted lookups without
+        # adding the script directory to Clang's include search order.
+        build.registration_header_roots = tuple(dict.fromkeys(p.parent for p in (header, *additional)))
         if additional:
             # The first TU need not include all secondary headers. Discover
             # native imports for the joined registration independently.
             build.registration_directory = generated["source"].parent
-            # UHT can include authored headers by absolute path. Watch their
-            # sibling files for discovery without changing Clang's -I order.
-            build.registration_header_roots = tuple(dict.fromkeys(p.parent for p in (header, *additional)))
             registration = {**next(n for n in authored_nodes if n["id"] == implementation["id"]),
                             "id": declaration["id"], "source": str(generated["source"])}
             registration = deepcopy(registration)
