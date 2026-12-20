@@ -76,7 +76,7 @@ python CreateTypedProfile.py D:/Game/Game.uproject --worker D:/Host/bin/UEClingS
 
 Use `--header Scripts/Score.h` and optional repeated `--source` arguments for explicit selection, with the matching implementation first. `--module` keeps an existing reflected package name. The CLI defaults to fast debug information and accepts `--full-debug`. Use `--replace` only to refresh a generated override. Manually authored profiles keep their explicitly selected build flags and may use the standalone compiler/linker paths.
 
-The build service stores the job profile, progress, log and structured result under `Saved/UECling/FileScripts/<job-id>`. The dependency graph and native caches live under `Saved/UECling/TypedActions-<Module>`. Keep caches local to a project. A lost NTFS journal interval or an unverified directory forces fresh validation. An offline edit can invalidate a header even if its size and timestamp were restored.
+The build service stores the job profile, progress, log and structured result under `Saved/UECling/FileScripts/<job-id>`. The dependency graph and native caches live under `Saved/UECling/TypedActions-<Module>`. An automatic Win64 build may store `native-search-v1.bin` there so a new Editor can validate search results from the last successful build. Use `UECLING_PERSISTENT_SEARCH=off` to force fresh directory checks in a new process. Keep caches local to a project. A lost NTFS journal interval or an unverified directory forces fresh validation. An offline edit can invalidate a header even if its size and timestamp were restored.
 
 ```powershell
 python BuildTypedScripts.py D:/Game/Saved/UECling/FileScripts/UEClingTypedScripts.json --affected Scripts/Score.cpp

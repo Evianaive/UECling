@@ -1,18 +1,146 @@
 """Module discovery without requiring a UE installation."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from AuditUeImports import probe
 from BuildIncremental import Build, build_plan, digest, locked_cache
-from GenerateHeaderModules import generate
+from GenerateHeaderModules import generate, parse_includes, textual_reason
 from ResolveUeModules import (ModuleIndex, check_ufunction_layout, native_probe_headers, plain_prefix,
+                              prepare_header_modules,
                               scan_args, scan_identity, unresolved_names)
+
+
+class NativeProbeTests(unittest.TestCase):
+    """Exercise real action publication with a deterministic fake -M -MG -H tool."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name in ("Worker.exe", "clangCppInterOp.dll", "Scan.exe", "ubt", "uht", "A.h", "B.h", "Next.h"):
+            (self.root / name).touch()
+        self.plan = dict(version=1, worker="Worker.exe", cache="Cache",
+                         win64_ue_modules=dict(ubt="ubt", uht="uht"))
+        self.submitted, self.completed, self.reports, self.expanded = [], [], [], []
+        self.owner = threading.get_ident()
+        self.barrier = self.failure = None
+        self.index = SimpleNamespace(target={}, owner=lambda name: {"module": "Next"}, expand=self.expand,
+                                     pcm_candidates=lambda trace: [trace.read_text()])
+        self.nested = False
+
+    def expand(self, node, extra, **kwargs):
+        self.assertEqual(self.owner, threading.get_ident())
+        node.setdefault("arguments", []).append("-DNEXT")
+        self.expanded.append(node["id"])
+
+    def scan(self, rsp, trace):
+        name = json.loads(rsp.read_text())[0]
+        if self.barrier:
+            self.barrier.wait(timeout=5)
+        self.completed.append(name)
+        if name == self.failure:
+            raise ValueError("failed scan")
+        trace.write_text(name)
+        rsp.with_suffix(".d").write_bytes(rsp.read_bytes())
+        return name
+
+    def submit(self, pool, rsp, trace, one_shot):
+        self.assertEqual(self.owner, threading.get_ident())
+        self.submitted.append((json.loads(rsp.read_text())[0], one_shot))
+        return pool.submit(self.scan, rsp, trace)
+
+    def dependencies(self, dep, *args, missing):
+        self.assertEqual(self.owner, threading.get_ident())
+        name, flags = json.loads(dep.read_text())
+        paths = {self.root / (name + ".h")}
+        if self.nested and name == "A":
+            if "-DNEXT" in flags:
+                paths.add(self.root / "Next.h")
+            else:
+                missing.append("Next.h")
+        return paths
+
+    def check(self, names="AAB", jobs=2, flags=()):
+        def write(rsp, args):
+            header = rsp.with_suffix(".cpp").read_text().split('"')[1]
+            rsp.write_text(json.dumps([Path(header).stem, args]))
+
+        def generate(target, modules, *args, **kwargs):
+            self.assertEqual(self.owner, threading.get_ident())
+            name = modules[0]
+            return name, dict(entries={name: [str(self.root / (name + ".h"))]},
+                              declarations_sha256=name, header_sizes=False)
+
+        nodes = [dict(id=str(i), arguments=list(flags)) for i in range(len(names))]
+        summary = {n["id"]: dict(matches=[dict(header=str(self.root / (name + ".h")))] if name else [],
+                                  modules=[name]) for n, name in zip(nodes, names)}
+        plan = dict(self.plan, objects=nodes)
+        build = Build(self.root / "Plan.json", plan, None, self.reports.append)
+        if jobs:
+            build.scan_pool, build.scan_jobs, build.scan_executable = object(), jobs, self.root / "Scan.exe"
+            build.submit_dependency_scan = self.submit
+        else:
+            build.run_worker = lambda mode, rsp, trace: self.scan(rsp, trace)
+        with locked_cache(build.cache), patch("ResolveUeModules.uses_win32_imports", return_value=False), \
+                patch("ResolveUeModules.generate", new=generate):
+            with patch("ResolveUeModules.ThreadPoolExecutor", wraps=ThreadPoolExecutor) as executor:
+                prepare_header_modules(build, plan, self.index, summary, write, self.dependencies)
+            if jobs:
+                executor.assert_called_once_with(max_workers=min(4, jobs, len(nodes)))
+            else:
+                executor.assert_not_called()
+        return summary
+
+    def test_join_and_order_on_cold_and_warm_builds(self):
+        self.barrier = threading.Barrier(2)
+        first = self.check()
+        self.assertEqual(self.submitted, [("A", False), ("B", False)])
+        self.assertEqual([r for r in self.reports if r.startswith("native map ")], ["native map A", "native map B"])
+        self.assertEqual(first["0"]["header_module_map"], first["1"]["header_module_map"])
+        self.assertEqual(first, self.check())
+        self.assertEqual(len(self.submitted), 2)
+
+    def test_join_after_nested_expansion_and_recheck_header(self):
+        self.nested = True
+        first = self.check()
+        self.assertEqual(self.expanded, ["0", "1"])
+        self.assertEqual([r[0] for r in self.submitted], ["A", "B", "A"])
+        self.assertEqual(first["1"]["header_dependencies"], ["Next"])
+        self.assertEqual(first, self.check())
+        self.assertEqual(len(self.submitted), 3)
+        (self.root / "Next.h").write_text("#define VALUE 2\n")
+        self.assertEqual(first, self.check())
+        self.assertEqual([r[0] for r in self.submitted], ["A", "B", "A", "A"])
+
+    def test_drain_failed_batch_and_retry(self):
+        self.barrier = threading.Barrier(2)
+        self.failure = "A"
+        with self.assertRaisesRegex(ValueError, "failed scan"):
+            self.check()
+        self.assertCountEqual(self.completed, ["A", "B"])
+        self.assertFalse(list((self.root / "Cache").glob("native-map-*/current.json")))
+        self.failure = None
+        self.check()
+        self.assertEqual(len(self.submitted), 4)
+
+    def test_bounded_single_and_serial_paths(self):
+        self.check("A", jobs=1)
+        self.check("B", jobs=1, flags=["-Iuntracked"])
+        self.assertEqual(self.submitted, [("A", False), ("B", True)])
+        self.check("AAAAB", jobs=12, flags=["-DNEW"])
+        self.assertEqual(self.submitted[-2:], [("A", False), ("B", False)])
+        self.check(["A", "", "B"], jobs=0)
+        self.assertEqual(self.completed[-2:], ["A", "B"])
+        self.assertEqual(len(self.submitted), 4)
 
 
 class ModuleTests(unittest.TestCase):
@@ -357,6 +485,49 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(entries[0]["module"], "First")
         self.assertFalse(index.scan_reports)
 
+    def test_trace_memo_preserves_spelling_depth_and_bad_paths(self):
+        header = self.root / "Test.h"
+        other = self.root / "TEST.h"
+        lines = (f". {header}\n.. {other}\n... {header}\n") * 2
+        items = [(d, str(p)) for d, p in parse_includes(lines)]
+        self.assertEqual(items, [(1, str(header)), (2, str(other)), (3, str(header))] * 2)
+        with self.assertRaisesRegex(ValueError, "normalized"):
+            list(parse_includes(lines + ". Test.h\n"))
+        with self.assertRaisesRegex(ValueError, "normalized"):
+            list(parse_includes(lines + f". {self.root / 'Sub/../Test.h'}\n"))
+        aliases = f". {self.root / 'Sub/../Test.h'}\n" * 2
+        with patch.object(Path, "resolve", side_effect=[header, other]) as resolve:
+            items = list(parse_includes(aliases, resolve_parents=True))
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual([str(p) for _, p in items], [str(header), str(other)])
+
+    def test_owner_is_the_nearest_public_root_in_each_selection(self):
+        outer = self.module("Outer")
+        inner = outer / "Sub"
+        root = inner / "Public"
+        root.mkdir(parents=True)
+        self.target["Modules"]["Inner"] = dict(Type="CPlusPlus", Directory=str(inner),
+            PublicIncludePaths=[str(root)], PublicDependencyModules=[], PublicDefinitions=[])
+        first, second = outer / "Outer.h", root / "Inner.h"
+        for name in (first, second):
+            name.write_text("#pragma once\n")
+        trace = self.root / "input.log"
+        trace.write_text(f". {first}\n. {second}\n. {second}\n", encoding="utf-8")
+        for names in (["Outer"], ["Inner", "Outer"], ["Outer"]):
+            _, report = generate(self.target, names, [trace])
+            entries = report["entries"]
+            self.assertIn(first.as_posix(), entries["Outer"])
+            self.assertIn(second.as_posix(), entries["Inner" if "Inner" in names else "Outer"])
+            self.assertEqual(sum(map(len, entries.values())), 2)
+
+    def test_header_marker_must_still_be_a_complete_word_and_is_reread(self):
+        header = self.root / "Entry.h"
+        for value in ["HEADER_UNIT_SKIP", "HEADER_UNIT_UNSUPPORTED", "xHEADER_UNIT_SKIP",
+                      "HEADER_UNIT_SKIP2", "HEADER_UNIT", ""]:
+            header.write_text("#pragma once\n// " + value + "\n", encoding="utf-8-sig")
+            expected = "header unit marker" if value in ("HEADER_UNIT_SKIP", "HEADER_UNIT_UNSUPPORTED") else None
+            self.assertEqual(textual_reason(header), expected)
+
     def test_automatic_map_follows_reverse_includes_through_textual_files(self):
         core = self.module("Core")
         trace = self.module("TraceLog")
@@ -534,6 +705,7 @@ class ModuleTests(unittest.TestCase):
             self.assertEqual(paths, {src, switch, expected})
 
         run(1, 1, a, "built")
+        run(1, 2, a, "built")  # One-shot mode has no token evidence.
         run(1, 2, a, "reused")
         run(0, 2, b, "built")
         stamp = switch.stat()
@@ -693,6 +865,7 @@ class ModuleTests(unittest.TestCase):
         check("#if MISSING\nint n;\n#endif\n", "built")
         front = 'int n = NEXT;\n#include "Select.h"\n'
         check(front + "int a;\n", "built", "Select.h", "A.h")
+        check(front + "int b;\n", "built", "Select.h", "A.h")
         check(front + "int b;\n", "reused", "Select.h", "A.h")
         check(front.replace("NEXT", "1234") + "int b;\n", "built", "Select.h", "B.h")
 
@@ -930,9 +1103,12 @@ class ModuleTests(unittest.TestCase):
             src.write_text(prefix + 'int f(){return N+1;}\n')
             again, log = run()
             self.assertEqual(again, found)
-            self.assertIn("reused include-scan-Lookup", log)
+            # No scan service here. An edited body needs preprocessing,
+            # but the same module map and its PCMs must survive.
+            self.assertIn("built include-scan-Lookup", log)
             self.assertTrue(any(line.startswith("reused native-map-") for line in log))
             self.assertIn("built obj-Lookup", log)
+            self.assertIn("reused include-scan-Lookup", run()[1])
 
         def module_files():
             return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in (self.root / "cache/pcm").rglob("*.pcm")}
@@ -952,15 +1128,16 @@ class ModuleTests(unittest.TestCase):
         self.assertIn("reused obj-Lookup", log)
         self.assertEqual(module_files(), initial)
 
-        # A new guard can hide a file probe in its condition. Recheck once,
-        # then keep the result for edits after the final directive.
+        # A new guard can hide a file probe in its condition. The one-shot
+        # worker only reuses a discovery result for an identical source.
         src.write_text(prefix + 'int f(){\n#if WITH_EDITORONLY_DATA\nreturn N+1;\n#else\nreturn N+2;\n#endif\n}\n')
         _, log = run()
         self.assertIn("built include-scan-Lookup", log)
         self.assertIn("built obj-Lookup", log)
         src.write_text(src.read_text() + "int extra(){ return 3; }\n")
         _, log = run()
-        self.assertIn("reused include-scan-Lookup", log)
+        self.assertIn("built include-scan-Lookup", log)
+        self.assertIn("reused include-scan-Lookup", run()[1])
         self.assertIn("built obj-Lookup", log)
         self.assertEqual(module_files(), initial)
 

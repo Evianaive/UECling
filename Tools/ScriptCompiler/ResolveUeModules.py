@@ -538,8 +538,10 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
     action = "include-scan-" + name
 
     def accept(paths):
-        if lookup != prefix and "witness" not in paths:
-            return False
+        # Only these keys already cover the entire source. All other hits
+        # need an exact digest or evidence for the specific body edit.
+        if prefix.startswith(("source:", "registration:")):
+            return True
         return DiscoveryProof.accept_witness(paths, source)
 
     cached, destination, publish = build.prepare_action(action, key, accept_outputs=accept)
@@ -578,9 +580,10 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
                        for p in paths)):
             build.report(f"uncached {action}: untracked lookup")
             return files
-        if observed and not prefix.startswith(("source:", "registration:")):
+        if not prefix.startswith(("source:", "registration:")):
             files["witness"] = destination / f"{name}.witness.json"
-            DiscoveryProof.write_witness(files["witness"], source, prefix, proof, content=content)
+            DiscoveryProof.write_witness(files["witness"], source, prefix, proof if observed else None,
+                                         content=content)
         return publish(files, (paths - {source}).union(build.global_inputs))
 
     result = scan(destination)
@@ -723,6 +726,9 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
     if not isinstance(header_sizes, bool):
         raise ValueError("win64_ue_modules.header_sizes must be a boolean")
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
+    managed = getattr(build, "scan_pool", None) is not None
+    if managed:
+        tools.extend((build.scan_executable, Path(__file__).with_name("ScanService.py").resolve()))
     win32_imports = uses_win32_imports(index.target, build)
     if win32_imports:
         tools.append(MSVC_WINDOWS)
@@ -735,18 +741,37 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         for name in ("GarbageCollection.h", "Reload.h", "GeneratedCppIncludes.h"):
             if (public / name).is_file():
                 registration_headers.append(public / name)
-    for node in plan["objects"]:
-        record = summary[node["id"]]
-        headers = native_probe_headers(record, summary.get(reflection_owner), registration_headers)
-        if not headers:
-            continue
-        def probe(folder):
-            source = folder / "entries.cpp"
-            source.write_text("".join(f'#include "{h.as_posix()}"\n' for h in headers), encoding="utf-8")
-            depfile, trace, rsp = folder / "entries.d", folder / "includes.log", folder / "entries.rsp"
-            write_response(rsp, args + ["-x", "c++", "-M", "-MG", "-MV", "-H", "-fshow-skipped-includes",
-                                        "-MT", "UEClingDependencies", "-MF", depfile.as_posix(), source.as_posix()])
+
+    # Only launch independent clang invocations concurrently. Join equivalent
+    # probes (including a second pass after a missing header) before publishing.
+    # All reads and writes of the action cache remain on the build thread.
+    pending = {}
+
+    def request(node, headers):
+        args = scan_args(node, build.path)
+        roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
+        key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
+                   args=args, directory=str(build.directory),
+                   inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
+        identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+        if identity in pending:
+            return pending[identity]
+        cached, folder, publish = build.prepare_action("native-map-" + identity[:24], key)
+        if cached is not None:
+            return lambda: cached
+
+        source = folder / "entries.cpp"
+        source.write_text("".join(f'#include "{h.as_posix()}"\n' for h in headers), encoding="utf-8")
+        depfile, trace, rsp = folder / "entries.d", folder / "includes.log", folder / "entries.rsp"
+        write_response(rsp, args + ["-x", "c++", "-M", "-MG", "-MV", "-H", "-fshow-skipped-includes",
+                                    "-MT", "UEClingDependencies", "-MF", depfile.as_posix(), source.as_posix()])
+        if pool is None:
             build.run_worker("--compile-only", rsp, trace)
+            task = None
+        else:
+            task = build.submit_dependency_scan(pool, rsp, trace, one_shot=has_untracked_search(node))
+
+        def collect():
             missing = []
             dependencies = read_dependencies(depfile, build.directory, build.regular_files, missing=missing)
             if not set(headers) <= dependencies or not trace.stat().st_size:
@@ -776,21 +801,31 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
             return {"map": output, "owners": report}, dependencies
 
+        @lru_cache(maxsize=1)
+        def finish():
+            if task is not None:
+                message = task.result()
+                if message:
+                    build.report("native map " + message)
+            return publish(*collect())
+
+        pending[identity] = finish
+        return finish
+
+    def requests():
+        for node in plan["objects"]:
+            record = summary[node["id"]]
+            headers = native_probe_headers(record, summary.get(reflection_owner), registration_headers)
+            if headers:
+                yield node, record, headers, request(node, headers)
+
+    def resolve(node, record, headers, result):
         # Some public UE headers include other public headers outside their
         # module's public dependency list. Expand only unambiguous owners
         # reached by the preprocessor. Do not import private search paths or
         # turn implementation details into direct script link dependencies.
         expanded = set(record["modules"])
-        while True:
-            args = scan_args(node, build.path)
-            roots = [build.path(p) for k in ("include_dirs", "system_include_dirs") for p in node.get(k, [])]
-            key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
-                       args=args, directory=str(build.directory),
-                       inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
-            identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
-            result = build.action("native-map-" + identity, key, probe)
-            if "missing" not in result:
-                break
+        while "missing" in result:
             missing = json.loads(result["missing"].read_text(encoding="utf-8"))
             search = getattr(build, "native_search", None)
             @lru_cache(maxsize=1)
@@ -814,6 +849,7 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             expanded.update(extra)
             record.setdefault("header_dependencies", []).extend(extra)
             build.report(f"UE header dependencies ({node['id']}): " + ", ".join(extra))
+            result = request(node, headers)()
         owners = json.loads(result["owners"].read_text(encoding="utf-8"))
         if owners.get("textual_modules"):
             record["textual_modules"] = owners["textual_modules"]
@@ -834,3 +870,10 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             record["pcm_target"] = build.pcm_target
             if "Core" in record["pcm_candidates"]:
                 record["windows_api"] = "win32" if win32_imports else "core"
+
+    jobs = min(4, len(plan["objects"]), getattr(build, "scan_jobs", 1)) if managed else 0
+    with (ThreadPoolExecutor(max_workers=jobs) if jobs else nullcontext()) as pool:
+        # Explicit profiles and serial builds still finish each node immediately.
+        probes = list(requests()) if pool else requests()
+        for node, record, headers, ready in probes:
+            resolve(node, record, headers, ready())

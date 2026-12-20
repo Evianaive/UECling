@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -705,6 +706,11 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
     authored_ids = set(declaration["objects"])
     with locked_cache(build.cache):
         initialize_caches(build, profile)
+        persist_search = (managed_profile and modules and build.native_search
+                          and os.environ.get("UECLING_PERSISTENT_SEARCH") != "off")
+        if persist_search:
+            import SearchSnapshot
+            SearchSnapshot.resume(build, modules)
         if modules:
             build.configure_header_cache(profile, before_discovery=True)
         build.stage = "pch"
@@ -836,6 +842,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                     })
             except (OSError, ValueError, KeyError, TypeError) as error:
                 result["diagnostics"].append({"stage": "compile_commands", "severity": "warning", "message": str(error)})
+        if persist_search:
+            SearchSnapshot.save(build, modules)
     result.update({
         "ok": True, "stage": "complete", "generation": generation, "compatibility": compatibility,
         "links": links, "graph": str(build.graph_path),

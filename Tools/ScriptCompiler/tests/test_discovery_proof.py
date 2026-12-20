@@ -19,7 +19,7 @@ class DiscoveryProofTests(unittest.TestCase):
     def seed(self, body, numbers=(), names=("INDIRECT", "CALL", "SELECT")):
         self.main.write_bytes(self.prefix + body)
         positions = [len(self.prefix) + body.index(s) for s in numbers]
-        proof = dict(macros=names, numbers=positions)
+        proof = dict(forbidden=[], macros=names, numbers=positions)
         write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
         self.assertTrue(accept_witness(self.paths, self.main))
 
@@ -91,7 +91,7 @@ class DiscoveryProofTests(unittest.TestCase):
         self.seed(base)
         self.assertFalse(self.edit(base + new), "old companion")
         self.main.write_bytes(self.prefix + base)
-        proof = dict(macros=["CHANGE"], numbers=[], terminator=len(self.prefix + base.rstrip()))
+        proof = dict(forbidden=[], macros=["CHANGE"], numbers=[], terminator=len(self.prefix + base.rstrip()))
         write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
         self.assertTrue(self.edit(base + new))
         self.assertTrue(self.edit(base + b"float A;\n" + new))
@@ -105,7 +105,7 @@ class DiscoveryProofTests(unittest.TestCase):
         new = b"int Next;\n"
         for before in (b"int v; /* } */\n", b"int v; MAYBE\n", b"int v; //comment\n"):
             self.main.write_bytes(self.prefix + before)
-            proof = dict(macros=["MAYBE"], numbers=[], terminator=len(self.prefix + b"int v;"))
+            proof = dict(forbidden=[], macros=["MAYBE"], numbers=[], terminator=len(self.prefix + b"int v;"))
             write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
             self.assertFalse(self.edit(before + new))
         self.main.write_bytes(self.prefix + b"int v;")
@@ -117,7 +117,7 @@ class DiscoveryProofTests(unittest.TestCase):
         base = b"int v;\n"
         content = self.prefix + base
         self.main.write_bytes(content)
-        proof = dict(macros=["static", "LIVE"], undefined_at_end=["static"],
+        proof = dict(forbidden=[], macros=["static", "LIVE"], undefined_at_end=["static"],
                      numbers=[], terminator=len(content.rstrip()))
         write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
         self.assertTrue(self.edit(base + b"static int w;\n"))
@@ -127,3 +127,35 @@ class DiscoveryProofTests(unittest.TestCase):
         proof.pop("undefined_at_end")
         write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
         self.assertFalse(self.edit(base + b"static int w;\n"))
+
+    def test_missing_or_fallback_proof_never_validates_a_changed_body(self):
+        body = b"int good;\n"
+        self.main.write_bytes(self.prefix + body)
+        self.assertFalse(accept_witness({}, self.main))
+        write_witness(self.paths["witness"], self.main, self.prefix.decode(), None)
+        self.assertTrue(self.edit(body))
+        self.assertFalse(self.edit(b"int value = TWO_ARGS(42);\n"))
+        self.assertFalse(self.edit(body + b"int X;\n"))
+
+    def test_poisoned_names_are_forbidden_even_after_undef(self):
+        body = b"int good;\n"
+        content = self.prefix + body
+        self.main.write_bytes(content)
+        proof = dict(numbers=[], macros=["Old"], forbidden=["Never", "Old"],
+                     undefined_at_end=["Old"], terminator=len(content.rstrip()))
+        write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
+        self.assertTrue(self.edit(b"int fresh;\n"))
+        self.assertTrue(self.edit(body + b"int fresh;\n"))
+        for name in (b"Old", b"Never"):
+            for old in (b"", body):
+                self.assertFalse(self.edit(old + b"int " + name + b";\n"))
+
+    def test_legacy_name_evidence_allows_only_confirmed_numbers(self):
+        body = b"int good = 10;\n"
+        content = self.prefix + body
+        self.main.write_bytes(content)
+        proof = dict(numbers=[content.index(b"10")], macros=[], terminator=len(content.rstrip()))
+        write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
+        self.assertTrue(self.edit(b"int good = 107;\n"))
+        self.assertFalse(self.edit(b"int forbidden = 10;\n"))
+        self.assertFalse(self.edit(body + b"int forbidden;\n"))

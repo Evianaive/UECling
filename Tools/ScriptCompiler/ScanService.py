@@ -151,6 +151,10 @@ class ScanPool:
     def advance(self, build):
         # The owner calls this only after joining the submission pool.
         snapshot = native_snapshot(build)
+        # Keep the proven bootstrap roots through native map probing in this
+        # job. Newly discovered include directories still use real filesystem
+        # reads. Switching roots would evict the warm cache twice per edit.
+        build.scan_root_snapshot = snapshot
         if snapshot is not None:
             for slot in self.slots:
                 slot.advance(snapshot)
@@ -158,7 +162,9 @@ class ScanPool:
     def submit(self, pool, build, response, log, proof=None):
         # Compute the immutable request on the owner before dispatch. The
         # response and depfile each have a unique per-action destination.
-        snapshot = native_snapshot(build)
+        snapshot = getattr(build, "scan_root_snapshot", None)
+        if snapshot is None or snapshot[0] != build.native_search.epoch:
+            snapshot = native_snapshot(build)
         if snapshot is None:
             if proof is None:
                 return pool.submit(Build.run_worker, build, "--compile-only", response, log)

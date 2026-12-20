@@ -104,20 +104,29 @@ def write_witness(path, source, prefix, proof, *, content=None):
     """Store the bounded, owned result beside the .d and -H output."""
     if content is None:
         content = source.read_bytes()
+    # A one-shot fallback can still cache identical input. Its include
+    # prefix alone says nothing about errors in a subsequent macro use.
+    if not proof:
+        path.write_text(json.dumps(dict(source=digest(content), exact=True)), encoding="utf-8")
+        return
     start = len(prefix.encode("utf-8-sig" if content.startswith(b"\xef\xbb\xbf") else "utf-8"))
     body = content[start:]
     numbers = set(proof["numbers"])
     # Offsets come from Clang's final tokens. Macro arguments, inactive
     # branches, #line, filenames and quoted digits never supply a slot.
     slots = [i for i, m in enumerate(_NUMBER.finditer(content), 1) if m.start() in numbers]
-    names = sorted(set(proof["macros"]))
-    statements = statement_shape(body, {name.encode() for name in names})
+    # Older workers report macros but omit identifiers disabled by a
+    # pragma. They can still prove a numeric edit, never a changed name.
+    complete = "forbidden" in proof
+    forbidden = set(proof.get("forbidden", ()))
+    names = sorted(set(proof["macros"]) | forbidden)
+    statements = statement_shape(body, {name.encode() for name in names}) if complete else None
     # Older companions supply no terminator. A macro argument, an inactive
     # region and a delimiter inside a string cannot provide this offset.
     end = proof.get("terminator", 0)
-    append = (start < end <= len(content) and content[end - 1] in b";}"
+    append = (complete and start < end <= len(content) and content[end - 1] in b";}"
               and not content[end:].strip(b" \t\r\n") and b"\0" not in content)
-    undefined = sorted(set(proof.get("undefined_at_end", ()))) if append else []
+    undefined = sorted(set(proof.get("undefined_at_end", ())) - forbidden) if append else []
     result = dict(source=digest(content), start=start, prefix=digest(content[:start]), slots=slots,
                   numeric=digest(numeric_shape(content, set(slots))) if slots and b"\0" not in content else None,
                   append_at=len(content) if append else None, undefined_at_end=undefined,
@@ -127,13 +136,13 @@ def write_witness(path, source, prefix, proof, *, content=None):
 
 def accept_witness(paths, source):
     if "witness" not in paths:
-        return True
+        return False
     try:
         witness = json.loads(Path(paths["witness"]).read_bytes())
         content = source.read_bytes()
         if witness["source"] == digest(content):
             return True
-        if b"\0" in content:
+        if witness.get("exact") or b"\0" in content:
             return False
         if witness["numeric"] and digest(numeric_shape(content, set(witness["slots"]))) == witness["numeric"]:
             return True

@@ -82,7 +82,7 @@ def textual_reason(path):
     if re.match(r"^(Allow|Hide|PreWindows|PostWindows|Push|Pop)", name):
         return "preprocessor state"
     source = path.read_text(encoding="utf-8-sig", errors="replace")
-    if re.search(r"\bHEADER_UNIT_(SKIP|UNSUPPORTED)\b", source):
+    if "HEADER_UNIT_" in source and re.search(r"\bHEADER_UNIT_(SKIP|UNSUPPORTED)\b", source):
         return "header unit marker"
     if not re.search(r"^\s*#\s*pragma\s+once\b", source, re.M):
         return "no pragma once"
@@ -105,17 +105,29 @@ def trace_includes(trace):
 
 
 def parse_includes(text, *, resolve_parents=False):
+    # A -H trace also lists skipped inclusions, often thousands of repeats.
+    # Preserve every edge and its exact spelling. Never cache a filesystem
+    # resolution through "..", which may traverse a junction.
+    paths = {}
     for line in text.splitlines():
         match = re.fullmatch(r"(\.+) (.+)", line)
         if match:
-            path = Path(match[2])
+            spelling = match[2]
+            path = paths.get(spelling)
+            if path is not None:
+                yield len(match[1]), path
+                continue
+            path = Path(spelling)
             # A successful Clang script scan may retain relative includes
             # such as Widgets/../Base.h. Resolve only real absolute inputs.
             # Do not relax module-map traces or unresolved include lookup.
-            if resolve_parents and path.is_absolute() and ".." in path.parts:
+            resolve = resolve_parents and ".." in path.parts
+            if resolve and path.is_absolute():
                 path = path.resolve(strict=True)
             if not path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"Use absolute, normalized include paths: {path}")
+            if not resolve and len(paths) < 8192:
+                paths[spelling] = path
             yield len(match[1]), path
 
 
@@ -219,6 +231,14 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
         allowed = (public_dependencies(target["Modules"], [name]) if transitive
                    else entry["PublicDependencyModules"])
         deps[name] = sorted((set(allowed) & selected.keys()) - {name})
+    # Ownership depends on the nearest public root in this selection. A
+    # directory can have a different owner in the next generated map.
+    @lru_cache(maxsize=4096)
+    def owner_for(directory):
+        if directory in roots:
+            return roots[directory]
+        return next((roots[p] for p in directory.parents if p in roots), None)
+
     candidates = {name: {} for name in selected}
     includes = {}
     for trace in traces:
@@ -234,7 +254,7 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
                     includes.setdefault(files[-1], set()).add(path)
                 files.append(path)
             parent = stack[-1]
-            owner = next((roots[p] for p in path.parents if p in roots), None)
+            owner = owner_for(path.parent)
             # Keep the consumer through intermediary generated and unmapped headers.
             stack.append(owner or parent)
             if owner and (not parent or owner in deps[parent]):

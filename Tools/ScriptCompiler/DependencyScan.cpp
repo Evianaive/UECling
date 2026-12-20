@@ -199,6 +199,7 @@ struct Evidence {
   int64_t Terminator = 0;
   llvm::json::Array Macros;
   llvm::json::Array UndefinedAtEnd;
+  llvm::json::Array Forbidden;
   llvm::json::Array Numbers;
 
   void check(llvm::StringRef Name) {
@@ -276,6 +277,23 @@ class DiscoveryAction final : public PreprocessOnlyAction {
           Info->UndefinedAtEnd.emplace_back(Name.str());
         // The CompilerInstance and its IdentifierTable die before the reply.
         Info->Macros.emplace_back(Name.str());
+      }
+      // GCC poison is a property of the identifier, not the macro. It can
+      // be set by an expanded pragma and outlive #undef. Never exempt these
+      // names when checking a new statement at the end of the source.
+      if (Info->Closed) {
+        for (const auto &Entry : PP.getIdentifierTable()) {
+          const IdentifierInfo *II = Entry.second;
+          if (!II || !II->isPoisoned())
+            continue;
+          auto Name = II->getName();
+          NameBytes += Name.size();
+          if (Info->Forbidden.size() >= 65536 || NameBytes > 1024 * 1024) {
+            Info->Closed = false;
+            break;
+          }
+          Info->Forbidden.emplace_back(Name.str());
+        }
       }
     }
   }
@@ -359,6 +377,7 @@ int RunDependencyScanSession() {
     if (Success && Prove)
       Result["proof"] = llvm::json::Object{{"closed", Info.Closed}, {"macros", std::move(Info.Macros)},
                                            {"undefined_at_end", std::move(Info.UndefinedAtEnd)},
+                                           {"forbidden", std::move(Info.Forbidden)},
                                            {"terminator", Info.Terminator}, {"numbers", std::move(Info.Numbers)}};
     llvm::outs() << llvm::json::Value(std::move(Result)) << '\n';
     llvm::outs().flush();

@@ -30,6 +30,26 @@ class ScanServiceTests(unittest.TestCase):
         self.build = SimpleNamespace(native_search=self.search, header_prefixes=(str(self.native) + os.sep,),
                                      inventories={self.native: "digest"}, cache=self.cache)
 
+    def test_native_probes_stay_on_bootstrap_roots_only_in_current_job(self):
+        self.search.records[self.key] = ({}, ("digest", set()))
+        self.build.scan_executable = self.native / "Worker.exe"
+        self.build.directory, self.build.global_inputs = self.scripts, []
+        self.build.file_hash = self.build.snapshot = lambda value: "test"
+        response = self.cache / "entries.rsp"
+        with ScanPool() as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            sessions.run = lambda identity, snapshot, *args: snapshot
+            sessions.advance(self.build)
+            before = native_snapshot(self.build)
+            extra = self.native / "Extra"
+            self.build.header_prefixes += (str(extra) + os.sep,)
+            self.build.inventories[extra] = "extra"
+            self.search.records[extra, self.cache] = ({}, ("extra", set()))
+            self.assertNotEqual(native_snapshot(self.build), before)
+            self.assertEqual(sessions.submit(pool, self.build, response, None).result(), before)
+            self.search.begin()
+            self.search.records.update(self.search.old)
+            self.assertEqual(sessions.submit(pool, self.build, response, None).result(), native_snapshot(self.build))
+
     def test_only_covered_namespaces_can_reuse_entries(self):
         self.assertIsNone(native_snapshot(self.build))
         self.search.records[self.key] = ({}, ("digest", set()))
@@ -101,6 +121,51 @@ class ScanServiceTests(unittest.TestCase):
             note = pool.run(("companion",), None, self.build, response, log)
         self.assertIn("mismatch", note)
         self.assertEqual(log.read_text(), "original")
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_CLONE_WORKER"),
+                         "Set the Win64 Worker pair for the integration test")
+    def test_body_changes_require_proof_and_respect_forbidden_names(self):
+        from BuildIncremental import locked_cache
+        from ResolveUeModules import scan_entries
+
+        plan = dict(version=1, directory="Scripts", cache="../Cache", worker=os.environ["UECLING_TEST_WORKER"])
+        node = dict(id="Main", source="Main.cpp", arguments=["-std=c++20"])
+        main = self.scripts / "Main.cpp"
+        (self.scripts / "Rules.h").write_text(
+            "#define TWO(a,b) a+b\n#define Old replaced\n#undef Old\n#pragma GCC poison Old\n")
+        with ScanPool() as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            def scan(body, managed=True):
+                main.write_text('#include "Rules.h"\n' + body + "\n")
+                messages = []
+                build = Build(self.root / "plan.json", plan, None, messages.append)
+                if managed:
+                    self.search.begin()
+                    build.native_search = self.search
+                    build.scan_pool = sessions
+                    build.scan_executable = Path(os.environ["UECLING_TEST_CLONE_WORKER"])
+                    build.submit_dependency_scan = lambda jobs, rsp, log, proof, one_shot: sessions.submit(
+                        jobs, build, rsp, log, proof)
+                with locked_cache(build.cache):
+                    result = scan_entries(build, node, build.cache, True, write_response, dependency_names,
+                                          pool if managed else None)
+                    if callable(result):
+                        result = result()
+                    self.assertEqual({Path(s).name for s in dependency_names(result["dependencies"])},
+                                     {"Main.cpp", "Rules.h"})
+                return "reused include-scan-Main" in messages
+
+            self.assertFalse(scan("int first;"))
+            self.assertTrue(scan("int next;"))
+            self.assertTrue(scan("int first;\nint other;"))
+            for body in ("int Old;", "int first;\nint Old;", "int y=TWO(1);"):
+                with self.assertRaises(ValueError):
+                    scan(body)
+            self.assertTrue(scan("int first;"))
+            self.assertFalse(scan("int first;", managed=False))
+            self.assertTrue(scan("int first;", managed=False))
+            self.assertFalse(scan("int next;", managed=False))
+            with self.assertRaises(ValueError):
+                scan("int y=TWO(1);", managed=False)
 
     @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_CLONE_WORKER"),
                          "Set the Win64 Worker pair for the integration test")
