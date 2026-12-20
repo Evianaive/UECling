@@ -429,7 +429,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 		"    int32 Adjust(TOptional<int32> Value) const\n    {\n        return Value.Get(0) * 2;\n    }\n\n"
 		"    UFUNCTION(BlueprintCallable, Category=\"Combat|Score\", meta=(DisplayName=\"Score, \\\"Alpha\\\"\", "
 		"ToolTip=\"https://example.org/score\", Tag, Custom=\"x,y=z\"))\n"
-		"    int32 Score(int32 Base, FString& Label, const TArray<int32>& Values, UPARAM(ref) int32& Total, int32 Extra = 3)\n"
+		"    int32 Score(int32 Base, FString& Label, const TArray<double>& Values, UPARAM(ref) int32& Total, int32 Extra = 3)\n"
 		"    {\n        Label = TEXT(\"Score\");\n        Total += Adjust(Base) + Values.Num();\n        return Total + Extra;\n    }\n};\n");
 	V->Code->SetText(FText::FromString(Source));
 	V->SwitchTo(EView::Members);
@@ -492,6 +492,8 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	if (!V->MethodForm) return false;
 	V->MethodForm->Model->Entry()->MetaData.ToolTip = INVTEXT("Discard me");
 	V->MethodForm->AddMetadata({TEXT("DiscardMe"), TEXT("value")});
+	V->MethodForm->AddParameterMetadata(V->MethodForm->Model->Entry()->UserDefinedPins[1], {TEXT("DiscardMe"), TEXT("value")});
+	V->MethodForm->Model->SetPrecision(V->MethodForm->Model->Entry()->UserDefinedPins[1], false, UEdGraphSchema_K2::PC_Float);
 	V->CancelSignature();
 	TestEqual(TEXT("Cancel discards pin and metadata edits together"), BP->MethodDraft, BodyEdit);
 	V->EditSignature(false);
@@ -502,6 +504,16 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	Start->MetaData.ToolTip = INVTEXT("Scoring\nBonus");
 	Start->MetaData.Keywords = INVTEXT("combat score");
 	Start->UserDefinedPins.Last()->PinDefaultValue = TEXT("7");
+	const auto ValuesPin = Start->UserDefinedPins[1];
+	const auto TotalPin = Start->UserDefinedPins[2];
+	const auto LabelPin = Form->Model->Result()->UserDefinedPins[0];
+	Form->Page = 3;
+	if (!TestTrue(TEXT("Change array element precision without changing const reference"),
+		Form->Model->SetPrecision(ValuesPin, false, UEdGraphSchema_K2::PC_Float))) return false;
+	Form->AddParameterMetadata(ValuesPin, {TEXT("DisplayName"), TEXT("Samples")});
+	Form->AddParameterMetadata(TotalPin, {TEXT("DisplayName"), TEXT("Running score")});
+	Form->AddParameterMetadata(LabelPin, {TEXT("ToolTip"), TEXT("Final label")});
+	if (!Shot(TEXT("Parameters.png"))) return false;
 	Form->Page = 1;
 	Form->AddMetadata({TEXT("AdvancedDisplay"), TEXT("Extra")});
 	if (!Shot(TEXT("Metadata.png"))) return false;
@@ -514,18 +526,24 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	Form->RebuildMetadata();
 	V->AddMember();
 	if (!Good() || !TestTrue(TEXT("Native inspector and extended metadata combined"), BP->MethodDraft.Contains(TEXT("int32 Extra = 7")) &&
+		BP->MethodDraft.Contains(TEXT("UPARAM(meta=(DisplayName=\"Samples\")) const TArray<float>& Values")) &&
+		BP->MethodDraft.Contains(TEXT("UPARAM(ref, meta=(DisplayName=\"Running score\")) int32& Total")) &&
+		BP->MethodDraft.Contains(TEXT("UPARAM(meta=(ToolTip=\"Final label\")) FString& Label")) &&
 		BP->MethodDraft.Contains(TEXT("ToolTip=\"Scoring\\nBonus\"")) && BP->MethodDraft.Contains(TEXT("AdvancedDisplay=\"Extra\"")) &&
 		BP->MethodDraft.Contains(TEXT("DisplayName=\"Score, \\\"Alpha\\\"\"")) && BP->MethodDraft.Contains(TEXT("Tag,")) && BP->MethodDraft.Contains(TEXT("Custom=\"x,y=z\"")) &&
 		BP->MethodDraft.Contains(TEXT("return Value.Get(0) * 3;")) && BP->MethodDraft.Contains(TEXT("Total += Adjust(Base)")))) return false;
 	V->SwitchTo(EView::Text);
 	if (!Shot(TEXT("BothMethods.png"))) return false;
-	const FString Final = BP->MethodDraft.Replace(TEXT("combat score"), TEXT("changed in source"));
+	const FString Final = BP->MethodDraft.Replace(TEXT("combat score"), TEXT("changed in source"))
+		.Replace(TEXT("Running score"), TEXT("Points"));
 	V->Code->SetText(FText::FromString(Final));
 	V->SwitchTo(EView::Members);
 	V->Selected = TEXT("Score");
 	V->EditSignature(false);
 	if (!V->MethodForm || !TestTrue(TEXT("Source metadata returned to Kismet"),
-		V->MethodForm->Model->Entry()->MetaData.Keywords.ToString() == TEXT("changed in source"))) return false;
+		V->MethodForm->Model->Entry()->MetaData.Keywords.ToString() == TEXT("changed in source") &&
+		V->MethodForm->Model->MetadataFor(V->MethodForm->Model->Entry()->UserDefinedPins[2]).Num() == 1 &&
+		V->MethodForm->Model->MetadataFor(V->MethodForm->Model->Entry()->UserDefinedPins[2])[0]->Value == TEXT("Points"))) return false;
 	V->AddMember();
 	if (!Good() || !TestEqual(TEXT("Second no-op round trip"), BP->MethodDraft, Final)) return false;
 	V->Compile();
@@ -535,6 +553,13 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	TestEqual(TEXT("Source keyword reached the UFunction"), Function->GetMetaData(TEXT("Keywords")), FString(TEXT("changed in source")));
 	TestNull(TEXT("The helper is absent from reflection"), BP->GeneratedClass->FindFunctionByName(TEXT("Adjust")));
 	const FProperty* Extra = FindFProperty<FProperty>(Function, TEXT("Extra"));
+	const auto* Total = FindFProperty<FIntProperty>(Function, TEXT("Total"));
+	const auto* Values = FindFProperty<FArrayProperty>(Function, TEXT("Values"));
+	const auto* Label = FindFProperty<FStrProperty>(Function, TEXT("Label"));
+	if (!TestTrue(TEXT("Per-parameter metadata survives UI and source changes"),
+		Total && Total->GetMetaData(TEXT("DisplayName")) == TEXT("Points") && Total->HasAnyPropertyFlags(CPF_ReferenceParm) &&
+		Values && CastField<FFloatProperty>(Values->Inner) && Values->GetMetaData(TEXT("DisplayName")) == TEXT("Samples") &&
+		Label && Label->GetMetaData(TEXT("ToolTip")) == TEXT("Final label"))) return false;
 	FString Default;
 	return TestTrue(TEXT("Default as resolved by an actual K2 call node"), Extra &&
 		UEdGraphSchema_K2::FindFunctionParameterDefaultValue(Function, Extra, Default)) &&

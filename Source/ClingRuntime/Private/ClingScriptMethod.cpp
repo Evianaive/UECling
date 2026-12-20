@@ -277,6 +277,36 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	};
 	Candidate.Interfaces = Program.Interfaces;
 	FString Interfaces, Conversions;
+	// Only native peer results use this ABI. A Blueprint frame already supplies
+	// a live value. The v2 layout export prevents attaching an old cell DLL.
+	const bool bHasPeers = !Program.Interfaces.IsEmpty();
+	if (bHasPeers || Program.Methods.ContainsByPredicate([](const auto& M)
+		{ return M.IsCppOnly() && M.HasCallFrame() && M.HasReturn(); }))
+	{
+		Interfaces += TEXT("\nstruct FClingPeerSlot { void* Storage; void* Value; };\n");
+	}
+	if (bHasPeers)
+	{
+		// The dispatch callback has already recorded a failure if a value is
+		// missing. Unwind inside this cell, never through the host or another DLL.
+		Interfaces += TEXT("struct FClingMissingResult final {};\n")
+			TEXT("template<class T> struct TClingPeerResult final {\n")
+			TEXT("    alignas(T) unsigned char Storage[sizeof(T)];\n")
+			TEXT("    FClingPeerSlot Slot{Storage, nullptr};\n")
+			TEXT("    TClingPeerResult() = default;\n")
+			TEXT("    TClingPeerResult(const TClingPeerResult&) = delete;\n")
+			TEXT("    TClingPeerResult& operator=(const TClingPeerResult&) = delete;\n")
+			TEXT("    ~TClingPeerResult() { if (Slot.Value) static_cast<T*>(Slot.Value)->~T(); }\n")
+			TEXT("    T Take() {\n")
+			TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n")
+			TEXT("        if (!Slot.Value) throw FClingMissingResult{};\n")
+			TEXT("        return static_cast<T&&>(*static_cast<T*>(Slot.Value));\n")
+			TEXT("#else\n")
+			TEXT("        static_assert(sizeof(T) == 0, \"Cross-script native value returns require exception support in this cell. Use an output parameter.\");\n")
+			TEXT("#endif\n")
+			TEXT("    }\n")
+			TEXT("};\n");
+	}
 	if (!Program.Interfaces.IsEmpty())
 	{
 		Interfaces += TEXT("\nstruct FClingPeer { UObject* Object; void** Fields; void* Context; void (*Dispatch)(void*, unsigned, void**, void*); };\n");
@@ -341,7 +371,8 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		const FString Symbol = TEXT("UEClingMethod_") + Method.Name;
 		Exports += FString::Printf(TEXT(
 			"extern \"C\" __declspec(dllexport) void %s(UObject* Object, void** Fields, void** Args, void* Result) {\n"
-			"    FClingMethodView View{{Object%s}, Object%s};\n    "), *Symbol, *Init, *Init);
+			"%s    FClingMethodView View{{Object%s}, Object%s};\n    "), *Symbol,
+			bHasPeers ? TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    try {\n#endif\n") : TEXT(""), *Init, *Init);
 		for (int32 I = 0; I < Method.Parameters.Num(); ++I)
 		{
 			const auto& Param = Method.Parameters[I];
@@ -353,8 +384,11 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		}
 		const bool bNativeResult = Method.IsCppOnly() && Method.HasReturn();
 		if (bNativeResult)
-			Exports += TEXT("[&]<class ClingReturnType>() {\n        if constexpr (std::is_move_assignable_v<ClingReturnType>) ")
-				TEXT("*static_cast<ClingReturnType*>(Result) = ");
+		{
+			Exports += TEXT("using ClingReturnType = ") + Method.Type + TEXT(";\n")
+				TEXT("    auto* Slot = static_cast<FClingPeerSlot*>(Result);\n")
+				TEXT("    Slot->Value = ::new (Slot->Storage) ClingReturnType(");
+		}
 		else if (Method.HasReturn()) Exports += TEXT("*static_cast<") + Method.Type + TEXT("*>(Result) = ");
 		Exports += TEXT("View.") + Method.Name + TEXT("(");
 		for (int32 I = 0; I < Method.Parameters.Num(); ++I)
@@ -367,11 +401,13 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 				Exports += FString::Printf(TEXT("MoveTempIfPossible(*static_cast<%s*>(Args[%d]))"), *Param.Type, I);
 			else Exports += FString::Printf(TEXT("*static_cast<%s*>(Args[%d])"), *Param.Type, I);
 		}
-		if (bNativeResult) Exports += TEXT(");\n    }.template operator()<") + Method.Type + TEXT(">(");
-		Exports += TEXT(");\n}\n");
+		Exports += bNativeResult ? TEXT("));\n") : TEXT(");\n");
+		if (bHasPeers)
+			Exports += TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    } catch (const FClingMissingResult&) { return; }\n#endif\n");
+		Exports += TEXT("}\n");
 	}
 	Code += Writable + TEXT("};\n") + Conversions + Exports;
-	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethodLayout(unsigned* P) {\n");
+	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethodLayout_V2(unsigned* P) {\n");
 	for (const FString& Type : Types)
 	{
 		Code += FString::Printf(TEXT("    *P++ = sizeof(%s); *P++ = alignof(%s);\n"), *Type, *Type);
@@ -401,7 +437,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	}
 	// The external session keeps published DLLs mapped for the Editor lifetime.
 	using FQueryLayout = void (*)(uint32*);
-	const auto Query = reinterpret_cast<FQueryLayout>(Session.GetArtifactExport(TEXT("UEClingMethodLayout")));
+	const auto Query = reinterpret_cast<FQueryLayout>(Session.GetArtifactExport(TEXT("UEClingMethodLayout_V2")));
 	if (!Query)
 	{
 		Error = TEXT("Missing Script Blueprint type layout information.");
@@ -586,7 +622,7 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 			}
 		}
 		if (!Target || !Target->Invoke || Method.IsCppOnly() || Target->Signature.IsCppOnly() ||
-			!Method.Declaration().Equals(Target->Signature.Declaration(), ESearchCase::CaseSensitive) ||
+			!Method.Declaration(false, false).Equals(Target->Signature.Declaration(false, false), ESearchCase::CaseSensitive) ||
 			!Function || Function->GetOuterUClass() != GeneratedClass ||
 			!ClingScriptMethod::CheckFunction(Caller, Method, Function, Error))
 		{

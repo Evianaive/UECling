@@ -14,6 +14,14 @@ bool KeyIs(const FString& Key, const TCHAR* Expected)
 {
 	return Key.Equals(Expected, ESearchCase::IgnoreCase);
 }
+
+bool IsKey(const FString& Key)
+{
+	if (Key.IsEmpty() || Key.Len() >= NAME_SIZE || FChar::IsDigit(Key[0])) return false;
+	for (const TCHAR Ch : Key)
+		if (Ch != '_' && !FChar::IsAlnum(Ch)) return false;
+	return true;
+}
 }
 
 bool IsInspectorKey(const FString& Key)
@@ -52,21 +60,35 @@ bool Validate(const FClingMethodSignature& Method, FString& Error)
 	};
 	for (const auto& P : Method.Parameters)
 	{
+		TSet<FName> ParameterKeys;
+		for (const auto& Item : P.Metadata)
+		{
+			if (!IsKey(Item.Key)) return Reject(TEXT("Invalid metadata key on ") + P.Name + TEXT(": ") + Item.Key);
+			const FName ParameterKey(*Item.Key);
+			if (ParameterKey.IsNone() || ParameterKeys.Contains(ParameterKey))
+				return Reject(TEXT("Duplicate or reserved metadata key on ") + P.Name + TEXT(": ") + Item.Key);
+			ParameterKeys.Add(ParameterKey);
+			if (Reserved.Contains(ParameterKey) || Item.Key.StartsWith(TEXT("CPP_Default_")) ||
+				ParameterKey == TEXT("ref") || ParameterKey == TEXT("const") || ParameterKey == TEXT("out") ||
+				ParameterKey == TEXT("ReturnDisplayName"))
+				return Reject(TEXT("Use the signature controls for ") + P.Name + TEXT(": ") + Item.Key);
+			if ((ParameterKey == TEXT("DisplayName") || ParameterKey == TEXT("ToolTip")) &&
+				(Item.bFlag || Item.Value.TrimStartAndEnd().IsEmpty()))
+				return Reject(TEXT("Enter a value for ") + P.Name + TEXT(".") + Item.Key);
+		}
 		if (!WritesInputMetadata(P)) continue;
 		const FName Key(*P.Name);
 		if (Reserved.Contains(Key) || P.Name.StartsWith(TEXT("CPP_Default_")) || IsInspectorKey(P.Name) ||
 			Key == TEXT("WorldContext") || Key == TEXT("AutoCreateRefTerm") || Key == TEXT("AdvancedDisplay") ||
-			Key == TEXT("DefaultToSelf") || Key == TEXT("HidePin") || Key == TEXT("InternalUseParam"))
+			Key == TEXT("DefaultToSelf") || Key == TEXT("HidePin") || Key == TEXT("InternalUseParam") ||
+			Key == TEXT("ReturnDisplayName"))
 			return Reject(TEXT("Input pin name conflicts with UFunction metadata: ") + P.Name);
 	}
 
 	TSet<FName> Keys;
 	for (const auto& Item : Method.Metadata)
 	{
-		if (Item.Key.IsEmpty() || Item.Key.Len() >= NAME_SIZE || FChar::IsDigit(Item.Key[0]))
-			return Reject(TEXT("Enter an identifier for each metadata key."));
-		for (const TCHAR Ch : Item.Key)
-			if (Ch != '_' && !FChar::IsAlnum(Ch)) return Reject(TEXT("Invalid metadata key: ") + Item.Key);
+		if (!IsKey(Item.Key)) return Reject(TEXT("Invalid metadata key: ") + Item.Key);
 		const FName Key(*Item.Key);
 		if (Key.IsNone() || Keys.Contains(Key)) return Reject(TEXT("Duplicate or reserved metadata key: ") + Item.Key);
 		Keys.Add(Key);
@@ -82,9 +104,11 @@ bool Validate(const FClingMethodSignature& Method, FString& Error)
 		{
 			if (!Flag(Item)) return Reject(TEXT("Use the bare flag or remove it: ") + Item.Key);
 		}
-		else if (IsInspectorKey(Item.Key) || Key == TEXT("DisplayName"))
+		else if (IsInspectorKey(Item.Key) || Key == TEXT("DisplayName") || Key == TEXT("ReturnDisplayName"))
 		{
 			if (Item.bFlag || Item.Value.TrimStartAndEnd().IsEmpty()) return Reject(TEXT("Enter a value for ") + Item.Key);
+			if (Key == TEXT("ReturnDisplayName") && !Method.HasReturn())
+				return Reject(TEXT("ReturnDisplayName requires a return value."));
 		}
 		if (Key == TEXT("WorldContext") || Key == TEXT("DefaultToSelf") || Key == TEXT("HidePin") ||
 			Key == TEXT("InternalUseParam") || Key == TEXT("AdvancedDisplay") || Key == TEXT("AutoCreateRefTerm"))

@@ -82,9 +82,10 @@ void SClingMethodForm::Construct(const FArguments& Args)
 			[
 				SNew(SSegmentedControl<int32>)
 				.Value_Lambda([this] { return Page; })
-				.OnValueChanged_Lambda([this](int32 Value) { Page = Value; })
-				.UniformPadding(FMargin(14, 4))
+				.OnValueChanged_Lambda([this](int32 Value) { Page = Value; if (Page == 3) RebuildParameters(); })
+				.UniformPadding(FMargin(10, 4))
 				+ SSegmentedControl<int32>::Slot(0).Text(LOCTEXT("Details", "Signature"))
+				+ SSegmentedControl<int32>::Slot(3).Text(LOCTEXT("Parameters", "Parameters & precision"))
 				+ SSegmentedControl<int32>::Slot(1).Text(LOCTEXT("Metadata", "Metadata"))
 				+ SSegmentedControl<int32>::Slot(2).Text(LOCTEXT("Preview", "C++ preview"))
 			]
@@ -127,6 +128,16 @@ void SClingMethodForm::Construct(const FArguments& Args)
 					SNew(SScrollBox)
 					+ SScrollBox::Slot().Padding(10)
 					[SNew(STextBlock).AutoWrapText(true).Font(FAppStyle::GetFontStyle("MonoFont")).Text(this, &SClingMethodForm::Preview)]
+				]
+				+ SWidgetSwitcher::Slot()
+				[
+					SNew(SScrollBox)
+					+ SScrollBox::Slot().Padding(4, 6, 4, 12)
+					[
+						SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("PrecisionHelp",
+							"Set reference and const in Signature. Choose the C++ precision here. Changing precision also changes the Blueprint pin type."))
+					]
+					+ SScrollBox::Slot()[SAssignNew(ParameterRows, SVerticalBox)]
 				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 8, 0, 0)
@@ -180,7 +191,7 @@ TSharedRef<SWidget> SClingMethodForm::MetadataPanel()
 			SNew(SComboButton).OnGetMenuContent_Lambda([this]
 			{
 				FMenuBuilder Menu(true, nullptr);
-				for (const TCHAR* Key : { TEXT("DisplayName"), TEXT("AdvancedDisplay"), TEXT("WorldContext"),
+				for (const TCHAR* Key : { TEXT("DisplayName"), TEXT("ReturnDisplayName"), TEXT("AdvancedDisplay"), TEXT("WorldContext"),
 					TEXT("DefaultToSelf"), TEXT("AutoCreateRefTerm"), TEXT("HidePin"), TEXT("DevelopmentOnly") })
 				{
 					if (Custom.ContainsByPredicate([Key](const auto& Item){ return Item->Key.Equals(Key, ESearchCase::IgnoreCase); })) continue;
@@ -212,35 +223,164 @@ void SClingMethodForm::RebuildMetadata()
 		Rows->AddSlot().AutoHeight().Padding(6, 8)
 		[SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground()).Text(LOCTEXT("Empty", "No additional metadata"))];
 	}
-	for (const auto& Item : Custom)
-	{
-		Rows->AddSlot().AutoHeight().Padding(4, 4)
+	for (const auto& Item : Custom) Rows->AddSlot().AutoHeight().Padding(4, 4)[MetadataRow(Item)];
+}
+
+TSharedRef<SWidget> SClingMethodForm::MetadataRow(TSharedPtr<FClingFunctionMeta> Item, TSharedPtr<FUserPinInfo> Pin)
+{
+	return SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1)
 		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SEditableTextBox).Text(FText::FromString(Item->Key)).HintText(LOCTEXT("Key", "Key"))
-				.OnTextChanged_Lambda([Item](const FText& Value){ Item->Key = Value.ToString(); })
-			]
-			+ SHorizontalBox::Slot().FillWidth(1.5f).Padding(8, 0)
-			[
-				SNew(SEditableTextBox).Text(FText::FromString(Item->Value)).HintText(LOCTEXT("Value", "Value"))
-				.IsEnabled_Lambda([Item] { return !Item->bFlag; })
-				.OnTextChanged_Lambda([Item](const FText& Value){ Item->Value = Value.ToString(); })
-			]
-			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-			[
-				SNew(SCheckBox).IsChecked(Item->bFlag ? ECheckBoxState::Checked : ECheckBoxState::Unchecked)
-				.OnCheckStateChanged_Lambda([Item](ECheckBoxState V){ Item->bFlag = V == ECheckBoxState::Checked; })
-				[SNew(STextBlock).Text(LOCTEXT("Flag", "Flag"))]
-			]
-			+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
-			[
-				SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton").Text(INVTEXT("×"))
-				.ToolTipText(LOCTEXT("RemoveMeta", "Remove this metadata entry"))
-				.OnClicked_Lambda([this, Item]{ Custom.Remove(Item); RebuildMetadata(); return FReply::Handled(); })
-			]
+			SNew(SEditableTextBox).Text(FText::FromString(Item->Key)).HintText(LOCTEXT("Key", "Key"))
+			.OnTextChanged_Lambda([Item](const FText& Value){ Item->Key = Value.ToString(); })
+		]
+		+ SHorizontalBox::Slot().FillWidth(1.5f).Padding(8, 0)
+		[
+			SNew(SEditableTextBox).Text(FText::FromString(Item->Value)).HintText(LOCTEXT("Value", "Value"))
+			.IsEnabled_Lambda([Item] { return !Item->bFlag; })
+			.OnTextChanged_Lambda([Item](const FText& Value){ Item->Value = Value.ToString(); })
+		]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+		[
+			SNew(SCheckBox).IsChecked(Item->bFlag ? ECheckBoxState::Checked : ECheckBoxState::Unchecked)
+			.OnCheckStateChanged_Lambda([Item](ECheckBoxState V){ Item->bFlag = V == ECheckBoxState::Checked; })
+			[SNew(STextBlock).Text(LOCTEXT("Flag", "Flag"))]
+		]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+		[
+			SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton").Text(INVTEXT("×"))
+			.ToolTipText(LOCTEXT("RemoveMeta", "Remove this metadata entry"))
+			.OnClicked_Lambda([this, Item, Pin]
+			{
+				if (Pin)
+				{
+					Model->MetadataFor(Pin).Remove(Item);
+					RebuildParameters();
+				}
+				else
+				{
+					Custom.Remove(Item);
+					RebuildMetadata();
+				}
+				return FReply::Handled();
+			})
 		];
+}
+
+void SClingMethodForm::AddParameterMetadata(TSharedPtr<FUserPinInfo> Pin, FClingFunctionMeta Item)
+{
+	Model->MetadataFor(Pin).Add(MakeShared<FClingFunctionMeta>(MoveTemp(Item)));
+	RebuildParameters();
+}
+
+TSharedRef<SWidget> SClingMethodForm::PrecisionPicker(TSharedPtr<FUserPinInfo> Pin, bool bMapValue)
+{
+	using K2 = UEdGraphSchema_K2;
+	const auto& Type = Pin->PinType;
+	const FText Label = bMapValue ? LOCTEXT("MapValue", "Value") :
+		Type.IsMap() ? LOCTEXT("MapKey", "Key") :
+		Type.IsContainer() ? LOCTEXT("Element", "Element") : LOCTEXT("Precision", "Precision");
+	return SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+		[SNew(STextBlock).Text(Label)]
+		+ SHorizontalBox::Slot().AutoWidth()
+		[
+			SNew(SSegmentedControl<FName>)
+			.Value_Lambda([Pin, bMapValue]
+			{
+				return bMapValue ? Pin->PinType.PinValueType.TerminalSubCategory : Pin->PinType.PinSubCategory;
+			})
+			.OnValueChanged_Lambda([this, Pin, bMapValue](FName Value)
+			{
+				if (Model->SetPrecision(Pin, bMapValue, Value)) RebuildParameters();
+			})
+			.UniformPadding(FMargin(12, 3))
+			+ SSegmentedControl<FName>::Slot(K2::PC_Float).Text(LOCTEXT("Float", "float (32-bit)"))
+			+ SSegmentedControl<FName>::Slot(K2::PC_Double).Text(LOCTEXT("Double", "double (64-bit)"))
+		];
+}
+
+void SClingMethodForm::RebuildParameters()
+{
+	using K2 = UEdGraphSchema_K2;
+	ParameterRows->ClearChildren();
+	FClingMethodSignature Current;
+	FString Reason;
+	const bool bValid = Model->Read(Current, Reason);
+	if (!bValid)
+		ParameterRows->AddSlot().AutoHeight().Padding(4, 6)
+			[SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(Reason))];
+	auto List = [this, &Current, bValid](UK2Node_EditablePinBase* Node, bool bOutput)
+	{
+		if (!Node) return;
+		for (const auto& Pin : Node->UserDefinedPins)
+		{
+			if (!Pin) continue;
+			const bool bReturn = bOutput && Pin->PinName == K2::PN_ReturnValue;
+			const FText Kind = bReturn ? LOCTEXT("Result", "Return") :
+				bOutput ? LOCTEXT("Output", "Output") : LOCTEXT("Input", "Input");
+			FString Cpp = Pin->PinName.ToString();
+			if (bValid)
+			{
+				if (bReturn) Cpp = Current.Type;
+				else if (const auto* Param = Current.Parameters.FindByPredicate([&](const auto& P) { return P.Name == Cpp; }))
+					Cpp = Param->Declaration(true);
+			}
+			TSharedPtr<SHorizontalBox> Heading;
+			ParameterRows->AddSlot().AutoHeight().Padding(4, 10, 4, 4)
+			[
+				SAssignNew(Heading, SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+				[
+					SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold"))
+					.AutoWrapText(true).Text(FText::Format(LOCTEXT("Pin", "{0}  ·  {1}"), Kind, FText::FromString(Cpp)))
+				]
+			];
+			if (bReturn)
+			{
+				Heading->AddSlot().AutoWidth().VAlign(VAlign_Center)
+				[SNew(STextBlock).Text(LOCTEXT("ReturnLabel", "Metadata → ReturnDisplayName"))];
+			}
+			else
+			{
+				Heading->AddSlot().AutoWidth()
+				[
+					SNew(SComboButton).OnGetMenuContent_Lambda([this, Pin]
+					{
+						FMenuBuilder Menu(true, nullptr);
+						for (const TCHAR* Key : { TEXT("DisplayName"), TEXT("ToolTip"), TEXT("ClampMin"),
+							TEXT("ClampMax"), TEXT("UIMin"), TEXT("UIMax"), TEXT("Units") })
+						{
+							if (Model->MetadataFor(Pin).ContainsByPredicate([Key](const auto& M)
+								{ return M->Key.Equals(Key, ESearchCase::IgnoreCase); })) continue;
+							Menu.AddMenuEntry(FText::FromString(Key), FText(), FSlateIcon(),
+								FUIAction(FExecuteAction::CreateSP(this, &SClingMethodForm::AddParameterMetadata,
+									Pin, FClingFunctionMeta{Key, {}, false})));
+						}
+						Menu.AddMenuSeparator();
+						Menu.AddMenuEntry(LOCTEXT("Custom", "Custom key"), FText(), FSlateIcon(),
+							FUIAction(FExecuteAction::CreateSP(this, &SClingMethodForm::AddParameterMetadata, Pin, FClingFunctionMeta{})));
+						return Menu.MakeWidget();
+					})
+					.ButtonContent()[SNew(STextBlock).Text(LOCTEXT("AddParamMeta", "+ UPARAM"))]
+				];
+			}
+			const auto& Type = Pin->PinType;
+			if (Type.PinCategory == K2::PC_Real)
+				ParameterRows->AddSlot().AutoHeight().Padding(8, 4)[PrecisionPicker(Pin, false)];
+			if (Type.IsMap() && Type.PinValueType.TerminalCategory == K2::PC_Real)
+				ParameterRows->AddSlot().AutoHeight().Padding(8, 4)[PrecisionPicker(Pin, true)];
+			if (!bReturn)
+				for (const auto& Item : Model->MetadataFor(Pin))
+					ParameterRows->AddSlot().AutoHeight().Padding(8, 4)[MetadataRow(Item, Pin)];
+		}
+	};
+	List(Model->Entry(), false);
+	List(Model->Result(), true);
+	if (ParameterRows->NumSlots() == 0)
+	{
+		ParameterRows->AddSlot().AutoHeight().Padding(4, 8)
+			[SNew(STextBlock).Text(LOCTEXT("NoPins", "Add an input or output on the Signature tab."))];
 	}
 }
 

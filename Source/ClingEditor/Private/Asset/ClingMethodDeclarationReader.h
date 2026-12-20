@@ -46,7 +46,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		return Expect(TEXT("\""));
 	}
 
-	bool ReadMetadata(FClingMethodSignature& Method)
+	bool ReadMetadata(TArray<FClingFunctionMeta>& Items)
 	{
 		if (!Expect(TEXT("=")) || !Expect(TEXT("("))) return false;
 		if (Accept(TEXT(")"))) return true;
@@ -57,7 +57,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 			if (Item.Key.IsEmpty()) return Fail(TEXT("Expected a metadata key."));
 			Item.bFlag = !Accept(TEXT("="));
 			if (!Item.bFlag && !ReadValue(Item.Value)) return false;
-			Method.Metadata.Add(MoveTemp(Item));
+			Items.Add(MoveTemp(Item));
 		} while (Accept(TEXT(",")));
 		return Expect(TEXT(")"));
 	}
@@ -93,7 +93,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 			else if (Key == TEXT("BlueprintCosmetic")) Method.bCosmetic = true;
 			else if (Key == TEXT("meta"))
 			{
-				if (!ReadMetadata(Method)) return false;
+				if (!ReadMetadata(Method.Metadata)) return false;
 			}
 			else return Fail(TEXT("Unsupported UFUNCTION specifier: ") + Key);
 		} while (Accept(TEXT(",")));
@@ -160,6 +160,33 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 			Fail(TEXT("Unsupported or out-of-range default for ") + Param.Name + TEXT(". Use a matching input literal."));
 	}
 
+	bool ReadParameterSpecifiers(FClingMethodParameter& Param, bool& bInOut)
+	{
+		if (!Accept(TEXT("UPARAM"))) return true;
+		if (!Expect(TEXT("("))) return false;
+		TSet<FString> Seen;
+		do
+		{
+			const FString Key = Identifier();
+			if (Key.IsEmpty() || Seen.Contains(Key)) return Fail(TEXT("Missing or duplicate UPARAM specifier: ") + Key);
+			Seen.Add(Key);
+			if (Key == TEXT("ref")) bInOut = true;
+			else if (Key == TEXT("DisplayName"))
+			{
+				FClingFunctionMeta Item;
+				Item.Key = Key;
+				if (!Expect(TEXT("=")) || !ReadValue(Item.Value)) return false;
+				Param.Metadata.Add(MoveTemp(Item));
+			}
+			else if (Key == TEXT("meta"))
+			{
+				if (!ReadMetadata(Param.Metadata)) return false;
+			}
+			else return Fail(TEXT("Unsupported UPARAM specifier: ") + Key);
+		} while (Accept(TEXT(",")));
+		return Expect(TEXT(")"));
+	}
+
 	bool ReadParameters(FClingMethodSignature& Method)
 	{
 		if (!Expect(TEXT("("))) return false;
@@ -169,8 +196,8 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		do
 		{
 			FClingMethodParameter Param;
-			const bool bInOut = Accept(TEXT("UPARAM"));
-			if (bInOut && (!Expect(TEXT("(")) || !Expect(TEXT("ref")) || !Expect(TEXT(")")))) return false;
+			bool bInOut = false;
+			if (!ReadParameterSpecifiers(Param, bInOut)) return false;
 			const bool bConst = Accept(TEXT("const"));
 			if (!ReadType(Param.Type, false, &Param)) return false;
 			const bool bRef = Accept(TEXT("&"));

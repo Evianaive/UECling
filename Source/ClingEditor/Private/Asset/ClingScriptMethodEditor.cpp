@@ -136,15 +136,37 @@ static UEdGraph* FindGraph(const UClingScriptBlueprint& Asset, FName Name)
 
 static FString GraphSignature(const FClingMethodSignature& Method)
 {
-	return FString(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration() + TEXT(" | ");
+	return FString(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration(false, false) + TEXT(" | ");
 }
 
 static FString GraphDeclaration(const FClingMethodSignature& Method)
 {
 	// Preserve the existing graph stamp for assets authored without extended metadata.
-	const FString Stamp = GraphSignature(Method) + Method.Category;
-	return Method.Metadata.IsEmpty() && !Method.bCallInEditor && !Method.bExec && !Method.bAuthorityOnly && !Method.bCosmetic
-		? Stamp : Stamp + TEXT("\n") + Method.FunctionMacro();
+	FString Stamp = GraphSignature(Method) + Method.Category;
+	if (!Method.Metadata.IsEmpty() || Method.bCallInEditor || Method.bExec || Method.bAuthorityOnly || Method.bCosmetic)
+		Stamp += TEXT("\n") + Method.FunctionMacro();
+	if (Method.Parameters.ContainsByPredicate([](const auto& P) { return !P.Metadata.IsEmpty(); }))
+		Stamp += TEXT("\n") + Method.Declaration();
+	return Stamp;
+}
+
+static void StoreDeclaration(UK2Node_ClingMethodCall& Call, const FClingMethodSignature& Method)
+{
+	Call.Declaration = GraphDeclaration(Method);
+	Call.ParameterMetadata.Reset();
+	auto Store = [&](FName Parameter, FName Key, const FString& Value)
+	{
+		auto& Item = Call.ParameterMetadata.AddDefaulted_GetRef();
+		Item.Parameter = Parameter;
+		Item.Key = Key;
+		Item.Value = Value;
+	};
+	for (const auto& P : Method.Parameters)
+		for (const auto& Item : P.Metadata)
+			Store(FName(*P.Name), FName(*Item.Key), Item.bFlag ? FString(TEXT("true")) : Item.Value);
+	// Kismet represents a named result as an output pin on some UE versions.
+	if (const auto* Label = Method.FindMeta(TEXT("ReturnDisplayName")))
+		Store(K2::PN_ReturnValue, TEXT("DisplayName"), Label->Value);
 }
 
 static UK2Node_ClingMethodCall* MetadataChange(UEdGraph& Graph, const FClingMethodSignature& Method)
@@ -299,7 +321,7 @@ static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClin
 	FGraphNodeCreator<UK2Node_ClingMethodCall> Creator(Graph);
 	UK2Node_ClingMethodCall* Call = Creator.CreateNode();
 	Call->SetFromFunction(Bridge);
-	Call->Declaration = GraphDeclaration(Method);
+	StoreDeclaration(*Call, Method);
 	Call->ArgumentTypes = MoveTemp(TypesForCall);
 	Call->OutputFlags = MoveTemp(Outputs);
 	Call->NodePosX = Entry->NodePosX + 350;
@@ -349,16 +371,18 @@ bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSign
 				TArray<UK2Node_FunctionEntry*> Entries;
 				Graph->GetNodesOfClass(Entries);
 				auto* Entry = Entries[0];
-				Edits.RevertMetadata.Add([Entry, Call, Data = Entry->MetaData, Flags = Entry->GetExtraFlags(), Stamp = Call->Declaration]
+				Edits.RevertMetadata.Add([Entry, Call, Data = Entry->MetaData, Flags = Entry->GetExtraFlags(),
+					Stamp = Call->Declaration, PinMetadata = Call->ParameterMetadata]
 				{
 					Entry->MetaData = Data;
 					Entry->SetExtraFlags(Flags);
 					Call->Declaration = Stamp;
+					Call->ParameterMetadata = PinMetadata;
 				});
 				Entry->Modify();
 				Call->Modify();
 				ClingFunctionMetadata::Apply(*Entry, Method);
-				Call->Declaration = GraphDeclaration(Method);
+				StoreDeclaration(*Call, Method);
 				continue;
 			}
 			Graph->Modify();

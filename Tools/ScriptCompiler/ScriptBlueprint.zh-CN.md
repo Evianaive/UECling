@@ -86,7 +86,26 @@ double Scale(double Base, float Multiplier = 1.5f) const
 
 在 **C++ Source** 直接改方法声明、模板、默认值或函数体，切回 **Members** 即可看到新分组。反方向在表单修改一项后点 **Apply**，整类源码只更新相关部分。单纯打开和应用未变更的签名会保留原来的字面量、缩进和参数顺序。首次发布前可通过增删 `UFUNCTION` 改变分组。发布后移除原有蓝图函数的标记会被阻止，避免破坏已有引用。
 
-### 元数据
+### 参数精度和元数据
+
+在 **Signature** 里增加输入、输出和返回值，设置引用与只读选项。切到 **Parameters & precision** 可以为每个实数引脚选 **float (32-bit)** 或 **double (64-bit)**。数组和集合可选元素精度，映射分别选择键和值。已有的 C++ 声明保留原精度。修改精度会改变公开签名，已有调用方时需要先迁移调用方。
+
+在参数旁用 **+ UPARAM** 添加显示名、提示或自定义键。可写输入引用使用 `UPARAM(ref)`，其他可写引用是输出。返回值的显示名在 **Metadata** 页选 `ReturnDisplayName`。
+
+```cpp
+UFUNCTION(BlueprintCallable, meta=(ReturnDisplayName="Total"))
+double AddScore(
+    UPARAM(ref, meta=(DisplayName="Current score")) double& Score,
+    UPARAM(DisplayName="Bonus") float Extra = 1.5f)
+{
+    Score += Extra;
+    return Score;
+}
+```
+
+普通蓝图调用节点会显示参数标签。参数元数据写入生成类和骨架类中各自的 `FProperty`，只有实际读取该键的 UE 工具才会改变显示或行为。对有副作用的数组引用，请让调用方与被调用方的元素精度一致。
+
+### 函数元数据
 
 - 在 **Signature** 编辑 UE 原有的类别、描述、关键字、紧凑标题和弃用信息。在 **Metadata** 可设置 `BlueprintAuthorityOnly`、`BlueprintCosmetic`，从 **+ Metadata** 选择常用键或 **Custom key**，用右侧 × 删除。
 - `Flag` 表示只写键名，例如 `MyFlag`。不勾选时写键值，例如 `MyValue="1,2=3"`。空字符串与标志分开处理。值中的引号、反斜杠及换行会在声明中转义。
@@ -98,7 +117,9 @@ double Scale(double Base, float Multiplier = 1.5f) const
 
 同一资产内可使用方法模板、`auto`、`TOptional` 和普通 C++ 类型，声明与实现写在类中。当前一个成员名对应一个声明，不支持同名重载、手写虚函数和非反射成员变量。函数体可以直接访问本类字段。`const` 或蓝图纯函数只能直接调用可在只读视图执行的方法。
 
-跨资产调用使用具名的普通方法和显式类型。可传值、`const T&`、可写 `T&` 或另一脚本的临时指针，可以返回 `void` 或可默认构造并赋值的值类型。例子为 `Weapon->DamageFor(this, 21).GetValue()`。方法模板、静态方法、推导返回值、引用返回和无法安全表达的复杂声明仅供本类调用。只改实现时调用方可继续运行。修改被调用方的声明或类型后重新编译引用方。双方的原生类型及头文件必须一致，接口检查无法证明任意 C++ 类型的内部布局相同。
+跨资产调用使用具名的普通方法和显式类型。可传值、`const T&`、可写 `T&` 或另一脚本的临时指针。返回值支持 `void` 和能从右值构造、能析构的值类型，包括 `TSharedRef<T>` 和 `TUniquePtr<T>`。调用方提供对齐的存储，被调用方直接构造结果，取回后由调用方销毁临时值。跨脚本原生值返回依赖脚本编译器的 C++ 异常支持，未启用时请用输出引用。不能把它们声明为蓝图参数或非反射数据成员。
+
+例如 `Weapon->DamageFor(this, 21).GetValue()`。方法模板、静态方法、推导返回值、引用返回和无法安全表达的复杂声明仅供本类调用。只改实现时调用方可继续运行。修改被调用方的声明或类型后重新编译引用方。双方的原生类型及头文件必须一致，接口检查无法证明任意 C++ 类型的内部布局相同。
 
 ## 蓝图接口
 

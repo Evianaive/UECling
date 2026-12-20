@@ -20,6 +20,9 @@ public:
 	bool Read(FClingMethodSignature& Signature, FString& Error) const;
 	bool AddPin(FClingMethodParameter Param, FString& Error);
 	bool SetReturn(const FString& Type, FString& Error);
+	bool SetPrecision(const TSharedPtr<FUserPinInfo>& Info, bool bMapValue, FName Precision);
+	using FParameterEntries = TArray<TSharedPtr<FClingFunctionMeta>>;
+	FParameterEntries& MetadataFor(const TSharedPtr<FUserPinInfo>& Info) { return PinMetadata.FindOrAdd(Info); }
 	UK2Node_FunctionEntry* Entry() const;
 	UK2Node_FunctionResult* Result() const;
 	TSharedPtr<SKismetInspector> Inspector;
@@ -30,4 +33,6 @@ private:
 	TSharedPtr<SMyBlueprint> Context;
 	FClingMethodSignature Original;
 	TMap<TSharedPtr<FUserPinInfo>, FClingMethodParameter> InitialPins;
+	// Track the editor's pin object, not its editable name or its row index.
+	TMap<TSharedPtr<FUserPinInfo>, FParameterEntries> PinMetadata;
 };

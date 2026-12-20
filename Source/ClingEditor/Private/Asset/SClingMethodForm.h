@@ -6,6 +6,7 @@
 class SEditableTextBox;
 class SVerticalBox;
 class FClingSignatureGraph;
+struct FUserPinInfo;
 
 /** A transient Kismet signature editor. Only Apply can update the document. */
 class SClingMethodForm : public SCompoundWidget
@@ -35,6 +36,7 @@ private:
 	friend class FClingMethodKindsViewTest;
 	TSharedPtr<FClingSignatureGraph> Model;
 	TSharedPtr<SVerticalBox> Rows;
+	TSharedPtr<SVerticalBox> ParameterRows;
 	TArray<TSharedPtr<FClingFunctionMeta>> Custom;
 	FString InitError;
 	FString PendingError;
@@ -42,6 +44,10 @@ private:
 	bool bAuthorityOnly = false;
 	int32 Page = 0;
 	void RebuildMetadata();
+	void RebuildParameters();
+	void AddParameterMetadata(TSharedPtr<FUserPinInfo> Pin, FClingFunctionMeta Item);
+	TSharedRef<SWidget> MetadataRow(TSharedPtr<FClingFunctionMeta> Item, TSharedPtr<FUserPinInfo> Pin = nullptr);
+	TSharedRef<SWidget> PrecisionPicker(TSharedPtr<FUserPinInfo> Pin, bool bMapValue);
 	void AddMetadata(FClingFunctionMeta Item);
 	FText Preview() const;
 	TSharedRef<SWidget> MetadataPanel();

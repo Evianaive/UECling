@@ -14,6 +14,14 @@ enum class EClingParameterMode : uint8
 	InOut
 };
 
+// Keep spelling, order and the difference between a bare flag and an empty string.
+struct FClingFunctionMeta
+{
+	FString Key;
+	FString Value;
+	bool bFlag = false;
+};
+
 struct CLINGRUNTIME_API FClingMethodParameter
 {
 	FString Type;
@@ -23,18 +31,11 @@ struct CLINGRUNTIME_API FClingMethodParameter
 	FString PinDefault;
 	// Non-empty only for a borrowed Script Blueprint object input.
 	FString ScriptPath;
+	TArray<FClingFunctionMeta> Metadata;
 
 	bool IsOutput() const { return Mode == EClingParameterMode::Output; }
 	bool IsMutable() const { return IsOutput() || Mode == EClingParameterMode::InOut; }
-	FString Declaration(bool bNative) const;
-};
-
-// Keep spelling, order and the difference between a bare flag and an empty string.
-struct FClingFunctionMeta
-{
-	FString Key;
-	FString Value;
-	bool bFlag = false;
+	FString Declaration(bool bNative, bool bIncludeMetadata = true) const;
 };
 
 struct CLINGRUNTIME_API FClingMethodSignature
@@ -62,7 +63,7 @@ struct CLINGRUNTIME_API FClingMethodSignature
 
 	bool HasReturn() const { return Type != TEXT("void"); }
 	bool IsLegacy() const;
-	FString Declaration(bool bNative = false) const;
+	FString Declaration(bool bNative = false, bool bIncludeMetadata = true) const;
 	static FClingMethodSignature Legacy(const FString& Name);
 };
 

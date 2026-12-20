@@ -4,6 +4,23 @@
 #include "K2Node_CallFunction.h"
 #include "K2Node_ClingMethodCall.generated.h"
 
+/** K2's function metadata map has no parameter namespace. Keep the data on
+ *  the owning node so rebuilding a saved graph never needs the source parser. */
+USTRUCT()
+struct FClingPinMetadata
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FName Parameter;
+
+	UPROPERTY()
+	FName Key;
+
+	UPROPERTY()
+	FString Value;
+};
+
 /** Private implementation of a Script Blueprint function graph. Pin order
  *  follows the C++ declaration, including interleaved outputs, then return.
  *  Saving the types makes node reconstruction independent of a live Worker. */
@@ -21,6 +38,9 @@ public:
 
 	UPROPERTY()
 	FString Declaration;
+
+	UPROPERTY()
+	TArray<FClingPinMetadata> ParameterMetadata;
 
 	static FName ArgumentName(int32 Index);
 	virtual void AllocateDefaultPins() override;

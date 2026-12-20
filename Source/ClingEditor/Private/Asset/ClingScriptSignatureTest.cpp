@@ -19,6 +19,7 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
@@ -155,6 +156,17 @@ static UBlueprint* CreateCaller(UClingScriptBlueprint& Script, FString& Error)
 	auto* Self = Call->FindPin(K2::PN_Self);
 	auto* Input = Call->FindPin(TEXT("Base"));
 	auto* Return = Call->GetReturnValuePin();
+	if (const auto* P = FindFProperty<FProperty>(Method, TEXT("Base")); P && P->HasMetaData(TEXT("DisplayName")))
+	{
+		if (!Input || !Return || !Default ||
+			Input->PinFriendlyName.ToString() != P->GetMetaData(TEXT("DisplayName")) ||
+			Return->PinFriendlyName.ToString() != TEXT("Score total") ||
+			Input->PinType.PinSubCategory != K2::PC_Double || Default->PinType.PinSubCategory != K2::PC_Float)
+		{
+			Error = TEXT("The public K2 node lost its parameter labels or numeric precision.");
+			return nullptr;
+		}
+	}
 	if (!Target || !Base || !Output || !Default || !Self || !Input || !Return ||
 		!Call->IsNodePure() || !FMath::IsNearlyEqual(FCString::Atof(*Default->DefaultValue), 1.5f))
 	{
@@ -200,6 +212,9 @@ bool FClingPinRoundTripTest::RunTest(const FString&)
 		"\t\tFString Label = TEXT(\"Hero\"), bool Active = true, FRotator Rot = FRotator(10, 20, 30),\n"
 		"\t\tUObject* Target = nullptr) { }\n"
 		"\tUFUNCTION(BlueprintCallable)\n"
+		"\tdouble Precision(UPARAM(ref, DisplayName=\"Weights\", meta=(ToolTip=\"a,b\", Hint)) TArray<float>& Values,\n"
+		"\t\tUPARAM(meta=(DisplayName=\"Output\")) double& Out, TMap<double, float> Data, float Step = 1.5f) { return 0; }\n"
+		"\tUFUNCTION(BlueprintCallable)\n"
 		"\tvoid ByValue(TMap<FName, TObjectPtr<AActor>> Friends, int32& Count, TArray<FString> Messages) { }\n};\n"));
 	FClingScriptDocument Doc;
 	FString Error;
@@ -230,6 +245,33 @@ bool FClingPinRoundTripTest::RunTest(const FString&)
 		}
 		TestTrue(*FString::Printf(TEXT("Kismet no-op for %s"), *Member.Name),
 			Doc.WriteMethod(&Member, Copy).Equals(Source, ESearchCase::CaseSensitive));
+		if (Member.Name == TEXT("Precision"))
+		{
+			using K2 = UEdGraphSchema_K2;
+			auto& Inputs = Graph.Entry()->UserDefinedPins;
+			auto& Outputs = Graph.Result()->UserDefinedPins;
+			if (Inputs.Num() != 3 || Outputs.Num() != 2) return false;
+			const auto Values = Inputs[0], Map = Inputs[1], Step = Inputs[2];
+			if (!TestTrue(TEXT("Change real subtypes independently"), Graph.SetPrecision(Values, false, K2::PC_Double) &&
+				Graph.SetPrecision(Map, false, K2::PC_Float) && Graph.SetPrecision(Map, true, K2::PC_Double) &&
+				Graph.SetPrecision(Step, false, K2::PC_Double) && Graph.SetPrecision(Outputs[0], false, K2::PC_Float) &&
+				Graph.SetPrecision(Outputs[1], false, K2::PC_Float) && !Graph.SetPrecision(Values, true, K2::PC_Float) &&
+				!Graph.SetPrecision(Values, false, K2::PC_Int))) return false;
+			Values->PinName = TEXT("Weights");
+			Inputs.Swap(0, 1);
+			if (!Graph.Read(Copy, Error)) { AddError(Error); return false; }
+			const FString Native = Copy.Declaration(true);
+			if (!TestTrue(TEXT("Renamed pins own their metadata and mode after reordering"),
+				Native.StartsWith(TEXT("float Precision(TMap<float, double> Data, float& Out, TArray<double>& Weights, double Step = ")) &&
+				!Native.Contains(TEXT("UPARAM")) && Copy.Parameters[0].Metadata.IsEmpty() &&
+				Copy.Parameters[1].Metadata.Num() == 1 && Copy.Parameters[2].Metadata.Num() == 3 &&
+				Copy.Parameters[2].Mode == EClingParameterMode::InOut && Copy.Parameters[3].PinDefault == TEXT("1.5"))) return false;
+			FClingScriptDocument Again;
+			if (!FClingScriptDocument::Parse(*BP, Doc.WriteMethod(&Member, Copy), Again, Error)) { AddError(Error); return false; }
+			const auto* Reparsed = Again.Find(TEXT("Precision"));
+			if (!TestNotNull(TEXT("Reparsed precision signature"), Reparsed) ||
+				!TestEqual(TEXT("Precision and UPARAM survive text round trip"), Reparsed->Declaration(), Copy.Declaration())) return false;
+		}
 		++Count;
 	}
 	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
@@ -261,8 +303,9 @@ bool FClingMethodKindsTest::RunTest(const FString&)
 		"\t{\n\t\treturn N.IsSet() ? Twice(N.GetValue()) + Extra : -1;\n\t}\n"
 		"\tUFUNCTION(BlueprintPure, Category=\"Combat|Score\", meta=(DisplayName=\"Score, \\\"A\\\"\", "
 		"ToolTip=\"说明\\nLine 2\", Keywords=\"score reward\", CompactNodeTitle=\"PTS\", "
-		"AdvancedDisplay=\"Multiplier\", ClingFlag, MyValue=\"1,2=3\", Empty=\"\"))\n"
-		"\tdouble Scale(double Base, float Multiplier = 1.5f) const\n"
+		"AdvancedDisplay=\"Multiplier\", ClingFlag, MyValue=\"1,2=3\", Empty=\"\", ReturnDisplayName=\"Score total\"))\n"
+		"\tdouble Scale(UPARAM(DisplayName=\"Base score\", meta=(ToolTip=\"Before, \\\"bonus\\\"\", PinOnly)) double Base,\n"
+		"\t\tUPARAM(meta=(Units=\"s\")) float Multiplier = 1.5f) const\n"
 		"\t{\n\t\treturn Factor(TOptional<double>(Base)) * Multiplier;\n\t}\n"
 		"\tUFUNCTION(BlueprintCallable, CallInEditor, meta=(DeprecatedFunction, DeprecationMessage=\"Use Scale\"))\n"
 		"\tvoid ResetScore() { }\n"
@@ -276,8 +319,14 @@ bool FClingMethodKindsTest::RunTest(const FString&)
 	const auto* Scale = Doc.Find(TEXT("Scale"));
 	if (!TestTrue(TEXT("Native declaration kept exactly"), Factor && Factor->IsCppOnly() && Factor->bConst &&
 		Factor->Signature() == TEXT("double Factor(const TOptional<double>& N, int32 Extra = (1 + 2)) const noexcept") &&
-		Scale && !Scale->IsCppOnly() && Scale->Metadata.Num() == 8)) return false;
+		Scale && !Scale->IsCppOnly() && Scale->Metadata.Num() == 9)) return false;
 	TestEqual(TEXT("No-op edits preserve full text and comments"), Doc.WriteMethod(Scale, *Scale), Source);
+	for (const TCHAR* Bad : { TEXT("displayname=\"x\""), TEXT("ref"), TEXT("Latent"), TEXT("ToolTip=\"\""), TEXT("CPP_Default_Base") })
+	{
+		FClingScriptDocument Invalid;
+		TestFalse(TEXT("Reject unsafe or duplicate parameter metadata"), FClingScriptDocument::Parse(*BP,
+			Source.Replace(TEXT("PinOnly"), Bad), Invalid, Error));
+	}
 	for (const TCHAR* Bad : { TEXT("ToolTip=\"a\", tooltip=\"b\""), TEXT("BlueprintThreadSafe"), TEXT("Latent"),
 		TEXT("WorldContext=\"Base\""), TEXT("AdvancedDisplay=\"Typo\""), TEXT("CPP_Default_Base=\"4\""), TEXT("multiplier=\"5\""),
 		TEXT("DeprecationMessage=\"unpaired\""), TEXT("Missing="), TEXT("None"), TEXT("Flag,,Flag2") })
@@ -319,6 +368,24 @@ bool FClingMethodKindsTest::RunTest(const FString&)
 		TestTrue(*FString::Printf(TEXT("UFunction metadata %s"), *Item.Key), Reflected->HasMetaData(*Item.Key) &&
 			Reflected->GetMetaData(*Item.Key).Equals(Item.bFlag ? TEXT("true") : Item.Value, ESearchCase::CaseSensitive));
 	}
+	auto CheckParameters = [&](bool bUpdated)
+	{
+		for (UClass* Class : {BP->GeneratedClass.Get(), BP->SkeletonGeneratedClass.Get()})
+		{
+			const auto* Function = Class ? Class->FindFunctionByName(TEXT("Scale")) : nullptr;
+			if (!Function) return false;
+			const auto* Base = FindFProperty<FDoubleProperty>(Function, TEXT("Base"));
+			const auto* Multiplier = FindFProperty<FFloatProperty>(Function, TEXT("Multiplier"));
+			const auto* Result = FindFProperty<FDoubleProperty>(Function, TEXT("ReturnValue"));
+			if (!Base || !Multiplier || !Result || Function->HasMetaData(TEXT("PinOnly")) ||
+				Base->GetMetaData(TEXT("DisplayName")) != (bUpdated ? TEXT("Start") : TEXT("Base score")) ||
+				Base->GetMetaData(TEXT("ToolTip")) != TEXT("Before, \"bonus\"") ||
+				Base->HasMetaData(TEXT("PinOnly")) == bUpdated || Multiplier->GetMetaData(TEXT("Units")) != TEXT("s") ||
+				Result->GetMetaData(TEXT("DisplayName")) != TEXT("Score total")) return false;
+		}
+		return true;
+	};
+	if (!TestTrue(TEXT("Parameter names, keys and precision in both reflected classes"), CheckParameters(false))) return false;
 	if (bSave)
 	{
 		FSavePackageArgs Args;
@@ -349,6 +416,7 @@ bool FClingMethodKindsTest::RunTest(const FString&)
 	const auto Nodes = Graph->Nodes;
 	const FGuid GraphId = Graph->GraphGuid;
 	const FString Update = Source.Replace(TEXT("Combat|Score"), TEXT("Combat|Bonus")).Replace(TEXT("score reward"), TEXT("new points"))
+		.Replace(TEXT("Base score"), TEXT("Start")).Replace(TEXT(", PinOnly"), TEXT(""))
 		.Replace(TEXT("ClingFlag, "), TEXT("")).Replace(TEXT(" + Extra :"), TEXT(" + Extra + 2 :"));
 	FClingScriptDocument::SetDraft(*BP, Update);
 	if (!FClingScriptDocument::Compile(*BP, Error)) return Fail();
@@ -356,7 +424,7 @@ bool FClingMethodKindsTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Metadata updates in place with a wired Blueprint caller"), Graph->Nodes == Nodes && Graph->GraphGuid == GraphId &&
 		NewFunction && NewFunction->GetMetaData(TEXT("Category")) == TEXT("Combat|Bonus") &&
 		!NewFunction->HasMetaData(TEXT("ClingFlag")) && NewFunction->GetMetaData(TEXT("Keywords")) == TEXT("new points"))) return false;
-	if (!Call(19.5)) return false;
+	if (!TestTrue(TEXT("Changed and removed UPARAM entries replaced on both classes"), CheckParameters(true)) || !Call(19.5)) return false;
 	const FGuid Revision = BP->MethodRevision;
 	FClingScriptDocument::SetDraft(*BP, Update.Replace(TEXT("return Input + Input;"), TEXT("return SyntaxError(;")));
 	TestFalse(TEXT("Native compiler rejects a helper error"), FClingScriptDocument::Compile(*BP, Error));
@@ -965,14 +1033,21 @@ bool FClingScriptNativePeerTest::RunTest(const FString&)
 		return false;
 	};
 	if (!Build(*Player, Head + Bonus + TEXT("};\n"))) return false;
-	const FString Native = WithPeer(*Player) + TEXT("\tTOptional<int32> DamageFor(A") + Player->GetName() +
+	const FString Native = WithPeer(*Player) +
+		TEXT("\tTSharedRef<int32> Share(int32 X) const { return MakeShared<int32>(X); }\n")
+		TEXT("\tTUniquePtr<int32> Own(int32 X) const { return MakeUnique<int32>(X); }\n")
+		TEXT("\tTOptional<int32> DamageFor(A") + Player->GetName() +
 		TEXT("* Owner, int32 Power) const { return TOptional<int32>(Power + Owner->Bonus().GetValue()); }\n};\n");
 	if (!Build(*Weapon, Native)) return false;
 	if (!TestTrue(TEXT("Native-only class publishes no reflected helper"), Weapon->HasCompiledMethod() &&
 		!Weapon->GeneratedClass->FindFunctionByName(TEXT("DamageFor")) &&
 		!Player->GeneratedClass->FindFunctionByName(TEXT("Bonus")))) return false;
 	const FString Caller = WithPeer(*Weapon) + Bonus + TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 Attack(A") +
-		Weapon->GetName() + TEXT("* Other) { return Other ? Other->DamageFor(this, 21).GetValue() : 0; }\n};\n");
+		Weapon->GetName() + TEXT("* Other) {\n")
+		TEXT("\t\tif (!Other) return 0;\n")
+		TEXT("\t\tauto Shared = Other->Share(20);\n")
+		TEXT("\t\tauto Owned = Other->Own(*Shared + 1);\n")
+		TEXT("\t\treturn Other->DamageFor(this, *Owned).GetValue();\n\t}\n};\n");
 	if (!Build(*Player, Caller)) return false;
 	const auto Revision = Player->MethodRevision;
 	auto* Source = Spawn(*Player);
@@ -986,7 +1061,19 @@ bool FClingScriptNativePeerTest::RunTest(const FString&)
 		Call.Run();
 		return Call.Ref<int32>();
 	};
-	if (!TestEqual(TEXT("Round trip through native-only class, passing this"), Attack(), 27)) return false;
+	// With no native result, unwind within the calling module. In particular
+	// never default-construct a TSharedRef or destroy uninitialized storage.
+	if (auto* Limit = IConsoleManager::Get().FindConsoleVariable(TEXT("bp.ScriptRecurseLimit")))
+	{
+		const int32 Previous = Limit->GetInt();
+		const auto Priority = static_cast<EConsoleVariableFlags>(Limit->GetFlags() & ECVF_SetByMask);
+		ON_SCOPE_EXIT { Limit->Set(Previous, Priority); };
+		Limit->Set(2, Priority);
+		AddExpectedMessagePlain(TEXT("Script Blueprint recursion limit (2) reached in Share."),
+			ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+		if (!TestEqual(TEXT("No result safely aborts the call"), Attack(), 0)) return false;
+	}
+	if (!TestEqual(TEXT("Shared reference and move-only results, passing this"), Attack(), 27)) return false;
 	if (!Build(*Weapon, Native.Replace(TEXT("Power +"), TEXT("Power * 2 +")))) return false;
 	TestTrue(TEXT("The caller stays compiled"), Player->MethodRevision == Revision);
 	const int32 Updated = Attack();
