@@ -429,18 +429,18 @@ struct FClingStructExport
 		if (Asset.Fields.IsEmpty() && Asset.ParentStruct.Kind == EClingStructParent::None)
 			return Fail(Package + TEXT(" needs at least one field or a base struct."));
 		TMap<FName, FString> FieldTypes;
-		TArray<FString> Includes;
-		TSet<FName> MethodNames;
-		FString Methods, Wrappers, Reason;
-		if (!FClingStructDocument::ExportMethods(Asset, Type, Includes, Methods, Wrappers, MethodNames, Reason)) return Fail(Reason);
-		if (MethodNames.Contains(FName(*Type))) return Fail(TEXT("A method cannot be named after ") + Type);
+		FClingStructDocument::FMethods Methods;
+		FString Reason;
+		if (!FClingStructDocument::ExportMethods(Asset, Type, Methods, Reason)) return Fail(Reason);
+		if (Methods.Names.Contains(FName(*Type))) return Fail(TEXT("A method cannot be named after ") + Type);
+		TArray<FString>& Includes = Methods.Includes;
 		FString Members;
 		for (const FClingStructField& Field : Asset.Fields)
 		{
 			if (!IsIdentifier(Field.Name)) return Fail(Package + TEXT(" has an invalid field: ") + Field.Name);
 			const FName Name(*Field.Name);
 			if (Name.IsNone() || FieldTypes.Contains(Name) || Field.Name == Type || Field.Name == TEXT("StaticStruct") ||
-				Field.Name == TEXT("Super") || MethodNames.Contains(Name))
+				Field.Name == TEXT("Super") || Methods.Names.Contains(Name))
 			{
 				return Fail(Package + TEXT(" has a duplicate or invalid field: ") + Field.Name);
 			}
@@ -477,8 +477,16 @@ struct FClingStructExport
 		for (const FString& Child : Includes) Native += TEXT("#include \"") + Child + TEXT("\"\n");
 		Native += TEXT("#include \"") + Asset.GetName() + TEXT(".generated.h\"\n\nUSTRUCT(BlueprintType)\nstruct ")
 			+ Type + (Parent.Type.IsEmpty() ? FString() : TEXT(" : public ") + Parent.Type)
-			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Methods + TEXT("};\n");
+			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Methods.Declarations + TEXT("};\n");
 		if (!Stage(Asset.DefinitionId, TEXT("Scripts/") + Include, Native)) return false;
+		// A fixed type-based path avoids duplicate source stems after moving
+		// an asset. Never leave definitions behind when the last method goes.
+		const FString Unit = TEXT("Scripts/UEClingGenerated/ClingMethods_") + Type + TEXT(".cpp");
+		if (!Methods.Definitions.IsEmpty())
+		{
+			if (!Stage(Asset.DefinitionId, Unit, TEXT("#include \"") + Include + TEXT("\"\n") + Methods.Definitions)) return false;
+		}
+		else if (Asset.bPublished && !Stage(Asset.DefinitionId, Unit, TEXT("// No out-of-line methods.\n"), true)) return false;
 		if (Asset.bPublished)
 		{
 			const FString Alias = TEXT("#pragma once\n#include \"") + Include + TEXT("\"\n");
@@ -491,7 +499,7 @@ struct FClingStructExport
 			// Pre-mirror prototypes put the definition here. Retire that UHT input only if it is still ours.
 			if (!Stage(Asset.DefinitionId, TEXT("Scripts/UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
 		}
-		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity), MoveTemp(Wrappers)});
+		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity), MoveTemp(Methods.Wrappers)});
 		Visiting.Remove(&Asset);
 		return true;
 	}

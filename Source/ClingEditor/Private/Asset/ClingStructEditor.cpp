@@ -3,6 +3,8 @@
 #include "Asset/ClingStructDocument.h"
 #include "DetailWidgetRow.h"
 #include "Editor.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "IDetailChildrenBuilder.h"
 #include "IDetailsView.h"
 #include "IPropertyTypeCustomization.h"
@@ -16,6 +18,7 @@
 #include "UObject/UnrealType.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Input/SSegmentedControl.h"
 #include "Widgets/Layout/SBorder.h"
@@ -160,6 +163,13 @@ TSharedRef<SDockTab> FClingStructEditor::Spawn(const FSpawnTabArgs&)
 					+ SSegmentedControl<bool>::Slot(false).Text(LOCTEXT("Fields", "Fields"))
 					+ SSegmentedControl<bool>::Slot(true).Text(LOCTEXT("Source", "C++ Source"))
 				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(10, 0, 0, 0).VAlign(VAlign_Center)
+				[
+					SNew(SComboButton)
+					.ToolTipText(LOCTEXT("MethodsHint", "Jump to a method or insert a definition into the C++ draft."))
+					.OnGetMenuContent(this, &FClingStructEditor::MethodMenu)
+					.ButtonContent()[SNew(STextBlock).Text(LOCTEXT("Methods", "Methods"))]
+				]
 				+ SHorizontalBox::Slot().FillWidth(1).Padding(15, 0).VAlign(VAlign_Center)
 				[
 					SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
@@ -218,7 +228,7 @@ TSharedRef<SDockTab> FClingStructEditor::Spawn(const FSpawnTabArgs&)
 				if (Asset.IsValid() && FClingStructDocument::HasDraft(*Asset))
 					return LOCTEXT("Draft", "Save keeps the draft. Switch to Fields to apply, or compile to update the generated header.");
 				if (!RequestStatus.IsEmpty()) return RequestStatus;
-				return LOCTEXT("Hint", "The declaration belongs to this asset. Includes and generated.h are managed on compile.");
+				return LOCTEXT("Hint", "Fields define reflected data. Use Methods to add Blueprint calls or C++ helpers. Compile to update the generated files.");
 			})
 		]
 	];
@@ -275,6 +285,70 @@ void FClingStructEditor::Refresh()
 	const auto* Class = UClingScriptStruct::StaticClass();
 	FProperty* Array = FindFProperty<FArrayProperty>(Class, GET_MEMBER_NAME_CHECKED(UClingScriptStruct, Fields));
 	Details->ScrollPropertyIntoView(*FPropertyPath::Create(Array), true);
+}
+
+TSharedRef<SWidget> FClingStructEditor::MethodMenu()
+{
+	FMenuBuilder Menu(true, nullptr);
+	FString Text, Reason;
+	TArray<FClingStructDocument::FLocation> Entries;
+	if (!Asset.IsValid() || !FClingStructDocument::Read(*Asset, Text, Reason) ||
+		!FClingStructDocument::ListMethods(Text, Entries, Reason))
+	{
+		Menu.AddMenuEntry(LOCTEXT("RepairDraft", "Review C++ draft"), FText::FromString(Reason), FSlateIcon(),
+			FUIAction(FExecuteAction::CreateSP(this, &FClingStructEditor::Switch, true)));
+		return Menu.MakeWidget();
+	}
+	if (!Entries.IsEmpty())
+	{
+		Menu.BeginSection(TEXT("Jump"), LOCTEXT("Jump", "Go to method"));
+		for (const auto& Entry : Entries)
+		{
+			const FString Kind = Entry.Kind == EClingStructMethod::Cpp ? TEXT("C++") :
+				Entry.Kind == EClingStructMethod::Pure ? TEXT("BlueprintPure") : TEXT("BlueprintCallable");
+			Menu.AddMenuEntry(FText::FromString(Entry.Signature + TEXT("   ·   ") + Kind),
+				FText::Format(LOCTEXT("MethodLine", "Go to line {0}"), Entry.Line + 1), FSlateIcon(),
+				FUIAction(FExecuteAction::CreateSP(this, &FClingStructEditor::JumpToMethod, Entry.Line)));
+		}
+		Menu.EndSection();
+	}
+	Menu.BeginSection(TEXT("Create"), LOCTEXT("Add", "Add to draft"));
+	auto Item = [&](EClingStructMethod Kind, const FText& Title, const FText& Hint)
+	{
+		Menu.AddMenuEntry(Title, Hint, FSlateIcon(), FUIAction(
+			FExecuteAction::CreateSP(this, &FClingStructEditor::AddMethod, Kind),
+			FCanExecuteAction::CreateSP(this, &FClingStructEditor::CanEdit)));
+	};
+	Item(EClingStructMethod::Callable, LOCTEXT("Action", "Blueprint action"), LOCTEXT("ActionHint", "Modify the struct through a reference input."));
+	Item(EClingStructMethod::Pure, LOCTEXT("Query", "Blueprint pure function"), LOCTEXT("QueryHint", "Read a const struct and return a value."));
+	Item(EClingStructMethod::Cpp, LOCTEXT("Helper", "C++ helper"), LOCTEXT("HelperHint", "Call this method directly from C++. No Blueprint node."));
+	Menu.EndSection();
+	return Menu.MakeWidget();
+}
+
+void FClingStructEditor::JumpToMethod(int32 Line)
+{
+	Switch(true);
+	if (!Code || Line < 0) return;
+	const SMultiLineEditableText& Widget = *Code->GetTextWidget();
+	if (Line >= Widget.GetTextLineCount()) return;
+	const FTextLocation Position(Line, 0);
+	Code->GoTo(Position);
+	Code->ScrollTo(Position);
+	FSlateApplication::Get().SetKeyboardFocus(Code->GetTextWidget(), EFocusCause::SetDirectly);
+}
+
+void FClingStructEditor::AddMethod(EClingStructMethod Kind)
+{
+	if (!CanEdit()) return;
+	Switch(true);
+	if (!Code) return;
+	FString Text = Code->GetText().ToString();
+	int32 Line;
+	if (!FClingStructDocument::AppendMethod(Text, Kind, Line, Error)) return;
+	bEditing = false;
+	Code->SetText(FText::FromString(Text));
+	JumpToMethod(Line);
 }
 
 void FClingStructEditor::Switch(bool bSource)

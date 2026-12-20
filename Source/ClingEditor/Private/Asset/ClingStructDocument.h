@@ -22,8 +22,18 @@ namespace ClingScriptStructPrivate
 	bool ResolveParent(const FClingStructParent& Base, FResolvedParent& Result, FString& Error);
 }
 
+enum class EClingStructMethod : uint8 { Callable, Pure, Cpp };
+
 struct FClingStructDocument
 {
+	struct FLocation
+	{
+		EClingStructMethod Kind;
+		FString Signature;
+		int32 Line;
+	};
+	static bool ListMethods(const FString& Text, TArray<FLocation>& Entries, FString& Error);
+	static bool AppendMethod(FString& Text, EClingStructMethod Kind, int32& Line, FString& Error);
 	static bool Read(const UClingScriptStruct& Asset, FString& Text, FString& Error);
 	static bool HasDraft(const UClingScriptStruct& Asset);
 	static void Edit(UClingScriptStruct& Asset, const FString& Text);
@@ -31,6 +41,13 @@ struct FClingStructDocument
 	static bool Apply(UClingScriptStruct& Asset, FString& Error);
 	// Only declared methods are copied into the mirror. Data always goes
 	// through the reflected field model and its saved-schema checks.
-	static bool ExportMethods(const UClingScriptStruct& Asset, const FString& Type, TArray<FString>& Includes,
-		FString& Methods, FString& Wrappers, TSet<FName>& Names, FString& Error);
+	struct FMethods
+	{
+		TSet<FName> Names;
+		TArray<FString> Includes;
+		FString Declarations;
+		FString Definitions;
+		FString Wrappers;
+	};
+	static bool ExportMethods(const UClingScriptStruct& Asset, const FString& Type, FMethods& Out, FString& Error);
 };

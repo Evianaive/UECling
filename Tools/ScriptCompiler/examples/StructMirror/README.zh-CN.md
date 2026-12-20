@@ -61,6 +61,41 @@ struct FAbilityBase : public FTableRowBase
 
 首次发布后基类身份和类型名固定。移动同一基类资产会更新头文件路径。变更已注册的纯结构体包后，若状态为 `restart_required`，请重启编辑器。现有对象继续使用旧代的原生结构体操作。
 
+### 在 C++ 和普通蓝图中调用同一个方法
+
+在 **Methods** 菜单中可以跳到已有方法，也可以选择 **Blueprint action**、**Blueprint pure function** 或 **C++ helper**。新增方法会先写入 C++ 草稿。编辑完成后按 F7。以下声明使用上面的 `FAbilityBase`。
+
+```cpp
+USTRUCT(BlueprintType)
+struct FAbilityStats : public FAbilityBase
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    int32 Bonus = 3;
+
+    int32 Adjusted() const { return Read() + Bonus; }
+
+    UFUNCTION(BlueprintPure, Category="Combat")
+    int32 Score(UPARAM(meta=(DisplayName="Multiplier")) int32 Scale = 2) const
+    {
+        return Adjusted() * Scale;
+    }
+
+    UFUNCTION(BlueprintCallable, Category="Combat")
+    void Add(int32 Delta) { Bonus += Delta; }
+};
+```
+
+在 C++ 中直接写 `Stats.Add(5)` 和 `Stats.Score()`。在普通蓝图中，把结构体**变量**接到 Add 的 Target 引脚，再调用 Score，默认值下依次可读到 18 和 28。传入临时值时，不能指望对临时值的修改写回原变量。
+
+- `Adjusted` 只供 C++ 调用。标了 `UFUNCTION` 的方法会额外生成蓝图节点。纯函数须为 `const`，且有返回值或输出参数。修改自身的方法使用接收可写引用的蓝图节点。不能给同一个蓝图方法名定义重载。
+- 这里的 `UFUNCTION` 由资产导出器读取。它把普通 C++ 声明写入结构体头，把节点包装放进项目共用的 `UClingScriptStructLibrary`。UHT 只在这个函数库上生成 `UFunction`。数据和实例仍是 `UScriptStruct` 对应的值类型。只包含字段和 C++ 辅助方法的项目不需要该函数库。
+- 有蓝图方法时，可独立编译的方法体位于 `Scripts/UEClingGenerated/ClingMethods_FAbilityStats.cpp`。仅改变方法体通常可以复用原注册信息。模板、需要可见定义的辅助方法和只有普通 C++ 方法的结构体保留头内定义，改动可能触发依赖方重编。类型布局、继承或反射签名改变时，以构建状态给出的重启提示为准。
+- 请在资产里修改定义。镜像头和 `Scripts/UEClingGenerated` 中的文件带有所有权及内容校验。检测到手工改动时导出器会停止。编译失败时，已激活的上一版仍可用。请修正草稿后重新编译。
+
+### 文件镜像示例
+
 | Content 资产 | 字段 | 脚本中使用的头 | C++ 类型 |
 | --- | --- | --- | --- |
 | `Combat/Damage` | Amount 为 Int32，初值 37。Label 为 String | `Game/Combat/Damage.h` | `FCombatDamage` |
@@ -125,5 +160,9 @@ Hit.Amount += Display.Count;
 | 再加 `-ClingStructViewCompile` | 在源码编辑器内用 F7 生成真实头文件，检查 UHT 注册的类型、数组及默认值 |
 | 再加 `-ClingStructViewSaveCompiled` | 注册成功后保存两份已编译示例。下次重新打开时自动验证已发布字段保护 |
 | `-ClingViewScreenshots=<目录>` | 将 `-NullRHI` 替换为 `-RenderOffscreen -d3d11`，保存两个 Slate 视图 |
+
+运行 `UECling.ScriptStruct.FieldDefaults` 和 `UECling.ScriptStruct.InheritanceAndMethods` 可以检查初值、单继承、方法和草稿保护。继承用例加 `-ClingStructMethodsSave` 首次发布，在新进程改用 `-ClingStructMethodsReload` 验证注册。
+
+运行 `UECling.ScriptStruct.BlueprintMethods` 时，首次加 `-ClingStructLibrarySave` 生成两份测试资产和共享函数库。新进程用 `-ClingStructLibraryReload -ClingStructLibraryHot` 验证同一个蓝图 Actor 在修改和恢复函数体后仍保留值。加 `-ClingStructBrokenBody` 可在中间故意写入一个错误，验证上一代可继续调用。测试需要独立工程。
 
 原有镜像自动化入口为 `UECling.ScriptStruct.Mirror`。仅在专用空白工程中传入 `-ClingStructMirrorTest`，测试会创建上述资产及 `/Game/Proof/BP_StructHolder`。第二次加 `-ClingStructReload` 复验持久化。放入示例源码后再加 `-ClingStructConsumer` 检查跨文件调用和反射调用。使用 `-ClingStructEditor` 还会打开和关闭资产编辑器并检查编译按钮。涉及改名和保存新布局的实验使用独立工程快照。

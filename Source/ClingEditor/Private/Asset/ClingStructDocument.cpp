@@ -495,7 +495,7 @@ bool FClingStructDocument::Read(const UClingScriptStruct& Asset, FString& Text, 
 	return true;
 }
 
-// UHT owns the real static UFunction and its exec thunk. The inline member
+// UHT owns the real static UFunction and its exec thunk. The struct member
 // stays a normal C++ call, including for other scripts that include this type.
 static FString MakeStructFunction(const FString& Type, FClingMethodSignature Method)
 {
@@ -530,27 +530,84 @@ static FString MakeStructFunction(const FString& Type, FClingMethodSignature Met
 		+ TEXT("(") + FString::Join(Args, TEXT(", ")) + TEXT(");\n    }\n");
 }
 
-bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, const FString& Type, TArray<FString>& Includes,
-	FString& Methods, FString& Wrappers, TSet<FName>& Names, FString& Error)
+bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, const FString& Type, FMethods& Out, FString& Error)
 {
 	if (Asset.Declaration.IsEmpty()) return true;
 	ClingStructText::FReader Reader(Asset.Declaration, Error);
 	if (!Reader.Parse()) return false;
-	for (const auto& Include : Reader.Includes) Includes.AddUnique(Include);
-	Names = MoveTemp(Reader.MethodNames);
+	Out.Includes = MoveTemp(Reader.Includes);
+	Out.Names = MoveTemp(Reader.MethodNames);
 	for (const auto& Method : Reader.Methods)
 	{
 		const FString& Source = Asset.Declaration;
+		FClingMethodSignature Definition = Method;
 		if (Method.IsCppOnly())
-			Methods += Source.Mid(Method.Begin, Method.End - Method.Begin);
+		{
+			// Keep templates, constexpr, deduced return types and other
+			// declarations requiring definition visibility in the header.
+			FString Why;
+			FClingCppMethodReader Parser(Method.CppSignature, Why);
+			if (Reader.ReflectedNames.IsEmpty() || Method.CppSignature.Contains(TEXT("noexcept")) ||
+				!Parser.Read(Definition, Reader.Imports))
+			{
+				Out.Declarations += Source.Mid(Method.Begin, Method.End - Method.Begin) + TEXT("\n");
+				continue;
+			}
+			Definition.CppSignature.Reset();
+			Out.Declarations += TEXT("\n    ") + Method.CppSignature + TEXT(";\n");
+		}
 		else
 		{
-			Methods += Source.Mid(Method.Begin, Method.DeclarationOffset - Method.Begin) + Method.Declaration(true)
-				+ Source.Mid(Method.SignatureEnd, Method.End - Method.SignatureEnd);
-			Wrappers += MakeStructFunction(Type, Method);
+			Out.Declarations += TEXT("\n    ") + Method.Declaration(true) + TEXT(";\n");
+			Out.Wrappers += MakeStructFunction(Type, Method);
 		}
-		Methods += TEXT("\n");
+		// Body-only edits change this struct's translation unit. Keep the UHT
+		// inputs, Blueprint signature, and full registration key unchanged.
+		Definition.Name = Type + TEXT("::") + Method.Name;
+		for (auto& P : Definition.Parameters) P.Default.Reset();
+		Out.Definitions += TEXT("\n") + Source.Mid(Method.Begin, Method.DeclarationOffset - Method.Begin).TrimStart()
+			+ Definition.Declaration(true) + Source.Mid(Method.SignatureEnd, Method.End - Method.SignatureEnd) + TEXT("\n");
 	}
+	return true;
+}
+
+bool FClingStructDocument::ListMethods(const FString& Text, TArray<FLocation>& Entries, FString& Error)
+{
+	Entries.Reset();
+	Error.Reset();
+	ClingStructText::FReader Reader(Text, Error);
+	if (!Reader.Parse()) return false;
+	for (const auto& Method : Reader.Methods)
+	{
+		const auto Kind = Method.IsCppOnly() ? EClingStructMethod::Cpp :
+			Method.bPure ? EClingStructMethod::Pure : EClingStructMethod::Callable;
+		Entries.Add({Kind, Method.Declaration(true), Reader.Line(Method.SignatureBegin) - 1});
+	}
+	return true;
+}
+
+bool FClingStructDocument::AppendMethod(FString& Text, EClingStructMethod Kind, int32& Line, FString& Error)
+{
+	Error.Reset();
+	ClingStructText::FReader Reader(Text, Error);
+	if (!Reader.Parse()) return false;
+	TSet<FName> Taken = MoveTemp(Reader.MethodNames);
+	Taken.Add(FName(*Reader.Type.Value(Text)));
+	for (const auto& Field : Reader.Fields) Taken.Add(FName(*Field.Name.Value(Text)));
+	const FString Stem = Kind == EClingStructMethod::Cpp ? TEXT("Helper") :
+		Kind == EClingStructMethod::Pure ? TEXT("Query") : TEXT("Apply");
+	FString Name = Stem;
+	for (int32 I = 2; Taken.Contains(FName(*Name)); ++I) Name = Stem + FString::FromInt(I);
+	FString Addition = TEXT("\n\n    ");
+	if (Kind == EClingStructMethod::Pure)
+		Addition += TEXT("UFUNCTION(BlueprintPure)\n    bool ") + Name + TEXT("() const\n    {\n        return false;\n    }");
+	else
+	{
+		if (Kind == EClingStructMethod::Callable) Addition += TEXT("UFUNCTION(BlueprintCallable)\n    ");
+		Addition += TEXT("void ") + Name + TEXT("()\n    {\n        \n    }");
+	}
+	Line = Reader.Line(Reader.Tail) - 1 + (Kind == EClingStructMethod::Cpp ? 2 : 3);
+	Text.InsertAt(Reader.Tail, Addition);
 	return true;
 }
 

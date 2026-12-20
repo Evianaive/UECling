@@ -587,7 +587,7 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 
 namespace ClingStructTest
 {
-static bool CallStructFunctions(FAutomationTestBase& Test)
+static bool CallStructFunctions(FAutomationTestBase& Test, TWeakObjectPtr<AActor>* KeepAlive)
 {
 	using K2 = UEdGraphSchema_K2;
 	const FString Package = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
@@ -697,7 +697,7 @@ static bool CallStructFunctions(FAutomationTestBase& Test)
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	auto* Actor = GEditor->GetEditorWorldContext().World()->SpawnActor<AActor>(BP->GeneratedClass, Params);
 	if (!Actor) return false;
-	ON_SCOPE_EXIT { Actor->Destroy(); };
+	ON_SCOPE_EXIT { if (!KeepAlive || KeepAlive->Get() != Actor) Actor->Destroy(); };
 	auto* Fn = Actor->FindFunction(TEXT("IncreaseAndRead"));
 	auto* Member = FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("DamageStats"));
 	auto* Return = Fn ? CastField<FIntProperty>(Fn->GetReturnProperty()) : nullptr;
@@ -720,7 +720,26 @@ static bool CallStructFunctions(FAutomationTestBase& Test)
 			!Test.TestEqual(TEXT("K2 returned the new score"), Return->GetPropertyValue_InContainer(Frame.GetStructMemory()), 2 * (6 + Expected))) return false;
 	}
 	Test.AddInfo(TEXT("UHT call=18. K2 Add(5) twice, Bonus 3 -> 8 -> 13 and Score 18 -> 28 -> 38."));
+	if (KeepAlive) *KeepAlive = Actor;
 	return true;
+}
+
+static bool CheckCompiledActor(FAutomationTestBase& Test, AActor* Actor, int32 Before, int32 Extra)
+{
+	FEditorScriptExecutionGuard Guard;
+	auto* Member = Actor ? FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("DamageStats")) : nullptr;
+	auto* Bonus = Member ? FindFProperty<FIntProperty>(Member->Struct, TEXT("Bonus")) : nullptr;
+	auto* Function = Actor ? Actor->FindFunction(TEXT("IncreaseAndRead")) : nullptr;
+	auto* Return = Function ? CastField<FIntProperty>(Function->GetReturnProperty()) : nullptr;
+	if (!Test.TestTrue(TEXT("Retained the same compiled Blueprint caller"), Bonus && Return)) return false;
+	const uint8* Data = Member->ContainerPtrToValuePtr<uint8>(Actor);
+	if (!Test.TestEqual(TEXT("Retained the previous value"), Bonus->GetPropertyValue_InContainer(Data), Before)) return false;
+	FStructOnScope Params(Function);
+	Actor->ProcessEvent(Function, Params.GetStructMemory());
+	Test.AddInfo(FString::Printf(TEXT("Reused %s after build: Bonus=%d, Score=%d"), *Actor->GetName(),
+		Bonus->GetPropertyValue_InContainer(Data), Return->GetPropertyValue_InContainer(Params.GetStructMemory())));
+	return Test.TestEqual(TEXT("K2 calls through the currently installed body"),
+		Return->GetPropertyValue_InContainer(Params.GetStructMemory()), 2 * (Before + 5 + 6) + Extra);
 }
 }
 
@@ -778,16 +797,17 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 	FText Message;
 	TArray<FString> Files;
 	if (!Child->PreviewHeadersForTest(Files, Message)) { AddError(Message.ToString()); return false; }
-	if (!TestTrue(TEXT("Two native headers and one shared function library with one TU"), Files.Num() == 4 &&
-		!Files[0].Contains(TEXT("UFUNCTION")) && !Files[1].Contains(TEXT("UFUNCTION")) && !Files[1].Contains(TEXT("UPARAM")) &&
-		Files[1].Contains(TEXT("int32 Score(int32 Scale = 2) const")) && Files[1].Contains(TEXT("return Adjusted() * Scale;")) &&
-		Files[2].Contains(TEXT("public UBlueprintFunctionLibrary")) && Files[2].Contains(ParentName + TEXT("_Read(")) &&
-		Files[2].Contains(ChildName + TEXT("_Score(const ") + ChildName + TEXT("& Target,")) &&
-		Files[2].Contains(TEXT("UPARAM(ref) ") + ChildName + TEXT("& Target")) && !Files[2].Contains(ChildName + TEXT("_Adjusted")) &&
-		Files[3].Contains(TEXT("#include \"ClingScriptStructLibrary.h\"")))) return false;
+	if (!TestTrue(TEXT("Two native header/implementation pairs and one shared function library"), Files.Num() == 6 &&
+		!Files[0].Contains(TEXT("UFUNCTION")) && !Files[2].Contains(TEXT("UFUNCTION")) && !Files[2].Contains(TEXT("UPARAM")) &&
+		Files[2].Contains(TEXT("int32 Score(int32 Scale = 2) const;")) && !Files[2].Contains(TEXT("return Adjusted() * Scale;")) &&
+		Files[3].Contains(ChildName + TEXT("::Score(int32 Scale) const")) && Files[3].Contains(TEXT("return Adjusted() * Scale;")) &&
+		Files[3].Contains(ChildName + TEXT("::Adjusted() const")) && Files[4].Contains(TEXT("public UBlueprintFunctionLibrary")) &&
+		Files[4].Contains(ParentName + TEXT("_Read(")) && Files[4].Contains(ChildName + TEXT("_Score(const ") + ChildName + TEXT("& Target,")) &&
+		Files[4].Contains(TEXT("UPARAM(ref) ") + ChildName + TEXT("& Target")) && !Files[4].Contains(ChildName + TEXT("_Adjusted")) &&
+		Files[5].Contains(TEXT("#include \"ClingScriptStructLibrary.h\"")))) return false;
 	FString Marker, Body;
 	FClingStructLibrary Check;
-	if (!TestTrue(TEXT("Shared library restores losslessly"), Files[2].Split(TEXT("\n"), &Marker, &Body) &&
+	if (!TestTrue(TEXT("Shared library restores losslessly"), Files[4].Split(TEXT("\n"), &Marker, &Body) &&
 		Check.Restore(Body) && Check.Sections.Num() >= 2 && !Check.Restore(Body + TEXT("changed\n")))) return false;
 	if (!bSave && !bReload) return true;
 	if (!Child->GenerateHeaders(Message)) { AddError(Message.ToString()); return false; }
@@ -795,18 +815,71 @@ bool FClingStructLibraryTest::RunTest(const FString&)
 	TArray<FString> ParentFiles;
 	if (!Parent->PreviewHeadersForTest(ParentFiles, Message)) { AddError(Message.ToString()); return false; }
 	if (!TestTrue(TEXT("Recompiling only the base preserves other published functions"),
-		ParentFiles.Num() == 3 && ParentFiles[1].Equals(Files[2], ESearchCase::CaseSensitive))) return false;
+		ParentFiles.Num() == 4 && ParentFiles[2].Equals(Files[4], ESearchCase::CaseSensitive))) return false;
+	const bool bBroken = FParse::Param(FCommandLine::Get(), TEXT("ClingStructBrokenBody"));
+	const bool bHot = bBroken || FParse::Param(FCommandLine::Get(), TEXT("ClingStructLibraryHot"));
 	const double Deadline = FPlatformTime::Seconds() + 300.;
-	AddCommand(new FFunctionLatentCommand([this, Deadline]()
+	AddCommand(new FFunctionLatentCommand([this, Deadline, bHot, bBroken, Derived, Files,
+		Asset = TStrongObjectPtr<UClingScriptStruct>(Child), Instance = TWeakObjectPtr<AActor>(),
+		Generation = FString(), Step = 0]() mutable
 	{
+		auto Edit = [&](const FString& Source)
+		{
+			FClingStructDocument::Edit(*Asset, Source);
+			FString Reason;
+			if (!FClingStructDocument::Apply(*Asset, Reason)) { AddError(Reason); return false; }
+			FText Issue;
+			TArray<FString> Updated;
+			if (!Asset->PreviewHeadersForTest(Updated, Issue) || Updated.Num() != Files.Num()) { AddError(Issue.ToString()); return false; }
+			for (int32 I = 0; I < Updated.Num(); ++I)
+				if (I != 3 && !TestEqual(TEXT("Stable registration and other type sources"), Updated[I], Files[I])) return false;
+			if (!Asset->GenerateHeaders(Issue)) { AddError(Issue.ToString()); return false; }
+			return true;
+		};
 		const auto State = ClingFileScripts::GetStatus();
+		if (Step == 2 && State.Phase == TEXT("build_failed"))
+		{
+			TestTrue(TEXT("Diagnosed the deliberately broken method"), State.Message.Contains(TEXT("ClingMissingInput")));
+			TestEqual(TEXT("Failed compilation kept the previous generation"), State.ActiveGeneration, Generation);
+			CheckCompiledActor(*this, Instance.Get(), 18, 100);
+			Step = 3;
+			if (Edit(Derived)) return false;
+		}
 		if (State.Phase == TEXT("active"))
 		{
-			if (!CallStructFunctions(*this)) AddError(TEXT("Ordinary Blueprint struct call failed."));
+			if (!Step)
+			{
+				if (!CallStructFunctions(*this, bHot ? &Instance : nullptr)) { AddError(TEXT("Ordinary Blueprint struct call failed.")); return true; }
+				if (!bHot) return true;
+				Step = 1;
+				Generation = State.ActiveGeneration;
+				if (Edit(Derived.Replace(TEXT("Adjusted() * Scale;"), TEXT("Adjusted() * Scale + 100;")))) return false;
+			}
+			else if (Step == 1)
+			{
+				TestNotEqual(TEXT("Changed only the method body"), State.ActiveGeneration, Generation);
+				CheckCompiledActor(*this, Instance.Get(), 13, 100);
+				Generation = State.ActiveGeneration;
+				Step = bBroken ? 2 : 3;
+				if (Edit(bBroken ? Derived.Replace(TEXT("Adjusted() * Scale;"), TEXT("Adjusted() * Scale + ClingMissingInput;")) : Derived)) return false;
+			}
+			else if (Step == 2)
+			{
+				AddError(TEXT("Compilation of a broken method unexpectedly succeeded."));
+				Edit(Derived);
+			}
+			else
+			{
+				TestNotEqual(TEXT("Restored the original method body"), State.ActiveGeneration, Generation);
+				CheckCompiledActor(*this, Instance.Get(), bBroken ? 23 : 18, 0);
+			}
+			if (Instance.IsValid()) Instance->Destroy();
 			return true;
 		}
 		if (FPlatformTime::Seconds() < Deadline && !State.Phase.EndsWith(TEXT("_failed")) &&
 			State.Phase != TEXT("configuration_required") && State.Phase != TEXT("restart_required")) return false;
+		if (Instance.IsValid()) Instance->Destroy();
+		if (Step == 1 || Step == 2) Edit(Derived);
 		AddError(State.Phase + TEXT(" ") + State.Message);
 		return true;
 	}));
@@ -1056,6 +1129,27 @@ bool FClingStructViewsTest::RunTest(const FString&)
 	Editor->Switch(false);
 	if (!Check(TEXT("Inspecting does not change generated type or create a draft"),
 		!FClingStructDocument::HasDraft(*Asset) && Asset->CppType == InitialType && !Editor->bText)) return false;
+	if (!bReload)
+	{
+		Editor->AddMethod(EClingStructMethod::Callable);
+		Editor->AddMethod(EClingStructMethod::Pure);
+		Editor->AddMethod(EClingStructMethod::Cpp);
+		Editor->AddMethod(EClingStructMethod::Cpp);
+		TArray<FClingStructDocument::FLocation> Entries;
+		FString Reason;
+		if (!Check(TEXT("Methods enter the shared editor as a draft"), Editor->bText && Editor->Code &&
+			FClingStructDocument::HasDraft(*Asset) && FClingStructDocument::ListMethods(Editor->Code->GetText().ToString(), Entries, Reason) &&
+			Entries.Num() == 4 && Entries[0].Kind == EClingStructMethod::Callable && Entries[1].Kind == EClingStructMethod::Pure &&
+			Entries[2].Kind == EClingStructMethod::Cpp && Entries[3].Signature == TEXT("void Helper2()"))) return false;
+		auto Menu = Editor->MethodMenu();
+		Editor->JumpToMethod(Entries[1].Line);
+		if (!Check(TEXT("Jump to the reflected signature"), Editor->Code->GetCursorLocation().GetLineIndex() == Entries[1].Line) ||
+			!Check(TEXT("Method draft screenshot"), Capture(TEXT("struct-methods.png")))) return false;
+		Editor->Discard();
+		if (!Check(TEXT("Discarding method draft restores source and fields"), Editor->Code &&
+			Editor->Code->GetText().ToString() == Initial && !FClingStructDocument::HasDraft(*Asset))) return false;
+		Editor->Switch(false);
+	}
 	if (bReload)
 	{
 		TestTrue(TEXT("Restore field formatting and comments"), Initial.Contains(TEXT("/* damage */")) && Initial.Contains(TEXT("// 命中信息")));

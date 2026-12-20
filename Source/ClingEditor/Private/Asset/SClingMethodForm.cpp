@@ -317,14 +317,18 @@ void SClingMethodForm::RebuildParameters()
 		{
 			if (!Pin) continue;
 			const bool bReturn = bOutput && Pin->PinName == K2::PN_ReturnValue;
-			const FText Kind = bReturn ? LOCTEXT("Result", "Return") :
+			FText Kind = bReturn ? LOCTEXT("Result", "Return") :
 				bOutput ? LOCTEXT("Output", "Output") : LOCTEXT("Input", "Input");
 			FString Cpp = Pin->PinName.ToString();
 			if (bValid)
 			{
 				if (bReturn) Cpp = Current.Type;
 				else if (const auto* Param = Current.Parameters.FindByPredicate([&](const auto& P) { return P.Name == Cpp; }))
+				{
 					Cpp = Param->Declaration(true);
+					if (Param->Mode == EClingParameterMode::InOut)
+						Kind = LOCTEXT("InOut", "Input by reference");
+				}
 			}
 			TSharedPtr<SHorizontalBox> Heading;
 			ParameterRows->AddSlot().AutoHeight().Padding(4, 10, 4, 4)

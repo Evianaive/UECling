@@ -10,6 +10,7 @@ class SBox;
 class SClingCodeEditor;
 class SSearchBox;
 class UClingScriptStruct;
+enum class EClingStructMethod : uint8;
 
 class FClingStructActions : public FAssetTypeActions_Base
 {
@@ -43,6 +44,9 @@ private:
 	void Switch(bool bSource);
 	void Refresh();
 	void Edit(const FText& Text);
+	TSharedRef<SWidget> MethodMenu();
+	void JumpToMethod(int32 Line);
+	void AddMethod(EClingStructMethod Kind);
 	FReply OnKey(const FGeometry&, const FKeyEvent& Key);
 	FReply Discard();
 	FReply Compile();
