@@ -1,5 +1,6 @@
 #include "Asset/ClingScriptStruct.h"
 #include "Asset/ClingStructDocument.h"
+#include "Asset/ClingStructLibrary.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "CppHighLight/ClingScriptKeywords.h"
 
@@ -183,6 +184,7 @@ struct FClingStructExport
 		FString Include;
 		TMap<FName, FString> FieldTypes;
 		FString ParentIdentity;
+		FString Wrappers;
 	};
 	TMap<const UClingScriptStruct*, FOutput> Finished;
 	TSet<const UClingScriptStruct*> Visiting;
@@ -201,6 +203,16 @@ struct FClingStructExport
 	{
 		using namespace ClingScriptStructPrivate;
 		TMap<FString, FString> Headers, Types;
+		bool bLibrary = false;
+		if (!StageLibrary(bLibrary)) return false;
+		if (bLibrary)
+		{
+			const FString Name = FString(FClingStructLibrary::Stem) + TEXT(".h");
+			if (const auto* Native = TargetHeaders().Find(Name.ToLower()))
+				return Fail(Name + TEXT(" is already used by ") + *Native);
+			Headers.Add(Name.ToLower(), FClingStructLibrary::Prefix);
+			Types.Add((FString(TEXT("F")) + FClingStructLibrary::Stem).ToLower(), FClingStructLibrary::Prefix);
+		}
 		auto Conflict = [this](const FString& Name, const FString& First, const FString& Second)
 		{
 			return Fail(TEXT("Script Struct names must be unique across the project. ") + Name +
@@ -299,17 +311,23 @@ struct FClingStructExport
 
 	bool Stage(const FGuid& Owner, const FString& RelativePath, const FString& Body, bool bExistingAlias = false)
 	{
-		using namespace ClingScriptStructPrivate;
 		ClingTypedScriptAssets::FSource File;
 		if (!ClingTypedScriptAssets::LoadSource(RelativePath, File, Error)) return false;
 		if (bExistingAlias && !File.bExists) return true;
+		return StageLoaded(Owner, MoveTemp(File), Body);
+	}
+
+	bool StageLoaded(const FGuid& Owner, ClingTypedScriptAssets::FSource&& File, const FString& Body)
+	{
+		using namespace ClingScriptStructPrivate;
+		const FString& RelativePath = File.RelativePath;
 		const FString Key = RelativePath.ToLower();
 		if (Paths.Contains(Key)) return Fail(TEXT("Two definitions target the same file: ") + RelativePath);
 		Paths.Add(Key);
 		if (File.bExists)
 		{
 			FString Marker, Previous;
-			if (!File.Text.Split(TEXT("\n"), &Marker, &Previous) || Marker != Stamp(Owner, Previous))
+			if (!File.Text.Split(TEXT("\n"), &Marker, &Previous) || !Marker.Equals(Stamp(Owner, Previous), ESearchCase::CaseSensitive))
 			{
 				return Fail(TEXT("File belongs to another definition or was edited outside UECling. Kept ") + RelativePath);
 			}
@@ -317,6 +335,40 @@ struct FClingStructExport
 		File.Text = Stamp(Owner, Body) + TEXT("\n") + Body;
 		Sources.Add(MoveTemp(File));
 		return true;
+	}
+
+	bool StageLibrary(bool& bNeeded)
+	{
+		using namespace ClingScriptStructPrivate;
+		FClingStructLibrary Library;
+		const FString Path = FClingStructLibrary::Prefix;
+		const FGuid Owner = FClingStructLibrary::Owner();
+		ClingTypedScriptAssets::FSource Header;
+		if (!ClingTypedScriptAssets::LoadSource(Path + TEXT(".h"), Header, Error)) return false;
+		for (const auto& Pair : Finished)
+			bNeeded |= !Pair.Value.Wrappers.IsEmpty();
+		if (Header.bExists)
+		{
+			FString Marker, Previous;
+			if (!Header.Text.Split(TEXT("\n"), &Marker, &Previous) ||
+				!Marker.Equals(Stamp(Owner, Previous), ESearchCase::CaseSensitive) || !Library.Restore(Previous))
+			{
+				if (!bNeeded && !Header.Text.StartsWith(UClingScriptStruct::HeaderMarker)) return true;
+				return Fail(TEXT("Script Struct library was edited or is not owned by this exporter. Kept ") + Header.RelativePath);
+			}
+		}
+		for (const auto& Pair : Finished)
+		{
+			const FString Id = Pair.Key->GetDefinitionId().ToString(EGuidFormats::Digits);
+			bNeeded |= Library.Sections.Remove(Id) != 0;
+			if (!Pair.Value.Wrappers.IsEmpty())
+				Library.Sections.Add(Id, FClingStructLibrary::FSection{Pair.Value.Include, Pair.Value.Wrappers});
+		}
+		if (!bNeeded) return true;
+		// Stage the snapshot we read. SaveSources verifies the original bytes
+		// again before publishing the library, its TU and each mirrored header.
+		return StageLoaded(Owner, MoveTemp(Header), Library.Render()) &&
+			Stage(Owner, Path + TEXT(".cpp"), TEXT("#include \"ClingScriptStructLibrary.h\"\n"));
 	}
 
 	bool CheckBase(const UClingScriptStruct& Asset, const FString& Type, const FClingStructParent& Parent,
@@ -379,8 +431,8 @@ struct FClingStructExport
 		TMap<FName, FString> FieldTypes;
 		TArray<FString> Includes;
 		TSet<FName> MethodNames;
-		FString Methods, Reason;
-		if (!FClingStructDocument::ExportMethods(Asset, Includes, Methods, MethodNames, Reason)) return Fail(Reason);
+		FString Methods, Wrappers, Reason;
+		if (!FClingStructDocument::ExportMethods(Asset, Type, Includes, Methods, Wrappers, MethodNames, Reason)) return Fail(Reason);
 		if (MethodNames.Contains(FName(*Type))) return Fail(TEXT("A method cannot be named after ") + Type);
 		FString Members;
 		for (const FClingStructField& Field : Asset.Fields)
@@ -439,7 +491,7 @@ struct FClingStructExport
 			// Pre-mirror prototypes put the definition here. Retire that UHT input only if it is still ours.
 			if (!Stage(Asset.DefinitionId, TEXT("Scripts/UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
 		}
-		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity)});
+		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity), MoveTemp(Wrappers)});
 		Visiting.Remove(&Asset);
 		return true;
 	}

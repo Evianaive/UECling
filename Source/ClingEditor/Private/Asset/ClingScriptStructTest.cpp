@@ -2,6 +2,7 @@
 
 #include "Asset/ClingScriptStruct.h"
 #include "Asset/ClingStructDocument.h"
+#include "Asset/ClingStructLibrary.h"
 #include "Asset/ClingStructEditor.h"
 #include "Asset/ClingViewTestUtils.h"
 #include "SlateWidgets/ClingCodeEditor.h"
@@ -15,6 +16,12 @@
 #include "Editor.h"
 #include "Engine/Blueprint.h"
 #include "Engine/DataTable.h"
+#include "Engine/World.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
+#include "K2Node_VariableGet.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
 #include "Factories/DataAssetFactory.h"
 #include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -574,6 +581,234 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 			return true;
 		}
 		return false;
+	}));
+	return true;
+}
+
+namespace ClingStructTest
+{
+static bool CallStructFunctions(FAutomationTestBase& Test)
+{
+	using K2 = UEdGraphSchema_K2;
+	const FString Package = FString::Printf(TEXT("/Script/%sScripts."), FApp::GetProjectName());
+	auto* Library = FindObject<UClass>(nullptr, *(Package + FClingStructLibrary::Stem));
+	auto* Stats = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingDamageStats")));
+	auto* Base = FindObject<UScriptStruct>(nullptr, *(Package + TEXT("ClingDamageInput")));
+	if (!Test.TestTrue(TEXT("One native function library and two native structs"), Library &&
+		Library->IsChildOf(UBlueprintFunctionLibrary::StaticClass()) && Stats && Base && Stats->GetSuperStruct() == Base)) return false;
+	auto* Read = Library->FindFunctionByName(TEXT("FClingDamageInput_Read"));
+	auto* Score = Library->FindFunctionByName(TEXT("FClingDamageStats_Score"));
+	auto* Add = Library->FindFunctionByName(TEXT("FClingDamageStats_Add"));
+	if (!Test.TestTrue(TEXT("Only opted-in methods become static functions"), Read && Score && Add &&
+		!Library->FindFunctionByName(TEXT("FClingDamageStats_Adjusted")) &&
+		Score->HasAllFunctionFlags(FUNC_Native | FUNC_Static | FUNC_BlueprintPure) &&
+		Add->HasAllFunctionFlags(FUNC_Native | FUNC_Static | FUNC_BlueprintCallable) && !Add->HasAnyFunctionFlags(FUNC_BlueprintPure))) return false;
+	auto* Points = FindFProperty<FIntProperty>(Stats, TEXT("Points"));
+	auto* Bonus = FindFProperty<FIntProperty>(Stats, TEXT("Bonus"));
+	auto* Ratio = FindFProperty<FFloatProperty>(Stats, TEXT("Ratio"));
+	auto* Radius = FindFProperty<FDoubleProperty>(Stats, TEXT("Radius"));
+	auto* ReadOnly = FindFProperty<FStructProperty>(Score, TEXT("Target"));
+	auto* Mutable = FindFProperty<FStructProperty>(Add, TEXT("Target"));
+	auto* Scale = FindFProperty<FIntProperty>(Score, TEXT("Scale"));
+	auto* Result = CastField<FIntProperty>(Score->GetReturnProperty());
+	if (!Test.TestTrue(TEXT("Real UHT metadata, precision and receiver direction"), Points && Bonus && Ratio && Radius &&
+		Result && Scale && ReadOnly && Mutable && ReadOnly->Struct == Stats && Mutable->Struct == Stats &&
+		ReadOnly->HasAllPropertyFlags(CPF_ConstParm | CPF_ReferenceParm) &&
+		Mutable->HasAllPropertyFlags(CPF_ReferenceParm | CPF_OutParm) && !Mutable->HasAnyPropertyFlags(CPF_ConstParm) &&
+		Score->GetMetaData(TEXT("DisplayName")) == TEXT("Total score") &&
+		Scale->GetMetaData(TEXT("DisplayName")) == TEXT("Multiplier"))) return false;
+	FStructOnScope Value(Stats), Call(Score);
+	if (!Test.TestTrue(TEXT("Nonzero native default literals survive UHT and registration"),
+		Ratio->GetPropertyValue_InContainer(Value.GetStructMemory()) == 0.1f &&
+		Radius->GetPropertyValue_InContainer(Value.GetStructMemory()) == 1.0000000000000002)) return false;
+	ReadOnly->CopyCompleteValue(ReadOnly->ContainerPtrToValuePtr<uint8>(Call.GetStructMemory()), Value.GetStructMemory());
+	Scale->SetPropertyValue_InContainer(Call.GetStructMemory(), 2);
+	Library->GetDefaultObject()->ProcessEvent(Score, Call.GetStructMemory());
+	if (!Test.TestEqual(TEXT("C++ helper and inherited method via UHT thunk"), Result->GetPropertyValue_InContainer(Call.GetStructMemory()), 18)) return false;
+	auto* DeltaField = FindFProperty<FIntProperty>(Add, TEXT("Delta"));
+	if (!Test.TestNotNull(TEXT("Mutation parameter"), DeltaField)) return false;
+	FStructOnScope Direct(Add);
+	auto* DirectValue = Mutable->ContainerPtrToValuePtr<uint8>(Direct.GetStructMemory());
+	Mutable->CopyCompleteValue(DirectValue, Value.GetStructMemory());
+	DeltaField->SetPropertyValue_InContainer(Direct.GetStructMemory(), 5);
+	Library->GetDefaultObject()->ProcessEvent(Add, Direct.GetStructMemory());
+	if (!Test.TestEqual(TEXT("Native exec thunk writes back to the reference"), Bonus->GetPropertyValue_InContainer(DirectValue), 8)) return false;
+
+	// Compile a normal K2 graph. Add must modify the actual variable and the
+	// pure node must read it after the call, including on the next invocation.
+	const FName Id(*(TEXT("BP_ClingDamage_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12)));
+	auto* BP = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(), GetTransientPackage(), Id,
+		BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass(), TEXT("UEClingStructTest"));
+	FEdGraphPinType Type;
+	Type.PinCategory = K2::PC_Struct;
+	Type.PinSubCategoryObject = Stats;
+	if (!Test.TestTrue(TEXT("Ordinary Blueprint with native struct member"), BP &&
+		FBlueprintEditorUtils::AddMemberVariable(BP, TEXT("DamageStats"), Type))) return false;
+	UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, TEXT("IncreaseAndRead"), UEdGraph::StaticClass(), K2::StaticClass());
+	FBlueprintEditorUtils::CreateFunctionGraph<UClass>(BP, Graph, true, nullptr);
+	TArray<UK2Node_FunctionEntry*> Entries;
+	Graph->GetNodesOfClass(Entries);
+	if (Entries.Num() != 1) return false;
+	auto* Entry = Entries[0];
+	auto* Exit = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entry);
+	if (!Exit) return false;
+	FEdGraphPinType Integer;
+	Integer.PinCategory = K2::PC_Int;
+	auto* Output = Exit->CreateUserDefinedPin(K2::PN_ReturnValue, Integer, EGPD_Input);
+	auto GetValue = [&]()
+	{
+		FGraphNodeCreator<UK2Node_VariableGet> Creator(*Graph);
+		auto* Node = Creator.CreateNode();
+		Node->VariableReference.SetSelfMember(TEXT("DamageStats"));
+		Creator.Finalize();
+		return Node->FindPin(TEXT("DamageStats"));
+	};
+	auto Invoke = [&](UFunction* Function)
+	{
+		FGraphNodeCreator<UK2Node_CallFunction> Creator(*Graph);
+		auto* Node = Creator.CreateNode();
+		Node->SetFromFunction(Function);
+		Creator.Finalize();
+		return Node;
+	};
+	auto* Update = Invoke(Add);
+	auto* Query = Invoke(Score);
+	auto* Multiplier = Query->FindPin(TEXT("Scale"));
+	auto* Delta = Update->FindPin(TEXT("Delta"));
+	if (!Test.TestTrue(TEXT("Normal K2 call nodes expose the correct defaults and parameter labels"), Query->IsNodePure() &&
+		!Update->IsNodePure() && Multiplier && Delta && Multiplier->DefaultValue == TEXT("2") &&
+		Multiplier->PinFriendlyName.ToString() == TEXT("Multiplier"))) return false;
+	const auto* Schema = GetDefault<K2>();
+	Schema->TrySetDefaultValue(*Delta, TEXT("5"));
+	auto Link = [&](UEdGraphPin* From, UEdGraphPin* To)
+	{
+		return From && To && Schema->TryCreateConnection(From, To);
+	};
+	if (!Test.TestTrue(TEXT("Connect both nodes to the actual struct variable"),
+		Link(GetValue(), Update->FindPin(TEXT("Target"))) && Link(GetValue(), Query->FindPin(TEXT("Target"))) &&
+		Link(Entry->FindPin(K2::PN_Then), Update->FindPin(K2::PN_Execute)) &&
+		Link(Update->FindPin(K2::PN_Then), Exit->FindPin(K2::PN_Execute)) && Link(Query->GetReturnValuePin(), Output))) return false;
+	BP->FunctionGraphs.Add(Graph);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+	FKismetEditorUtilities::CompileBlueprint(BP);
+	if (!Test.TestTrue(TEXT("Kismet compiled vanilla Blueprint caller"), BP->Status != BS_Error && BP->GeneratedClass)) return false;
+	FActorSpawnParameters Params;
+	Params.ObjectFlags = RF_Transient;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	auto* Actor = GEditor->GetEditorWorldContext().World()->SpawnActor<AActor>(BP->GeneratedClass, Params);
+	if (!Actor) return false;
+	ON_SCOPE_EXIT { Actor->Destroy(); };
+	auto* Fn = Actor->FindFunction(TEXT("IncreaseAndRead"));
+	auto* Member = FindFProperty<FStructProperty>(Actor->GetClass(), TEXT("DamageStats"));
+	auto* Return = Fn ? CastField<FIntProperty>(Fn->GetReturnProperty()) : nullptr;
+	if (!Test.TestTrue(TEXT("Generated function and variable exist"), Member && Member->Struct == Stats && Return)) return false;
+	uint8* Data = Member->ContainerPtrToValuePtr<uint8>(Actor);
+	Stats->CopyScriptStruct(Data, Value.GetStructMemory());
+	for (int32 Expected : {8, 13})
+	{
+		FStructOnScope Frame(Fn);
+		// AActor skips regular Blueprint functions in an uninitialized editor
+		// world. Limit editor script execution to this test invocation.
+		{
+			FEditorScriptExecutionGuard Guard;
+			Actor->ProcessEvent(Fn, Frame.GetStructMemory());
+		}
+		Test.AddInfo(FString::Printf(TEXT("IncreaseAndRead: Bonus=%d Score=%d"),
+			Bonus->GetPropertyValue_InContainer(Data), Return->GetPropertyValue_InContainer(Frame.GetStructMemory())));
+		if (!Test.TestEqual(TEXT("Mutation persisted in the original member"), Bonus->GetPropertyValue_InContainer(Data), Expected) ||
+			!Test.TestEqual(TEXT("Inherited field unchanged"), Points->GetPropertyValue_InContainer(Data), 6) ||
+			!Test.TestEqual(TEXT("K2 returned the new score"), Return->GetPropertyValue_InContainer(Frame.GetStructMemory()), 2 * (6 + Expected))) return false;
+	}
+	Test.AddInfo(TEXT("UHT call=18. K2 Add(5) twice, Bonus 3 -> 8 -> 13 and Score 18 -> 28 -> 38."));
+	return true;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructLibraryTest, "UECling.ScriptStruct.BlueprintMethods",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructLibraryTest::RunTest(const FString&)
+{
+	using namespace ClingStructTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	const bool bSave = FParse::Param(FCommandLine::Get(), TEXT("ClingStructLibrarySave"));
+	const bool bReload = FParse::Param(FCommandLine::Get(), TEXT("ClingStructLibraryReload"));
+	const FString Suffix = bSave || bReload ? FString() : FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(10);
+	auto Definition = [&](const FString& Name)
+	{
+		const FString Package = TEXT("/Game/StructAPI/") + Name + Suffix;
+		return bReload ? LoadObject<UClingScriptStruct>(nullptr, *(Package + TEXT(".") + Name + Suffix)) : Make(*Package);
+	};
+	auto* Parent = Definition(TEXT("ClingDamageInput"));
+	auto* Child = Definition(TEXT("ClingDamageStats"));
+	if (!TestTrue(TEXT("Two Script Struct definitions"), Parent && Child)) return false;
+	const FString ParentName = TEXT("FClingDamageInput") + Suffix;
+	const FString ChildName = TEXT("FClingDamageStats") + Suffix;
+	const FString Base = TEXT("USTRUCT(BlueprintType)\nstruct ") + ParentName +
+		TEXT("\n{\n    GENERATED_BODY()\n    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    int32 Points = 6;\n")
+		TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    float Ratio = 0.1f;\n")
+		TEXT("    UFUNCTION(BlueprintPure)\n    int32 Read() const { return Points; }\n};\n");
+	const FString Derived = TEXT("USTRUCT(BlueprintType)\nstruct ") + ChildName + TEXT(" : public ") + ParentName +
+		TEXT("\n{\n    GENERATED_BODY()\n    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    int32 Bonus = 3;\n")
+		TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite)\n    double Radius = 1.0000000000000002;\n")
+		TEXT("    int32 Adjusted() const { return Read() + Bonus; }\n")
+		TEXT("    UFUNCTION(BlueprintPure, Category=\"Combat\", meta=(DisplayName=\"Total score\"))\n")
+		TEXT("    int32 Score(UPARAM(meta=(DisplayName=\"Multiplier\")) int32 Scale = 2) const { return Adjusted() * Scale; }\n")
+		TEXT("    UFUNCTION(BlueprintCallable)\n    void Add(int32 Delta) { Bonus += Delta; }\n};\n");
+	FString Error, Document;
+	auto Apply = [&](UClingScriptStruct& Asset, const FString& Text)
+	{
+		if (!bReload)
+		{
+			FClingStructDocument::Edit(Asset, Text);
+			if (!FClingStructDocument::Apply(Asset, Error)) { AddError(Error); return false; }
+		}
+		return FClingStructDocument::Read(Asset, Document, Error) && TestEqual(TEXT("Lossless reflected method source"), Document, Text);
+	};
+	if (!Apply(*Parent, Base) || !Apply(*Child, Derived)) return false;
+	for (const auto& Bad : {
+		Derived.Replace(TEXT("const { return Adjusted"), TEXT("{ return Adjusted")),
+		Derived.Replace(TEXT("void Add("), TEXT("void Score(")),
+		Derived.Replace(TEXT("BlueprintCallable)"), TEXT("BlueprintCallable, Exec)"))})
+	{
+		FClingStructDocument::Edit(*Child, Bad);
+		if (!TestFalse(TEXT("Reject unsupported or ambiguous method"), FClingStructDocument::Apply(*Child, Error))) return false;
+		FClingStructDocument::Discard(*Child);
+	}
+	FText Message;
+	TArray<FString> Files;
+	if (!Child->PreviewHeadersForTest(Files, Message)) { AddError(Message.ToString()); return false; }
+	if (!TestTrue(TEXT("Two native headers and one shared function library with one TU"), Files.Num() == 4 &&
+		!Files[0].Contains(TEXT("UFUNCTION")) && !Files[1].Contains(TEXT("UFUNCTION")) && !Files[1].Contains(TEXT("UPARAM")) &&
+		Files[1].Contains(TEXT("int32 Score(int32 Scale = 2) const")) && Files[1].Contains(TEXT("return Adjusted() * Scale;")) &&
+		Files[2].Contains(TEXT("public UBlueprintFunctionLibrary")) && Files[2].Contains(ParentName + TEXT("_Read(")) &&
+		Files[2].Contains(ChildName + TEXT("_Score(const ") + ChildName + TEXT("& Target,")) &&
+		Files[2].Contains(TEXT("UPARAM(ref) ") + ChildName + TEXT("& Target")) && !Files[2].Contains(ChildName + TEXT("_Adjusted")) &&
+		Files[3].Contains(TEXT("#include \"ClingScriptStructLibrary.h\"")))) return false;
+	FString Marker, Body;
+	FClingStructLibrary Check;
+	if (!TestTrue(TEXT("Shared library restores losslessly"), Files[2].Split(TEXT("\n"), &Marker, &Body) &&
+		Check.Restore(Body) && Check.Sections.Num() >= 2 && !Check.Restore(Body + TEXT("changed\n")))) return false;
+	if (!bSave && !bReload) return true;
+	if (!Child->GenerateHeaders(Message)) { AddError(Message.ToString()); return false; }
+	if (bSave && (!Save(Parent) || !Save(Child))) return false;
+	TArray<FString> ParentFiles;
+	if (!Parent->PreviewHeadersForTest(ParentFiles, Message)) { AddError(Message.ToString()); return false; }
+	if (!TestTrue(TEXT("Recompiling only the base preserves other published functions"),
+		ParentFiles.Num() == 3 && ParentFiles[1].Equals(Files[2], ESearchCase::CaseSensitive))) return false;
+	const double Deadline = FPlatformTime::Seconds() + 300.;
+	AddCommand(new FFunctionLatentCommand([this, Deadline]()
+	{
+		const auto State = ClingFileScripts::GetStatus();
+		if (State.Phase == TEXT("active"))
+		{
+			if (!CallStructFunctions(*this)) AddError(TEXT("Ordinary Blueprint struct call failed."));
+			return true;
+		}
+		if (FPlatformTime::Seconds() < Deadline && !State.Phase.EndsWith(TEXT("_failed")) &&
+			State.Phase != TEXT("configuration_required") && State.Phase != TEXT("restart_required")) return false;
+		AddError(State.Phase + TEXT(" ") + State.Message);
+		return true;
 	}));
 	return true;
 }

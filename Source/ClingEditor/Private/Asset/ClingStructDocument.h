@@ -31,6 +31,6 @@ struct FClingStructDocument
 	static bool Apply(UClingScriptStruct& Asset, FString& Error);
 	// Only declared methods are copied into the mirror. Data always goes
 	// through the reflected field model and its saved-schema checks.
-	static bool ExportMethods(const UClingScriptStruct& Asset, TArray<FString>& Includes, FString& Methods,
-		TSet<FName>& Names, FString& Error);
+	static bool ExportMethods(const UClingScriptStruct& Asset, const FString& Type, TArray<FString>& Includes,
+		FString& Methods, FString& Wrappers, TSet<FName>& Names, FString& Error);
 };

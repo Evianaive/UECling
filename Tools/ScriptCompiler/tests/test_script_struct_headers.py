@@ -51,6 +51,19 @@ class ScriptStructHeaderTests(unittest.TestCase):
         source.write_text('#include "Worker.h"')
         self.assertEqual(discover_package(self.root), (header, [source], [self.primary]))
 
+    def test_generated_library_keeps_the_user_class_as_primary(self):
+        library = self.root / "UEClingGenerated/ClingScriptStructLibrary.h"
+        owner = self.root / "Weapons/Weapon.h"
+        for header in (library, owner):
+            header.parent.mkdir()
+            header.write_text(f'#include "{header.stem}.generated.h"\nUCLASS() class U{header.stem} : public UObject {{}};')
+            header.with_suffix(".cpp").write_text(f'#include "{header.name}"')
+            selected, sources, other = discover_package(self.root)
+            self.assertEqual(selected, header)
+            self.assertEqual(sources[0], header.with_suffix(".cpp"))
+            self.assertIn(self.primary, other)
+        self.assertIn(library, other)
+
     def test_local_struct_registration_excludes_external_base_and_defers_installation(self):
         init = """static FPackageRegistrationInfo Z_Registration_Info_UPackage__Script_SampleScripts;
 static FRegisterCompiledInInfo Z_CompiledInDeferPackage_Test{BuildPackage};"""

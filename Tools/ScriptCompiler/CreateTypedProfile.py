@@ -52,7 +52,11 @@ def discover_package(directory):
     from TypedReflectionDiscovery import _tokens
     kinds = {p: {t.text for t in _tokens(p.read_text(encoding="utf-8-sig"))
                  if t.kind == "identifier" and t.text in ("UCLASS", "USTRUCT")} for p in headers}
-    owner = next((p for p in headers if "UCLASS" in kinds[p] and p.with_suffix(".cpp").is_file()), None)
+    # A generated companion must not change the primary class of a user's
+    # installed script package merely because its path sorts earlier.
+    library = directory / "UEClingGenerated/ClingScriptStructLibrary.h"
+    owners = [p for p in headers if "UCLASS" in kinds[p] and p.with_suffix(".cpp").is_file()]
+    owner = next((p for p in owners if p != library), library if library in owners else None)
     if owner is None and not any("UCLASS" in values for values in kinds.values()):
         owner = next((p for p in headers if "USTRUCT" in kinds[p]), None)
     if owner is None:

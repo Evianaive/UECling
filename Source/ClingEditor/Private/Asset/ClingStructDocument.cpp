@@ -98,19 +98,40 @@ struct FReader : FClingMethodDeclarationReader
 	int32 Tail = 0;
 	TArray<FFieldRange> Fields;
 	TArray<FString> Includes;
-	TArray<FRange> Methods;
+	TArray<FClingScriptDocument::FMember> Methods;
 	TSet<FName> MethodNames;
+	TSet<FName> ReflectedNames;
 
 	bool ReadMethod(int32 Start)
 	{
 		FClingScriptDocument::FMember Member;
-		if (!ReadCppSignature(Member)) return false;
+		Member.Begin = Start;
+		Member.DeclarationOffset = At;
+		if (Accept(TEXT("UFUNCTION")))
+		{
+			if (!ReadSignature(Member)) return false;
+			if (Member.bPure && !Member.bConst) return Fail(TEXT("A BlueprintPure struct method must be const."));
+			if (Member.bCallInEditor || Member.bExec)
+				return Fail(TEXT("A Script Struct method cannot be an Exec or CallInEditor command."));
+			if (Member.Parameters.Num() + (Member.HasReturn() ? 1 : 0) + 1 > MAX_uint8)
+				return Fail(TEXT("The struct input and method signature exceed UFunction::NumParms."));
+			if (MethodNames.Contains(FName(*Member.Name)))
+				return Fail(TEXT("Blueprint methods cannot be overloaded: ") + Member.Name);
+			ReflectedNames.Add(FName(*Member.Name));
+		}
+		else
+		{
+			if (!ReadCppSignature(Member)) return false;
+			if (ReflectedNames.Contains(FName(*Member.Name)))
+				return Fail(TEXT("Blueprint methods cannot be overloaded: ") + Member.Name);
+		}
 		if (!IsIdentifier(Member.Name) || Member.Name == Type.Value(Source) ||
 			Member.Name == TEXT("StaticStruct") || Member.Name == TEXT("Super"))
 			return Fail(TEXT("Invalid or reserved Script Struct method: ") + Member.Name);
 		if (!Expect(TEXT("{")) || !ScanUntil('}') || !Expect(TEXT("}"))) return false;
-		Methods.Add({Start, At});
+		Member.End = At;
 		MethodNames.Add(FName(*Member.Name));
+		Methods.Add(MoveTemp(Member));
 		return true;
 	}
 
@@ -474,8 +495,43 @@ bool FClingStructDocument::Read(const UClingScriptStruct& Asset, FString& Text, 
 	return true;
 }
 
-bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, TArray<FString>& Includes,
-	FString& Methods, TSet<FName>& Names, FString& Error)
+// UHT owns the real static UFunction and its exec thunk. The inline member
+// stays a normal C++ call, including for other scripts that include this type.
+static FString MakeStructFunction(const FString& Type, FClingMethodSignature Method)
+{
+	const FString Name = Method.Name;
+	FString Target = TEXT("Target");
+	while (Method.Parameters.ContainsByPredicate([&](const auto& P) { return Target.Equals(P.Name, ESearchCase::IgnoreCase); }))
+		Target += TEXT("Struct");
+	TArray<FString> Args;
+	for (const auto& P : Method.Parameters) Args.Add(P.Name);
+	FClingMethodParameter Receiver;
+	Receiver.Name = Target;
+	Receiver.Type = Type;
+	Receiver.Mode = Method.bConst ? EClingParameterMode::ConstReference : EClingParameterMode::InOut;
+	Method.Parameters.Insert(MoveTemp(Receiver), 0);
+	Method.Name = Type + TEXT("_") + Name;
+	Method.bConst = false;
+	if (Method.Category.IsEmpty()) Method.Category = TEXT("Script|") + Type.Mid(1);
+	if (!Method.FindMeta(TEXT("ScriptMethod"))) Method.Metadata.Add({TEXT("ScriptMethod"), Name, false});
+	if (!Method.FindMeta(TEXT("DisplayName")))
+		Method.Metadata.Add({TEXT("DisplayName"), FName::NameToDisplayString(Name, false) + TEXT(" (") + Type.Mid(1) + TEXT(")"), false});
+	// Numeric AdvancedDisplay counts leading pins. Keep the authored pins
+	// in the same groups after inserting the struct receiver.
+	for (auto& Entry : Method.Metadata)
+		if (Entry.Key.Equals(TEXT("AdvancedDisplay"), ESearchCase::IgnoreCase) && Entry.Value.IsNumeric())
+		{
+			int32 Count = 0;
+			if (LexTryParseString(Count, *Entry.Value) && Count >= 0 && Count < MAX_int32)
+				Entry.Value = LexToString(Count + 1);
+		}
+	return TEXT("    ") + Method.FunctionMacro(true, TEXT("    ")) + TEXT("\n    static ") + Method.Declaration()
+		+ TEXT("\n    {\n        ") + (Method.HasReturn() ? TEXT("return ") : TEXT("")) + Target + TEXT(".") + Name
+		+ TEXT("(") + FString::Join(Args, TEXT(", ")) + TEXT(");\n    }\n");
+}
+
+bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, const FString& Type, TArray<FString>& Includes,
+	FString& Methods, FString& Wrappers, TSet<FName>& Names, FString& Error)
 {
 	if (Asset.Declaration.IsEmpty()) return true;
 	ClingStructText::FReader Reader(Asset.Declaration, Error);
@@ -483,7 +539,18 @@ bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, TArray
 	for (const auto& Include : Reader.Includes) Includes.AddUnique(Include);
 	Names = MoveTemp(Reader.MethodNames);
 	for (const auto& Method : Reader.Methods)
-		Methods += TEXT("\n    ") + Method.Value(Asset.Declaration).TrimStart() + TEXT("\n");
+	{
+		const FString& Source = Asset.Declaration;
+		if (Method.IsCppOnly())
+			Methods += Source.Mid(Method.Begin, Method.End - Method.Begin);
+		else
+		{
+			Methods += Source.Mid(Method.Begin, Method.DeclarationOffset - Method.Begin) + Method.Declaration(true)
+				+ Source.Mid(Method.SignatureEnd, Method.End - Method.SignatureEnd);
+			Wrappers += MakeStructFunction(Type, Method);
+		}
+		Methods += TEXT("\n");
+	}
 	return true;
 }
 
