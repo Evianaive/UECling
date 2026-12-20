@@ -16,8 +16,10 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "AssetToolsModule.h"
 #include "BlueprintEditorSettings.h"
+#include "Containers/Ticker.h"
 #include "CoreGlobals.h"
 #include "Editor.h"
+#include "EditorSubsystem.h"
 #include "Engine/Engine.h"
 #include "GameMapsSettings.h"
 #include "HAL/IConsoleManager.h"
@@ -32,6 +34,7 @@
 #include "Misc/Parse.h"
 #include "PropertyEditorModule.h"
 #include "Settings/EditorLoadingSavingSettings.h"
+#include "Subsystems/SubsystemCollection.h"
 #include "UObject/Class.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/GarbageCollectionGlobals.h"
@@ -80,6 +83,50 @@ const TCHAR* GetReinstanceBlocker()
 		return TEXT("reload_in_progress");
 	}
 	return nullptr;
+}
+
+// A typed script DLL is not an IModuleInterface. The engine's dynamic
+// subsystem module watcher will not discover a late UEditorSubsystem.
+// Activate only classes that explicitly opt in, outside the loader callback.
+FDelegateHandle ScriptClassesChanged;
+FTSTicker::FDelegateHandle PendingSubsystemActivation;
+
+bool ActivateScriptEditorSubsystems(float)
+{
+	if (IsEngineExitRequested())
+	{
+		PendingSubsystemActivation.Reset();
+		return false;
+	}
+	if (GetReinstanceBlocker())
+	{
+		return true;
+	}
+	PendingSubsystemActivation.Reset();
+	const ClingFileScripts::FStatus Status = ClingFileScripts::GetStatus();
+	for (const ClingFileScripts::FSourceClass& Source : Status.Classes)
+	{
+		UClass* Type = FindObject<UClass>(nullptr, *Source.ClassPath);
+		if (Type && Type->IsChildOf(UEditorSubsystem::StaticClass())
+			&& !Type->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
+			&& Type->GetBoolMetaData(TEXT("UEClingAutoActivate"))
+			&& !GEditor->GetEditorSubsystemBase(Type))
+		{
+			// The editor collection checks ShouldCreateSubsystem and owns
+			// deinitialization. Body-only edits keep the live instance.
+			FSubsystemCollectionBase::ActivateExternalSubsystem(Type);
+		}
+	}
+	return false;
+}
+
+void QueueScriptEditorSubsystems()
+{
+	if (!PendingSubsystemActivation.IsValid() && !IsEngineExitRequested() && !IsRunningCommandlet())
+	{
+		PendingSubsystemActivation = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateStatic(&ActivateScriptEditorSubsystems));
+	}
 }
 
 UBlueprintEditorSettings* GetBlueprintEditorSettings()
@@ -294,10 +341,19 @@ void FClingEditorModule::StartupModule()
 	RegisterAssetActions();
 	ClingScriptWorkspaceMenu::Startup();
 	ClingScriptClassBrowser::Startup();
+	ScriptClassesChanged = ClingFileScripts::OnActiveClassChanged().AddStatic(&QueueScriptEditorSubsystems);
+	if (!ClingFileScripts::GetStatus().Classes.IsEmpty())
+	{
+		QueueScriptEditorSubsystems();
+	}
 }
 
 void FClingEditorModule::ShutdownModule()
 {
+	ClingFileScripts::OnActiveClassChanged().Remove(ScriptClassesChanged);
+	ScriptClassesChanged.Reset();
+	FTSTicker::RemoveTicker(PendingSubsystemActivation);
+	PendingSubsystemActivation.Reset();
 	ClingFileScripts::OnReinstanceTypedScript().Unbind();
 	ClingFileScripts::CanReinstanceTypedScript().Unbind();
 	ClingScriptClassBrowser::Shutdown();

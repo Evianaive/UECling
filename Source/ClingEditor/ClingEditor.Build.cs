@@ -25,6 +25,7 @@ public class ClingEditor : ModuleRules
                 "Engine",
                 "ClingRuntime",
                 "UnrealEd",
+                "EditorSubsystem",
                 "AssetRegistry",
                 "AssetTools",
                 "Json",
