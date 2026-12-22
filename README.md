@@ -54,7 +54,9 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 **准备打包游戏时**，先在 `Scripts/` 里编写并编译 C++ 类。新建 **Cling Script Blueprint** 时选这个已注册的脚本类作为父类。**Shared C++** 修改父类文件，**Asset Defaults** 只修改当前子类的默认值。多份武器资产可以共用一份实现。详见[示例与原生打包命令](Tools/ScriptCompiler/NativeGame.zh-CN.md)。
 
-如果脚本父类继承自 `AActor`，配置资产还会打开 UE 原生**组件树、视口和细节**。在视口里移动组件只修改当前资产。双击组件可以从源码页回到视口。这个编辑器不提供事件图。普通 `UObject` 和 `UActorComponent` 的配置资产保留源码与默认值两个面板。
+**C++ Fields** 从父类头文件读取 `UPROPERTY`。用 **+ Add** 新增字段，或选择已有字段修改默认值、分组及可编辑性。先更新头文件草稿，再用 **Save and Build C++** 编译。改共享的声明会影响所有子类。每个资产自己的配置留在 **Asset Defaults**。
+
+继承 `AActor` 的配置资产还会打开 UE 原生**组件树、视口和细节**。双击组件可以从源码页回到视口。组件属于当前资产。父类可声明 `FComponentReference`，各个子类在 **Asset Defaults** 里指定不同组件。[可运行的父类示例](Tools/ScriptCompiler/examples/ComponentBinding) 也演示了按标签查找。普通 `UObject` 和 `UActorComponent` 的配置资产只提供源码、字段和默认值。配置资产编辑器不提供事件图。
 
 **使用内嵌源码时**，选择普通引擎父类，如 `Actor`。这种资产需要编辑器的脚本编译服务，不能直接用上述命令打包。
 

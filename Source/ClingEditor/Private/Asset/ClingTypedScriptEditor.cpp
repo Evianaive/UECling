@@ -42,6 +42,7 @@ namespace
 {
 const FName SourcesTab(TEXT("ClingTypedScriptSources"));
 const FName DetailsTab(TEXT("ClingTypedScriptDetails"));
+const FName PropertiesTab(TEXT("ClingScriptParentProperties"));
 
 FString AssetSourcePath(const FString& Path)
 {
@@ -55,6 +56,7 @@ FClingScriptSourcePane::~FClingScriptSourcePane()
 {
 	ClingFileScripts::OnSourceChanged().RemoveAll(this);
 	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
+	ClingFileScripts::OnActiveClassChanged().RemoveAll(this);
 }
 
 void FClingTypedScriptEditor::InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset)
@@ -74,6 +76,7 @@ void FClingScriptSourcePane::Init(UClingTypedScriptAsset* InAsset, UClingScriptB
 	SavePackage = MoveTemp(InSavePackage);
 	ClingFileScripts::OnSourceChanged().AddSP(this, &FClingScriptSourcePane::OnSourceChanged);
 	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &FClingScriptSourcePane::RefreshDiagnostics);
+	if (InChild) ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingScriptSourcePane::RefreshScriptDefaults);
 	ReloadSources();
 }
 
@@ -81,10 +84,14 @@ void FClingTypedScriptEditor::InitSources(EToolkitMode::Type Mode, const TShared
 {
 	Pane->Init(Cast<UClingTypedScriptAsset>(Owner), Cast<UClingScriptBlueprint>(Owner),
 		FSimpleDelegate::CreateSPLambda(this, [this] { FAssetEditorToolkit::SaveAsset_Execute(); }));
-	const TSharedRef<FTabManager::FLayout> Layout = FTabManager::NewLayout(TEXT("ClingTypedScriptEditor_Layout_v1"))
+	const auto Inspectors = FTabManager::NewStack()->SetSizeCoefficient(0.26f)->AddTab(DetailsTab, ETabState::OpenedTab);
+	if (Pane->NativeChild)
+		Inspectors->AddTab(PropertiesTab, ETabState::OpenedTab)->SetForegroundTab(DetailsTab);
+	const TSharedRef<FTabManager::FLayout> Layout = FTabManager::NewLayout(Pane->NativeChild ?
+		TEXT("ClingNativeScriptEditor_Layout_v2") : TEXT("ClingTypedScriptEditor_Layout_v1"))
 		->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
 			->Split(FTabManager::NewStack()->SetSizeCoefficient(0.74f)->AddTab(SourcesTab, ETabState::OpenedTab))
-			->Split(FTabManager::NewStack()->SetSizeCoefficient(0.26f)->AddTab(DetailsTab, ETabState::OpenedTab)));
+			->Split(Inspectors));
 	InitAssetEditor(Mode, Host, GetToolkitFName(), Layout, true, true, Owner);
 }
 
@@ -112,6 +119,12 @@ void FClingTypedScriptEditor::RegisterTabSpawners(const TSharedRef<FTabManager>&
 {
 	FAssetEditorToolkit::RegisterTabSpawners(InTabManager);
 	const UClingScriptBlueprint* NativeChild = Pane->NativeChild;
+	if (NativeChild)
+	{
+		InTabManager->RegisterTabSpawner(PropertiesTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnProperties))
+			.SetDisplayName(LOCTEXT("ParentFields", "C++ Fields"))
+			.SetTooltipText(LOCTEXT("ParentFieldsHint", "Edit the parent header shared by all configurations."));
+	}
 	InTabManager->RegisterTabSpawner(SourcesTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnSources))
 		.SetDisplayName(NativeChild ? LOCTEXT("SharedCpp", "Shared C++") : LOCTEXT("Sources", "Sources"))
 		.SetTooltipText(NativeChild ? FText::Format(LOCTEXT("SharedCppHint", "Changes to {0} affect all assets that inherit this class."),
@@ -126,6 +139,7 @@ void FClingTypedScriptEditor::UnregisterTabSpawners(const TSharedRef<FTabManager
 {
 	InTabManager->UnregisterTabSpawner(SourcesTab);
 	InTabManager->UnregisterTabSpawner(DetailsTab);
+	if (Pane->NativeChild) InTabManager->UnregisterTabSpawner(PropertiesTab);
 	FAssetEditorToolkit::UnregisterTabSpawners(InTabManager);
 }
 
@@ -163,6 +177,14 @@ bool FClingScriptSourcePane::NavigateToSource(const FString& Path, int32 Line, i
 TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 {
 	return SNew(SDockTab)[Pane->CreateSourceView()];
+}
+
+TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnProperties(const FSpawnTabArgs&)
+{
+	return SNew(SDockTab)[Pane->CreatePropertyView(FSimpleDelegate::CreateSPLambda(this, [this]
+	{
+		GetTabManager()->TryInvokeTab(SourcesTab);
+	}))];
 }
 
 TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
@@ -387,7 +409,8 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnDetails(const FSpawnTabArgs&)
 		UClass* Child = NativeChild->GeneratedClass;
 		if (Child && Child->ClassGeneratedBy == NativeChild)
 		{
-			Details->SetObject(Child->GetDefaultObject());
+			Pane->AssetDefaults = Details;
+			Pane->RefreshScriptDefaults();
 			Details->OnFinishedChangingProperties().AddSP(Pane, &FClingScriptSourcePane::OnDefaultsChanged);
 		}
 	}
@@ -397,6 +420,15 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnDetails(const FSpawnTabArgs&)
 		Details->OnFinishedChangingProperties().AddSP(Pane, &FClingScriptSourcePane::OnPathsChanged);
 	}
 	return SNew(SDockTab)[Details];
+}
+
+void FClingScriptSourcePane::RefreshScriptDefaults()
+{
+	auto View = AssetDefaults.Pin();
+	UClass* Child = IsValid(NativeChild) ? NativeChild->GeneratedClass.Get() : nullptr;
+	if (View && Child && Child->ClassGeneratedBy == NativeChild &&
+		!View->GetSelectedObjects().Contains(Child->GetDefaultObject()))
+		View->SetObject(Child->GetDefaultObject(), true);
 }
 
 void FClingScriptSourcePane::OnDefaultsChanged(const FPropertyChangedEvent& Event)
@@ -613,7 +645,15 @@ void FClingScriptSourcePane::RefreshFileTabs()
 						return FText::Format(LOCTEXT("GeneratedTab", "{0} (Script Struct, read-only)"),
 							FText::FromString(FPaths::GetCleanFilename(Source.RelativePath)));
 					}
-					return FText::FromString(FPaths::GetCleanFilename(Source.RelativePath) +
+					FString Label = FPaths::GetCleanFilename(Source.RelativePath);
+					// Keep both primary tabs visible next to the build commands.
+					// The tooltip always carries the complete project-relative path.
+					if (NativeChild && FPaths::ChangeExtension(Source.RelativePath, TEXT("h")) == NativeChild->NativeScriptHeader)
+					{
+						if (Source.RelativePath.EndsWith(TEXT(".h"))) Label = LOCTEXT("HeaderTab", "Header (.h)").ToString();
+						if (Source.RelativePath.EndsWith(TEXT(".cpp"))) Label = LOCTEXT("CppTab", "Source (.cpp)").ToString();
+					}
+					return FText::FromString(Label +
 						(Conflicts.Contains(Source.RelativePath) ? TEXT(" !") : Source.IsModified() ? TEXT(" *") : TEXT("")));
 				})
 			]

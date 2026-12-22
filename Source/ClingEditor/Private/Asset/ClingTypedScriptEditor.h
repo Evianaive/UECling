@@ -9,6 +9,7 @@ class IHostedCppEditor;
 class SMultiLineEditableText;
 class SScrollBox;
 class SEditableTextBox;
+class IDetailsView;
 namespace ClingFileScripts { struct FDiagnostic; }
 class UClingTypedScriptAsset;
 class UClingScriptBlueprint;
@@ -21,11 +22,13 @@ public:
 	~FClingScriptSourcePane();
 	void Init(UClingTypedScriptAsset* InAsset, UClingScriptBlueprint* InChild, FSimpleDelegate InSavePackage);
 	TSharedRef<SWidget> CreateSourceView();
+	TSharedRef<SWidget> CreatePropertyView(FSimpleDelegate ShowSource);
 	bool ConfirmClose();
 	bool SaveEditedAsset();
 
 private:
 	friend class FClingTypedScriptEditor;
+	friend class SClingNativePropertyPanel;
 	FSimpleDelegate SavePackage;
 #if WITH_DEV_AUTOMATION_TESTS
 	friend struct FClingTypedEditorProbe;
@@ -35,8 +38,11 @@ private:
 	friend struct FClingStarterProbe;
 	friend struct FClingTypedSaveProbe;
 	friend class FClingNativeChildTest;
+	friend class FClingNativePropertyTest;
 #endif
 	void OnDefaultsChanged(const FPropertyChangedEvent& Event);
+	void RefreshScriptDefaults();
+	TWeakPtr<IDetailsView> AssetDefaults;
 	void ReloadSources();
 	bool CanInsertIncludes() const { return Sources.IsValidIndex(SelectedSource) && !Sources[SelectedSource].IsInlineFragment(); }
 	FReply CreateStarter(bool bActor);
@@ -125,6 +131,7 @@ private:
 	void SaveAsset_Execute() override;
 	bool OnRequestClose(EAssetEditorCloseReason CloseReason) override;
 	TSharedRef<SDockTab> SpawnSources(const FSpawnTabArgs& Args);
+	TSharedRef<SDockTab> SpawnProperties(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnDetails(const FSpawnTabArgs& Args);
 	TSharedRef<FClingScriptSourcePane> Pane = MakeShared<FClingScriptSourcePane>();
 };

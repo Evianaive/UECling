@@ -211,8 +211,10 @@ bool FClingActorScriptEditorTest::RunTest(const FString&)
 		!Tabs->HasTabSpawner(FBlueprintEditorTabs::MyBlueprintID) && !Tabs->HasTabSpawner(FBlueprintEditorTabs::GraphEditorID));
 	const auto AddGraph = FInputBindingManager::Get().FindCommandInContext(TEXT("BlueprintEditor"), TEXT("AddNewEventGraph"));
 	TestTrue(TEXT("No event graph keyboard shortcut"), AddGraph && !Ed->GetToolkitCommands()->IsActionMapped(AddGraph));
+	const auto Components = Tabs->TryInvokeTab(FBlueprintEditorTabs::ConstructionScriptEditorID);
 	const auto View = Tabs->TryInvokeTab(FBlueprintEditorTabs::SCSViewportID);
 	if (!TestTrue(TEXT("Native viewport, defaults, details and shared source"), View && Tabs->HasTabSpawner(TEXT("ClingActorSharedSource")) &&
+		Components && Tabs->HasTabSpawner(TEXT("ClingScriptParentProperties")) &&
 		Tabs->HasTabSpawner(FBlueprintEditorTabs::DefaultEditorID) && Tabs->HasTabSpawner(FBlueprintEditorTabs::DetailsID))) return false;
 	if (bCreate)
 	{
@@ -228,7 +230,10 @@ bool FClingActorScriptEditorTest::RunTest(const FString&)
 	auto* Mesh = NodeOf<UStaticMeshComponent>(*BP);
 	auto Entry = Sphere ? Tree->FindSlateNodeForObject(Sphere->ComponentTemplate) : nullptr;
 	if (!TestTrue(TEXT("Tree resolves attached sphere template"), Entry && Mesh && Mesh->GetChildNodes().Contains(Sphere))) return false;
+	// Simulate a viewport component selection with the two other tabs open.
+	Tabs->TryInvokeTab(FName(TEXT("ClingScriptParentProperties")));
 	Tree->SelectNodeFromHandle(Entry->GetDataHandle(), false);
+	TestTrue(TEXT("Viewport component selection also reveals the tree"), Components->IsForeground());
 	TestTrue(TEXT("Component selection"), Tree->GetSelectedHandles().Contains(Entry->GetDataHandle()));
 	const auto DetailsTab = Tabs->FindExistingLiveTab(FBlueprintEditorTabs::DetailsID);
 	TestTrue(TEXT("Component selection surfaces Details over Asset Defaults"), DetailsTab && DetailsTab->IsForeground());
@@ -321,6 +326,10 @@ bool FClingActorScriptEditorTest::RunTest(const FString&)
 			TestTrue(TEXT("Viewport screenshot"), Window && ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("components.png")));
 			const auto Source = Toolkit->GetTabManager()->TryInvokeTab(FName(TEXT("ClingActorSharedSource")));
 			const auto Defaults = Toolkit->GetTabManager()->TryInvokeTab(FBlueprintEditorTabs::DefaultEditorID);
+			// Both inspectors defer selection. A hidden tab may not have
+			// received a normal Slate tick before this synchronous capture.
+			const auto DefaultsInspector = Toolkit->GetDefaultEditor();
+			DefaultsInspector->Tick(DefaultsInspector->GetCachedGeometry(), FSlateApplication::Get().GetCurrentTime(), 0.f);
 			TestTrue(TEXT("Shared source screenshot"), Source && Window && ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("source.png")));
 			TestTrue(TEXT("Asset Defaults inspects this generated class only"), Defaults &&
 				Toolkit->GetDefaultEditor()->GetPropertyView()->GetSelectedObjects().Contains(BP->GeneratedClass->GetDefaultObject()));

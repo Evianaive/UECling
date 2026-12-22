@@ -30,6 +30,8 @@ public:
 	void JumpToPin(const UEdGraphPin*) override {}
 
 private:
+	void RefreshScriptDefaults();
+	TWeakObjectPtr<UClass> PickerParent;
 	void RegisterApplicationModes(const TArray<UBlueprint*>&, bool, bool) override;
 	void SaveAsset_Execute() override;
 	bool OnRequestClose(EAssetEditorCloseReason Reason) override;

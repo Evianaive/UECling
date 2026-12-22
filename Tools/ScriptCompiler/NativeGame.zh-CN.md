@@ -30,7 +30,48 @@
 
 组件层级存放在配置资产的 Simple Construction Script（SCS）中。生成这份配置类的实例才会创建这些组件。直接生成 C++ 父类不会附带它们。这里不提供事件图、添加事件或修改父类的入口，行为写在 C++ 中。普通 UE 蓝图仍可以使用它自己的事件图。
 
-只有具备 SCS 的脚本 Actor 配置资产打开组件编辑器。`UActorComponent` 本身可以挂到 Actor 上，它自己的配置资产与其他非 Actor 一样，打开源码和默认值面板。旧式内嵌源码资产继续使用已有编辑器。
+只有具备 SCS 的脚本 Actor 配置资产打开组件编辑器。`UActorComponent` 本身可以挂到 Actor 上，它自己的配置资产与其他非 Actor 一样，打开源码、字段和默认值面板。旧式内嵌源码资产继续使用已有编辑器。
+
+## 从面板编辑父类的 UPROPERTY
+
+打开一份以文件脚本为父类的配置资产。Actor 的 **C++ Fields** 与组件树在左侧，其他类的 **C++ Fields** 与 **Asset Defaults** 并列。
+
+1. 选 **C++ Fields → + Add**，输入 `Bonus`，类型选 `int32`，Details 选 `EditDefaultsOnly`，Blueprint 选 `BlueprintReadOnly`，Category 填 `Combat`，C++ default 填 `7`。单击 **Add to header**，即可在共享的 `.h` 草稿中看到声明。
+2. 直接在 **Shared C++** 中改 `7`，字段面板会重新读取当前草稿。反向修改时选择字段，更改数值或标记，再点 **Update header**。**Go to C++** 定位到源文件。**Undo** 撤回最近一次尚未保存、且之后没有继续修改的面板改动。**Reset form** 只从当前头文件草稿重新读取表单。
+3. 检查源文件后点 **Save and Build C++**。新类型成功安装后，**Asset Defaults** 会显示当前配置的属性值。若 `Power` 的 C++ 初始值由 10 改为 12，使用父类默认值的子类会跟随到 12，独立设置为 75 的子类仍保留 75。只改当前资产的值不会改写父类文件。
+
+面板可创建常见标量、字符串、名称、文本、向量、旋转、颜色以及 Actor 的组件引用。已有字段的名称和类型直接在 C++ 中修改，并同步更新使用点。面板支持普通公开字段和简单字面量，例如 `TEXT("Scout")`、`FName(TEXT("Head"))`、`FVector(0, 0, 30)`。复杂表达式、容器、非公开字段和带特殊语义的声明保留在源码中。条件编译、未完成的声明和外部冲突可能暂停面板改写。表单尚未应用时如果头文件又发生变化，先检查最新源码，再用 **Reset form**。
+
+生成的内容是标准 C++。字段面板只协助编辑，UHT、编译器和现有重载检查仍决定能否发布。单次修改一个简单脚本类的反射字段适合直接验证热重载。新增依赖、多个类布局同时变化、自定义构造或未反射存储可能需要进一步迁移，请查看 **Script Build Status**。不要根据面板中的草稿推断运行中的类已替换。
+
+## 在 C++ 父类里访问子类添加的组件
+
+将 [ScriptPanelActor.h](examples/ComponentBinding/ScriptPanelActor.h) 和 [ScriptPanelActor.cpp](examples/ComponentBinding/ScriptPanelActor.cpp) 放入 `Scripts/`。编译后，以 `ScriptPanelActor` 为父类建立两份配置。父类只声明一个引用槽，组件由各自的资产创建。
+
+```cpp
+// .h 中包含 Engine/EngineTypes.h，放在 .generated.h 之前
+UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Components")
+FComponentReference HitZone;
+```
+
+1. 在每份资产的组件树中添加一个 Sphere Collision。分别命名为 `ScoutZone`、`BossZone`，球体半径分别设为 37、83。为验证标签查找，在两个组件各自的 **Component Tags** 中加入 `HitZone`。
+2. 编译资产后，在 **Asset Defaults → Components → Hit Zone** 选择该资产的组件，保存资产。只需要组件引用时，可以省略标签。选择器适用于脚本父类直接声明的普通可编辑 `FComponentReference`，无需增加元数据。特殊筛选元数据、数组或嵌套结构仍采用原来的 UE 属性编辑方式。
+3. 生成对应的子类实例。在 `BeginPlay` 或之后调用示例中的方法。两个实例的 `ReadHitZone()` 分别返回 37 和 83。组件树不参与父类 C++ 构造过程，直接生成父类不会带上这些组件。
+
+```cpp
+// .cpp 中包含 Components/SphereComponent.h
+if (!HitZone.ComponentProperty.IsNone())
+{
+    if (auto* Zone = Cast<USphereComponent>(HitZone.GetComponent(this)))
+    {
+        Zone->SetSphereRadius(120.f);
+    }
+}
+```
+
+这里保存组件变量名。`GetComponent(this)` 从实际子类的反射属性取出当前实例的组件。没有名称及其他路径时 UE 默认返回根组件，上面的判断可避免误改根组件。删除或重命名组件后请重新检查选择器中的名称。若类型不匹配，`Cast` 会返回空指针。
+
+若偏好按用途约定，可以在父类直接用 `FindComponentByTag<USphereComponent>(TEXT("HitZone"))`，不需要额外的引用字段。这个方法返回首个匹配项，多个球体时请让同一 Actor 内的目标标签唯一。
 
 ## 在独立工程中生成 Win64 Development 游戏
 

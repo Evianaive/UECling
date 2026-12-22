@@ -1,8 +1,10 @@
 #include "Asset/ClingActorScriptEditor.h"
 
+#include "Asset/ClingComponentPicker.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "BlueprintEditorModes.h"
 #include "BlueprintEditorTabs.h"
+#include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprint.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -24,6 +26,7 @@
 namespace ClingActorEditor
 {
 const FName SourceTab(TEXT("ClingActorSharedSource"));
+const FName PropertiesTab(TEXT("ClingScriptParentProperties"));
 const FName MenuOwner(TEXT("UECling.ActorComponents"));
 
 class FComponentUI final : public ISCSEditorUICustomization
@@ -49,6 +52,27 @@ public:
 	TSharedRef<SWidget> CreateTabBody(const FWorkflowTabSpawnInfo&) const override
 	{
 		return StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin())->GetSourcePane().CreateSourceView();
+	}
+};
+
+class FParentPropertiesTab final : public FWorkflowTabFactory
+{
+public:
+	explicit FParentPropertiesTab(const TSharedRef<FClingActorScriptEditor>& Editor)
+		: FWorkflowTabFactory(PropertiesTab, Editor)
+	{
+		bIsSingleton = true;
+		TabLabel = LOCTEXT("ParentFields", "C++ Fields");
+		TabIcon = FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.Variables");
+		ViewMenuDescription = TabLabel;
+		ViewMenuTooltip = LOCTEXT("FieldsHint", "Edit the parent header shared by all configurations.");
+	}
+
+	TSharedRef<SWidget> CreateTabBody(const FWorkflowTabSpawnInfo&) const override
+	{
+		auto Host = StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin());
+		return Host->GetSourcePane().CreatePropertyView(FSimpleDelegate::CreateSPLambda(Host.Get(),
+			[Weak = HostingApp] { if (auto Editor = Weak.Pin()) Editor->GetTabManager()->TryInvokeTab(SourceTab); }));
 	}
 };
 
@@ -83,15 +107,18 @@ public:
 		BlueprintComponentsTabFactories.UnregisterFactory(FBlueprintEditorTabs::DefaultEditorID);
 		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FAssetDefaultsTab>(Editor));
 		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FSharedSourceTab>(Editor));
-		TabLayout = FTabManager::NewLayout(TEXT("ClingActorScript_Components_v1"))
+		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FParentPropertiesTab>(Editor));
+		TabLayout = FTabManager::NewLayout(TEXT("ClingActorScript_Components_v3"))
 			->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.19f)
-					->AddTab(FBlueprintEditorTabs::ConstructionScriptEditorID, ETabState::OpenedTab))
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.55f)
+				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.23f)
+					->AddTab(FBlueprintEditorTabs::ConstructionScriptEditorID, ETabState::OpenedTab)
+					->AddTab(PropertiesTab, ETabState::OpenedTab)
+					->SetForegroundTab(FBlueprintEditorTabs::ConstructionScriptEditorID))
+				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.52f)
 					->AddTab(FBlueprintEditorTabs::SCSViewportID, ETabState::OpenedTab)
 					->AddTab(SourceTab, ETabState::OpenedTab)
 					->SetForegroundTab(FBlueprintEditorTabs::SCSViewportID))
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.26f)
+				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.25f)
 					->AddTab(FBlueprintEditorTabs::DetailsID, ETabState::OpenedTab)
 					->AddTab(FBlueprintEditorTabs::DefaultEditorID, ETabState::OpenedTab)
 					->SetForegroundTab(FBlueprintEditorTabs::DetailsID)));
@@ -162,12 +189,40 @@ void FClingActorScriptEditor::Init(EToolkitMode::Type Mode, const TSharedPtr<ITo
 			ToolkitCommands->UnmapAction(Command);
 	}
 	StartEditingDefaults(false, true);
+	ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
+}
+
+void FClingActorScriptEditor::RefreshScriptDefaults()
+{
+	const UBlueprint* BP = GetBlueprintObj();
+	if (!IsValid(BP) || !BP->ParentClass || !BP->GeneratedClass || BP->GeneratedClass->GetSuperClass() != BP->ParentClass)
+		return;
+	// UE keys an inspector customization by UStruct identity. Reinstancing
+	// gives us a different class at the same path. Bind the new layout before
+	// asking the inspector to rebuild, without changing component selection.
+	const auto DefaultsInspector = GetDefaultEditor();
+	const auto Details = DefaultsInspector->GetPropertyView();
+	if (!Details) return;
+	if (PickerParent.Get() != BP->ParentClass)
+	{
+		if (UClass* Prior = PickerParent.Get()) Details->UnregisterInstancedCustomPropertyLayout(Prior);
+		PickerParent = BP->ParentClass;
+		SClingComponentPicker::Install(Details.ToSharedRef(), PickerParent.Get());
+	}
+	else if (Details->GetSelectedObjects().Contains(BP->GeneratedClass->GetDefaultObject())) return;
+	DefaultsInspector->ShowDetailsForSingleObject(BP->GeneratedClass->GetDefaultObject(),
+		SKismetInspector::FShowDetailsOptions(FText::GetEmpty(), true));
 }
 
 void FClingActorScriptEditor::RegisterApplicationModes(const TArray<UBlueprint*>&, bool, bool)
 {
 	ClingActorEditor::HideEventButtons(GetInspector());
 	ClingActorEditor::HideEventButtons(GetDefaultEditor());
+	if (const UBlueprint* BP = GetBlueprintObj())
+	{
+		PickerParent = BP->ParentClass;
+		SClingComponentPicker::Install(GetDefaultEditor()->GetPropertyView().ToSharedRef(), BP->ParentClass);
+	}
 	const FName Mode = FBlueprintEditorApplicationModes::BlueprintComponentsMode;
 	// Keep UE's compile button but omit Class Settings (reparent, interfaces).
 	// The parent is fixed by the source header recorded on this configuration.
@@ -191,11 +246,18 @@ void FClingActorScriptEditor::SetCurrentMode(FName NewMode)
 void FClingActorScriptEditor::OnSelectionUpdated(const TArray<TSharedPtr<FSubobjectEditorTreeNode>>& SelectedNodes)
 {
 	FBlueprintEditor::OnSelectionUpdated(SelectedNodes);
-	// A restored layout may have Asset Defaults on top of Details. Only
-	// surface an existing inspector on component selection, never on root
-	// selection or when the user has explicitly closed the Details tab.
+	// A restored layout may have either of the authoring tabs in front.
+	// Reveal the selection without reopening explicitly closed panels or
+	// switching away from code when a preview rebuild reselects the root.
 	if (SelectedNodes.ContainsByPredicate([](const auto& Node) { return Node && Node->GetComponentTemplate(); }))
 	{
+		if (auto Tabs = GetTabManager())
+		{
+			auto View = Tabs->FindExistingLiveTab(FBlueprintEditorTabs::SCSViewportID);
+			auto Tree = Tabs->FindExistingLiveTab(FBlueprintEditorTabs::ConstructionScriptEditorID);
+			if (View && View->IsForeground() && Tree && !Tree->IsForeground())
+				Tree->ActivateInParent(ETabActivationCause::SetDirectly);
+		}
 		const auto Details = GetInspector()->GetOwnerTab();
 		if (Details && !Details->IsForeground())
 			Details->ActivateInParent(ETabActivationCause::SetDirectly);
