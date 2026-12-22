@@ -43,7 +43,7 @@ struct FClingTypedSaveProbe
 			Test.AddError(TEXT("The measured editor tab is no longer open"));
 			return false;
 		}
-		auto& Editor = *static_cast<FClingTypedScriptEditor*>(Instance);
+		auto& Editor = static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane();
 		const int32 Index = Editor.FindSource(Path);
 		if (Index == INDEX_NONE || !Editor.SourceEditor || !Editor.Sources[Index].Text.Equals(Expected, ESearchCase::CaseSensitive))
 		{
@@ -78,7 +78,7 @@ struct FClingTypedSaveProbe
 		{
 			if (Instance->GetEditorName() == TEXT("ClingTypedScriptEditor"))
 			{
-				static_cast<FClingTypedScriptEditor*>(Instance)->ReloadSources();
+				static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane().ReloadSources();
 				Editors->CloseAllEditorsForAsset(Asset);
 			}
 		}

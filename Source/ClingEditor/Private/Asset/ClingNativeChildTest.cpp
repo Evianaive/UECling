@@ -1,5 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprint.h"
@@ -190,9 +191,12 @@ bool FClingNativeChildTest::RunTest(const FString&)
 			Editors->OpenEditorForAsset(BP, EToolkitMode::Standalone, nullptr, false))) return false;
 		ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
 		auto* Instance = Editors->FindEditorForAsset(BP, false);
-		if (!TestTrue(TEXT("Configuration child opens in the shared source editor"),
-			Instance && Instance->GetEditorName() == TEXT("ClingTypedScriptEditor"))) return false;
-		auto* Editor = static_cast<FClingTypedScriptEditor*>(Instance);
+		if (!TestTrue(TEXT("Actor configuration opens with native components"),
+			Instance && Instance->GetEditorName() == TEXT("ClingActorScriptEditor"))) return false;
+		auto* Toolkit = static_cast<FClingActorScriptEditor*>(Instance);
+		if (!TestTrue(TEXT("Components mode has no graph workflow"), Toolkit->GetSubobjectEditor().IsValid() &&
+			Toolkit->GetSubobjectViewport().IsValid() && !Toolkit->IsInAScriptingMode())) return false;
+		auto* Editor = &Toolkit->GetSourcePane();
 		if (bConvert)
 		{
 			auto* Prop = FindFProperty<FIntProperty>(BP->GeneratedClass, BP == Player.Get() ? TEXT("Strength") : TEXT("Power"));
@@ -201,9 +205,15 @@ bool FClingNativeChildTest::RunTest(const FString&)
 			Editor->OnDefaultsChanged(FPropertyChangedEvent(Prop, EPropertyChangeType::ValueSet));
 		}
 		const bool bOpened = Editor->NativeChild == BP && Editor->SourceEditor.IsValid() &&
-			Editor->Sources.Num() >= 2 && Editor->Sources[0].RelativePath == Base + TEXT(".h") &&
+			Editor->Sources.Num() == 2 && Editor->Sources[0].RelativePath == Base + TEXT(".h") &&
 			Editor->Sources[1].RelativePath == Base + TEXT(".cpp");
 		if (!TestTrue(TEXT("Native editor opens project files first"), bOpened)) return false;
+		if (Editor->bAutomaticSources)
+		{
+			const FString Other = BP == Player.Get() ? Weapon->NativeScriptHeader : Player->NativeScriptHeader;
+			TestTrue(TEXT("Other scripts open on demand"), Editor->FindSource(Other) == INDEX_NONE &&
+				Editor->FindOrLoadSource(Other) == 2 && !Editor->HasSourceEdits());
+		}
 	}
 	AddInfo(TEXT("NATIVE_CHILD asset_editors=3 shared_cpp=1"));
 	UFunction* Attack = Player->GeneratedClass->FindFunctionByName(TEXT("Attack"));
@@ -242,13 +252,14 @@ bool FClingNativeChildTest::RunTest(const FString&)
 	{
 		// Opt-in, unattended fixture only. Retain the actual instances and
 		// UFunctions through an edit, a rejected build and a restored source.
-		auto Editor = MakeShared<FClingTypedScriptEditor>();
-		Editor->InitNativeChild(EToolkitMode::Standalone, nullptr, Extra.Get());
+		auto Toolkit = MakeShared<FClingActorScriptEditor>();
+		Toolkit->Init(EToolkitMode::Standalone, nullptr, Extra.Get());
+		auto* Editor = &Toolkit->GetSourcePane();
 		const int32 Index = Editor->FindSource(TEXT("Scripts/ScriptWeapon.cpp"));
-		const auto Close = [Editor, Hero = TWeakObjectPtr<AActor>(User), Old = TWeakObjectPtr<AActor>(Sword),
+		const auto Close = [Toolkit, Hero = TWeakObjectPtr<AActor>(User), Old = TWeakObjectPtr<AActor>(Sword),
 			Newer = TWeakObjectPtr<AActor>(Strong)]
 		{
-			Editor->CloseWindow(EAssetEditorCloseReason::AssetEditorHostClosed);
+			Toolkit->CloseWindow(EAssetEditorCloseReason::AssetEditorHostClosed);
 			for (auto Instance : {Hero, Old, Newer}) if (Instance.IsValid()) Instance->Destroy();
 		};
 		const FString Initial = ClingFileScripts::GetStatus().ActiveGeneration;

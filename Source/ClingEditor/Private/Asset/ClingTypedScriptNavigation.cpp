@@ -12,7 +12,7 @@
 
 #define LOCTEXT_NAMESPACE "ClingTypedScriptEditor"
 
-TSharedRef<SWidget> FClingTypedScriptEditor::CreateSearchBar()
+TSharedRef<SWidget> FClingScriptSourcePane::CreateSearchBar()
 {
 	return SNew(SHorizontalBox)
 		.Visibility_Lambda([this] { return bShowFind ? EVisibility::Visible : EVisibility::Collapsed; })
@@ -22,8 +22,8 @@ TSharedRef<SWidget> FClingTypedScriptEditor::CreateSearchBar()
 			.HintText_Lambda([this] { return bGoToLine ? LOCTEXT("Line", "Line number") : LOCTEXT("Find", "Find in current file"); })
 			.SelectAllTextWhenFocused(true)
 			.ClearKeyboardFocusOnCommit(false)
-			.OnTextChanged(this, &FClingTypedScriptEditor::SearchChanged)
-			.OnKeyDownHandler(this, &FClingTypedScriptEditor::OnEditorKey)
+			.OnTextChanged(this, &FClingScriptSourcePane::SearchChanged)
+			.OnKeyDownHandler(this, &FClingScriptSourcePane::OnEditorKey)
 		]
 		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 3.f, 6.f, 3.f)
 		[
@@ -31,7 +31,7 @@ TSharedRef<SWidget> FClingTypedScriptEditor::CreateSearchBar()
 			.Visibility_Lambda([this] { return bShowReplace ? EVisibility::Visible : EVisibility::Collapsed; })
 			.HintText(LOCTEXT("Replacement", "Replace with"))
 			.ClearKeyboardFocusOnCommit(false)
-			.OnKeyDownHandler(this, &FClingTypedScriptEditor::OnEditorKey)
+			.OnKeyDownHandler(this, &FClingScriptSourcePane::OnEditorKey)
 		]
 		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(5.f, 0.f)
 		[
@@ -45,26 +45,26 @@ TSharedRef<SWidget> FClingTypedScriptEditor::CreateSearchBar()
 		[
 			SNew(SButton).Text(LOCTEXT("Previous", "Previous"))
 			.Visibility_Lambda([this] { return bGoToLine ? EVisibility::Collapsed : EVisibility::Visible; })
-			.OnClicked(this, &FClingTypedScriptEditor::FindNext, true)
+			.OnClicked(this, &FClingScriptSourcePane::FindNext, true)
 		]
 		+ SHorizontalBox::Slot().AutoWidth().Padding(2.f)
 		[
 			SNew(SButton).Text_Lambda([this] { return bGoToLine ? LOCTEXT("Go", "Go") : LOCTEXT("Next", "Next"); })
-			.OnClicked(this, &FClingTypedScriptEditor::FindNext, false)
+			.OnClicked(this, &FClingScriptSourcePane::FindNext, false)
 		]
 		+ SHorizontalBox::Slot().AutoWidth().Padding(2.f)
 		[
 			SNew(SButton).Text(LOCTEXT("Replace", "Replace"))
 			.Visibility_Lambda([this] { return bShowReplace ? EVisibility::Visible : EVisibility::Collapsed; })
-			.OnClicked(this, &FClingTypedScriptEditor::ReplaceNext)
+			.OnClicked(this, &FClingScriptSourcePane::ReplaceNext)
 		]
 		+ SHorizontalBox::Slot().AutoWidth().Padding(2.f)
 		[
-			SNew(SButton).Text(LOCTEXT("CloseSearch", "Close")).OnClicked(this, &FClingTypedScriptEditor::HideFind)
+			SNew(SButton).Text(LOCTEXT("CloseSearch", "Close")).OnClicked(this, &FClingScriptSourcePane::HideFind)
 		];
 }
 
-void FClingTypedScriptEditor::Navigate(FTextLocation Location)
+void FClingScriptSourcePane::Navigate(FTextLocation Location)
 {
 	if (!Sources.IsValidIndex(SelectedSource) || !SourceEditor)
 	{
@@ -80,7 +80,7 @@ void FClingTypedScriptEditor::Navigate(FTextLocation Location)
 	SourceEditor->ScrollTo(Target);
 }
 
-FReply FClingTypedScriptEditor::ShowFind(bool bReplace, bool bLine)
+FReply FClingScriptSourcePane::ShowFind(bool bReplace, bool bLine)
 {
 	if (!bLine) ExpandIncludes();
 	bShowFind = true;
@@ -94,14 +94,14 @@ FReply FClingTypedScriptEditor::ShowFind(bool bReplace, bool bLine)
 	return FReply::Handled().SetUserFocus(SearchBox.ToSharedRef());
 }
 
-FReply FClingTypedScriptEditor::HideFind()
+FReply FClingScriptSourcePane::HideFind()
 {
 	bShowFind = bShowReplace = bGoToLine = false;
 	SourceEditor->SetSearchText(FText::GetEmpty());
 	return FReply::Handled().SetUserFocus(SourceEditor.ToSharedRef());
 }
 
-void FClingTypedScriptEditor::SearchChanged(const FText& Text)
+void FClingScriptSourcePane::SearchChanged(const FText& Text)
 {
 	if (bGoToLine || !SourceEditor || !Sources.IsValidIndex(SelectedSource))
 	{
@@ -123,7 +123,7 @@ void FClingTypedScriptEditor::SearchChanged(const FText& Text)
 	SourceEditor->BeginSearch(Text);
 }
 
-FReply FClingTypedScriptEditor::FindNext(bool bReverse)
+FReply FClingScriptSourcePane::FindNext(bool bReverse)
 {
 	if (bGoToLine)
 	{
@@ -147,7 +147,7 @@ FReply FClingTypedScriptEditor::FindNext(bool bReverse)
 	return FReply::Handled();
 }
 
-FReply FClingTypedScriptEditor::ReplaceNext()
+FReply FClingScriptSourcePane::ReplaceNext()
 {
 	if (bShowReplace && !LastQuery.IsEmpty() &&
 		SourceEditor->GetSelectedText().ToString().Equals(LastQuery, ESearchCase::IgnoreCase))
@@ -159,11 +159,11 @@ FReply FClingTypedScriptEditor::ReplaceNext()
 	return FindNext(false);
 }
 
-FReply FClingTypedScriptEditor::SaveAndBuild()
+FReply FClingScriptSourcePane::SaveAndBuild()
 {
 	if (HasSourceEdits())
 	{
-		SaveAsset_Execute();
+		SaveEditedAsset();
 	}
 	else
 	{
@@ -172,7 +172,7 @@ FReply FClingTypedScriptEditor::SaveAndBuild()
 	return FReply::Handled();
 }
 
-FReply FClingTypedScriptEditor::OnEditorKey(const FGeometry&, const FKeyEvent& Event)
+FReply FClingScriptSourcePane::OnEditorKey(const FGeometry&, const FKeyEvent& Event)
 {
 	const FKey Key = Event.GetKey();
 	if (CppEditor && !CppEditor->IsLanguageServerReady() &&
@@ -193,7 +193,7 @@ FReply FClingTypedScriptEditor::OnEditorKey(const FGeometry&, const FKeyEvent& E
 		}
 		if (Key == EKeys::S && !Event.IsShiftDown())
 		{
-			SaveAsset_Execute();
+			SaveEditedAsset();
 			return FReply::Handled();
 		}
 	}

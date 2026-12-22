@@ -66,7 +66,7 @@ struct FClingTypedEditorProbe
 			auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
 			if (auto* Instance = Editors->FindEditorForAsset(Asset.Get(), false))
 			{
-				static_cast<FClingTypedScriptEditor*>(Instance)->ReloadSources();
+				static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane().ReloadSources();
 				Editors->CloseAllEditorsForAsset(Asset.Get());
 			}
 		}
@@ -135,7 +135,7 @@ struct FClingTypedEditorProbe
 			Test.AddError(TEXT("The typed asset editor was not found"));
 			return Finish(Test);
 		}
-		auto& Editor = *static_cast<FClingTypedScriptEditor*>(Instance);
+		auto& Editor = static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane();
 		auto& Widget = Editor.SourceEditor;
 		if (!Widget || Editor.Sources.Num() != 2)
 		{
@@ -434,13 +434,14 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 			{
 				if (auto* Editor = static_cast<FClingTypedScriptEditor*>(Editors->FindEditorForAsset(Asset.Get(), false)))
 				{
-					Test.AddInfo(Editor->BuildStatusText().ToString());
+					Test.AddInfo(Editor->GetSourcePane().BuildStatusText().ToString());
 					bSawModulePreparation = true;
 				}
 			}
 			return false;
 		}
-		auto* Editor = static_cast<FClingTypedScriptEditor*>(Editors->FindEditorForAsset(Asset.Get(), false));
+		auto* Toolkit = static_cast<FClingTypedScriptEditor*>(Editors->FindEditorForAsset(Asset.Get(), false));
+		auto* Editor = Toolkit ? &Toolkit->GetSourcePane() : nullptr;
 		if (!Editor)
 		{
 			Test.AddError(TEXT("No editor for script draft"));

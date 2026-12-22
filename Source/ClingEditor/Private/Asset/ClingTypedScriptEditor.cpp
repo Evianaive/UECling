@@ -51,7 +51,7 @@ FString AssetSourcePath(const FString& Path)
 }
 }
 
-FClingTypedScriptEditor::~FClingTypedScriptEditor()
+FClingScriptSourcePane::~FClingScriptSourcePane()
 {
 	ClingFileScripts::OnSourceChanged().RemoveAll(this);
 	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
@@ -59,21 +59,28 @@ FClingTypedScriptEditor::~FClingTypedScriptEditor()
 
 void FClingTypedScriptEditor::InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset)
 {
-	Asset = InAsset;
 	InitSources(Mode, Host, InAsset);
 }
 
 void FClingTypedScriptEditor::InitNativeChild(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingScriptBlueprint* InChild)
 {
-	NativeChild = InChild;
 	InitSources(Mode, Host, InChild);
+}
+
+void FClingScriptSourcePane::Init(UClingTypedScriptAsset* InAsset, UClingScriptBlueprint* InChild, FSimpleDelegate InSavePackage)
+{
+	Asset = InAsset;
+	NativeChild = InChild;
+	SavePackage = MoveTemp(InSavePackage);
+	ClingFileScripts::OnSourceChanged().AddSP(this, &FClingScriptSourcePane::OnSourceChanged);
+	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &FClingScriptSourcePane::RefreshDiagnostics);
+	ReloadSources();
 }
 
 void FClingTypedScriptEditor::InitSources(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UObject* Owner)
 {
-	ClingFileScripts::OnSourceChanged().AddRaw(this, &FClingTypedScriptEditor::OnSourceChanged);
-	ClingFileScripts::OnBuildStatusChanged().AddRaw(this, &FClingTypedScriptEditor::RefreshDiagnostics);
-	ReloadSources();
+	Pane->Init(Cast<UClingTypedScriptAsset>(Owner), Cast<UClingScriptBlueprint>(Owner),
+		FSimpleDelegate::CreateSPLambda(this, [this] { FAssetEditorToolkit::SaveAsset_Execute(); }));
 	const TSharedRef<FTabManager::FLayout> Layout = FTabManager::NewLayout(TEXT("ClingTypedScriptEditor_Layout_v1"))
 		->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
 			->Split(FTabManager::NewStack()->SetSizeCoefficient(0.74f)->AddTab(SourcesTab, ETabState::OpenedTab))
@@ -88,7 +95,7 @@ FName FClingTypedScriptEditor::GetToolkitFName() const
 
 FText FClingTypedScriptEditor::GetBaseToolkitName() const
 {
-	return NativeChild ? LOCTEXT("NativeChildName", "Cling Script Blueprint") : LOCTEXT("ToolkitName", "UECling Typed Script");
+	return Pane->NativeChild ? LOCTEXT("NativeChildName", "Cling Script Blueprint") : LOCTEXT("ToolkitName", "UECling Typed Script");
 }
 
 FString FClingTypedScriptEditor::GetWorldCentricTabPrefix() const
@@ -104,6 +111,7 @@ FLinearColor FClingTypedScriptEditor::GetWorldCentricTabColorScale() const
 void FClingTypedScriptEditor::RegisterTabSpawners(const TSharedRef<FTabManager>& InTabManager)
 {
 	FAssetEditorToolkit::RegisterTabSpawners(InTabManager);
+	const UClingScriptBlueprint* NativeChild = Pane->NativeChild;
 	InTabManager->RegisterTabSpawner(SourcesTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnSources))
 		.SetDisplayName(NativeChild ? LOCTEXT("SharedCpp", "Shared C++") : LOCTEXT("Sources", "Sources"))
 		.SetTooltipText(NativeChild ? FText::Format(LOCTEXT("SharedCppHint", "Changes to {0} affect all assets that inherit this class."),
@@ -121,16 +129,16 @@ void FClingTypedScriptEditor::UnregisterTabSpawners(const TSharedRef<FTabManager
 	FAssetEditorToolkit::UnregisterTabSpawners(InTabManager);
 }
 
-TSharedRef<SWidget> FClingTypedScriptEditor::CreateCodeView()
+TSharedRef<SWidget> FClingScriptSourcePane::CreateCodeView()
 {
 	TSharedRef<FCppEditorHost> Callbacks = MakeShared<FCppEditorHost>();
-	Callbacks->OnTextChanged.BindSP(this, &FClingTypedScriptEditor::OnSourceTextChanged);
-	Callbacks->HasUnsavedChanges.BindSP(this, &FClingTypedScriptEditor::HasSourceEdits);
-	Callbacks->OnSave.BindSP(this, &FClingTypedScriptEditor::SaveEditedAsset);
-	Callbacks->OnKeyDown.BindSP(this, &FClingTypedScriptEditor::OnEditorKey);
-	Callbacks->OnNavigate.BindSP(this, &FClingTypedScriptEditor::NavigateToSource);
-	Callbacks->HiddenPrefix.BindSP(this, &FClingTypedScriptEditor::GetHiddenPrefix);
-	Callbacks->ExpandIncludes.BindSP(this, &FClingTypedScriptEditor::ExpandIncludes);
+	Callbacks->OnTextChanged.BindSP(this, &FClingScriptSourcePane::OnSourceTextChanged);
+	Callbacks->HasUnsavedChanges.BindSP(this, &FClingScriptSourcePane::HasSourceEdits);
+	Callbacks->OnSave.BindSP(this, &FClingScriptSourcePane::SaveEditedAsset);
+	Callbacks->OnKeyDown.BindSP(this, &FClingScriptSourcePane::OnEditorKey);
+	Callbacks->OnNavigate.BindSP(this, &FClingScriptSourcePane::NavigateToSource);
+	Callbacks->HiddenPrefix.BindSP(this, &FClingScriptSourcePane::GetHiddenPrefix);
+	Callbacks->ExpandIncludes.BindSP(this, &FClingScriptSourcePane::ExpandIncludes);
 	auto View = SNew(SClingCodeEditor)
 		.FileHost(Callbacks)
 		.IsReadOnly_Lambda([this] { return !Sources.IsValidIndex(SelectedSource) || Sources[SelectedSource].IsStructMirror(); })
@@ -140,7 +148,7 @@ TSharedRef<SWidget> FClingTypedScriptEditor::CreateCodeView()
 	return View;
 }
 
-bool FClingTypedScriptEditor::NavigateToSource(const FString& Path, int32 Line, int32 Column)
+bool FClingScriptSourcePane::NavigateToSource(const FString& Path, int32 Line, int32 Column)
 {
 	const int32 Index = FindOrLoadSource(Path);
 	if (Index != INDEX_NONE && SourceEditor)
@@ -154,9 +162,12 @@ bool FClingTypedScriptEditor::NavigateToSource(const FString& Path, int32 Line, 
 
 TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 {
-	const TSharedRef<SDockTab> Tab = SNew(SDockTab)
-	[
-		SNew(SVerticalBox)
+	return SNew(SDockTab)[Pane->CreateSourceView()];
+}
+
+TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
+{
+	const TSharedRef<SWidget> View = SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(6.0f, 4.0f)
 		[
 			SNew(SHorizontalBox)
@@ -165,7 +176,7 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 				SNew(SComboButton)
 				.Visibility_Lambda([this] { return bAutomaticSources ? EVisibility::Visible : EVisibility::Collapsed; })
 				.ToolTipText(LOCTEXT("OpenScriptFileHint", "Search Scripts for C++ files, headers and template implementations."))
-				.OnGetMenuContent(this, &FClingTypedScriptEditor::MakeFileMenu)
+				.OnGetMenuContent(this, &FClingScriptSourcePane::MakeFileMenu)
 				.ButtonContent()[ SNew(STextBlock).Text(LOCTEXT("ScriptFiles", "Files")) ]
 			]
 			+ SHorizontalBox::Slot().FillWidth(1.0f)
@@ -207,26 +218,33 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 					return Sources.IsValidIndex(SelectedSource) && Conflicts.Contains(Sources[SelectedSource].RelativePath)
 						? EVisibility::Visible : EVisibility::Collapsed;
 				})
-				.OnClicked(this, &FClingTypedScriptEditor::ReloadCurrentSource)
+				.OnClicked(this, &FClingScriptSourcePane::ReloadCurrentSource)
 			]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
 			[
 				SNew(SButton).Text(LOCTEXT("FindButton", "Find"))
 				.ToolTipText(LOCTEXT("FindHint", "Ctrl+F  Find\nCtrl+H  Replace\nCtrl+G  Go to line\nF3 / Shift+F3  Next / previous"))
-				.OnClicked(this, &FClingTypedScriptEditor::ShowFind, false, false)
+				.OnClicked(this, &FClingScriptSourcePane::ShowFind, false, false)
 			]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
 			[
 				SNew(SButton).Text(LOCTEXT("ReloadFilesButton", "Reload All"))
-				.OnClicked(this, &FClingTypedScriptEditor::ReloadFromDisk)
+				.OnClicked(this, &FClingScriptSourcePane::ReloadFromDisk)
 			]
 			+ SHorizontalBox::Slot().AutoWidth()
 			[
 				SNew(SButton).ButtonStyle(FAppStyle::Get(), "PrimaryButton")
-				.Text_Lambda([this] { return HasSourceEdits() ? LOCTEXT("SaveFilesButton", "Save and Build") : LOCTEXT("RetryBuild", "Build"); })
+				.Text_Lambda([this]
+				{
+					if (NativeChild)
+						return HasSourceEdits() ? LOCTEXT("SaveShared", "Save and Build C++") : LOCTEXT("RetryShared", "Build C++");
+					return HasSourceEdits() ? LOCTEXT("SaveFilesButton", "Save and Build") : LOCTEXT("RetryBuild", "Build");
+				})
 				.IsEnabled_Lambda([this] { return !Sources.IsEmpty(); })
-				.ToolTipText(LOCTEXT("BuildHint", "Save all modified files (Ctrl+S) or build again (F7)."))
-				.OnClicked(this, &FClingTypedScriptEditor::SaveAndBuild)
+				.ToolTipText(NativeChild
+					? LOCTEXT("BuildSharedHint", "Build shared C++ for all configurations of this parent (F7). Save modified files with Ctrl+S.")
+					: LOCTEXT("BuildHint", "Save all modified files (Ctrl+S) or build again (F7)."))
+				.OnClicked(this, &FClingScriptSourcePane::SaveAndBuild)
 			]
 		]
 		+ SVerticalBox::Slot().AutoHeight()
@@ -256,13 +274,13 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 					[
 						SNew(SButton).ButtonStyle(FAppStyle::Get(), "PrimaryButton")
 						.Text(LOCTEXT("CreateObjectStarter", "Create UObject Draft"))
-						.OnClicked(this, &FClingTypedScriptEditor::CreateStarter, false)
+						.OnClicked(this, &FClingScriptSourcePane::CreateStarter, false)
 					]
 					+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
 					[
 						SNew(SButton)
 						.Text(LOCTEXT("CreateActorStarter", "Create Actor Draft"))
-						.OnClicked(this, &FClingTypedScriptEditor::CreateStarter, true)
+						.OnClicked(this, &FClingScriptSourcePane::CreateStarter, true)
 					]
 				]
 			]
@@ -294,8 +312,8 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
 			[
-				SNew(STextBlock).Text(this, &FClingTypedScriptEditor::BuildStatusText)
-				.ColorAndOpacity(this, &FClingTypedScriptEditor::StatusColor)
+				SNew(STextBlock).Text(this, &FClingScriptSourcePane::BuildStatusText)
+				.ColorAndOpacity(this, &FClingScriptSourcePane::StatusColor)
 				.ToolTipText_Lambda([]
 				{
 					const auto Status = ClingFileScripts::GetStatus();
@@ -314,7 +332,7 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 					? LOCTEXT("ShowIncludes", "Show includes ({0})") : LOCTEXT("HideIncludes", "Fold includes ({0})"), IncludeCount); })
 				.ToolTipText(LOCTEXT("IncludeHint", "Toggle the full source. The saved file always includes its header directives."))
 				.IsEnabled_Lambda([this] { return HiddenLines > 0 || IncludeCount > 0; })
-				.OnClicked(this, &FClingTypedScriptEditor::ToggleIncludes)
+				.OnClicked(this, &FClingScriptSourcePane::ToggleIncludes)
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.0f, 0.0f)
 			[
@@ -349,16 +367,16 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 					return FReply::Handled();
 				})
 			]
-		]
-	];
+		];
 	RefreshFileTabs();
 	SelectSource(SelectedSource);
 	RefreshDiagnostics();
-	return Tab;
+	return View;
 }
 
 TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnDetails(const FSpawnTabArgs&)
 {
+	UClingScriptBlueprint* NativeChild = Pane->NativeChild;
 	FDetailsViewArgs Args;
 	Args.bAllowSearch = false;
 	Args.bUpdatesFromSelection = false;
@@ -370,18 +388,18 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnDetails(const FSpawnTabArgs&)
 		if (Child && Child->ClassGeneratedBy == NativeChild)
 		{
 			Details->SetObject(Child->GetDefaultObject());
-			Details->OnFinishedChangingProperties().AddSP(this, &FClingTypedScriptEditor::OnDefaultsChanged);
+			Details->OnFinishedChangingProperties().AddSP(Pane, &FClingScriptSourcePane::OnDefaultsChanged);
 		}
 	}
 	else
 	{
-		Details->SetObject(Asset);
-		Details->OnFinishedChangingProperties().AddSP(this, &FClingTypedScriptEditor::OnPathsChanged);
+		Details->SetObject(Pane->Asset);
+		Details->OnFinishedChangingProperties().AddSP(Pane, &FClingScriptSourcePane::OnPathsChanged);
 	}
 	return SNew(SDockTab)[Details];
 }
 
-void FClingTypedScriptEditor::OnDefaultsChanged(const FPropertyChangedEvent& Event)
+void FClingScriptSourcePane::OnDefaultsChanged(const FPropertyChangedEvent& Event)
 {
 	if (Event.ChangeType == EPropertyChangeType::Interactive) return;
 	// Rebuild UE's post-construction copy list and refresh placed actors, as
@@ -390,7 +408,7 @@ void FClingTypedScriptEditor::OnDefaultsChanged(const FPropertyChangedEvent& Eve
 	FBlueprintEditorUtils::PostEditChangeBlueprintActors(NativeChild);
 }
 
-FReply FClingTypedScriptEditor::CreateStarter(bool bActor)
+FReply FClingScriptSourcePane::CreateStarter(bool bActor)
 {
 	if (Sources.IsEmpty() && Asset && Asset->HeaderPath.IsEmpty() && Asset->ImplementationPaths.IsEmpty() &&
 		ClingTypedScriptAssets::MakeStarter(Asset->GetName(), Sources, Notice, bActor))
@@ -403,7 +421,7 @@ FReply FClingTypedScriptEditor::CreateStarter(bool bActor)
 	return FReply::Handled();
 }
 
-FReply FClingTypedScriptEditor::ReloadCurrentSource()
+FReply FClingScriptSourcePane::ReloadCurrentSource()
 {
 	if (Sources.IsValidIndex(SelectedSource))
 	{
@@ -428,7 +446,7 @@ FReply FClingTypedScriptEditor::ReloadCurrentSource()
 	return FReply::Handled();
 }
 
-void FClingTypedScriptEditor::ReloadSources()
+void FClingScriptSourcePane::ReloadSources()
 {
 	const FString Directory = AssetSourcePath(TEXT("Scripts"));
 	const TArray<FString> Paths = ScriptHeaders.Scan(Directory);
@@ -497,11 +515,12 @@ void FClingTypedScriptEditor::ReloadSources()
 	{
 		for (const FString& Path : Asset->ImplementationPaths) AddSource(Path, TEXT("cpp"));
 	}
-	// An existing asset can gain another class on disk. Keep the configured
-	// tabs first and discover the rest without mutating the saved asset.
+	// A configuration opens its own parent's files. Other scripts stay in
+	// the header index and Files menu, and open on navigation or diagnostics.
+	// The project-wide file editor still discovers every reflected class.
 	bAutomaticSources = HeaderPath.StartsWith(TEXT("Scripts/")) &&
 		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
-	if (bAutomaticSources)
+	if (bAutomaticSources && !NativeChild)
 	{
 		for (const FString& Header : Paths)
 		{
@@ -522,7 +541,7 @@ void FClingTypedScriptEditor::ReloadSources()
 	SelectSource(PreviousIndex != INDEX_NONE ? PreviousIndex : Sources.IsEmpty() ? INDEX_NONE : 0);
 }
 
-TSharedRef<SWidget> FClingTypedScriptEditor::MakeFileMenu()
+TSharedRef<SWidget> FClingScriptSourcePane::MakeFileMenu()
 {
 	FMenuBuilder Menu(true, nullptr);
 	const FString Directory = AssetSourcePath(TEXT("Scripts"));
@@ -533,18 +552,18 @@ TSharedRef<SWidget> FClingTypedScriptEditor::MakeFileMenu()
 		FString Label = Relative;
 		Label.RemoveFromStart(TEXT("Scripts/"));
 		Menu.AddMenuEntry(FText::FromString(Label), FText::FromString(Relative), FSlateIcon(),
-			FUIAction(FExecuteAction::CreateSP(this, &FClingTypedScriptEditor::OpenScriptFile, Relative)));
+			FUIAction(FExecuteAction::CreateSP(this, &FClingScriptSourcePane::OpenScriptFile, Relative)));
 	}
 	return Menu.MakeWidget(nullptr, 480);
 }
 
-void FClingTypedScriptEditor::OpenScriptFile(FString Path)
+void FClingScriptSourcePane::OpenScriptFile(FString Path)
 {
 	const int32 Index = FindOrLoadSource(Path);
 	if (Index != INDEX_NONE) SelectSource(Index);
 }
 
-int32 FClingTypedScriptEditor::FindOrLoadSource(const FString& Path)
+int32 FClingScriptSourcePane::FindOrLoadSource(const FString& Path)
 {
 	const int32 Index = FindSource(Path);
 	if (!bAutomaticSources || Path.IsEmpty() || Index != INDEX_NONE) return Index;
@@ -570,7 +589,7 @@ int32 FClingTypedScriptEditor::FindOrLoadSource(const FString& Path)
 	return Added;
 }
 
-void FClingTypedScriptEditor::RefreshFileTabs()
+void FClingScriptSourcePane::RefreshFileTabs()
 {
 	if (!FileTabs)
 	{
@@ -602,7 +621,7 @@ void FClingTypedScriptEditor::RefreshFileTabs()
 	}
 }
 
-void FClingTypedScriptEditor::SelectSource(int32 Index)
+void FClingScriptSourcePane::SelectSource(int32 Index)
 {
 	if (SourceEditor && Sources.IsValidIndex(SelectedSource) && Index != SelectedSource)
 	{
@@ -661,18 +680,18 @@ void FClingTypedScriptEditor::SelectSource(int32 Index)
 	}
 }
 
-FTextLocation FClingTypedScriptEditor::FileCaret() const
+FTextLocation FClingScriptSourcePane::FileCaret() const
 {
 	const auto Visible = SourceEditor->GetCursorLocation();
 	return FTextLocation(Visible.GetLineIndex() + HiddenLines, Visible.GetOffset());
 }
 
-void FClingTypedScriptEditor::ExpandIncludes()
+void FClingScriptSourcePane::ExpandIncludes()
 {
 	if (HiddenLines > 0) ToggleIncludes();
 }
 
-FReply FClingTypedScriptEditor::ToggleIncludes()
+FReply FClingScriptSourcePane::ToggleIncludes()
 {
 	if (Sources.IsValidIndex(SelectedSource))
 	{
@@ -686,7 +705,7 @@ FReply FClingTypedScriptEditor::ToggleIncludes()
 	return FReply::Handled();
 }
 
-void FClingTypedScriptEditor::OnSourceTextChanged(const FText& Text)
+void FClingScriptSourcePane::OnSourceTextChanged(const FText& Text)
 {
 	if (bSyncingText || !Sources.IsValidIndex(SelectedSource)) return;
 	auto& File = Sources[SelectedSource];
@@ -726,7 +745,7 @@ void FClingTypedScriptEditor::OnSourceTextChanged(const FText& Text)
 			// Do not call Slate's SetText recursively during an edit. Recheck the latest
 			// draft on the next tick, dropping this request on tab change, save or reload.
 			PendingBefore = File.Text;
-			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this, &FClingTypedScriptEditor::ApplyPendingIncludes));
+			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this, &FClingScriptSourcePane::ApplyPendingIncludes));
 		}
 	}
 	File.Text = MoveTemp(Now);
@@ -737,7 +756,7 @@ void FClingTypedScriptEditor::OnSourceTextChanged(const FText& Text)
 	}
 }
 
-bool FClingTypedScriptEditor::ApplyPendingIncludes(float)
+bool FClingScriptSourcePane::ApplyPendingIncludes(float)
 {
 	if (!PendingBefore.IsSet()) return false;
 	FString Before = MoveTemp(PendingBefore.GetValue());
@@ -756,7 +775,7 @@ bool FClingTypedScriptEditor::ApplyPendingIncludes(float)
 	return false;
 }
 
-void FClingTypedScriptEditor::OnPathsChanged(const FPropertyChangedEvent&)
+void FClingScriptSourcePane::OnPathsChanged(const FPropertyChangedEvent&)
 {
 	if (HasSourceEdits())
 	{
@@ -767,12 +786,12 @@ void FClingTypedScriptEditor::OnPathsChanged(const FPropertyChangedEvent&)
 	ReloadSources();
 }
 
-bool FClingTypedScriptEditor::HasSourceEdits() const
+bool FClingScriptSourcePane::HasSourceEdits() const
 {
 	return Sources.ContainsByPredicate([](const ClingTypedScriptAssets::FSource& Source) { return Source.IsModified(); });
 }
 
-bool FClingTypedScriptEditor::SaveSourceEdits()
+bool FClingScriptSourcePane::SaveSourceEdits()
 {
 	PendingBefore.Reset();
 	if (bStarterDraft && (bSourcePathsChanged || Sources.Num() != 2 ||
@@ -821,7 +840,7 @@ bool FClingTypedScriptEditor::SaveSourceEdits()
 	return true;
 }
 
-bool FClingTypedScriptEditor::SaveEditedAsset()
+bool FClingScriptSourcePane::SaveEditedAsset()
 {
 	if (!SaveSourceEdits())
 	{
@@ -832,17 +851,17 @@ bool FClingTypedScriptEditor::SaveEditedAsset()
 	UObject* Owner = NativeChild ? static_cast<UObject*>(NativeChild) : Asset;
 	if (Owner->IsAsset() && Owner->GetOutermost()->IsDirty())
 	{
-		FAssetEditorToolkit::SaveAsset_Execute();
+		SavePackage.ExecuteIfBound();
 	}
 	return true;
 }
 
 void FClingTypedScriptEditor::SaveAsset_Execute()
 {
-	SaveEditedAsset();
+	Pane->SaveEditedAsset();
 }
 
-FReply FClingTypedScriptEditor::ReloadFromDisk()
+FReply FClingScriptSourcePane::ReloadFromDisk()
 {
 	if (!HasSourceEdits() || FMessageDialog::Open(EAppMsgType::YesNo,
 		LOCTEXT("DiscardSourceEdits", "Discard the unsaved script edits and reload the files from disk?")) == EAppReturnType::Yes)
@@ -852,7 +871,7 @@ FReply FClingTypedScriptEditor::ReloadFromDisk()
 	return FReply::Handled();
 }
 
-bool FClingTypedScriptEditor::OnRequestClose(EAssetEditorCloseReason CloseReason)
+bool FClingScriptSourcePane::ConfirmClose()
 {
 	if (HasSourceEdits())
 	{
@@ -863,10 +882,15 @@ bool FClingTypedScriptEditor::OnRequestClose(EAssetEditorCloseReason CloseReason
 			return false;
 		}
 	}
-	return FAssetEditorToolkit::OnRequestClose(CloseReason);
+	return true;
 }
 
-int32 FClingTypedScriptEditor::FindSource(const FString& Path) const
+bool FClingTypedScriptEditor::OnRequestClose(EAssetEditorCloseReason CloseReason)
+{
+	return Pane->ConfirmClose() && FAssetEditorToolkit::OnRequestClose(CloseReason);
+}
+
+int32 FClingScriptSourcePane::FindSource(const FString& Path) const
 {
 	if (Path.IsEmpty())
 	{
@@ -879,7 +903,7 @@ int32 FClingTypedScriptEditor::FindSource(const FString& Path) const
 	});
 }
 
-void FClingTypedScriptEditor::OnSourceChanged(const FString& Path)
+void FClingScriptSourcePane::OnSourceChanged(const FString& Path)
 {
 	ScriptHeaders.Refresh(AssetSourcePath(Path));
 	const int32 Index = FindSource(Path);
@@ -926,7 +950,7 @@ void FClingTypedScriptEditor::OnSourceChanged(const FString& Path)
 	}
 }
 
-void FClingTypedScriptEditor::RefreshDiagnostics()
+void FClingScriptSourcePane::RefreshDiagnostics()
 {
 	if (!Problems)
 	{
@@ -966,7 +990,7 @@ void FClingTypedScriptEditor::RefreshDiagnostics()
 	Problems->ScrollToStart();
 }
 
-FReply FClingTypedScriptEditor::GoToDiagnostic(const ClingFileScripts::FDiagnostic& Item)
+FReply FClingScriptSourcePane::GoToDiagnostic(const ClingFileScripts::FDiagnostic& Item)
 {
 	const int32 Index = FindOrLoadSource(Item.File);
 	if (SourceEditor && Index != INDEX_NONE && Item.Line > 0)
@@ -992,14 +1016,14 @@ FReply FClingTypedScriptEditor::GoToDiagnostic(const ClingFileScripts::FDiagnost
 	return FReply::Handled();
 }
 
-FSlateColor FClingTypedScriptEditor::StatusColor() const
+FSlateColor FClingScriptSourcePane::StatusColor() const
 {
 	const FString Phase = ClingFileScripts::GetStatus().Phase;
 	return Phase == TEXT("active") ? FLinearColor(0.39f, 0.86f, 0.57f) :
 		Phase.EndsWith(TEXT("failed")) ? FLinearColor(1.f, 0.32f, 0.24f) : FLinearColor(1.f, 0.75f, 0.32f);
 }
 
-FText FClingTypedScriptEditor::BuildStatusText() const
+FText FClingScriptSourcePane::BuildStatusText() const
 {
 	const ClingFileScripts::FStatus Status = ClingFileScripts::GetStatus();
 	if (Status.Phase.IsEmpty())

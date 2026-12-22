@@ -54,6 +54,8 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 **准备打包游戏时**，先在 `Scripts/` 里编写并编译 C++ 类。新建 **Cling Script Blueprint** 时选这个已注册的脚本类作为父类。**Shared C++** 修改父类文件，**Asset Defaults** 只修改当前子类的默认值。多份武器资产可以共用一份实现。详见[示例与原生打包命令](Tools/ScriptCompiler/NativeGame.zh-CN.md)。
 
+如果脚本父类继承自 `AActor`，配置资产还会打开 UE 原生**组件树、视口和细节**。在视口里移动组件只修改当前资产。双击组件可以从源码页回到视口。这个编辑器不提供事件图。普通 `UObject` 和 `UActorComponent` 的配置资产保留源码与默认值两个面板。
+
 **使用内嵌源码时**，选择普通引擎父类，如 `Actor`。这种资产需要编辑器的脚本编译服务，不能直接用上述命令打包。
 
 在内容浏览器中新建 **Cling Script Blueprint**，从原生父类创建资产。脚本的字段和函数会出现在蓝图里。可用 **Members** 编辑变量、函数签名和 C++ 函数体，也可直接在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。普通蓝图能继承脚本，脚本之间也可以通过显式 include 互相读写字段、调用方法。

@@ -14,20 +14,19 @@ class UClingTypedScriptAsset;
 class UClingScriptBlueprint;
 struct FPropertyChangedEvent;
 
-class FClingTypedScriptEditor final : public FAssetEditorToolkit
+/** Shared file buffers and commands. Each host owns its own tabs and package save lifecycle. */
+class FClingScriptSourcePane : public TSharedFromThis<FClingScriptSourcePane>
 {
 public:
-	~FClingTypedScriptEditor() override;
-	void InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset);
-	void InitNativeChild(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingScriptBlueprint* InChild);
-	FName GetToolkitFName() const override;
-	FText GetBaseToolkitName() const override;
-	FString GetWorldCentricTabPrefix() const override;
-	FLinearColor GetWorldCentricTabColorScale() const override;
-	void RegisterTabSpawners(const TSharedRef<FTabManager>& InTabManager) override;
-	void UnregisterTabSpawners(const TSharedRef<FTabManager>& InTabManager) override;
+	~FClingScriptSourcePane();
+	void Init(UClingTypedScriptAsset* InAsset, UClingScriptBlueprint* InChild, FSimpleDelegate InSavePackage);
+	TSharedRef<SWidget> CreateSourceView();
+	bool ConfirmClose();
+	bool SaveEditedAsset();
 
 private:
+	friend class FClingTypedScriptEditor;
+	FSimpleDelegate SavePackage;
 #if WITH_DEV_AUTOMATION_TESTS
 	friend struct FClingTypedEditorProbe;
 	friend class FClingScriptIncludeEditorTest;
@@ -37,12 +36,7 @@ private:
 	friend struct FClingTypedSaveProbe;
 	friend class FClingNativeChildTest;
 #endif
-	void InitSources(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UObject* Owner);
 	void OnDefaultsChanged(const FPropertyChangedEvent& Event);
-	void SaveAsset_Execute() override;
-	bool OnRequestClose(EAssetEditorCloseReason CloseReason) override;
-	TSharedRef<SDockTab> SpawnSources(const FSpawnTabArgs& Args);
-	TSharedRef<SDockTab> SpawnDetails(const FSpawnTabArgs& Args);
 	void ReloadSources();
 	bool CanInsertIncludes() const { return Sources.IsValidIndex(SelectedSource) && !Sources[SelectedSource].IsInlineFragment(); }
 	FReply CreateStarter(bool bActor);
@@ -62,7 +56,6 @@ private:
 	void OnPathsChanged(const FPropertyChangedEvent& Event);
 	bool HasSourceEdits() const;
 	bool SaveSourceEdits();
-	bool SaveEditedAsset();
 	FReply ReloadFromDisk();
 	void OnSourceChanged(const FString& Path);
 	void RefreshDiagnostics();
@@ -111,4 +104,27 @@ private:
 	bool bStarterDraft = false;
 	bool bAutomaticSources = false;
 	bool bSourcePathsChanged = false;
+};
+
+class FClingTypedScriptEditor final : public FAssetEditorToolkit
+{
+public:
+	void InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset);
+	void InitNativeChild(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingScriptBlueprint* InChild);
+	FName GetToolkitFName() const override;
+	FText GetBaseToolkitName() const override;
+	FString GetWorldCentricTabPrefix() const override;
+	FLinearColor GetWorldCentricTabColorScale() const override;
+	void RegisterTabSpawners(const TSharedRef<FTabManager>& InTabManager) override;
+	void UnregisterTabSpawners(const TSharedRef<FTabManager>& InTabManager) override;
+
+	FClingScriptSourcePane& GetSourcePane() const { return *Pane; }
+
+private:
+	void InitSources(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UObject* Owner);
+	void SaveAsset_Execute() override;
+	bool OnRequestClose(EAssetEditorCloseReason CloseReason) override;
+	TSharedRef<SDockTab> SpawnSources(const FSpawnTabArgs& Args);
+	TSharedRef<SDockTab> SpawnDetails(const FSpawnTabArgs& Args);
+	TSharedRef<FClingScriptSourcePane> Pane = MakeShared<FClingScriptSourcePane>();
 };

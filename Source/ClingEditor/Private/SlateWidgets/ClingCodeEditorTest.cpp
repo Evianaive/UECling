@@ -92,7 +92,7 @@ bool FClingFileCodeTest::RunTest(const FString&)
 	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Asset.Get()); };
 	auto* Instance = Editors->FindEditorForAsset(Asset.Get(), false);
 	if (!TestTrue(TEXT("Script file toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingTypedScriptEditor"))) return false;
-	auto& Ed = *static_cast<FClingTypedScriptEditor*>(Instance);
+	auto& Ed = static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane();
 	if (!TestTrue(TEXT("File source shown"), Ed.SourceEditor && !Ed.SourceEditor->GetText().IsEmpty())) return false;
 	const bool bExpected = FParse::Param(FCommandLine::Get(), TEXT("UEClingTestCppEditor"));
 	TestEqual(TEXT("File provider"), Ed.CppEditor.IsValid(), bExpected);

@@ -244,7 +244,7 @@ bool FClingScriptHelperEditorTest::RunTest(const FString&)
 	if (!Editors->OpenEditorForAsset(Asset.Get(), EToolkitMode::Standalone, nullptr, false)) return false;
 	auto* Instance = Editors->FindEditorForAsset(Asset.Get(), false);
 	if (!Instance || Instance->GetEditorName() != TEXT("ClingTypedScriptEditor")) return false;
-	auto& Ed = *static_cast<FClingTypedScriptEditor*>(Instance);
+	auto& Ed = static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane();
 	ON_SCOPE_EXIT { Ed.ReloadSources(); Editors->CloseAllEditorsForAsset(Asset.Get()); };
 	if (!TestTrue(TEXT("Automatic asset"), Ed.bAutomaticSources && Ed.SourceEditor.IsValid())) return false;
 	const FString Helper = TEXT("Scripts/ScoreLedger.h");
@@ -301,7 +301,7 @@ bool FClingScriptIncludeEditorTest::RunTest(const FString&)
 	if (!Editors->OpenEditorForAsset(Asset.Get(), EToolkitMode::Standalone, nullptr, false)) return false;
 	auto* Instance = Editors->FindEditorForAsset(Asset.Get(), false);
 	if (!Instance || Instance->GetEditorName() != TEXT("ClingTypedScriptEditor")) return false;
-	auto& Ed = *static_cast<FClingTypedScriptEditor*>(Instance);
+	auto& Ed = static_cast<FClingTypedScriptEditor*>(Instance)->GetSourcePane();
 	ON_SCOPE_EXIT { Ed.ReloadSources(); Editors->CloseAllEditorsForAsset(Asset.Get()); };
 	const bool bHosted = FParse::Param(FCommandLine::Get(), TEXT("UEClingTestCppEditor"));
 	if (!TestTrue(TEXT("Expected editor provider"), Ed.CppEditor.IsValid() == bHosted)) return false;

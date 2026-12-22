@@ -37,6 +37,8 @@ public class ClingEditor : ModuleRules
                 "ClassViewer",
                 "Kismet",
                 "KismetCompiler",
+                "SubobjectEditor",
+                "SubobjectDataInterface",
                 "BlueprintGraph",
                 "GraphEditor",
                 "ClingScript",
