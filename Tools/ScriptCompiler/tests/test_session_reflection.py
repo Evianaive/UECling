@@ -191,6 +191,30 @@ class BuildOwnershipTests(unittest.TestCase):
         self.assertEqual(seen, ["a", "cached", "b"])
         self.assertEqual(published, ["a", "b"])
 
+    def test_scan_likely_misses_first_still_checks_and_publishes_in_order(self):
+        submitted, published = [], []
+        class Compiler:
+            scan_jobs = 2
+            registration_directory = Path("generated")
+            changed_script_stems = {"changed"}
+            def add_engine_source(self, node):
+                pass
+        def submit(build, node, *_):
+            name = node["id"]
+            submitted.append(name)
+            if name == "other":
+                return name
+            return lambda: published.append(name) or name
+        compiler = Compiler()
+        order = ["other", "transitive", "changed", "registration"]
+        nodes = [dict(id=n, source=n+".cpp") for n in order]
+        nodes[-1]["source"] = "generated/Registration.cpp"
+        with patch.object(ResolveUeModules, "scan_entries", side_effect=submit):
+            result = ResolveUeModules.scan_nodes(compiler, compiler, nodes, None, True, None, None)
+        self.assertEqual(submitted, ["registration", "changed", "other", "transitive"])
+        self.assertEqual(published, order[1:])
+        self.assertEqual(result, order)
+
     def test_scanner_snapshot_hashes_uncached_tools_together(self):
         from threading import Barrier
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

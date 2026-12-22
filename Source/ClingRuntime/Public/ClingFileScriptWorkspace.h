@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Containers/Array.h"
+#include "Containers/Map.h"
 #include "Containers/UnrealString.h"
 #include "Delegates/Delegate.h"
 #include "Templates/Function.h"
@@ -93,6 +94,8 @@ CLINGRUNTIME_API FReinstanceTypedScript& OnReinstanceTypedScript();
 DECLARE_DELEGATE_RetVal_TwoParams(bool, FExtendScriptSchema, UScriptStruct*, TFunctionRef<UScriptStruct*()>);
 CLINGRUNTIME_API FExtendScriptSchema& OnExtendScriptSchema();
 CLINGRUNTIME_API void RequestBuild();
+/** Published editor files, keyed by absolute filename. Coalesce only matching watcher echoes. */
+CLINGRUNTIME_API void RequestSavedBuild(TMap<FString, TArray<uint8>> Published);
 /** Re-publish the current code after attaching VS. All input and ABI checks still apply. */
 CLINGRUNTIME_API void RequestDebugReload();
 }

@@ -387,7 +387,12 @@ bool SaveSources(TArray<FSource>& Sources, FText& OutError, ESourceWriter Writer
 	}
 	if (!Writes.IsEmpty())
 	{
-		ClingFileScripts::RequestBuild();
+		TMap<FString, TArray<uint8>> Published;
+		for (const FPendingWrite& Write : Writes)
+		{
+			Published.Add(FPaths::ConvertRelativePathToFull(Write.Path), Sources[Write.SourceIndex].SavedBytes);
+		}
+		ClingFileScripts::RequestSavedBuild(MoveTemp(Published));
 	}
 	return true;
 }

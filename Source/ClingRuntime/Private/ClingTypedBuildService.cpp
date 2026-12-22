@@ -39,11 +39,22 @@ void FClingTypedBuildService::Stop()
 	Identity.Reset();
 }
 
+static FString BuildServiceKey(const FString& Python, const FString& Driver, bool bFast)
+{
+	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
+	return Python + TEXT("|") + Driver + TEXT("|") + Project + (bFast ? TEXT("|fast") : TEXT("|full"));
+}
+
+bool FClingTypedBuildService::CanReuse(const FString& Python, const FString& Driver, bool bFast)
+{
+	return IsRunning() && BuildServiceKey(Python, Driver, bFast) == Identity;
+}
+
 bool FClingTypedBuildService::Submit(const FString& Python, const FString& Driver, const FString& Root,
 	const FString& JobId, bool bFast, FString& Error)
 {
 	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
-	const FString Key = Python + TEXT("|") + Driver + TEXT("|") + Project + (bFast ? TEXT("|fast") : TEXT("|full"));
+	const FString Key = BuildServiceKey(Python, Driver, bFast);
 	if (!IsRunning() || Key != Identity)
 	{
 		Stop();

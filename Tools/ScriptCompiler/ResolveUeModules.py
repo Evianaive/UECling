@@ -607,14 +607,26 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     # A -M -MG job writes only its own trace and depfile. No PCM is built at
     # this stage. Keep inventory, USN, diagnostics and cache commits ordered.
     concurrency = min(4, len(nodes), getattr(build, "scan_jobs", 1)) if automatic else 1
-    pending = []
+    pending = [None] * len(nodes)
     asynchronous = concurrency > 1 or (automatic and getattr(build, "scan_pool", None) is not None)
+    for node in nodes:
+        if node.get("pch") or (automatic and node.get("header_module_map")):
+            raise ValueError(f"Expected a standalone file object: {node['id']}")
+        index.add_engine_source(node)
+    order = range(len(nodes))
+    changed = getattr(build, "changed_script_stems", None)
+    if asynchronous and changed:
+        # Launch the expensive registration and plausible misses before
+        # checking sibling hits. Keep publication and link order unchanged.
+        def priority(i):
+            source = Path(nodes[i]["source"])
+            if source.parent == getattr(build, "registration_directory", None):
+                return 0
+            return 1 if source.stem.casefold() in changed else 2
+        order = sorted(order, key=priority)
     with (ThreadPoolExecutor(max_workers=concurrency) if asynchronous else nullcontext()) as pool:
-        for node in nodes:
-            if node.get("pch") or (automatic and node.get("header_module_map")):
-                raise ValueError(f"Expected a standalone file object: {node['id']}")
-            index.add_engine_source(node)
-            pending.append(scan_entries(build, node, work, automatic, write_response, dependency_names, pool))
+        for i in order:
+            pending[i] = scan_entries(build, nodes[i], work, automatic, write_response, dependency_names, pool)
         results = [item() if callable(item) else item for item in pending]
     if automatic and getattr(build, "scan_pool", None) is not None:
         build.scan_pool.advance(build)

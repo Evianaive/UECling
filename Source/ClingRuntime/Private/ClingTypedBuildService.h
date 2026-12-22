@@ -12,6 +12,7 @@ public:
 	bool Submit(const FString& Python, const FString& Driver, const FString& Root,
 		const FString& JobId, bool bFast, FString& Error);
 	bool IsRunning();
+	bool CanReuse(const FString& Python, const FString& Driver, bool bFast);
 	void Stop();
 	const FString& GetDirectory() const { return Directory; }
 private:

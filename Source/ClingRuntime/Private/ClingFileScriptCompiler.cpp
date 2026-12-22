@@ -106,6 +106,7 @@ struct FJob
 	double Started;
 	double FirstVisible = 0;
 	int32 NextStage = 0;
+	TMap<FString, TArray<uint8>> Published;
 };
 
 struct FWatch
@@ -313,6 +314,17 @@ void QueueBuild(bool bExplicit = false)
 	SetStatus(TEXT("queued"), TEXT("Script changes queued."));
 }
 
+bool MatchesPublishedSave(const FString& File)
+{
+	if (!Job || Job->Serial != RequestedSerial || Job->Published.IsEmpty())
+	{
+		return false;
+	}
+	const TArray<uint8>* Written = Job->Published.Find(FPaths::ConvertRelativePathToFull(File));
+	TArray<uint8> Current;
+	return Written && FFileHelper::LoadFileToArray(Current, *File) && Current == *Written;
+}
+
 void OnFilesChanged(const TArray<FFileChangeData>& Changes)
 {
 	TSet<FString> Files;
@@ -327,11 +339,20 @@ void OnFilesChanged(const TArray<FFileChangeData>& Changes)
 	}
 	if (Files.Num())
 	{
+		bool bAllPublished = true;
 		for (const FString& File : Files)
 		{
 			OnSourceChanged().Broadcast(File);
+			bAllPublished = bAllPublished && MatchesPublishedSave(File);
 		}
-		QueueBuild();
+		if (!bAllPublished)
+		{
+			QueueBuild();
+		}
+		else
+		{
+			UE_LOG(LogCling, Log, TEXT("file_script watcher=published files=%d job=%s"), Files.Num(), *Job->Id);
+		}
 	}
 }
 
@@ -388,7 +409,21 @@ void WatchProfile(const FProfile& Profile)
 	}
 }
 
-bool LaunchBuild()
+FString BuildDriver()
+{
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
+	return Plugin ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/ScriptCompiler/TypedBuildService.py")) : FString();
+}
+
+bool UseFastDebugInfo()
+{
+	// Changing the debug format invalidates the PCM configuration. Keep it stable for this session.
+	static const bool bFast = !FParse::Param(FCommandLine::Get(), TEXT("UEClingFullDebug")) &&
+		(FParse::Param(FCommandLine::Get(), TEXT("UEClingFastDebug")) || GetDefault<UClingSetting>()->bFastScriptDebugInfo);
+	return bFast;
+}
+
+bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 {
 	StartedSerial = RequestedSerial;
 	bExplicitQueued = false;
@@ -412,8 +447,7 @@ bool LaunchBuild()
 		return false;
 	}
 	const FString Python = FindPython(Profile.Python);
-	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
-	const FString Driver = Plugin ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/ScriptCompiler/TypedBuildService.py")) : FString();
+	const FString Driver = BuildDriver();
 	if (Python.IsEmpty() || !FPaths::FileExists(Driver))
 	{
 		SetStatus(TEXT("configuration_required"), Python.IsEmpty()
@@ -443,10 +477,7 @@ bool LaunchBuild()
 		SetStatus(TEXT("build_failed"), TEXT("Could not set the module header lookup mode."));
 		return false;
 	}
-	// Keep one debug format per Editor session. Changing the format also
-	// changes the PCM configuration. A manual profile always owns its flags.
-	static const bool bFast = !FParse::Param(FCommandLine::Get(), TEXT("UEClingFullDebug")) &&
-		(FParse::Param(FCommandLine::Get(), TEXT("UEClingFastDebug")) || GetDefault<UClingSetting>()->bFastScriptDebugInfo);
+	const bool bFast = UseFastDebugInfo();
 	Status.DebugInfo = FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")) ?
 		TEXT("Custom") : (bFast ? TEXT("Fast PDB") : TEXT("Full PDB"));
 	if (!Service.Submit(Python, Driver, JobRoot(), Status.JobId, bFast, Error))
@@ -454,7 +485,7 @@ bool LaunchBuild()
 		SetStatus(TEXT("build_failed"), MoveTemp(Error));
 		return false;
 	}
-	Job.Emplace(FJob{StartedSerial, Status.JobId, Result, FPlatformTime::Seconds()});
+	Job.Emplace(FJob{StartedSerial, Status.JobId, Result, FPlatformTime::Seconds(), 0, 0, MoveTemp(Published)});
 	SetStatus(TEXT("building"), bDebugReload ? TEXT("Preparing a fresh DLL for the attached debugger.") : TEXT("Compiling typed C++ scripts."));
 	bDebugReload = false;
 	return true;
@@ -1415,12 +1446,25 @@ FStatus GetStatus()
 
 void RequestBuild()
 {
+	RequestSavedBuild({});
+}
+
+void RequestSavedBuild(TMap<FString, TArray<uint8>> Published)
+{
 	FProfile Profile;
 	FString Error;
 	if (ReadProfile(Profile, Error))
 	{
 		WatchProfile(Profile);
+		const bool bSubmitNow = !Published.IsEmpty() && !Job && StartedSerial == RequestedSerial &&
+			!ClingSavedScriptCompiler::HasBuildWork() && Service.CanReuse(FindPython(Profile.Python), BuildDriver(), UseFastDebugInfo());
 		QueueBuild(true);
+		// All editor writes are already visible. Only submit a request here. Adoption
+		// still runs on the ticker, and external changes still supersede this job.
+		if (bSubmitNow && LaunchBuild(MoveTemp(Published)))
+		{
+			UE_LOG(LogCling, Log, TEXT("file_script submitted=save job=%s"), *Status.JobId);
+		}
 	}
 	else
 	{
@@ -1575,6 +1619,7 @@ FName ClingFileScripts::GetStartupPackage() { return NAME_None; }
 bool ClingFileScripts::HasCanonicalTypes() { return false; }
 bool ClingFileScripts::EnsureStartupTypes() { return false; }
 void ClingFileScripts::RequestBuild() {}
+void ClingFileScripts::RequestSavedBuild(TMap<FString, TArray<uint8>>) {}
 void ClingFileScripts::RequestDebugReload() {}
 void ClingFileScripts::StartWatching() {}
 void ClingFileScripts::StopWatching() {}

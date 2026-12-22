@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from functools import lru_cache
 
 from TypedReflectionDiscovery import DiscoveryError, _tokens, scan_header
@@ -251,27 +252,41 @@ def _core_only(header, index, source=None):
     return True
 
 
-def _check_reads(plan, expected):
+def _check_reads(plan, expected, native=None):
     # Only accept the complete set from this pass, including script headers.
     # Each action gets its own new directory. A missing receipt is an error.
     receipt = plan.with_suffix(".reads.json")
+    cached = plan.with_suffix(".cached.json")
     try:
         raw = json.loads(receipt.read_bytes())
         actual = {Path(k): v.lower() for k, v in raw.items()}
         expected = {Path(k): v for k, v in expected.items()}
+        restored = json.loads(cached.read_bytes()) if native is not None else []
+        if not isinstance(restored, list) or len(set(restored)) != len(restored):
+            raise ValueError("Invalid UHT input cache receipt")
+        restored = list(map(Path, restored))
     except (OSError, AttributeError, TypeError, ValueError) as error:
         raise ValueError("UHT did not report a complete source snapshot") from error
+    allowed = {Path(k): v for k, v in (native or {}).items()}
+    for path in restored:
+        if path not in allowed or allowed[path] != expected.get(path):
+            raise ValueError(f"UHT restored an unverified header: {path}")
+        # If UHT also requested the source text, its actual digest must match.
+        actual.setdefault(path, allowed[path])
     if actual != expected:
         changed = next((p for p in expected if actual.get(p) != expected[p]), None)
         changed = changed or next(p for p in actual if p not in expected)
         raise ValueError(f"UHT read a different input than planned: {changed}")
     receipt.unlink()
+    if native is not None:
+        cached.unlink()
+    return len(restored)
 
 
 @contextmanager
 def _locked_inputs(expected):
-    # Only the legacy UBT command has no read receipt. Keep its Win64
-    # inputs read-only until it exits. Release all handles even on failure.
+    # Native parse archives and the legacy UBT command have no byte-level
+    # read receipts. Deny writes and deletion until the reader is finished.
     from BinaryUsn import kernel, open_read
     with ExitStack() as stack:
         for name, value in expected.items():
@@ -284,21 +299,106 @@ def _locked_inputs(expected):
         yield
 
 
-def _run(build, dotnet, ubt, project, plan, stamp, expected):
+class _NativeInputs:
+    """One verified UHT parse per build service, never shared with UBT or other projects."""
+    def __init__(self, root, key, count):
+        self.key = key
+        self.temp = tempfile.TemporaryDirectory(dir=root, prefix="uht-", ignore_cleanup_errors=True)
+        self.paths = [Path(self.temp.name)/str(i)/".inputcache.data" for i in range(count)]
+        self.digests = {}
+        for path in self.paths:
+            path.parent.mkdir()
+
+    def close(self):
+        self.temp.cleanup()
+
+    def seal(self):
+        self.digests = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in self.paths}
+
+    def manifest(self, original):
+        # UHT writes caches even for SaveExportedHeaders=False. Redirect every
+        # native output. The script output is already unique to this invocation.
+        modules = [dict(m, OutputDirectory=str(p.parent), GeneratedCPPFilenameBase=str(p.parent/(m["Name"]+".gen")))
+                   for m, p in zip(original["Modules"][:-1], self.paths, strict=True)]
+        settings = dict(original["TargetSettings"], EnableInputCacheRead=bool(self.digests),
+                        EnableInputCacheWrite=not self.digests)
+        return dict(original, Modules=modules+original["Modules"][-1:], TargetSettings=settings)
+
+
+def _cache_key(data, stamp, observed):
+    # Include the ordered native closure, options and actual content. Never
+    # use the timestamp comparison inside UhtHeaderFile as a proof of validity.
+    stable = dict(data, ExternalDependenciesFile="", Modules=data["Modules"][:-1])
+    return hashlib.sha256(json.dumps([stamp, stable, observed], sort_keys=True).encode()).hexdigest()
+
+
+def _write_plan(plan, data, expected):
+    content = json.dumps(data).encode("utf-8")
+    plan.write_bytes(content)
+    expected[str(plan)] = hashlib.sha256(content).hexdigest()
+
+
+def _host_pass(build, host, dotnet, ubt, project, plan, stamp, log, data, expected, native):
+    with ExitStack() as stack:
+        archive = None
+        if native and os.getenv("UECLING_UHT_INPUT_CACHE", "1") != "0":
+            key = _cache_key(data, stamp, native)
+            previous = host.native_inputs
+            if previous and previous.key == key:
+                try:
+                    stack.enter_context(_locked_inputs(previous.digests))
+                    archive = previous
+                except ValueError:
+                    build.report("UHT native archive changed or unavailable. Rebuilding from source.")
+            if not archive:
+                # Only publish the directory after a successful run with full
+                # read receipts. Failed or interrupted writes cannot seed a hit.
+                archive = _NativeInputs(build.cache, key, len(data["Modules"])-1)
+                stack.callback(archive.close)
+        _write_plan(plan, archive.manifest(data) if archive else data, expected)
+        try:
+            status = host.run(build, dotnet, ubt, project, plan, stamp, log)
+        except ValueError as error:
+            raise OSError("Malformed UHT host response") from error
+        finally:
+            if archive and not archive.digests:
+                # The stock writer also creates a script archive. Never keep
+                # it alongside the reusable native inputs.
+                (plan.parent/"uht"/".inputcache.data").unlink(missing_ok=True)
+        if status == 2:
+            raise OSError("UHT could not deserialize the native input cache")
+        if status:
+            return status
+        reading = archive and archive.digests
+        count = _check_reads(plan, expected, native if reading else {})
+        build.report(f"UHT verified reads={len(expected)-count} native_restored={count}")
+        if archive and not reading:
+            try:
+                archive.seal()
+            except OSError:
+                build.report("UHT native input cache incomplete. Keeping the verified text result.")
+            else:
+                if host.native_inputs:
+                    host.native_inputs.close()
+                host.native_inputs = archive
+                stack.pop_all()
+                build.report(f"UHT native cache created modules={len(archive.paths)}")
+        return status
+
+
+def _run(build, dotnet, ubt, project, plan, stamp, data, expected, native):
     from NativeUhtHost import environment
     log = plan.with_name("generator.log")
     host = getattr(build, "uht_host", None)
     if host is not None:
         try:
-            status = host.run(build, dotnet, ubt, project, plan, stamp, log)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            status = _host_pass(build, host, dotnet, ubt, project, plan, stamp, log, data, expected, native)
+        except (OSError, subprocess.TimeoutExpired) as error:
             host.close()
             build.report(f"UHT host unavailable ({error}). Retrying with the engine's UBT.")
         else:
-            if not status:
-                _check_reads(plan, expected)
-                build.report(f"UHT verified reads={len(expected)}")
             return status, log
+    _write_plan(plan, data, expected)  # The stock fallback always parses source.
     with _locked_inputs(expected), log.open("w", encoding="utf8") as stream:
         build.report(f"UHT guarded UBT inputs={len(expected)}")
         try:
@@ -400,15 +500,13 @@ def generate(build, declaration, header, modules, additional=()):
                 # Every original entry stays read-only, including full CoreUObject.
                 data["Modules"] = [dict(m, SaveExportedHeaders=False) for m in selection] + data["Modules"][-1:]
             build.report(f"UHT scope={scope} native_modules={len(data['Modules']) - 1}")
-            plan_bytes = json.dumps(data).encode("utf-8")
-            plan.write_bytes(plan_bytes)
             # A manifest binds file names, not the contents of a native base
             # class. Use the final selected closure (including target fallback).
             native_headers = _native_headers(data["Modules"][:-1])
             observed = build.snapshot(native_headers)
             expected = {**observed, **{str(p): key["inputs"][str(p)] for p in headers}}
-            expected[str(plan)] = hashlib.sha256(plan_bytes).hexdigest()
-            status, log = _run(build, dotnet, ubt, project, plan, stamp, expected)
+            status, log = _run(build, dotnet, ubt, project, plan, stamp, data, expected,
+                               observed if selection is not None else {})
             if not status:
                 break
             if selection is not None:
@@ -457,6 +555,16 @@ def generate(build, declaration, header, modules, additional=()):
                 build.hashes[name] = value
                 primed.add(name)
     result = build.action(action, key, output, source=header)
+    # A hint for submission order only. Never infer a dependency or a hit
+    # from a source stem. The scanner still validates every action.
+    scans = getattr(build, "scan_pool", None)
+    if scans is not None:
+        current = {p: key["inputs"][str(p)] for p in headers}
+        previous = getattr(scans, "script_headers", None)
+        if previous:
+            build.changed_script_stems = {p.stem.casefold() for p, digest in current.items()
+                                          if previous.get(p) != digest}
+        scans.script_headers = current
     # record_action carries the same verified input list on hits and misses.
     # Check those headers again after compiling and linking the candidate.
     build.native_uht_headers = {k: build.hashes[k] for k in build.actions[action]["inputs"]

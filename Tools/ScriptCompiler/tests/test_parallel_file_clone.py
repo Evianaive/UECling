@@ -30,7 +30,7 @@ class ParallelFileTests(unittest.TestCase):
         for invalid in (0, 4):
             self.assertRaises(ValueError, FileClonePool, invalid)
 
-    def exercise(self, flags, fail=None, *, joined=False):
+    def exercise(self, flags, fail=None, *, joined=False, hits=("B",)):
         build = SimpleNamespace(cache=Path("cache"), directory=Path("src"))
         events = []
         active = set()
@@ -54,8 +54,8 @@ class ParallelFileTests(unittest.TestCase):
 
         with FileClonePool(3) as pool, patch.object(FileClone, "compile", send):
             def compile_one(node):
-                if node["id"] == "B":
-                    return "B.obj"  # existing object
+                if node["id"] in hits:
+                    return node["id"] + ".obj"  # existing object
                 return pool.compile(build, None, None, flags, {}, Path(node["id"] + ".cpp"),
                                     Path(node["id"] + ".obj"), None, None, None)
 
@@ -64,7 +64,7 @@ class ParallelFileTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileDiagnostic, fail):
                     pool.objects(nodes, compile_one, registration=reg)
                 self.assertEqual([v[1] for v in events if v[0] == "receive"],
-                                 ["C", "A", "registration"] if joined else ["C", "A"])
+                                 ["D", "C", "A", "registration"] if joined else ["D", "C", "A"])
                 self.assertFalse(active)
                 self.assertCountEqual(pool.available, pool.slots)
                 self.assertFalse(pool.joined)
@@ -82,7 +82,17 @@ class ParallelFileTests(unittest.TestCase):
             self.assertEqual(self.exercise(flags), 1)
         self.assertEqual(self.exercise(["-fmodule-file=Core=Core.pcm", "-fno-implicit-modules"], "C"), 3)
         self.assertEqual(self.exercise(["-fmodule-file=Core=Core.pcm", "-fno-implicit-modules"], "C",
-                                       joined=True), 3)  # B reused in first batch
+                                       joined=True), 4)  # B reuses its OBJ. D fills the third ordinary slot.
+
+    def test_cached_predecessors_do_not_delay_a_late_miss(self):
+        flags = ["-fmodule-file=Core=Core.pcm", "-fno-implicit-modules"]
+        # The Actor project edits file six and generates new registration.
+        # Five cache hits must not force registration to wait before it.
+        self.assertEqual(self.exercise(flags, joined=True, hits="ABCDEGH"), 2)
+        self.assertEqual(self.exercise(flags, joined=True, hits="ABCDEFGH"), 1)
+        self.assertEqual(self.exercise(flags, hits="BCDEFG"), 2)
+        self.assertEqual(self.exercise(flags, joined=True, hits=()), 4)
+        self.assertEqual(self.exercise([], joined=True, hits="ABCDEGH"), 1)
 
     def test_only_the_parent_can_omit_an_isolated_generated_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

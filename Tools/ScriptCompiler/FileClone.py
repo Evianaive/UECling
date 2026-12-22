@@ -5,6 +5,7 @@ import re
 import subprocess
 import time
 import uuid
+from collections import deque
 
 
 class FileDiagnostic(ValueError):
@@ -180,6 +181,7 @@ class FileClonePool:
         self.registration = FileClone()
         self.joined = False
         self.fill = None
+        self.remaining = 0
 
     def __enter__(self):
         return self
@@ -192,24 +194,29 @@ class FileClonePool:
         if self.fill is not None:
             raise RuntimeError("Nested file compilation batch")
         outputs = {}
-        width = len(self.slots)
-        for start in range(0, len(nodes), width):
-            batch = nodes[start:start + width]
-            self.joined = start == 0 and registration is not None
-            pending = iter([registration, *batch] if self.joined else batch)
+        pending = deque(nodes)
+        if registration is not None:
+            pending.appendleft(registration)
 
-            def fill():
-                # After sending a clone request, advance the same iterator
-                # through any cache hits. A batch bounds the nesting depth.
-                for node in pending:
-                    outputs[node["id"]] = compile_one(node)
+        def fill():
+            # compile_one performs the ordinary, authoritative OBJ lookup.
+            # Only a miss reaching compile() consumes a slot. Bound the
+            # entire recursive dispatch chain, including while it unwinds.
+            while pending and self.remaining:
+                node = pending.popleft()
+                outputs[node["id"]] = compile_one(node)
 
-            self.fill = fill
-            try:
+        self.fill = fill
+        self.joined = registration is not None
+        try:
+            while pending:
+                self.remaining = len(self.slots)
                 fill()
-            finally:
-                self.fill = None
                 self.joined = False
+        finally:
+            self.remaining = 0
+            self.fill = None
+            self.joined = False
         order = [*nodes, registration] if registration is not None else nodes
         return {node["id"]: outputs[node["id"]] for node in order}
 
@@ -227,6 +234,7 @@ class FileClonePool:
             hint = build.cache, build.directory, flags, inventory
             slot = next((s for s in self.available if s.process and s.key[:4] == hint), self.available[0])
             self.available.remove(slot)
+            self.remaining -= 1
         sibling_failure = None
 
         def dispatched():

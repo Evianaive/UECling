@@ -58,6 +58,7 @@ def _read_lines(stream, messages):
 class UhtHost:
     def __init__(self):
         self.process = self.key = None
+        self.native_inputs = None
 
     def __enter__(self):
         return self
@@ -75,6 +76,9 @@ class UhtHost:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+        if self.native_inputs:
+            self.native_inputs.close()
+            self.native_inputs = None
 
     def run(self, build, dotnet, ubt, project, manifest, stamp, log):
         key = project, ubt, stamp

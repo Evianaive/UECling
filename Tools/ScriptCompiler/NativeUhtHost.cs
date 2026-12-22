@@ -4,6 +4,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -82,11 +83,19 @@ internal sealed class NativeUhtHost : ILogger
             };
             session.Run(manifest, options);
             session.LogMessages();
+            // A failed deserialization can leave WasCached set. Never attest
+            // such a session, even if UHT reports no diagnostic.
+            var cached = session.HeaderFiles.Where(h => h.WasCached).Select(h => Path.GetFullPath(h.FilePath)).ToArray();
+            bool cacheFailed = session.FilesCacheReadErrors.Count != 0 || cached.Length != session.FilesCacheRead.Count;
             if (!session.HasErrors)
+            {
                 File.WriteAllBytes(Path.ChangeExtension(manifest, ".reads.json"),
                     JsonSerializer.SerializeToUtf8Bytes(files.Reads));
+                File.WriteAllBytes(Path.ChangeExtension(manifest, ".cached.json"),
+                    JsonSerializer.SerializeToUtf8Bytes(cached));
+            }
             Console.WriteLine(FormattableString.Invariant(
-                $"UECLING_UHT_RESULT {(session.HasErrors ? 1 : 0)} {watch.Elapsed.TotalMilliseconds:F3} {session.HeaderFiles.Count} {session.FilesWritten.Count}"));
+                $"UECLING_UHT_RESULT {(cacheFailed ? 2 : session.HasErrors ? 1 : 0)} {watch.Elapsed.TotalMilliseconds:F3} {session.HeaderFiles.Count} {session.FilesWritten.Count}"));
         }
         return 0;
     }

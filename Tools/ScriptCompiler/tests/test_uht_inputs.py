@@ -12,7 +12,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildTypedScripts import TypedBuild
 from NativeSearch import NativeSearch, UhtHeaders
-from NativeUht import _check_reads, _locked_inputs, _native_headers, native_matches
+from NativeUht import (_check_reads, _host_pass, _locked_inputs,
+                       _native_headers, native_matches)
 from NativeUhtPlan import FIELDS
 
 
@@ -60,6 +61,68 @@ class UhtInputTests(unittest.TestCase):
         self.receipt.write_text(json.dumps({k: v.upper() for k, v in expected.items()}))
         _check_reads(self.plan, expected)
         self.assertFalse(self.receipt.exists())
+
+    def test_cached_receipt_cannot_cover_script_or_unknown_header(self):
+        script = str(self.root / "Script.h")
+        expected = dict(self.expected, **{script: "abc"})
+        cache = self.plan.with_suffix(".cached.json")
+        for name in (script, "unverified.h"):
+            self.receipt.write_text(json.dumps(expected))
+            cache.write_text(json.dumps([name]))
+            with self.assertRaisesRegex(ValueError, "unverified header"):
+                _check_reads(self.plan, expected, self.expected)
+        cache.write_text(json.dumps([str(self.header)]))
+        self.receipt.write_text(json.dumps({script: "abc", str(self.header): "wrong"}))
+        with self.assertRaisesRegex(ValueError, "different input"):
+            _check_reads(self.plan, expected, self.expected)
+        self.receipt.write_text(json.dumps({script: "abc"}))
+        self.assertEqual(_check_reads(self.plan, expected, self.expected), 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "Archive locks require Windows")
+    def test_native_archive_rechecks_closure_and_bytes_even_if_timestamp_is_restored(self):
+        build = SimpleNamespace(cache=self.root, report=lambda line: None)
+        modes = []
+        data = {"Modules": [{"Name": "Native", "OutputDirectory": str(self.header.parent)},
+                            {"Name": "Script", "OutputDirectory": str(self.root/"uht")}],
+                "TargetSettings": {}, "ExternalDependenciesFile": "ephemeral"}
+        def run(*args):
+            manifest = json.loads(self.plan.read_bytes())
+            native, script = manifest["Modules"]
+            self.assertEqual(script, data["Modules"][1])
+            path = Path(native["OutputDirectory"]) / ".inputcache.data"
+            self.assertNotEqual(path.parent, self.header.parent)
+            reading = manifest["TargetSettings"]["EnableInputCacheRead"]
+            self.assertNotEqual(reading, manifest["TargetSettings"]["EnableInputCacheWrite"])
+            modes.append(reading)
+            if reading:
+                with self.assertRaises(PermissionError):
+                    path.write_bytes(b"changed")
+            else:
+                path.write_bytes(b"cache")
+            reads = {str(self.plan): hashlib.sha256(self.plan.read_bytes()).hexdigest()}
+            if not reading:
+                reads[str(self.header)] = hashlib.sha256(self.header.read_bytes()).hexdigest()
+            self.receipt.write_text(json.dumps(reads))
+            self.plan.with_suffix(".cached.json").write_text(json.dumps([str(self.header)] if reading else []))
+            return 0
+        host = SimpleNamespace(run=run, native_inputs=None)
+        self.addCleanup(lambda: host.native_inputs and host.native_inputs.close())
+        def invoke(stamp="A"):
+            observed = {str(self.header): hashlib.sha256(self.header.read_bytes()).hexdigest()}
+            self.assertEqual(_host_pass(build, host, None, None, None, self.plan, stamp, None,
+                                        data, observed.copy(), observed), 0)
+        with patch.dict(os.environ, UECLING_UHT_INPUT_CACHE="1"):
+            invoke()
+            invoke()
+            host.native_inputs.paths[0].write_bytes(b"wrong")
+            invoke()
+            self.change()
+            invoke()
+            invoke("B")
+            data["Modules"][0]["PublicDefines"] = ["WITH_EDITOR=1"]
+            invoke("B")
+            invoke("B")
+        self.assertEqual(modes, [False, True, False, False, False, False, True])
 
     def test_missing_journal_and_standalone_reread_contents(self):
         for search in (None, NativeSearch()):
