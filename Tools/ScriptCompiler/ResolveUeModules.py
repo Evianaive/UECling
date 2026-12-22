@@ -603,6 +603,20 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
     return (lambda: checked(result())) if pool is not None else checked(result)
 
 
+def submission_priority(build, node):
+    """Advisory only. All actions still check their actual inputs."""
+    changed = getattr(build, "changed_script_stems", None)
+    if not changed:
+        return 0
+    source = Path(node["source"])
+    generated = source.parent == getattr(build, "registration_directory", None)
+    if generated and node["id"] == "registration":
+        return 0
+    if source.stem.casefold().removesuffix(".generated") in changed:
+        return 1 if generated else 2
+    return 3
+
+
 def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_names):
     # A -M -MG job writes only its own trace and depfile. No PCM is built at
     # this stage. Keep inventory, USN, diagnostics and cache commits ordered.
@@ -618,12 +632,7 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     if asynchronous and changed:
         # Launch the expensive registration and plausible misses before
         # checking sibling hits. Keep publication and link order unchanged.
-        def priority(i):
-            source = Path(nodes[i]["source"])
-            if source.parent == getattr(build, "registration_directory", None):
-                return 0
-            return 1 if source.stem.casefold() in changed else 2
-        order = sorted(order, key=priority)
+        order = sorted(order, key=lambda i: submission_priority(build, nodes[i]))
     with (ThreadPoolExecutor(max_workers=concurrency) if asynchronous else nullcontext()) as pool:
         for i in order:
             pending[i] = scan_entries(build, nodes[i], work, automatic, write_response, dependency_names, pool)
@@ -801,7 +810,10 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             return pending[identity]
         cached, folder, publish = build.prepare_action("native-map-" + identity[:24], key)
         if cached is not None:
-            return lambda: cached
+            # A package and its individual registrations can have the same
+            # probe. Validate a hot action once, just as we join a cold probe.
+            pending[identity] = lambda: cached
+            return pending[identity]
 
         source = folder / "entries.cpp"
         source.write_text("".join(f'#include "{h.as_posix()}"\n' for h in headers), encoding="utf-8")
@@ -857,10 +869,20 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         return finish
 
     def requests():
+        # Generated files used to share a single TU. Keep the package map
+        # when it covers every probed header and the compiler options agree.
+        # Actual .d files, search validation and object keys remain per TU.
+        parts = {part["id"] for part in getattr(build, "registration_parts", ())}
+        shared = None
         for node in plan["objects"]:
             record = summary[node["id"]]
             headers = native_probe_headers(record, summary.get(reflection_owner), registration_headers)
             if headers:
+                if parts and node["id"] == "registration":
+                    shared = headers, set(headers), scan_args(node, build.path)
+                elif (node["id"] in parts and shared and shared[1].issuperset(headers)
+                      and scan_args(node, build.path) == shared[2]):
+                    headers = shared[0]
                 yield node, record, headers, request(node, headers)
 
     def resolve(node, record, headers, result):

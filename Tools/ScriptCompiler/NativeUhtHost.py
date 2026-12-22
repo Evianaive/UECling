@@ -67,6 +67,7 @@ class UhtHost:
         self.close()
 
     def close(self):
+        self.native_inputs = None
         process, self.process = self.process, None
         if process:
             try:
@@ -76,9 +77,6 @@ class UhtHost:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
-        if self.native_inputs:
-            self.native_inputs.close()
-            self.native_inputs = None
 
     def run(self, build, dotnet, ubt, project, manifest, stamp, log):
         key = project, ubt, stamp

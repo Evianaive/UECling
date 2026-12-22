@@ -65,6 +65,8 @@ class TypedBuild(Build):
         self.script_owner_root = None
         self.registration_directory = None
         self.registration_header_roots = ()
+        self.registration_parts = []
+        self.registration_sources = {}
         self.batch_reflection = False
         self.target_exports = {}
         self.native_uht_headers = {}
@@ -133,6 +135,24 @@ class TypedBuild(Build):
 
     def publish_header(self, declaration, header, text):
         return self.publish_headers(declaration, [(header, text)])
+
+    def publish_registration(self, generated, headers):
+        """Keep stable source paths within one locked script header set."""
+        from GenerateTypedReflection import replace_if_changed
+        folder = self.cache / "typed-registration" / self.generated_include.name
+        folder.mkdir(parents=True, exist_ok=True)
+        paths = [folder / "Package.cpp", *(folder / (h.stem + ".generated.cpp") for h in headers)]
+        if len(set(paths)) != len(paths) or any(p not in paths for p in folder.iterdir()):
+            raise ValueError(f"Unexpected file in generated registration directory: {folder}")
+        for i, path in enumerate(paths):
+            original = generated["source" if not i else f"part{i-1}"]
+            text = original.read_bytes()
+            expected = self.file_hash(original)
+            if hashlib.sha256(text).hexdigest() != expected:
+                raise ValueError(f"Generated registration changed during publication: {original}")
+            replace_if_changed(path, text.decode("utf-8"))
+            self.registration_sources[str(path)] = expected
+        return paths
 
     def consumer_modules(self, module_map, key, arguments):
         # Only isolate maps whose native probe consumed no script headers.
@@ -399,6 +419,18 @@ def read_generated_metadata(path, header, module, additional=()):
     return metadata
 
 
+def _part_contexts(build):
+    result = []
+    for part in getattr(build, "registration_parts", ()):
+        context = dict(part)
+        module_map = context.pop("header_module_map", None)
+        if module_map:
+            context["map"] = (build.generated_map_declarations.get(str(module_map))
+                              or build.file_hash(build.path(module_map)))
+        result.append(context)
+    return result
+
+
 def registration_compatibility(build, profile, consumer, header, generated, metadata):
     """Identity of the classes shared with the active Editor, for plugin-owned plans only.
 
@@ -436,10 +468,23 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
     inputs = build.snapshot([Path(__file__).with_name("BuildIncremental.py").resolve(),
                              *(build.path(lib) for lib in link.get("libraries", []))])
     outputs = set(generation["outputs"].values())
+    output_maps = {module_map}
+    dependencies = set(generation["inputs"]).union(registration["inputs"])
+    parts = getattr(build, "registration_parts", ())
+    if parts:
+        context["parts"] = _part_contexts(build)
+        outputs.update(build.registration_sources)
+        headers = [header, *(build.path(p) for p in declaration.get("additional_headers", []))]
+        for part, owner_header in zip(parts, headers, strict=True):
+            inputs_for_part = build.actions["obj-"+part["id"]]["inputs"]
+            if str(owner_header) not in inputs_for_part:
+                raise ValueError(f"Missing UHT part dependency: {owner_header}")
+            dependencies.update(inputs_for_part)
+            output_maps.add(part.get("header_module_map"))
     pcm_root = build.cache / "pcm"
     modules = set()
-    for path in set(generation["inputs"]).union(registration["inputs"]):
-        if path in outputs or path == module_map:
+    for path in dependencies:
+        if path in outputs or path in output_maps:
             continue
         # header_modules verifies the actual PCMs and records the complete
         # native input closure alongside them. Keep those source digests and
@@ -467,6 +512,7 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
     headers = [header, *(build.path(x) for x in declaration.get("additional_headers", ()))]
     generated = build.actions["generate-" + declaration["id"]]["outputs"]
     excluded = set(generated.values())
+    excluded.update(getattr(build, "registration_sources", {}))
     shells, targets, fields = {}, [], []
     schema_shells, schemas = {}, []
     for source_header in headers:
@@ -511,6 +557,8 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
     # The generated module map and the mutable cache path can acquire
     # different names. The declarations and native input digests must agree.
     context = dict(owner)
+    if getattr(build, "registration_parts", None):
+        context["parts"] = _part_contexts(build)
     module_map = context.pop("header_module_map", None)
     if module_map:
         context["map"] = (build.generated_map_declarations.get(str(module_map))
@@ -758,9 +806,11 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             api = declaration["module"].upper()
             for node in authored:
                 node.setdefault("arguments", []).extend(["-D"+api+"_API=", "-D"+api+"_NON_ATTRIBUTED_API="])
+        split = bool(managed_profile and native_uht and additional and modules.get("header_modules")
+                     and os.getenv("UECLING_SPLIT_REGISTRATION", "on").lower() not in ("0", "off"))
         if native_uht:
             result["reflection"] = "uht"
-            generated = NativeUht.generate(build, declaration, header, modules, additional)
+            generated = NativeUht.generate(build, declaration, header, modules, additional, split=split)
             # Keep the real UHT output as an immutable action artifact. A new
             # UUID in the Clang include roots would discard every native PCM
             # on a script declaration edit even when no UE input changed.
@@ -795,12 +845,23 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if additional:
             # The first TU need not include all secondary headers. Discover
             # native imports for the joined registration independently.
-            build.registration_directory = generated["source"].parent
+            group = (build.publish_registration(generated, [header, *additional]) if split else [generated["source"]])
+            source_snapshot.update(build.registration_sources)
+            build.registration_directory = group[0].parent
             registration = {**next(n for n in authored_nodes if n["id"] == implementation["id"]),
-                            "id": declaration["id"], "source": str(generated["source"])}
+                            "id": declaration["id"], "source": str(group[0])}
             registration = deepcopy(registration)
             discovery.append(registration)
             link_inputs.append(registration["id"])
+            if split:
+                for i, source in enumerate(group[1:]):
+                    part = dict(deepcopy(registration), id=f"{declaration['id']}-{i}", source=str(source))
+                    build.registration_parts.append(part)
+                    discovery.append(part)
+                    link_inputs.append(part["id"])
+                validate_names(discovery, "object")
+                link = dict(link, objects=[*link["objects"], *(n["id"] for n in build.registration_parts)])
+                build.report(f"UHT registration parts={len(build.registration_parts)}")
         resolved_link = {**link, "objects": link_inputs, "libraries": list(link.get("libraries", []))}
         plan = {**profile, "objects": discovery, "links": [resolved_link]}
         resolved, module_index = prepare_file_inputs(
@@ -812,7 +873,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             build.stage = "generate"
             generated = build.generate(declaration, consumer, parent, modules, preview)
         metadata = read_generated_metadata(generated["metadata"], header, declaration["module"], additional)
-        build.registration_directory = generated["source"].parent
+        if not additional:
+            build.registration_directory = generated["source"].parent
         if additional:
             # Use the actual registration search order and flags as ABI
             # inputs. Its per-action output path is not part of the ABI.
@@ -825,13 +887,14 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         # module discovery and a dedicated read-only slot in the Editor pool.
         joined = (managed_profile and native_uht and additional and not layers
                   and registration["id"] == "registration" and getattr(build, "clone_registration", False))
-        prepare_clones(build, profile, [*authored_nodes, registration] if joined else authored_nodes)
+        files = [*authored_nodes, *build.registration_parts]
+        prepare_clones(build, profile, [*files, registration] if joined else files)
         lifetime = nullcontext(file_parent)
         if build.clone_objects and file_parent is None:
             from FileClone import FileClone
             lifetime = FileClone()
         with lifetime as build.file_parent:
-            objects = build.objects([*authored_nodes, registration], layers)
+            objects = build.objects([*files, registration], layers)
         build.stage = "link"
         if module_index is not None:
             from Win64UeImports import resolve_imports

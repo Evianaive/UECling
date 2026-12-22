@@ -85,6 +85,48 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Test{
         src.touch()
         self.assertEqual(discover_package(self.root), (cls, [src], [self.header]))
 
+    def test_split_preserves_package_order_private_tables_and_unchanged_sibling(self):
+        cls = self.root / "Character.h"
+        cls.write_text("UCLASS() class ACharacter : public AActor {};", encoding="utf-8")
+        generated = 'DECLARE_CLASS(ACharacter, AActor, 0, 0, TEXT("/Script/Scripts"), Factory)'
+        code = '''
+#include "Character.h"
+FClassRegistrationInfo Z_Registration_Info_UClass_ACharacter;
+#define UHT_STATICS Z_Construct_UClass_ACharacter_Statics
+static constexpr FClassNativeFunction Funcs[] = { Foo };
+#undef UHT_STATICS
+static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Character{ TEXT("/Script/Scripts"), ClassInfo, 1 };
+'''
+        bridge = (Path(NativeUht.__file__).parent / "NativeUhtBridge.inl").read_text(encoding="utf-8")
+        def adapt(body, pieces):
+            return NativeUht._adapt("Scripts", [(cls, generated, body), (self.header, "", self.cpp)],
+                                    self.init, bridge, split=pieces)[0]
+        pieces = []
+        source = adapt(code, pieces)
+        self.assertEqual(len(pieces), 2)
+        self.assertIn("UEClingTable_ACharacter()", source)
+        self.assertIn("UEClingTable_ScriptStructInfo_1()", source)
+        self.assertNotIn("Z_Construct_UClass_ACharacter_Statics::Funcs", source)
+        self.assertIn("Z_Construct_UClass_ACharacter_Statics::Funcs", pieces[0])
+        self.assertIn("Z_CompiledInDeferFile_FID_Test_Statics::ScriptStructInfo", pieces[1])
+        self.assertEqual(source.count("UEClingSelectSessionPackage("), 1)
+        self.assertIn("    UEClingRegisterFile_0();\n    UEClingRegisterFile_1();", source)
+        for i, piece in enumerate(pieces):
+            self.assertNotIn("UEClingSelectSessionPackage", piece)
+            self.assertNotIn("static void UEClingRegisterFile_", piece)
+            self.assertIn("UEClingPackage_Scripts::Wide", piece)
+            self.assertLess(piece.index(f"void UEClingRegisterFile_{i}()"),
+                            piece.index("static FRegisterCompiledInInfo"))
+        updated = []
+        self.assertEqual(source, adapt(code.replace("Foo", "Bar"), updated))
+        self.assertNotEqual(pieces[0], updated[0])
+        self.assertEqual(pieces[1], updated[1])
+        joined = adapt(code, None)
+        self.assertIn("static void UEClingRegisterFile_0()", joined)
+        self.assertNotIn("UEClingTable_", joined)
+        with self.assertRaisesRegex(ValueError, "registration package"):
+            adapt(code.replace('TEXT("/Script/Scripts")', "OtherPackage"), [])
+
 
 class BuildOwnershipTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")

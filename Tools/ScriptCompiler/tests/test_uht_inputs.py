@@ -106,15 +106,16 @@ class UhtInputTests(unittest.TestCase):
             self.plan.with_suffix(".cached.json").write_text(json.dumps([str(self.header)] if reading else []))
             return 0
         host = SimpleNamespace(run=run, native_inputs=None)
-        self.addCleanup(lambda: host.native_inputs and host.native_inputs.close())
         def invoke(stamp="A"):
             observed = {str(self.header): hashlib.sha256(self.header.read_bytes()).hexdigest()}
             self.assertEqual(_host_pass(build, host, None, None, None, self.plan, stamp, None,
                                         data, observed.copy(), observed), 0)
+            self.assertEqual(list(self.root.glob("uht-*")), [])
         with patch.dict(os.environ, UECLING_UHT_INPUT_CACHE="1"):
             invoke()
             invoke()
-            host.native_inputs.paths[0].write_bytes(b"wrong")
+            key, ((digest, _),) = host.native_inputs
+            host.native_inputs = key, ((digest, b"wrong"),)
             invoke()
             self.change()
             invoke()

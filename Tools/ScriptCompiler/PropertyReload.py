@@ -33,6 +33,20 @@ def package_header(text, module):
             + re.sub(pattern, rewrite, text))
 
 
+def _registrars(text, module):
+    literal = re.escape(f'"/Script/{module}"')
+    registrar = r'\bFRegisterCompiledInInfo\s+Z_CompiledInDefer(?:File|Package)_\w+'
+    text, count = re.subn('(' + registrar + r'\s*[({]\s*(?:Z_Construct_UPackage__Script_\w+\s*,\s*)?)'
+                          + r'TEXT\(' + literal + r'\)', lambda m: m[1] + f'UEClingPackage_{module}::Wide', text)
+    if count != len(re.findall(registrar, text)):
+        raise ValueError("Unsupported UHT registration package name")
+    return text
+
+
+def package_part(text, module):
+    return '#include "CoreTypes.h"\n' + _package_storage(module) + _registrars(text, module)
+
+
 def package_source(text, module, package_info):
     """Choose a session package before the first registrar runs, never after.
 
@@ -47,11 +61,7 @@ def package_source(text, module, package_info):
                           lambda m: m[1] + scope + '::Ansi', text)
     if count != 1:
         raise ValueError("Unsupported script FPackageParams name")
-    registrar = r'\bFRegisterCompiledInInfo\s+Z_CompiledInDefer(?:File|Package)_\w+'
-    text, count = re.subn('(' + registrar + r'\s*[({]\s*(?:Z_Construct_UPackage__Script_\w+\s*,\s*)?)'
-                          + r'TEXT\(' + literal + r'\)', lambda m: m[1] + scope + '::Wide', text)
-    if count != len(re.findall(registrar, text)):
-        raise ValueError("Unsupported UHT registration package name")
+    text = _registrars(text, module)
     text = text.replace(f'FindPackage(nullptr, TEXT("/Script/{module}"))',
                         f'FindPackage(nullptr, {scope}::Wide)')
     if f'FindPackage(nullptr, {scope}::Wide)' not in text or f'ProcessNewlyLoadedUObjects(FName(TEXT("{module}")))' not in text:

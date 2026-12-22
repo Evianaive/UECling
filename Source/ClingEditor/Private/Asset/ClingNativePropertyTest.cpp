@@ -24,7 +24,9 @@
 #include "Misc/App.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
+#include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "SKismetInspector.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -485,7 +487,8 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Clean fixture for a single native layout change"), !Prior.ActiveGeneration.IsEmpty() &&
 		Original.Contains(TEXT("int32 Power = 10;")) && !Original.Contains(TEXT("int32 Bonus")) &&
 		!Assets[0]->GetOutermost()->IsDirty() && !Assets[1]->GetOutermost()->IsDirty())) return false;
-	PanelView->InitialBox->SetText(FText::FromString(TEXT("12")));
+	const bool bResave = FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyExternalResave"));
+	PanelView->InitialBox->SetText(FText::FromString(bResave ? TEXT("11") : TEXT("12")));
 	PanelView->Apply();
 	PanelView->Select(INDEX_NONE);
 	PanelView->NameBox->SetText(FText::FromString(TEXT("Bonus")));
@@ -493,7 +496,8 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 	PanelView->InitialBox->SetText(FText::FromString(TEXT("7")));
 	PanelView->Apply();
 	if (!TestTrue(TEXT("Two changes in one unsaved header"), Pane.Sources[0].Text.Contains(TEXT("int32 Bonus = 7;")) &&
-		Pane.Sources[0].Text.Contains(TEXT("int32 Power = 12;")) && !Parent->FindPropertyByName(TEXT("Bonus")))) return false;
+		Pane.Sources[0].Text.Contains(bResave ? TEXT("int32 Power = 11;") : TEXT("int32 Power = 12;")) &&
+		!Parent->FindPropertyByName(TEXT("Bonus")))) return false;
 	if (bSlot)
 	{
 		PanelView->Select(INDEX_NONE);
@@ -505,8 +509,36 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 	}
 	const double Start = FPlatformTime::Seconds();
 	if (!TestTrue(TEXT("Save and build via the shared editor"), Pane.SaveEditedAsset())) return false;
+	FString Superseded;
+	if (bResave)
+	{
+		// No second RequestBuild. Only the directory watcher can submit the new
+		// bytes. Both writes occur before the next game-thread tick.
+		const auto Submitted = ClingFileScripts::GetStatus();
+		const auto& Source = Pane.Sources[0];
+		const FString File = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Source.RelativePath);
+		TArray<uint8> Contents;
+		if (!TestTrue(TEXT("Warm build started before the external edit"),
+			Submitted.Phase == TEXT("building") && !Submitted.JobId.IsEmpty() && Submitted.JobId != Prior.JobId &&
+			FPaths::GetCleanFilename(File) == TEXT("ScriptPanelActor.h") &&
+			FFileHelper::LoadFileToArray(Contents, *File) && Contents == Source.SavedBytes)) return false;
+		constexpr ANSICHAR Match[] = "int32 Power = 11;";
+		int32 Offset = INDEX_NONE;
+		for (int32 I = 0; I + int32(sizeof(Match)) - 1 <= Contents.Num(); ++I)
+		{
+			if (FMemory::Memcmp(Contents.GetData() + I, Match, sizeof(Match) - 1) == 0)
+			{
+				if (Offset != INDEX_NONE) return false;
+				Offset = I + int32(sizeof(Match)) - 3;
+			}
+		}
+		if (Offset == INDEX_NONE) return false;
+		Contents[Offset] = '2';
+		if (!TestTrue(TEXT("External editor superseded the draft"), FFileHelper::SaveArrayToFile(Contents, *File))) return false;
+		Superseded = Submitted.JobId;
+	}
 	bDiscard = bClose = false;
-	AddCommand(new FFunctionLatentCommand([this, Assets, Editors, Close, Prior, Start, bSlot, Frames = 0]() mutable
+	AddCommand(new FFunctionLatentCommand([this, Assets, Editors, Close, Prior, Start, bSlot, Superseded, Frames = 0]() mutable
 	{
 		const auto State = ClingFileScripts::GetStatus();
 		const double Seconds = FPlatformTime::Seconds() - Start;
@@ -519,6 +551,11 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 		AddInfo(FString::Printf(TEXT("PROPERTY_LIVE phase=%s time_s=%.3f before=%s after=%s message=%s"),
 			*State.Phase, Seconds, *Prior.ActiveGeneration, *State.ActiveGeneration, *State.Message));
 		if (!TestTrue(TEXT("New generation is active in the same process"), bApplied)) return true;
+		if (!Superseded.IsEmpty())
+		{
+			AddInfo(FString::Printf(TEXT("PROPERTY_RESAVE discarded=%s active=%s"), *Superseded, *State.JobId));
+			TestTrue(TEXT("Watcher submitted distinct contents in a second job"), State.JobId != Superseded);
+		}
 		for (int32 I = 0; I < Assets.Num(); ++I)
 		{
 			auto* BP = Assets[I].Get();

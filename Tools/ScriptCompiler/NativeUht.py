@@ -105,7 +105,34 @@ def _defer(code, kind, suffix=""):
     return code[:m.start()] + f"static void UEClingRegister{kind}{suffix}()\n{{\n" + m[0] + "\n}\n" + code[m.end():]
 
 
-def _adapt(module, units, init, bridge, *, structures=None, sources=None):
+class _RegistrationPart:
+    """Expose only the deferred registrar and views of UHT's original private tables."""
+    def __init__(self, header, index):
+        self.entry = f"void UEClingRegisterFile_{index}()"
+        self.declarations = [f'#include "{header.as_posix()}"', self.entry + ";"]
+        self.accessors = []
+
+    def declare_class(self, name):
+        self.declarations.extend([f"extern FClassRegistrationInfo Z_Registration_Info_UClass_{name};",
+                                  f"UClass* Z_Construct_UClass_{name}(ETypeConstructPhase);"])
+
+    def view(self, name, element, table):
+        call = f"UEClingTable_{name}()"
+        signature = f"TConstArrayView<{element}> {call}"
+        self.declarations.append(signature + ";")
+        self.accessors.append(f"{signature} {{ return MakeConstArrayView({table}); }}")
+        return call
+
+    def source(self, module, deferred):
+        # The exported function has external C++ linkage inside this DLL.
+        # Its FRegisterCompiledInInfo stays a function-local static.
+        code = deferred.replace("static " + self.entry, self.entry, 1)
+        if code == deferred:
+            raise ValueError("Missing deferred UHT file registration")
+        return PropertyReload.package_part("\n".join([code, *self.accessors]), module)
+
+
+def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=None):
     if sources is None:
         sources = {h: h.read_text(encoding="utf-8-sig") for h, _, _ in units}
     package = "Z_Registration_Info_UPackage__Script_" + module
@@ -132,6 +159,8 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None):
                     raise ValueError(f"{header}:1: cannot locate declaration for {cpp_name}")
                 structures.append(dict(path=f"/Script/{module}.{short_name}", source=dict(path=str(header), line=line)))
     classes, bindings, checks, class_entries = [], [], [], []
+    per_header = ({h: _RegistrationPart(h, i) for i, (h, _, _) in enumerate(units)}
+                  if split is not None and len(units) > 1 else {})
     if package not in init or not (ordered or structures) or (ordered and ordered[0][1] != units[0][0]):
         raise ValueError(f"{units[0][0]}:1: expected a script UCLASS or USTRUCT and a UE 5.9 Params registration")
     for n, (name, header, tokens, cpp) in enumerate(ordered):
@@ -147,6 +176,11 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None):
         if not section:
             raise ValueError(f"Unsupported UHT class layout for {name}")
         funcs = f"MakeConstArrayView({struct}::Funcs)" if "FClassNativeFunction Funcs[]" in section else "{}"
+        if per_header:
+            part = per_header[header]
+            part.declare_class(name)
+            if funcs != "{}":
+                funcs = part.view(name, "UE::CodeGen::FClassNativeFunction", f"{struct}::Funcs")
         base = names[name]
         parent = (f'FindObject<UClass>(Package, TEXT("{base[1:]}"))' if base in names
                   else f"{name}::Super::StaticClass()")
@@ -155,8 +189,7 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None):
         checks.append(f"    UClass* C{n} = {obj};\n"
                       f"    if (!UEClingNative::CheckClass<{name}>(C{n}, {parent}, {info}, {funcs}, Plan)) return false;")
         bindings.append(f"    UEClingNative::Bind({info}, C{n});")
-    # Join only the generated code, keeping each original script TU separate.
-    # Each file's static registrar stays deferred until the package is accepted.
+    # Keep each file's registrar deferred until the entire package is accepted.
     # UHT can repeat a parent header in the child's gen.cpp using the
     # module-relative spelling. Only rewrite the exact script inputs in
     # this private registration TU, never the user's include directives.
@@ -178,7 +211,7 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None):
             raise ValueError(f"Missing authored header {header.name} in UHT output")
         cpp = absolute_includes(cpp.replace(f'#include "{refs[0]}"', f'#include "{header.as_posix()}"'))
         suffix = f"_{i}" if len(units) > 1 else ""
-        parts.append(_defer(cpp, "File", suffix))
+        deferred = _defer(cpp, "File", suffix)
         calls.append(f"    UEClingRegisterFile{suffix}();")
         # Reuse installed enums and structs without re-running registration.
         for table, ue_type in (("ScriptStructInfo", "UScriptStruct"), ("EnumInfo", "UEnum")):
@@ -188,6 +221,9 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None):
             if len(ident) != 1:
                 raise ValueError("Missing UHT script type table")
             scope = ident[0] + "::" + table
+            if per_header:
+                element = "FStructRegisterCompiledInInfo" if ue_type == "UScriptStruct" else "FEnumRegisterCompiledInInfo"
+                scope = per_header[header].view(f"{table}_{i}", element, scope)
             if ue_type == "UScriptStruct":
                 struct_tables.append(scope)
             checks.append(f'''    for (const auto& R : {scope})
@@ -199,6 +235,12 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None):
             bindings.append(loop + bind + "\n    }")
             skip = "if (&R != Selected) " if ue_type == "UScriptStruct" else ""
             schema_bindings.append(loop + skip + bind + "\n    }")
+        if per_header:
+            part = per_header[header]
+            split.append(part.source(module, deferred))
+            parts.extend(part.declarations)
+        else:
+            parts.append(deferred)
     if len(units) > 1:
         parts.append("static void UEClingRegisterFile()\n{\n" + "\n".join(calls) + "\n}")
     if not ordered:
@@ -299,36 +341,31 @@ def _locked_inputs(expected):
         yield
 
 
-class _NativeInputs:
-    """One verified UHT parse per build service, never shared with UBT or other projects."""
-    def __init__(self, root, key, count):
-        self.key = key
-        self.temp = tempfile.TemporaryDirectory(dir=root, prefix="uht-", ignore_cleanup_errors=True)
-        self.paths = [Path(self.temp.name)/str(i)/".inputcache.data" for i in range(count)]
-        self.digests = {}
-        for path in self.paths:
-            path.parent.mkdir()
+def _archive_paths(stack, root, count):
+    # UE can end its worker job without running Python shutdown handlers.
+    # Keep only compressed bytes between requests. UHT needs actual files
+    # during Run, so create them in a fresh directory for that call only.
+    temp = stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix="uht-", ignore_cleanup_errors=True))
+    paths = [Path(temp)/str(i)/".inputcache.data" for i in range(count)]
+    for path in paths:
+        path.parent.mkdir()
+    return paths
 
-    def close(self):
-        self.temp.cleanup()
 
-    def seal(self):
-        self.digests = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in self.paths}
-
-    def manifest(self, original):
-        # UHT writes caches even for SaveExportedHeaders=False. Redirect every
-        # native output. The script output is already unique to this invocation.
-        modules = [dict(m, OutputDirectory=str(p.parent), GeneratedCPPFilenameBase=str(p.parent/(m["Name"]+".gen")))
-                   for m, p in zip(original["Modules"][:-1], self.paths, strict=True)]
-        settings = dict(original["TargetSettings"], EnableInputCacheRead=bool(self.digests),
-                        EnableInputCacheWrite=not self.digests)
-        return dict(original, Modules=modules+original["Modules"][-1:], TargetSettings=settings)
+def _archive_manifest(original, paths, reading):
+    # UHT writes caches even for SaveExportedHeaders=False. Redirect every
+    # native output. The script output is already unique to this invocation.
+    modules = [dict(m, OutputDirectory=str(p.parent), GeneratedCPPFilenameBase=str(p.parent/(m["Name"]+".gen")))
+               for m, p in zip(original["Modules"][:-1], paths, strict=True)]
+    settings = dict(original["TargetSettings"], EnableInputCacheRead=reading, EnableInputCacheWrite=not reading)
+    return dict(original, Modules=modules+original["Modules"][-1:], TargetSettings=settings)
 
 
 def _cache_key(data, stamp, observed):
     # Include the ordered native closure, options and actual content. Never
     # use the timestamp comparison inside UhtHeaderFile as a proof of validity.
-    stable = dict(data, ExternalDependenciesFile="", Modules=data["Modules"][:-1])
+    script = dict(data["Modules"][-1], OutputDirectory="", GeneratedCPPFilenameBase="")
+    stable = dict(data, ExternalDependenciesFile="", Modules=[*data["Modules"][:-1], script])
     return hashlib.sha256(json.dumps([stamp, stable, observed], sort_keys=True).encode()).hexdigest()
 
 
@@ -340,28 +377,31 @@ def _write_plan(plan, data, expected):
 
 def _host_pass(build, host, dotnet, ubt, project, plan, stamp, log, data, expected, native):
     with ExitStack() as stack:
-        archive = None
-        if native and os.getenv("UECLING_UHT_INPUT_CACHE", "1") != "0":
+        paths = []
+        reading = False
+        if native and os.getenv("UECLING_UHT_INPUT_CACHE", "on").lower() not in ("0", "off"):
             key = _cache_key(data, stamp, native)
             previous = host.native_inputs
-            if previous and previous.key == key:
+            paths = _archive_paths(stack, build.cache, len(data["Modules"])-1)
+            if previous and previous[0] == key:
                 try:
-                    stack.enter_context(_locked_inputs(previous.digests))
-                    archive = previous
-                except ValueError:
+                    digests = {}
+                    for path, (digest, content) in zip(paths, previous[1], strict=True):
+                        path.write_bytes(content)
+                        digests[str(path)] = digest
+                    stack.enter_context(_locked_inputs(digests))
+                    reading = True
+                except (OSError, ValueError):
                     build.report("UHT native archive changed or unavailable. Rebuilding from source.")
-            if not archive:
-                # Only publish the directory after a successful run with full
-                # read receipts. Failed or interrupted writes cannot seed a hit.
-                archive = _NativeInputs(build.cache, key, len(data["Modules"])-1)
-                stack.callback(archive.close)
-        _write_plan(plan, archive.manifest(data) if archive else data, expected)
+                    host.native_inputs = None
+                    paths = _archive_paths(stack, build.cache, len(paths))
+        _write_plan(plan, _archive_manifest(data, paths, reading) if paths else data, expected)
         try:
             status = host.run(build, dotnet, ubt, project, plan, stamp, log)
         except ValueError as error:
             raise OSError("Malformed UHT host response") from error
         finally:
-            if archive and not archive.digests:
+            if paths and not reading:
                 # The stock writer also creates a script archive. Never keep
                 # it alongside the reusable native inputs.
                 (plan.parent/"uht"/".inputcache.data").unlink(missing_ok=True)
@@ -369,20 +409,16 @@ def _host_pass(build, host, dotnet, ubt, project, plan, stamp, log, data, expect
             raise OSError("UHT could not deserialize the native input cache")
         if status:
             return status
-        reading = archive and archive.digests
         count = _check_reads(plan, expected, native if reading else {})
         build.report(f"UHT verified reads={len(expected)-count} native_restored={count}")
-        if archive and not reading:
+        if paths and not reading:
             try:
-                archive.seal()
+                blobs = [path.read_bytes() for path in paths]
             except OSError:
                 build.report("UHT native input cache incomplete. Keeping the verified text result.")
             else:
-                if host.native_inputs:
-                    host.native_inputs.close()
-                host.native_inputs = archive
-                stack.pop_all()
-                build.report(f"UHT native cache created modules={len(archive.paths)}")
+                host.native_inputs = key, tuple((hashlib.sha256(blob).hexdigest(), blob) for blob in blobs)
+                build.report(f"UHT native cache created modules={len(paths)} bytes={sum(map(len, blobs))}")
         return status
 
 
@@ -433,7 +469,7 @@ def native_matches(build, expected):
     return all(hashlib.sha256(Path(k).read_bytes()).hexdigest() == v for k, v in expected.items())
 
 
-def generate(build, declaration, header, modules, additional=()):
+def generate(build, declaration, header, modules, additional=(), *, split=False):
     from ResolveUeModules import target_index
     import NativeUhtHost
     import NativeUhtPlan
@@ -464,7 +500,7 @@ def generate(build, declaration, header, modules, additional=()):
     force_full = os.environ.get("UECLING_UHT_FULL_TARGET") == "1"
     if not force_full and dependencies.is_file():
         inputs.append(dependencies)
-    key = dict(backend="UE5.9-UHT", module=module, full=force_full,
+    key = dict(backend="UE5.9-UHT", module=module, full=force_full, split=split,
                headers=list(map(str, headers)), inputs=build.snapshot(inputs))
 
     def output(destination):
@@ -526,9 +562,9 @@ def generate(build, declaration, header, modules, additional=()):
         def read(name):
             return (folder/name).read_text(encoding="utf-8-sig")
         units = [(p, read(p.stem+".generated.h"), read(p.stem+".gen.cpp")) for p in headers]
-        structs = []
+        structs, pieces = [], []
         cpp, classes = _adapt(module, units, read(module+".init.gen.cpp"), bridge.read_text(encoding="utf-8"),
-                              structures=structs, sources=sources)
+                              structures=structs, sources=sources, split=pieces if split else None)
         (destination/"include").mkdir()
         outputs = {}
         for i, (path, generated, _) in enumerate(units):
@@ -538,10 +574,18 @@ def generate(build, declaration, header, modules, additional=()):
         source = destination/"registration"/(header.stem+".generated.cpp")
         source.parent.mkdir()
         source.write_text(cpp, encoding="utf-8", newline="\n")
+        glue = cpp.encode("utf-8")
+        if pieces:
+            (destination/"parts").mkdir()
+            for i, (path, text) in enumerate(zip(headers, pieces, strict=True)):
+                part = destination/"parts"/(path.stem+".generated.cpp")
+                part.write_text(text, encoding="utf-8", newline="\n")
+                outputs[f"part{i}"] = part
+            glue = json.dumps([cpp, *pieces], ensure_ascii=False).encode("utf-8")
         metadata = destination/"metadata.json"
         metadata.write_text(json.dumps(dict(classes=classes, structs=structs, source=(classes or structs)[0]["source"], defaults={},
             fields=[], additive_base_header_sha256="", compatibility_header_sha256=key["inputs"][str(header)],
-            glue_abi_sha256=hashlib.sha256(cpp.encode("utf-8")).hexdigest())), encoding="utf-8")
+            glue_abi_sha256=hashlib.sha256(glue).hexdigest())), encoding="utf-8")
         return dict(source=source, metadata=metadata, **outputs), [*inputs, *native_headers]
 
     action = "generate-"+declaration["id"]

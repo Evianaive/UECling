@@ -290,7 +290,10 @@ class EditorBuild(TypedBuild):
         parents = getattr(self, "file_parent", None)
         if (isinstance(parents, FileClonePool) and getattr(self, "clone_registration", False)
                 and "registration" in self.clone_objects):
-            return parents.objects(nodes[:-1], lambda node: self.compile(node, None, "obj"), registration=nodes[-1])
+            from ResolveUeModules import submission_priority
+            ordered = sorted(nodes[:-1], key=lambda n: submission_priority(self, n))
+            outputs = parents.objects(ordered, lambda node: self.compile(node, None, "obj"), registration=nodes[-1])
+            return {node["id"]: outputs[node["id"]] for node in nodes}
         authored = {}
 
         def implementations():

@@ -135,7 +135,11 @@ Standalone file plans use one-shot Workers by default. To reuse a native preambl
 
 The managed Win64 Editor uses `--main-file-v1` for typed scripts. The parent resolves the installed MSVC target and Clang options once per compatible set of flags. Every child opens the real CPP as its main file with a fresh frontend. This matters for `__BASE_FILE__`, `__INCLUDE_LEVEL__`, diagnostics and debug line tables. An older companion that rejects this mode falls back to ordinary file compilation. Install the matching `UEClingFileCompileCloneWorker.exe` with the Python drivers.
 
-The Editor can overlap up to three authored translation units and one independent multi-header UHT registration. Parallel clones require verified, explicit read-only PCMs. Missing modules go through an ordinary compiler under the cache lock. The generated registration directory can change between builds. Only the option cache can ignore that UUID, and only for an isolated generated file outside the search flags. The object action always includes the real source path, directory inventory, header inputs and generation. Completed peers are drained even if a sibling fails.
+The Editor can run one package registration and up to three other translation units concurrently. An object cache hit consumes no compiler slot. A changed header gives its registration unit and matching implementation an earlier place in the queue. Every file still goes through dependency and object validation. Parallel clones require verified, explicit read-only PCMs. Missing modules go through an ordinary compiler under the cache lock. Each submitted clone is drained even if a sibling fails.
+
+With automatic header modules and multiple reflected headers, the Editor compiles the package entry and each header's deferred UHT registrar separately. The entry checks the original per-file tables and installs the files in declaration order. The build still links one DLL. Each object has its own dependencies and can share the package's native header map when the compiler arguments agree and the map probe covers all its native headers. A header change can also invalidate any other file that consumed it. Single-header and hand-authored profiles keep their existing registration path.
+
+The persistent UHT host can restore native parse results within one project service. It keeps one set of compressed archives in memory. UHT reads verified copies from a private temporary directory for the duration of each request. A new UHT session rereads the script headers on each generation and reports which native headers it restored. The first generation pays for the archive write. A changed native closure or damaged archive triggers a fresh parse. The full-target and one-shot UBT fallbacks use source inputs.
 
 The explicit `win64_clone` example below retains the older include-only preamble workflow. In that mode the incremental interpreter includes the source from an input buffer. Use a one-shot plan for files that depend on main-file semantics.
 
@@ -286,6 +290,8 @@ Set these environment variables before starting the Editor. They affect the auto
 | `UECLING_DEPENDENCY_SCAN=verify` | Repeat discovery with the one-shot compiler and compare the dependency list and include log, including for cache hits. Use the reference results on disagreement. |
 | `UECLING_DEPENDENCY_SCAN=off` | Disable the persistent scan processes. Only identical sources can reuse disk discovery actions. |
 | `UECLING_PERSISTENT_SEARCH=off` | Turn off reading and saving directory inventories across Editor restarts. In-process caching and other action caches remain active. |
+| `UECLING_UHT_INPUT_CACHE=off` | Parse native headers from source on each UHT invocation. Full generation hits can still skip UHT. |
+| `UECLING_SPLIT_REGISTRATION=off` | Compile the generated registrars and package entry together as one object. |
 | `UECLING_REGISTRATION_CLONE=off` | Keep the ordinary registration compiler alongside the authored pool. |
 | `UECLING_PARALLEL_CLONES=off` | Keep one authored parent. Ordinary registration can still run alongside it. |
 | `UECLING_BYTE_CACHE_MIB=384` | Optionally retain up to 384 MiB of file contents for exact comparisons when a journal check is unavailable. See below. |
