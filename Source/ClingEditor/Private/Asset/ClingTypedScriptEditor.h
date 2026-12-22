@@ -11,6 +11,7 @@ class SScrollBox;
 class SEditableTextBox;
 namespace ClingFileScripts { struct FDiagnostic; }
 class UClingTypedScriptAsset;
+class UClingScriptBlueprint;
 struct FPropertyChangedEvent;
 
 class FClingTypedScriptEditor final : public FAssetEditorToolkit
@@ -18,6 +19,7 @@ class FClingTypedScriptEditor final : public FAssetEditorToolkit
 public:
 	~FClingTypedScriptEditor() override;
 	void InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset);
+	void InitNativeChild(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingScriptBlueprint* InChild);
 	FName GetToolkitFName() const override;
 	FText GetBaseToolkitName() const override;
 	FString GetWorldCentricTabPrefix() const override;
@@ -33,7 +35,10 @@ private:
 	friend class FClingScriptHelperEditorTest;
 	friend struct FClingStarterProbe;
 	friend struct FClingTypedSaveProbe;
+	friend class FClingNativeChildTest;
 #endif
+	void InitSources(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UObject* Owner);
+	void OnDefaultsChanged(const FPropertyChangedEvent& Event);
 	void SaveAsset_Execute() override;
 	bool OnRequestClose(EAssetEditorCloseReason CloseReason) override;
 	TSharedRef<SDockTab> SpawnSources(const FSpawnTabArgs& Args);
@@ -78,6 +83,7 @@ private:
 	int32 FindSource(const FString& Path) const;
 
 	UClingTypedScriptAsset* Asset = nullptr;
+	UClingScriptBlueprint* NativeChild = nullptr;
 	TArray<ClingTypedScriptAssets::FSource> Sources;
 	TSharedPtr<SMultiLineEditableText> SourceEditor;
 	TSharedPtr<IHostedCppEditor> CppEditor;

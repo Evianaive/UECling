@@ -61,6 +61,10 @@ public:
 	bool bNativeMethod = false;
 
 #if WITH_EDITORONLY_DATA
+	/** A configuration child edits its parent's real files. No second copy of the C++ document. */
+	UPROPERTY()
+	FString NativeScriptHeader;
+
 	/** Exact user text including comments. Empty for the original Evaluate-only assets. */
 	UPROPERTY()
 	FString MethodDocument;

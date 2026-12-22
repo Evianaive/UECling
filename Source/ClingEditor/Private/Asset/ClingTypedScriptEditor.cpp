@@ -2,6 +2,8 @@
 
 #include "Asset/ClingTypedScriptAsset.h"
 #include "ClingFileScriptWorkspace.h"
+#include "ClingScriptBlueprint.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "ClingSourceAccess.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -58,6 +60,17 @@ FClingTypedScriptEditor::~FClingTypedScriptEditor()
 void FClingTypedScriptEditor::InitEditor(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingTypedScriptAsset* InAsset)
 {
 	Asset = InAsset;
+	InitSources(Mode, Host, InAsset);
+}
+
+void FClingTypedScriptEditor::InitNativeChild(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingScriptBlueprint* InChild)
+{
+	NativeChild = InChild;
+	InitSources(Mode, Host, InChild);
+}
+
+void FClingTypedScriptEditor::InitSources(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UObject* Owner)
+{
 	ClingFileScripts::OnSourceChanged().AddRaw(this, &FClingTypedScriptEditor::OnSourceChanged);
 	ClingFileScripts::OnBuildStatusChanged().AddRaw(this, &FClingTypedScriptEditor::RefreshDiagnostics);
 	ReloadSources();
@@ -65,7 +78,7 @@ void FClingTypedScriptEditor::InitEditor(EToolkitMode::Type Mode, const TSharedP
 		->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
 			->Split(FTabManager::NewStack()->SetSizeCoefficient(0.74f)->AddTab(SourcesTab, ETabState::OpenedTab))
 			->Split(FTabManager::NewStack()->SetSizeCoefficient(0.26f)->AddTab(DetailsTab, ETabState::OpenedTab)));
-	InitAssetEditor(Mode, Host, GetToolkitFName(), Layout, true, true, Asset);
+	InitAssetEditor(Mode, Host, GetToolkitFName(), Layout, true, true, Owner);
 }
 
 FName FClingTypedScriptEditor::GetToolkitFName() const
@@ -75,7 +88,7 @@ FName FClingTypedScriptEditor::GetToolkitFName() const
 
 FText FClingTypedScriptEditor::GetBaseToolkitName() const
 {
-	return LOCTEXT("ToolkitName", "UECling Typed Script");
+	return NativeChild ? LOCTEXT("NativeChildName", "Cling Script Blueprint") : LOCTEXT("ToolkitName", "UECling Typed Script");
 }
 
 FString FClingTypedScriptEditor::GetWorldCentricTabPrefix() const
@@ -92,9 +105,13 @@ void FClingTypedScriptEditor::RegisterTabSpawners(const TSharedRef<FTabManager>&
 {
 	FAssetEditorToolkit::RegisterTabSpawners(InTabManager);
 	InTabManager->RegisterTabSpawner(SourcesTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnSources))
-		.SetDisplayName(LOCTEXT("Sources", "Sources"));
+		.SetDisplayName(NativeChild ? LOCTEXT("SharedCpp", "Shared C++") : LOCTEXT("Sources", "Sources"))
+		.SetTooltipText(NativeChild ? FText::Format(LOCTEXT("SharedCppHint", "Changes to {0} affect all assets that inherit this class."),
+			FText::FromString(NativeChild->NativeScriptHeader)) : LOCTEXT("SourcesHint", "Edit project source files."));
 	InTabManager->RegisterTabSpawner(DetailsTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnDetails))
-		.SetDisplayName(LOCTEXT("Details", "Details"));
+		.SetDisplayName(NativeChild ? LOCTEXT("AssetDefaults", "Asset Defaults") : LOCTEXT("Details", "Details"))
+		.SetTooltipText(NativeChild ? FText::Format(LOCTEXT("AssetDefaultsHint", "Override defaults for {0} only."),
+			FText::FromString(NativeChild->GetName())) : LOCTEXT("DetailsHint", "Choose the files for this script."));
 }
 
 void FClingTypedScriptEditor::UnregisterTabSpawners(const TSharedRef<FTabManager>& InTabManager)
@@ -219,7 +236,7 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnSources(const FSpawnTabArgs&)
 		+ SVerticalBox::Slot().AutoHeight().Padding(10.0f)
 		[
 			SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(14.0f)
-			.Visibility_Lambda([this] { return Sources.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })
+			.Visibility_Lambda([this] { return !NativeChild && Sources.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })
 			[
 				SNew(SVerticalBox)
 				+ SVerticalBox::Slot().AutoHeight()
@@ -346,9 +363,31 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnDetails(const FSpawnTabArgs&)
 	Args.bAllowSearch = false;
 	Args.bUpdatesFromSelection = false;
 	const TSharedRef<IDetailsView> Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(Args);
-	Details->SetObject(Asset);
-	Details->OnFinishedChangingProperties().AddSP(this, &FClingTypedScriptEditor::OnPathsChanged);
+	if (NativeChild)
+	{
+		// Edit only the asset CDO, never the shared native parent defaults.
+		UClass* Child = NativeChild->GeneratedClass;
+		if (Child && Child->ClassGeneratedBy == NativeChild)
+		{
+			Details->SetObject(Child->GetDefaultObject());
+			Details->OnFinishedChangingProperties().AddSP(this, &FClingTypedScriptEditor::OnDefaultsChanged);
+		}
+	}
+	else
+	{
+		Details->SetObject(Asset);
+		Details->OnFinishedChangingProperties().AddSP(this, &FClingTypedScriptEditor::OnPathsChanged);
+	}
 	return SNew(SDockTab)[Details];
+}
+
+void FClingTypedScriptEditor::OnDefaultsChanged(const FPropertyChangedEvent& Event)
+{
+	if (Event.ChangeType == EPropertyChangeType::Interactive) return;
+	// Rebuild UE's post-construction copy list and refresh placed actors, as
+	// the Blueprint editor does when a class-defaults edit is committed.
+	FBlueprintEditorUtils::MarkBlueprintAsModified(NativeChild, Event);
+	FBlueprintEditorUtils::PostEditChangeBlueprintActors(NativeChild);
 }
 
 FReply FClingTypedScriptEditor::CreateStarter(bool bActor)
@@ -429,19 +468,38 @@ void FClingTypedScriptEditor::ReloadSources()
 		{
 			Notice = Error;
 		}
+		else if (NativeChild && !Source.bExists)
+		{
+			Notice = FText::Format(LOCTEXT("MissingParentSource", "Cannot find {0}. Restore the shared source file and reload."),
+				FText::FromString(Path));
+		}
 		else
 		{
 			Sources.Add(MoveTemp(Source));
 		}
 	};
-	AddSource(Asset->HeaderPath, TEXT("h"));
-	for (const FString& Path : Asset->ImplementationPaths)
+	const FString& HeaderPath = NativeChild ? NativeChild->NativeScriptHeader : Asset->HeaderPath;
+	AddSource(HeaderPath, TEXT("h"));
+	if (NativeChild && Sources.IsEmpty())
 	{
-		AddSource(Path, TEXT("cpp"));
+		// A moved parent header must never silently select a different class.
+		bAutomaticSources = false;
+		RefreshFileTabs();
+		SelectSource(INDEX_NONE);
+		return;
+	}
+	if (NativeChild)
+	{
+		const FString Implementation = FPaths::ChangeExtension(HeaderPath, TEXT("cpp"));
+		if (FPaths::FileExists(AssetSourcePath(Implementation))) AddSource(Implementation, TEXT("cpp"));
+	}
+	else
+	{
+		for (const FString& Path : Asset->ImplementationPaths) AddSource(Path, TEXT("cpp"));
 	}
 	// An existing asset can gain another class on disk. Keep the configured
 	// tabs first and discover the rest without mutating the saved asset.
-	bAutomaticSources = Asset->HeaderPath.StartsWith(TEXT("Scripts/")) &&
+	bAutomaticSources = HeaderPath.StartsWith(TEXT("Scripts/")) &&
 		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
 	if (bAutomaticSources)
 	{
@@ -771,7 +829,8 @@ bool FClingTypedScriptEditor::SaveEditedAsset()
 	}
 	// Method edits change only the C++ source. Avoid an unnecessary checkout
 	// and package save. New drafts and changed source paths dirty the asset.
-	if (Asset->IsAsset() && Asset->GetOutermost()->IsDirty())
+	UObject* Owner = NativeChild ? static_cast<UObject*>(NativeChild) : Asset;
+	if (Owner->IsAsset() && Owner->GetOutermost()->IsDirty())
 	{
 		FAssetEditorToolkit::SaveAsset_Execute();
 	}

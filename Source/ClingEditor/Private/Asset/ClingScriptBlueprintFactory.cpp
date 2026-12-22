@@ -1,7 +1,10 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 
 #include "ClingScriptBlueprint.h"
+#include "ClingFileScriptWorkspace.h"
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingTypedScriptSource.h"
+#include "Misc/Paths.h"
 #include "GameFramework/Actor.h"
 #include "ClassViewerFilter.h"
 #include "ClassViewerModule.h"
@@ -64,6 +67,24 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Unsupported Script Blueprint parent %s. Choose a native Blueprint base class."), *GetNameSafe(ParentClass.Get()));
 		return nullptr;
 	}
+	// A temporary session class cannot be resolved by the packaged native module.
+	// Bind only the canonical class and the header recorded by the file compiler.
+	FString NativeHeader;
+	const auto& Reflected = ClingFileScripts::GetLatestReflection();
+	const FString ParentPath = ParentClass->GetPathName();
+	const auto* Entry = Reflected.Classes.FindByPredicate([&](const auto& Item) { return Item.ClassPath == ParentPath; });
+	if (Entry || ParentClass->GetOutermost()->GetFName() == ClingFileScripts::GetStartupPackage() ||
+		(!Reflected.SessionPackage.IsEmpty() && ParentClass->GetOutermost()->GetName() == Reflected.SessionPackage))
+	{
+		if (!Entry || ClingFileScripts::FindLatestClass(ParentPath) != ParentClass.Get() ||
+			!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Entry->SourceFile, FPaths::ProjectDir(), NativeHeader) ||
+			!NativeHeader.StartsWith(TEXT("Scripts/")) || !NativeHeader.EndsWith(TEXT(".h")) ||
+			!FPaths::FileExists(FPaths::ProjectDir() / NativeHeader))
+		{
+			if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Build the canonical script parent and its Scripts header before creating a configuration child: %s"), *ParentPath);
+			return nullptr;
+		}
+	}
 	UBlueprint* Created = FKismetEditorUtilities::CreateBlueprint(
 		ParentClass.Get(),
 		InParent,
@@ -75,6 +96,11 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 
 	if (UClingScriptBlueprint* ClingBP = Cast<UClingScriptBlueprint>(Created))
 	{
+		if (!NativeHeader.IsEmpty())
+		{
+			ClingBP->NativeScriptHeader = MoveTemp(NativeHeader);
+			return ClingBP;
+		}
 		ClingBP->bNativeMethod = true;
 		ClingBP->MethodDocument = FClingScriptDocument::EmptyClass(*ClingBP);
 		ClingBP->MethodRevision = FGuid::NewGuid();

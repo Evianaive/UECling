@@ -532,13 +532,6 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 	return true;
 }
 
-const FClingMethodBinding* UClingScriptBlueprint::ActiveBinding() const
-{
-	if (Binding.Revision == MethodRevision && Binding.bReady) return &Binding;
-	if (PreviousBinding.Revision == MethodRevision && PreviousBinding.bReady) return &PreviousBinding;
-	return nullptr;
-}
-
 bool UClingScriptBlueprint::InvokeMethod(UObject* Instance, int32 Value, int32& Result) const
 {
 	return InvokeNamedMethod(Instance, TEXT("Evaluate"), Value, Result);

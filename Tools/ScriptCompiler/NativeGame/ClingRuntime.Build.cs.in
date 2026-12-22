@@ -1,0 +1,11 @@
+using UnrealBuildTool;
+
+// In the exported project this module owns only the serialized asset types.
+public class ClingRuntime : ModuleRules
+{
+    public ClingRuntime(ReadOnlyTargetRules Target) : base(Target)
+    {
+        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
+    }
+}

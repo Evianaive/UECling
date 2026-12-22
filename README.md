@@ -7,8 +7,9 @@
 | 使用方式 | 编辑和保存的位置 | 编译后由谁管理类型 |
 | --- | --- | --- |
 | 文件脚本 | 工程的 `Scripts/` 目录，可用外部 IDE 或 UECling Typed Script 编辑 | 文件编译服务调用 UHT 和独立 Worker，向 UE 注册原生脚本类型 |
+| [原生脚本与配置资产](Tools/ScriptCompiler/NativeGame.zh-CN.md) | 共享 C++ 放在 `Scripts/`，每份资产独立保存默认值 | 选择已注册的脚本父类，UE 生成资产子类。支持导出独立的 Win64 Development 游戏工程 |
 | [Script Struct](Tools/ScriptCompiler/examples/StructMirror/README.zh-CN.md) | Content 下的定义资产，点击 **Compile Script Struct** 生成供 C++ 使用的文件 | 与手写文件共用编译服务，注册 `UScriptStruct` |
-| [Script Blueprint](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md) | Content 下的蓝图资产，保存字段、签名、C++ 方法和草稿 | Kismet 生成蓝图类，Worker 编译 C++ 方法 |
+| [内嵌源码的 Script Blueprint](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md) | Content 下的蓝图资产，保存字段、签名、C++ 方法和草稿 | Kismet 生成蓝图类，Worker 编译 C++ 方法，限 Editor 和 PIE |
 
 **UECling Typed Script** 资产只记住一个头文件路径和一组实现文件路径。只要在 `Scripts/` 下已有可发现的反射头，自动模式会直接编译文件，无需创建这个资产。复制资产不会复制 C++ 源码。普通模板、辅助函数及非反射类可跟随脚本一起编译。
 
@@ -50,6 +51,10 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 [跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM。修改布局后，打开 **Script Build Status** 可分别查看最新注册的类型和旧资产正在使用的类型。
 
 ## Script Blueprint
+
+**准备打包游戏时**，先在 `Scripts/` 里编写并编译 C++ 类。新建 **Cling Script Blueprint** 时选这个已注册的脚本类作为父类。**Shared C++** 修改父类文件，**Asset Defaults** 只修改当前子类的默认值。多份武器资产可以共用一份实现。详见[示例与原生打包命令](Tools/ScriptCompiler/NativeGame.zh-CN.md)。
+
+**使用内嵌源码时**，选择普通引擎父类，如 `Actor`。这种资产需要编辑器的脚本编译服务，不能直接用上述命令打包。
 
 在内容浏览器中新建 **Cling Script Blueprint**，从原生父类创建资产。脚本的字段和函数会出现在蓝图里。可用 **Members** 编辑变量、函数签名和 C++ 函数体，也可直接在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。普通蓝图能继承脚本，脚本之间也可以通过显式 include 互相读写字段、调用方法。
 
