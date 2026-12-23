@@ -84,6 +84,49 @@ class EarlyCloneTests(unittest.TestCase):
         return job.take(self.build, self.worker, self.warm, flags or self.flags, inventory or self.inv,
                         self.src, self.obj, self.deps)
 
+    def test_cpp_can_start_before_a_scan_hit_and_tracks_undo(self):
+        self.build.typed_clones = True
+        self.build.changed_script_stems = set()
+        original = self.src.read_bytes()
+        self.pool.last_sources = {self.src: digest(self.src)}
+        with EarlyClones(self.pool) as initial:
+            initial.modules = {"A": {}}
+            initial.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+        with patch("EarlyClones.overlap_budget", return_value=4):
+            for content in (b"new body", original):
+                with EarlyClones(self.pool) as job:
+                    job.start_body(self.build, [self.node])
+                    self.assertFalse(job.pending)
+                    self.src.write_bytes(content)
+                    job.start_body(self.build, [self.node])
+                    self.assertEqual(list(job.pending), [self.slot])
+                    self.assertEqual(self.build.scan_jobs, 3)
+                    job.modules = {"A": {}}
+                    job.drain(self.build)
+                    self.assertEqual(self.build.scan_jobs, 4)
+                    self.assertEqual(self.take(job), self.paths)
+                    self.pool.last_sources = {self.src: digest(self.src)}
+            self.assertEqual(self.slot.dispatch.call_count, 2)
+
+    def test_cpp_hint_never_bypasses_a_changed_environment(self):
+        self.build.typed_clones = True
+        self.pool.last_sources = {self.src: digest(self.src)}
+        with EarlyClones(self.pool) as job, patch("EarlyClones.overlap_budget", return_value=4):
+            job.modules = {"A": {}}
+            job.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+            self.src.write_text("edited")
+            job.start_body(self.build, [self.node])
+            self.assertFalse(job.pending)  # Header edits retain scheduling priority.
+            self.build.changed_script_stems.clear()
+            self.build.scan_jobs = 1
+            job.start_body(self.build, [self.node])
+            self.assertFalse(job.pending)
+            self.build.scan_jobs = 4
+            job.start_body(self.build, [self.node])
+            job.drain(self.build)
+            self.assertIsNone(self.take(job, inventory={"scripts": "new header"}))
+            self.assertFalse(self.obj.exists())
+
     def test_link_report_does_not_change_the_previous_compile_plan(self):
         with EarlyClones(self.pool) as job:
             self.launch(job)

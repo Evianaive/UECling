@@ -110,6 +110,46 @@ class DiscoveryProofTests(unittest.TestCase):
         self.paths["witness"].unlink()
         self.assertFalse(self.edit(b"int x;\n"))
 
+    def test_historical_name_needs_position_evidence_on_that_statement(self):
+        old = b"int F() {\r\n    return Round(Values.X * 0.5);\r\n}\r\n"
+        edit = old.replace(b"return ", b"return 1 + ")
+        raw = self.prefix + old
+        pos = raw.index(b".X") + 1
+        def record(**overrides):
+            self.main.write_bytes(raw)
+            proof = dict(forbidden=[], numbers=[], macros=["X"], undefined_at_end=["X"],
+                         terminator=raw.rindex(b"}") + 1)
+            proof.update(overrides)
+            write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
+
+        record()  # Older worker. A later #undef proves nothing at the use site.
+        self.assertFalse(self.edit(edit))
+        record(inactive_identifiers=[pos - 1])
+        self.assertFalse(self.edit(edit))
+        record(forbidden=["X"], inactive_identifiers=[pos])
+        self.assertFalse(self.edit(edit))
+        record(macros=["X", "Round"], inactive_identifiers=[pos])
+        self.assertFalse(self.edit(edit))
+        record(inactive_identifiers=[pos])
+        self.assertTrue(self.edit(edit))
+        self.assertTrue(self.edit(edit.replace(b"* 0.5", b"/ 2.0")))
+        for changed in (edit.replace(b".X", b".Y"), edit.replace(b".X", b".X + X"),
+                        edit.replace(b"Round", b"Other"), edit.replace(b"return", b"_Pragma"),
+                        edit.replace(b"Values.X", b"X.Values"), edit.replace(b"1 + ", b"1 +\n"),
+                        edit.replace(b"Round", b"// Round"), edit.replace(b"1 + ", b"1; ")):
+            self.assertFalse(self.edit(changed), changed)
+
+    def test_each_collision_needs_its_own_spelling_and_line(self):
+        body = b"    v = a.X + b.X;\n    return v + b.X;\n"
+        raw = self.prefix + body
+        self.main.write_bytes(raw)
+        offsets = [i for i, value in enumerate(raw) if value == ord("X")]
+        proof = dict(forbidden=[], numbers=[], macros=["X"], inactive_identifiers=offsets[:2])
+        write_witness(self.paths["witness"], self.main, self.prefix.decode(), proof)
+        self.assertTrue(self.edit(body.replace(b"v = ", b"v = 1 + ")))
+        self.assertFalse(self.edit(body.replace(b"return ", b"return 1 + ")))
+        self.assertFalse(self.edit(body.replace(b"b.X;", b"1 + b.X;")))
+
     def test_prior_numbers_need_final_spelled_tokens(self):
         data = (self.prefix + b"int foo() {return 120;}\nint y=TEST(1);\n"
                 b'#include "Second.h"\n')

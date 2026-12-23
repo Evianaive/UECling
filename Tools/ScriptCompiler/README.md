@@ -312,6 +312,8 @@ Set these environment variables before starting the Editor. They affect the auto
 | `UECLING_UHT_INPUT_CACHE=off` | Parse native headers from source on each UHT invocation. Full generation hits can still skip UHT. |
 | `UECLING_RESIDENT_UHT=on` | Opt into retaining native types after a successful byte comparison. Default is `off`. |
 | `UECLING_RESIDENT_UHT=verify` | Compare both UHT implementations on each actual generation and publish stock output. Full cache hits still skip generation. |
+| `UECLING_REQUEST_WAKE=poll` | Disable the Win64 file service's queue notification. The service checks for requests on its normal 15 ms timeout. |
+| `UECLING_RESULT_WAKE=poll` | Disable the Win64 Editor's per-job directory notification. Progress and completion checks still run on the game thread. |
 | `UECLING_EARLY_CLONES=off` | Wait for discovery before compiling. Early compilation is enabled by default on eligible builds. Serial builds and dependency scan modes `off` and `verify` also exclude it. |
 | `UECLING_TRACE_INCLUDES=1` | Request a local `compile-includes.json` next to each newly compiled typed clone OBJ. Requires a trace-capable clone Worker. |
 | `UECLING_COMPILE_DISCOVERY=verify` | Compare the current clone's observations with its last complete compile and repeat the normal scan for eligible edits. Always use the normal scan. |
@@ -325,6 +327,16 @@ Set these environment variables before starting the Editor. They affect the auto
 | `UECLING_PARALLEL_CLONES=off` | Keep one authored parent. Ordinary registration can still run alongside it. |
 | `UECLING_BYTE_CACHE_MIB=384` | Optionally retain up to 384 MiB of file contents for exact comparisons when a journal check is unavailable. See below. |
 | `UECLING_SERIAL_BUILD=1` | Serialize file discovery and object scheduling. Keep validation enabled. |
+
+### Editing one typed C++ file on Win64
+
+A warm automatic build can reuse the include graph for a change to a simple statement. A name like `X` in `Values.X` sometimes also appears in macro history. A current scan Worker reports whether the identifier was directly spelled and had no active macro at that location. This extra rule requires the same line and identifier sequence. A final `#undef` alone is insufficient. Missing evidence, a different include or a changed macro context takes the normal scan path. Reusing the graph still requires compiling the edited source.
+
+For a changed script implementation the service can start one provisional clone while it checks dependencies. The last successful source digest only helps choose which file to start. The object stays private until input bytes, includes, modules, compiler settings and the normal action checks agree. Incomplete evidence or a diagnostic can cause a second compile. A concurrent edit that invalidates discovery cancels the candidate. This shares the existing scan and clone budget and works independently of the experimental PCM providers.
+
+The service watches its session queue and the Editor watches the current job directory. Notifications only trigger earlier checks. Timeouts preserve progress if a signal is missed. The job ID, completion protocol and current inputs still determine which result can be installed. The Editor reuses the accepted result text for its startup receipt and checks disk contents again on restart. Set the overrides above before launching the Editor.
+
+When measuring a structural change in the Actor property automation, `PROPERTY_FIRST_ACTIVE` records the first test observation of the active generation. `PROPERTY_LIVE` includes additional frames for the stability check. Neither timestamp alone proves that existing objects called the new code.
 
 ### Reusing native PCM debug types and selected math code on Win64
 

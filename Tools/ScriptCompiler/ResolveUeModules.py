@@ -638,6 +638,8 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     discovery = getattr(early, "discovery", None) if automatic else None
     if discovery:
         discovery.start(build, index, nodes)
+    if automatic and early is not None:
+        early.start_body(build, nodes)
     concurrency = min(4, len(nodes), getattr(build, "scan_jobs", 1)) if automatic else 1
     pending = [None] * len(nodes)
     asynchronous = concurrency > 1 or (automatic and getattr(build, "scan_pool", None) is not None)

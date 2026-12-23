@@ -206,6 +206,7 @@ class FileClonePool:
         # Bounded, process-local discovery recipes. No OBJ bytes or extra
         # processes survive a slot change.
         self.recipes = {}
+        self.last_sources = {}
         self.joined = False
         self.fill = None
         self.remaining = 0

@@ -125,8 +125,26 @@ class EarlyClones:
                 if len(recipes) > 16:
                     del recipes[next(iter(recipes))]
 
-    def start(self, build, misses, *, allow_defer=False):
-        if not misses or not getattr(build, "changed_script_stems", None):
+    def start_body(self, build, nodes):
+        """Fill one spare slot for a changed .cpp while discovery still runs."""
+        if (self.pending or self.deferred or getattr(build, "changed_script_stems", None)
+                or not getattr(build, "typed_clones", False) or build.scan_jobs < 2
+                or (self.discovery and self.discovery.verify)):
+            return
+        for node in nodes:
+            prev = self.pool.recipes.get(node["id"] + ".obj")
+            if (not prev or prev.key[:2] != (build.cache, build.directory)
+                    or prev.source.suffix.lower() not in (".cpp", ".cc", ".cxx")
+                    or not prev.source.is_relative_to(build.directory / "Scripts")
+                    or str(prev.source) != str(build.path(node["source"]))):
+                continue
+            previous = self.pool.last_sources.get(prev.source)
+            if previous and build.snapshot([prev.source])[str(prev.source)] != previous:
+                self.start(build, [node], body=True)
+                return
+
+    def start(self, build, misses, *, allow_defer=False, body=False):
+        if not misses or (not body and not getattr(build, "changed_script_stems", None)):
             return
         cores = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         memory = memory_available()
@@ -139,7 +157,7 @@ class EarlyClones:
         if limit <= 0:
             build.report(f"early clones skipped budget={budget} scans={scans}")
         else:
-            self._dispatch(build, misses, limit, budget, scans)
+            self._dispatch(build, misses, limit, budget, scans, body=body)
         # Trial only. When scanners take some or all of the spare slots,
         # schedule the rest after the scans. Reserve one ordinary slot for
         # the package version. Never retry a failed dispatch in this job.
@@ -165,7 +183,7 @@ class EarlyClones:
         normal = self.normal if self.pending else build.scan_jobs
         self._dispatch(build, selected, normal - 1, normal, 0)
 
-    def _dispatch(self, build, misses, limit, budget, scans):
+    def _dispatch(self, build, misses, limit, budget, scans, *, body=False):
         start = time.perf_counter()
         active = len(self.pending)
         available = {s.previous_tu.name: s for s in [self.pool.registration, *self.pool.slots]
@@ -186,7 +204,7 @@ class EarlyClones:
             if restore:
                 prev = self.pool.recipes.get(name)
                 if (not spare or not prev or not getattr(build, "typed_clones", False)
-                        or prev.source.stem.casefold().removesuffix(".generated") not in build.changed_script_stems):
+                        or (not body and prev.source.stem.casefold().removesuffix(".generated") not in build.changed_script_stems)):
                     continue
                 slot = spare
             else:

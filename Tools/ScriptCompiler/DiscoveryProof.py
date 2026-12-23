@@ -72,7 +72,20 @@ def numeric_shape(body, slots):
     return _NUMBER.sub(replace, body)
 
 
-def statement_shape(body, macros, *, methods=False):
+def inactive_lines(body, start, macros, forbidden, offsets):
+    """Lines whose macro-name collisions were all ordinary tokens in Clang."""
+    if not offsets:
+        return []
+    lines = []
+    for number, line in enumerate(body.split(b"\n")):
+        hits = [m for m in _IDENTIFIER.finditer(line) if m[0] in macros]
+        if hits and all(start + m.start() in offsets and m[0] not in forbidden for m in hits):
+            lines.append(number)
+        start += len(line) + 1
+    return lines
+
+
+def statement_shape(body, macros, *, methods=False, inactive=()):
     # Only remove a complete, single-line statement with no possibility of
     # changing a macro argument. Preserve physical line counts and all lines
     # touching multiline expressions. Never try to parse C++ declarations.
@@ -85,7 +98,7 @@ def statement_shape(body, macros, *, methods=False):
             return None
     depth = 0
     lines = []
-    for line in body.split(b"\n"):
+    for number, line in enumerate(body.split(b"\n")):
         code = _LITERAL.sub(b" ", line)
         # UTF-8 comments and ordinary string literals are fine. A non-ASCII
         # identifier could be a macro which the byte-level lexer would miss.
@@ -98,9 +111,18 @@ def statement_shape(body, macros, *, methods=False):
             depth += 1 if ch == b"(" else -1
             if depth < 0:
                 return None
-        if (standalone and depth == 0 and code.rstrip().endswith(b";")
-                and not code.lstrip().startswith(b"(") and macros.isdisjoint(_IDENTIFIER.findall(line))):
+        complete = (standalone and depth == 0 and code.rstrip().endswith(b";")
+                    and not code.lstrip().startswith(b"("))
+        if complete and macros.isdisjoint(_IDENTIFIER.findall(line)):
             line = b"\0"
+        elif (complete and number in inactive and b"__" not in line and b"//" not in line
+              and re.fullmatch(rb"[A-Za-z_0-9()+*/.,:=<>!&|% \t^-]+;[ \t]*\r?", line)):
+            # Keep the complete identifier sequence, including every historical
+            # macro spelling. Reordering, adding or removing names must miss.
+            # EOF #undef alone never puts a line in this set.
+            names = _IDENTIFIER.findall(line)
+            if _RESERVED.isdisjoint(names):
+                line = b"\0" + b" ".join(names)
         elif methods and standalone and depth == 0 and b"__" not in line and (match := _STRUCT_METHOD.fullmatch(line)):
             # The generated definition often occupies one line. Keep the
             # signature and braces verbatim. Only a simple, complete statement
@@ -150,7 +172,10 @@ def write_witness(path, source, prefix, proof, *, content=None):
     complete = "forbidden" in proof
     forbidden = set(proof.get("forbidden", ()))
     names = sorted(set(proof["macros"]) | forbidden)
-    statements = statement_shape(body, {name.encode() for name in names}, methods=methods) if complete else None
+    macros = {name.encode() for name in names}
+    inactive = inactive_lines(body, start, macros, {name.encode() for name in forbidden},
+                              set(proof.get("inactive_identifiers", ()))) if complete else []
+    statements = statement_shape(body, macros, methods=methods, inactive=set(inactive)) if complete else None
     # Older companions supply no terminator. A macro argument, an inactive
     # region and a delimiter inside a string cannot provide this offset.
     end = proof.get("terminator", 0)
@@ -160,7 +185,8 @@ def write_witness(path, source, prefix, proof, *, content=None):
     result = dict(source=digest(content), start=start, prefix=digest(content[:start]), slots=slots,
                   numeric=digest(numeric_shape(content, set(slots))) if slots and b"\0" not in content else None,
                   append_at=len(content) if append else None, undefined_at_end=undefined,
-                  names=names if statements is not None or append else [], statements=digest(statements), methods=methods)
+                  names=names if statements is not None or append else [], statements=digest(statements), methods=methods,
+                  inactive_lines=inactive)
     path.write_text(json.dumps(result, separators=(",", ":")), encoding="utf-8")
 
 
@@ -186,7 +212,9 @@ def accept_witness(paths, source):
         if simple_append(content, witness, macros):
             return True
         if witness["statements"]:
-            return digest(statement_shape(body, macros, methods=witness.get("methods", False))) == witness["statements"]
+            shape = statement_shape(body, macros, methods=witness.get("methods", False),
+                                    inactive=set(witness.get("inactive_lines", ())))
+            return digest(shape) == witness["statements"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
     return False

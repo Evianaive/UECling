@@ -132,7 +132,8 @@ class ScanServiceTests(unittest.TestCase):
         node = dict(id="Main", source="Main.cpp", arguments=["-std=c++20"])
         main = self.scripts / "Main.cpp"
         (self.scripts / "Rules.h").write_text(
-            "#define TWO(a,b) a+b\n#define Old replaced\n#undef Old\n#pragma GCC poison Old\n")
+            "#define TWO(a,b) a+b\n#define Old replaced\n#undef Old\n#pragma GCC poison Old\n"
+            "#define X temporary\n#undef X\n")
         with ScanPool() as sessions, ThreadPoolExecutor(max_workers=1) as pool:
             def scan(body, managed=True):
                 main.write_text('#include "Rules.h"\n' + body + "\n")
@@ -161,6 +162,13 @@ class ScanServiceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scan(body)
             self.assertTrue(scan("int first;"))
+            # X is a historical macro only. TWO is still defined even
+            # though a member access without () doesn't expand it.
+            self.assertFalse(scan("    return Round(Value.X * 0.5);"))
+            self.assertTrue(scan("    return 1 + Round(Value.X * 0.5);"))
+            self.assertTrue(scan("    return Round(Value.X * 0.5);"))
+            self.assertFalse(scan("    return Value.TWO;"))
+            self.assertFalse(scan("    return 1 + Value.TWO;"))
             self.assertFalse(scan("int first;", managed=False))
             self.assertTrue(scan("int first;", managed=False))
             self.assertFalse(scan("int next;", managed=False))

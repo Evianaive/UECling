@@ -569,6 +569,11 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                 build.native_search = native_search
             build_candidate(build, profile, profile_path, result, job_root / "compile_commands.json", parent,
                             managed_profile=profile_path.parent == job_root)
+            if isinstance(parent, FileClonePool):
+                # A scheduling hint for the next edit, even after a cache hit,
+                # undo or a build without early clones. Keep it bounded by the
+                # recipe set and never re-read sources just to populate it.
+                parent.last_sources = {p.source: build.hashes.get(str(p.source)) for p in parent.recipes.values()}
             result["allocation_library"] = build.allocation_provider.name
         except (RetryDiscovery, PcmCompanions.Changed) as error:
             if build.native_search:
@@ -620,6 +625,73 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
     return result
 
 
+class _RequestWake:
+    """Watch only this Editor's private queue. The files remain authoritative."""
+
+    def __init__(self, win, session, owner):
+        self.win = win
+        self.watch = None
+        if os.environ.get("UECLING_REQUEST_WAKE") == "poll":
+            return
+        handle = wintypes.HANDLE
+        try:
+            win.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+            win.FindFirstChangeNotificationW.restype = handle
+            win.FindNextChangeNotification.argtypes = [handle]
+            win.FindNextChangeNotification.restype = wintypes.BOOL
+            win.FindCloseChangeNotification.argtypes = [handle]
+            win.FindCloseChangeNotification.restype = wintypes.BOOL
+            win.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(handle), wintypes.BOOL, wintypes.DWORD]
+            win.WaitForMultipleObjects.restype = wintypes.DWORD
+            # Arm before checking for request. A rename between the check and
+            # the wait must wake us too, including on the very first request.
+            watch = win.FindFirstChangeNotificationW(str(session), False, 1)  # FILE_NOTIFY_CHANGE_FILE_NAME
+        except (AttributeError, OSError):
+            return
+        if watch and watch != handle(-1).value:
+            self.watch = watch
+            self.handles = (handle * 2)(owner, watch)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *unused):
+        self.close()
+
+    def close(self):
+        if self.watch:
+            self.win.FindCloseChangeNotification(self.watch)
+            self.watch = None
+
+    def wait(self):
+        if not self.watch:
+            time.sleep(0.015)
+            return
+        # A timeout still polls the queue, even on filesystems that silently
+        # miss notifications. Never re-arm on timeout or owner exit.
+        result = self.win.WaitForMultipleObjects(2, self.handles, False, 15)
+        if result in (0, 258):  # owner exited or WAIT_TIMEOUT
+            return
+        # Re-arm *before* rechecking stop/request. Several notifications can
+        # coalesce, and 'pending' can arrive before its rename to 'request'.
+        if result != 1 or not self.win.FindNextChangeNotification(self.watch):
+            self.close()  # Keep serving with the original polling loop.
+
+
+def _read_request(request):
+    # A rename may wake the reader while Windows still holds the file open.
+    # Only consume a job after both reading and deleting its marker succeed.
+    for attempt in range(8):
+        try:
+            job = request.read_text(encoding="utf-8-sig").strip()
+            request.unlink()
+            return job
+        except PermissionError as error:
+            if attempt == 7 or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(0.001)
+
+
 def serve(project, session, owner, fast):
     from BinaryReadSession import BinaryReadSession
     from FileLinker import FileLinker
@@ -643,16 +715,16 @@ def serve(project, session, owner, fast):
     last_job = time.monotonic()
     try:
         with (file_parents() as parent, FileLinker() as linker, UhtHost() as uht_host,
-              ScanPool() as scans, BinaryReadSession() as binaries):
+              ScanPool() as scans, BinaryReadSession() as binaries,
+              _RequestWake(win, session, handle) as wake):
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
                     binaries.idle()
                     if byte_cache and byte_cache.used and time.monotonic() - last_job >= 120:
                         byte_cache.clear()
-                    time.sleep(0.015)
+                    wake.wait()
                     continue
-                job = request.read_text(encoding="utf-8-sig").strip()
-                request.unlink()
+                job = _read_request(request)
                 if not re.fullmatch("[0-9a-fA-F]{32}", job) or (root / job).resolve().parent != root:
                     raise ValueError("Invalid job ID")
                 if (root / job / "result.json").exists():

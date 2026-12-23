@@ -546,6 +546,13 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 			State.ActiveGeneration != Prior.ActiveGeneration;
 		if (!bApplied && Seconds < 180 && !State.Phase.EndsWith(TEXT("failed")) &&
 			!State.Phase.EndsWith(TEXT("required"))) return false;
+		// Keep the settling period for the two inspectors separate from the
+		// first observation of the active generation.
+		if (bApplied && !Frames)
+		{
+			AddInfo(FString::Printf(TEXT("PROPERTY_FIRST_ACTIVE time_s=%.6f job=%s generation=%s"),
+				Seconds, *State.JobId, *State.ActiveGeneration));
+		}
 		if (bApplied && ++Frames < 6) return false;
 		ON_SCOPE_EXIT { Close(Assets); };
 		AddInfo(FString::Printf(TEXT("PROPERTY_LIVE phase=%s time_s=%.3f before=%s after=%s message=%s"),

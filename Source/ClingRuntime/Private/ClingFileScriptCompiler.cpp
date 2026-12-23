@@ -85,6 +85,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "UObject/UObjectHash.h"
 #include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
+#include "Windows/WindowsHWrapper.h"
 
 namespace ClingFileScripts
 {
@@ -98,6 +99,47 @@ struct FProfile
 	bool bWatch = true;
 };
 
+// Watch the private job directory only while a request is in flight. The
+// notification is a hint to run the normal game-thread checks sooner. No
+// delegate, worker thread or completion callback can outlive this job.
+class FResultWatch final : public FNoncopyable
+{
+public:
+	explicit FResultWatch(const FString& Directory)
+	{
+		if (FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_RESULT_WAKE")) != TEXT("poll"))
+		{
+			Change = ::FindFirstChangeNotificationW(*FPaths::ConvertRelativePathToFull(Directory),
+				false, FILE_NOTIFY_CHANGE_FILE_NAME);
+		}
+	}
+
+	~FResultWatch() { Close(); }
+
+	bool Changed()
+	{
+		if (Change == INVALID_HANDLE_VALUE) return false;
+		const DWORD Wait = ::WaitForSingleObject(Change, 0);
+		if (Wait == WAIT_TIMEOUT) return false;
+		// Re-arm before inspecting the files, including when the first
+		// notification was an unrelated stage file or the result.json rename.
+		if (Wait != WAIT_OBJECT_0 || !::FindNextChangeNotification(Change)) Close();
+		return true;
+	}
+
+private:
+	void Close()
+	{
+		if (Change != INVALID_HANDLE_VALUE)
+		{
+			::FindCloseChangeNotification(Change);
+			Change = INVALID_HANDLE_VALUE;
+		}
+	}
+
+	HANDLE Change = INVALID_HANDLE_VALUE;
+};
+
 struct FJob
 {
 	uint64 Serial;
@@ -107,6 +149,7 @@ struct FJob
 	double FirstVisible = 0;
 	int32 NextStage = 0;
 	TMap<FString, TArray<uint8>> Published;
+	TUniquePtr<FResultWatch> ResultWatch;
 };
 
 struct FWatch
@@ -119,6 +162,7 @@ struct FDeferredAdoption
 {
 	TSharedRef<FJsonObject> Candidate;
 	FString ProfileText;
+	FString ResultText;
 	bool bStructural;
 };
 
@@ -161,6 +205,7 @@ TArray<FWatch> Watches;
 TOptional<FJob> Job;
 TOptional<FDeferredAdoption> DeferredAdoption;
 FTSTicker::FDelegateHandle Ticker;
+double NextBuildPoll = 0;
 uint64 RequestedSerial = 0;
 uint64 StartedSerial = 0;
 bool bDebugReload = false;
@@ -309,7 +354,8 @@ void QueueBuild(bool bExplicit = false)
 	}
 	if (!Ticker.IsValid())
 	{
-		Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&Tick), 0.016f);
+		NextBuildPoll = 0;
+		Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&Tick));
 	}
 	SetStatus(TEXT("queued"), TEXT("Script changes queued."));
 }
@@ -480,12 +526,13 @@ bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 	const bool bFast = UseFastDebugInfo();
 	Status.DebugInfo = FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")) ?
 		TEXT("Custom") : (bFast ? TEXT("Fast PDB") : TEXT("Full PDB"));
+	auto Watch = MakeUnique<FResultWatch>(Directory);
 	if (!Service.Submit(Python, Driver, JobRoot(), Status.JobId, bFast, Error))
 	{
 		SetStatus(TEXT("build_failed"), MoveTemp(Error));
 		return false;
 	}
-	Job.Emplace(FJob{StartedSerial, Status.JobId, Result, FPlatformTime::Seconds(), 0, 0, MoveTemp(Published)});
+	Job.Emplace(FJob{StartedSerial, Status.JobId, Result, FPlatformTime::Seconds(), 0, 0, MoveTemp(Published), MoveTemp(Watch)});
 	SetStatus(TEXT("building"), bDebugReload ? TEXT("Preparing a fresh DLL for the attached debugger.") : TEXT("Compiling typed C++ scripts."));
 	bDebugReload = false;
 	return true;
@@ -855,7 +902,7 @@ bool IsAdditiveStructure(const TOptional<FStructuralProfile>& Candidate, const T
 	return !HasNativeDescendants(ActiveClass);
 }
 
-void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText, bool bRestoring = false)
+void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText, const FString& ResultText)
 {
 	const double AdoptionStart = FPlatformTime::Seconds();
 	const bool bFirstInstall = Status.ActiveGeneration.IsEmpty();
@@ -914,7 +961,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	{
 		if (!CanApplyDefaults() || (CanReinstanceTypedScript().IsBound() && !CanReinstanceTypedScript().Execute()))
 		{
-			DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, true});
+			DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, ResultText, true});
 			SetStatus(TEXT("waiting_for_safe_update"), TEXT("Waiting for a safe editor state to register session types."));
 			return;
 		}
@@ -995,7 +1042,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	if (((Classes.IsEmpty() && !(bFirstInstall && bWaitingOnImport)) || !ChangedDefaults.IsEmpty() || bStructural) &&
 		(!CanApplyDefaults() || (bStructural && !CanReinstanceTypedScript().Execute())))
 	{
-		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, bStructural});
+		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, ResultText, bStructural});
 		SetStatus(TEXT("waiting_for_safe_update"), TEXT("Waiting for a safe editor state before adopting the script generation."));
 		return;
 	}
@@ -1208,9 +1255,9 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	Status.SourceLine = First.SourceLine;
 	ActiveDefinitions = Definitions;
 	Reflection::Publish(FReflection(Definitions));
-	if (!bRestoring && !bBlueprintErrors)
+	if (!ResultText.IsEmpty() && !bBlueprintErrors)
 	{
-		Startup::Remember(JobRoot(), Status.JobId, ProfileText, Result);
+		Startup::Remember(Status.JobId, ProfileText, ResultText, Result);
 	}
 	if (bBlueprintErrors)
 	{
@@ -1274,7 +1321,7 @@ void FinishBuild(FJob& Finished, const FString& Text)
 			QueueBuild();
 			return;
 		}
-		Adopt(Result.ToSharedRef(), InputProfile);
+		Adopt(Result.ToSharedRef(), InputProfile, Text);
 	}
 	else
 	{
@@ -1347,7 +1394,7 @@ bool AdvanceBuild()
 		FString CurrentProfile;
 		if (FFileHelper::LoadFileToString(CurrentProfile, *ProfilePath()) && CurrentProfile == Pending.ProfileText)
 		{
-			Adopt(Pending.Candidate, Pending.ProfileText);
+			Adopt(Pending.Candidate, Pending.ProfileText, Pending.ResultText);
 		}
 		else
 		{
@@ -1374,6 +1421,12 @@ bool AdvanceBuild()
 
 bool Tick(float)
 {
+	// Poll only a waitable handle per frame. Keep the normal checks for a
+	// dead service, a missed change or a legacy service without result.ready.
+	const double Now = FPlatformTime::Seconds();
+	const bool bChanged = Job && Job->ResultWatch->Changed();
+	if (!bChanged && Now < NextBuildPoll) return true;
+	NextBuildPoll = Now + 0.016;
 	if (AdvanceBuild()) return true;
 	Ticker.Reset();
 	return false;
@@ -1529,7 +1582,7 @@ static void StartFileScripts()
 	FString Profile;
 	if (const auto Installed = Startup::Restore(JobRoot(), Profile))
 	{
-		Adopt(Installed.ToSharedRef(), Profile, true);
+		Adopt(Installed.ToSharedRef(), Profile, {}); // Restoring an existing receipt.
 	}
 	UE_LOG(LogCling, Display, TEXT("file_script startup=%s package=%s elapsed_ms=%.3f"),
 		HasCanonicalTypes() ? TEXT("restored") : TEXT("miss"), *StartupPackage.ToString(),

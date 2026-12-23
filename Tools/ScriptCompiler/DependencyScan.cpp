@@ -201,6 +201,7 @@ struct Evidence {
   llvm::json::Array UndefinedAtEnd;
   llvm::json::Array Forbidden;
   llvm::json::Array Numbers;
+  llvm::json::Array InactiveIdentifiers;
 
   void check(llvm::StringRef Name) {
     if (Name.empty() || Name.starts_with("/") || Name.starts_with("\\") ||
@@ -238,8 +239,22 @@ class DiscoveryAction final : public PreprocessOnlyAction {
     // Remember only final numeric tokens spelled directly in the main file.
     // Macro arguments, pasted tokens and replacement lists are ineligible.
     PP.setTokenWatcher([this, &SM](const Token &T) {
+      // A name such as X in Vector.X may have been defined and then
+      // undefined in a header. Record only directly spelled identifiers at
+      // which Clang saw no active definition. EOF state alone is insufficient.
+      if (!T.getLocation().isFileID() || T.needsCleaning())
+        return;
+      if (T.is(tok::identifier)) {
+        const auto *II = T.getIdentifierInfo();
+        if (II && II->hadMacroDefinition() && !II->hasMacroDefinition() &&
+            !II->isPoisoned() && !T.isExpandDisabled() &&
+            Info->InactiveIdentifiers.size() < 8192 &&
+            SM.isWrittenInMainFile(T.getLocation()))
+          Info->InactiveIdentifiers.emplace_back(
+              static_cast<int64_t>(SM.getFileOffset(T.getLocation())));
+        return;
+      }
       if (!T.isOneOf(tok::numeric_constant, tok::semi, tok::r_brace) ||
-          !T.getLocation().isFileID() || T.needsCleaning() ||
           !SM.isWrittenInMainFile(T.getLocation()))
         return;
       const int64_t Offset = SM.getFileOffset(T.getLocation());
@@ -378,6 +393,7 @@ int RunDependencyScanSession() {
       Result["proof"] = llvm::json::Object{{"closed", Info.Closed}, {"macros", std::move(Info.Macros)},
                                            {"undefined_at_end", std::move(Info.UndefinedAtEnd)},
                                            {"forbidden", std::move(Info.Forbidden)},
+                                           {"inactive_identifiers", std::move(Info.InactiveIdentifiers)},
                                            {"terminator", Info.Terminator}, {"numbers", std::move(Info.Numbers)}};
     llvm::outs() << llvm::json::Value(std::move(Result)) << '\n';
     llvm::outs().flush();

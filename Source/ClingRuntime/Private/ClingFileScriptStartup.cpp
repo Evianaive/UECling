@@ -214,17 +214,17 @@ FName PackageName()
 	return DefaultPackage();
 }
 
-void Remember(const FString& JobRoot, const FString& Job, const FString& Profile, const FJsonObject& Candidate)
+void Remember(const FString& Job, const FString& Profile, const FString& ResultText, const FJsonObject& Candidate)
 {
 	const auto Parsed = Parse(Profile);
 	if (!Parsed) return;
 	const FString Signature = HostAndImage(*Parsed, Candidate);
 	if (Signature.IsEmpty()) return;
-	FString Result;
-	if (!FFileHelper::LoadFileToString(Result, *(JobRoot / Job / TEXT("result.json")))) return;
+	// Bind the receipt to the exact text accepted by FinishBuild, even if
+	// installation was deferred. Restore checks the disk copy independently.
 	const FString File = Receipt();
 	const FString Temp = File + TEXT(".") + Job + TEXT(".tmp");
-	const FString Text = TEXT("1\n") + Job + TEXT("\n") + InputsDigest(Profile, Result) + TEXT("\n") + Signature;
+	const FString Text = TEXT("1\n") + Job + TEXT("\n") + InputsDigest(Profile, ResultText) + TEXT("\n") + Signature;
 	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(File), true) ||
 		!FFileHelper::SaveStringToFile(Text, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) ||
 		!IFileManager::Get().Move(*File, *Temp, true, false, false, true))
