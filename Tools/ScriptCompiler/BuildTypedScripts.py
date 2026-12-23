@@ -109,6 +109,8 @@ class TypedBuild(Build):
         return False
 
     def inventory(self, root):
+        if root in self.inventories:
+            return self.inventories[root]
         if root not in (self.generated_include, self.registration_directory, self.package_version_directory):
             return super().inventory(root)
         # Only the driver-owned generated directories belong here.

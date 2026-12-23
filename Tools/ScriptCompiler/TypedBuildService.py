@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 
+import PcmCompanions
 from BuildIncremental import Build, MissingReadOnlyModule, digest, validate_names, write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
 from CompileDiscovery import CompileDiscovery, RetryDiscovery
@@ -255,8 +256,49 @@ class EditorBuild(TypedBuild):
                     self._prime_binaries(missing, min(3, self.scan_jobs))
         return super().snapshot(paths)
 
+    def _prime_unjournaled_headers(self, previous, slots):
+        # On an unavailable volume the fast path cannot validate *any* USN.
+        # Read the exact bytes once per job, without trying a volume query
+        # for each Clang builtin header. Do not persist these digests.
+        journal = getattr(self, "header_journal", None)
+        if not journal or not self.native_search or len(previous) < 96:
+            return
+        missing = journal.drives.difference(journal.cursors)
+        if not missing:
+            return
+        prefixes = tuple(drive + os.sep for drive in missing if drive)
+        headers = [Path(name) for name in previous if name not in self.hashes
+                   and name.startswith(prefixes) and name in self.regular_files and name.startswith(self.header_prefixes)
+                   and name.endswith((".h", ".hpp", ".hh", ".inc", ".inl", ".hxx"))]
+        if len(headers) < 16:
+            return
+
+        def read(chunk):
+            return [(str(path), digest(path)) for path in chunk]
+
+        # Readers have no access to the journal or the build's digest table.
+        with ThreadPoolExecutor(max_workers=slots) as pool:
+            rows = list(pool.map(read, (headers[i::slots] for i in range(slots))))
+        for chunk in rows:
+            self.hashes.update(chunk)
+        self.header_cache.fallbacks += len(headers)
+        self.report(f"native headers without journal read={len(headers)} readers={slots}")
+
     def unchanged(self, previous):
+        # A changed script header is often the very last dependency (e.g.
+        # after 800 C: and D: headers). Reject that miss before any I/O.
+        # A match never grants reuse: all ordinary validation still runs.
+        if len(previous) >= 96 and getattr(self, "changed_script_stems", None):
+            for path in getattr(self.scan_pool, "script_headers", ()):
+                name = str(path)
+                if name in previous and name in self.hashes and previous[name] != self.hashes[name]:
+                    return False
         slots = getattr(self, "scan_jobs", 1) - 1  # reserve the registration worker
+        if slots >= 1 and self.binary_cache:
+            try:
+                self._prime_unjournaled_headers(previous, min(slots + 1, 4))
+            except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                return False
         if slots > 1 and self.binary_cache:
             names = [key for key in previous if key.endswith(".pcm") and key not in self.hashes]
             if len(names) > 1:
@@ -286,6 +328,8 @@ class EditorBuild(TypedBuild):
     def objects(self, nodes, layers):
         early = getattr(self, "early_clones", None)
         discovery = getattr(early, "discovery", None)
+        if discovery:
+            early.start_deferred(self)
 
         def confirm():
             nonlocal early
@@ -438,14 +482,25 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
             byte_cache, binary_session, time.perf_counter())
     try:
         return _attempt(*args, retry=False)
-    except RetryDiscovery:
-        # The previous build left its locked cache and disposed all children.
-        # Re-read the profile and create a fresh plan. Publish only this job.
-        return _attempt(*args, retry=True)
+    except (RetryDiscovery, PcmCompanions.Changed) as error:
+        # Forget speculative evidence, including evicted parents. A bad proof
+        # must not cause a full retry on every subsequent edit in the session.
+        if isinstance(parent, FileClonePool):
+            parent.recipes.clear()
+            for slot in [parent.registration, *parent.slots]:
+                slot.previous_tu = None
+        # Re-open the locked cache. Do not change unrelated OBJ keys when only
+        # discovery failed. A broken PCM provider requires self-contained OBJs.
+        if isinstance(error, RetryDiscovery):
+            try:
+                return _attempt(*args, retry=True)
+            except PcmCompanions.Changed:
+                pass  # Independent failures can coincide. No speculation on the final attempt.
+        return _attempt(*args, retry=True, disable_companions=True)
 
 
 def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
-             byte_cache, binary_session, start, *, retry):
+             byte_cache, binary_session, start, *, retry, disable_companions=False):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -473,6 +528,9 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                 if binary_session:
                     before = binary_session.hits, binary_session.misses, binary_session.bytes_reused
                 build.versioned_images = True
+                if not disable_companions and any(build.environment.get(k) == "1" for k in
+                                     ("UECLING_PCM_TYPES", "UECLING_PCM_METHODS")):
+                    build.pcm_companions = PcmCompanions.Cache(build)
                 # Only independent scans and read-only object readers can
                 # overlap. The build thread owns the caches and linker.
                 serial = os.environ.get("UECLING_SERIAL_BUILD") == "1"
@@ -493,6 +551,10 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                         build.binary_paths.add(path)
                         build.scan_executable = path
                         build.scan_pool = scan_pool
+                        mode = os.getenv("UECLING_COMPILE_DISCOVERY")
+                        if mode in ("verify", "trial"):
+                            # A freshly prepared parent can survive a retry.
+                            build.environment["UECLING_TRACE_INCLUDES"] = "1"
                         if (not retry and build.clone_registration and os.getenv("UECLING_EARLY_CLONES") != "off"
                                 and os.getenv("UECLING_DEPENDENCY_SCAN") != "verify"):
                             from EarlyClones import EarlyClones
@@ -500,9 +562,7 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                             # read-only file frontend before discovery ends.
                             build.typed_clones = True
                             build.early_clones = EarlyClones(parent)
-                            mode = os.getenv("UECLING_COMPILE_DISCOVERY")
                             if mode in ("verify", "trial"):
-                                build.environment["UECLING_TRACE_INCLUDES"] = "1"
                                 build.early_clones.discovery = CompileDiscovery(build.early_clones, mode)
             if native_search and profile.get("win64_header_journal") is True:
                 native_search.begin()
@@ -510,10 +570,13 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
             build_candidate(build, profile, profile_path, result, job_root / "compile_commands.json", parent,
                             managed_profile=profile_path.parent == job_root)
             result["allocation_library"] = build.allocation_provider.name
-        except RetryDiscovery as error:
+        except (RetryDiscovery, PcmCompanions.Changed) as error:
             if build.native_search:
                 build.native_search.rollback()
-            build.note(f"compile discovery retry with normal scans: {error}")
+            if isinstance(error, PcmCompanions.Changed):
+                build.note(f"PCM companion changed, retrying with self-contained objects: {error}")
+            else:
+                build.note(f"compile discovery retry with normal scans: {error}")
             raise
         except Exception as error:
             result["ok"] = False

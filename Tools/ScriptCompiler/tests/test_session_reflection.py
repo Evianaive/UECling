@@ -473,6 +473,7 @@ class BuildOwnershipTests(unittest.TestCase):
 
                 editor.early_clones = SimpleNamespace(
                     pending={0: (SimpleNamespace(name="A.obj"), {}, None)},
+                    start_deferred=lambda _: calls.append("deferred"),
                     drain=lambda _: calls.append("drain"),
                     discovery=SimpleNamespace(check=confirm, check_consumed=lambda: calls.append("consumed")))
 
@@ -515,7 +516,8 @@ class BuildOwnershipTests(unittest.TestCase):
                     self.assertEqual(list(editor.objects(nodes, {})), [n["id"] for n in nodes])
                     self.assertEqual(calls[-1], "consumed")
                     self.assertEqual(calls.count("compile"), int(case != "all-hit"))
-                self.assertEqual(calls[:2], ["registration", "B"])
+                self.assertEqual(calls[:3], ["deferred", "registration", "B"])
+                self.assertEqual(calls.count("deferred"), 1)
                 self.assertEqual(calls.count("drain"), 1)
                 self.assertEqual(calls.count("check"), 1)
                 self.assertIsNone(pool.fill)

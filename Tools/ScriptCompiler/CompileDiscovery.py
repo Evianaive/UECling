@@ -137,7 +137,7 @@ class CompileDiscovery:
                     and previous.source.stem.removesuffix(".generated").casefold() in changed):
                 candidates.append(node)
         if candidates:
-            self.early.start(build, candidates)
+            self.early.start(build, candidates, allow_defer=True)
 
     def propose(self, build, name, source, content, key):
         scripts = build.directory / "Scripts"
@@ -148,7 +148,8 @@ class CompileDiscovery:
             return None
         header = scripts / (owner + ".h")
         try:
-            shape = header_shape(header.read_bytes(), owner)
+            contents = header.read_bytes()
+            shape = header_shape(contents, owner)
         except OSError:
             return None
         body = generated_shape(content) if generated else fingerprint(content)
@@ -161,11 +162,19 @@ class CompileDiscovery:
         self.seeds[name] = (signature, header, source)
         prev = self.early.pool.recipes.get(name + ".obj")
         proof = prev.proof if prev else None
+        deferred = name in getattr(self.early, "deferred", {})
         if (not proof or proof.target() is not self.index or signature != proof.signature
                 or owner.casefold() not in (getattr(build, "changed_script_stems", None) or ())
-                or (not self.verify and not any(prev is p for p, _, _ in self.early.pending.values()))
+                or (not self.verify and not deferred and not any(prev is p for p, _, _ in self.early.pending.values()))
                 or not build.unchanged(proof.inputs) or not build.unchanged(proof.outputs)):
             return None
+        if deferred:
+            # Freeze the editable inputs now. take() independently checks
+            # their live bytes before moving a later child into an OBJ action.
+            inputs = build.snapshot(prev.editable)
+            if (inputs.get(str(header)) != fingerprint(contents).hex()
+                    or inputs.get(str(source)) != fingerprint(content).hex()):
+                return None
         self.proposals[name] = prev
         if not self.verify:
             build.report(f"compile discovery provisional {name}")

@@ -115,6 +115,36 @@ def lookup_supported(name, expected, native, outside, *, discovery=False):
     return True
 
 
+def lookup_proof(identity, native, inputs):
+    return hashlib.sha256(canonical_json([2, identity, sorted(native), inputs]).encode()).hexdigest()
+
+
+@lru_cache(maxsize=64)
+def _parse_index(data, identity, native):
+    # Memoize only pure computations. The key includes every byte from disk,
+    # the complete action identity and the native roots used by lookup_proof.
+    record = json.loads(data)
+    verified = (isinstance(record, dict) and isinstance(record.get("inputs"), dict)
+                and bool(record.get("lookup_proof"))
+                and record["lookup_proof"] == lookup_proof(identity, native, record["inputs"]))
+    return record, verified
+
+
+def read_index(path, identity, native):
+    try:
+        data = path.read_bytes()
+        if not 16384 <= len(data) <= 256 * 1024:
+            return json.loads(data), False
+        record, verified = _parse_index(data, identity, tuple(native))
+        if not isinstance(record, dict):
+            return record, False
+        # Never expose the cached dictionaries to a caller that may upgrade
+        # a proof or attach the record to a mutable graph.
+        return {k: v.copy() if isinstance(v, dict) else v for k, v in record.items()}, verified
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}, False
+
+
 def covered_queries(record, identity, roots, excluded, native):
     """Use only after all file digests and the exact directory inventories match.
 
@@ -123,7 +153,7 @@ def covered_queries(record, identity, roots, excluded, native):
     missing proof or old record must pass the checks before it can be reused.
     """
     inputs = record["inputs"]
-    proof = hashlib.sha256(canonical_json([2, identity, sorted(native), inputs]).encode()).hexdigest()
+    proof = lookup_proof(identity, native, inputs)
     if record.get("lookup_proof") == proof:
         return True
     prefixes = tuple(os.path.join(str(root), "") for root in roots)
@@ -713,10 +743,7 @@ class Build:
         action.mkdir(exist_ok=True)
         index = action / "current.json"
         key_digest = hashlib.sha256(canonical_json(key).encode("utf-8")).hexdigest()
-        try:
-            previous = json.loads(index.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            previous = {}
+        previous, proof_verified = read_index(index, key_digest, self.lookup_prefixes())
         old_proof = previous.get("lookup_proof") if isinstance(previous, dict) else None
         # Still publish the outputs for this request and its graph. The next
         # request has no evidence for the paths hidden in the raw arguments.
@@ -727,7 +754,7 @@ class Build:
                 and all(isinstance(previous.get(field), dict) and previous[field]
                         for field in ("inputs", "outputs", "paths"))
                 and self.unchanged(previous["inputs"]) and self.unchanged(previous["outputs"])
-                and self.covered_inputs(name, key, previous)
+                and (proof_verified or self.covered_inputs(name, key, previous))
                 and (accept_outputs is None or accept_outputs(previous["paths"]))):
             if old_proof != previous.get("lookup_proof"):
                 # Upgrade the locked index only after checking all old inputs
@@ -810,10 +837,7 @@ class Build:
         folder = self.cache / "pcm" / (f"{self.pcm_target}-{token}" if self.pcm_target else token)
         folder.mkdir(parents=True, exist_ok=True)
         index = folder / "current.json"
-        try:
-            saved = json.loads(index.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            saved = {}
+        saved, proof_verified = read_index(index, token, self.lookup_prefixes())
         generation, inputs = folder / uuid.uuid4().hex, {}
         if (not key.get("untracked_search")
                 and isinstance(saved, dict) and isinstance(saved.get("generation"), str)
@@ -824,7 +848,7 @@ class Build:
             # Reject unindexed PCMs left by failed or interrupted compiles.
             known = {Path(p) for p in saved["inputs"] if p.endswith(".pcm")}
             if (known == set(previous.rglob("*.pcm")) and self.unchanged(saved["inputs"])
-                    and covered_queries(saved, token, identity["search"], (), self.lookup_prefixes())):
+                    and (proof_verified or covered_queries(saved, token, identity["search"], (), self.lookup_prefixes()))):
                 generation, inputs = previous, saved["inputs"]
                 if old_proof != saved.get("lookup_proof"):
                     write_json(index, saved)
@@ -914,6 +938,8 @@ class Build:
                 # Also invalidate objects made with the same older binary.
                 # It used an interpreter input and now falls back to a TU.
                 key["typed_file_frontend"] = 1
+                if companions := getattr(self, "pcm_companions", None):
+                    key["pcm_companions"] = companions.identity
 
         def compile_action(destination):
             if before_miss is not None:
@@ -1000,6 +1026,8 @@ class Build:
             if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
             outputs = {suffix: output}
+            if companions := getattr(self, "pcm_companions", None):
+                outputs.update(companions.outputs(output))
             if module_map:
                 outputs["context"] = context
             return outputs, discovered.union(dependencies)
@@ -1043,6 +1071,9 @@ class Build:
         members = [objects[name] for name in node["objects"]]
         if not members:
             raise ValueError(f'Link {node["id"]} needs at least one object')
+        companions = getattr(self, "pcm_companions", None)
+        if companions:
+            members.extend(companions.members(node, objects))
         libraries = [self.path(path) for path in node.get("libraries", [])]
         arguments = node.get("arguments", [])
         managed_options = {"out", "pdb", "libpath", "defaultlib", "implib", "lib"}
@@ -1094,9 +1125,15 @@ class Build:
                 retry = destination / "link-noref.rsp"
                 retry.write_text(subprocess.list2cmdline([*flags, "/OPT:NOREF"]) + "\n", encoding="utf-8")
                 self.run_worker("--link", retry, destination / "worker-noref.log")
+            if companions:
+                companions.verify()  # Before publishing a new action in the locked cache.
             return {"dll": dll, "pdb": pdb}, dependencies
 
-        return self.action(f'link-{node["id"]}', key, link_action)
+        try:
+            return self.action(f'link-{node["id"]}', key, link_action)
+        finally:
+            if companions:
+                companions.verify()  # Also cover cache hits and provider loss during LLD.
 
     def save_graph(self):
         dependents = defaultdict(list)

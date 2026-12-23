@@ -623,7 +623,9 @@ def submission_priority(build, node):
     source = Path(node["source"])
     generated = source.parent == getattr(build, "registration_directory", None)
     if generated and node["id"] == "registration":
-        return 0
+        # In a split package the changing code lives in the per-header TU.
+        # Let those misses start before walking the stable package inputs.
+        return 3 if getattr(build, "registration_parts", None) else 0
     if source.stem.casefold().removesuffix(".generated") in changed:
         return 1 if generated else 2
     return 3
@@ -652,7 +654,7 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     with (ThreadPoolExecutor(max_workers=concurrency) if asynchronous else nullcontext()) as pool:
         for i in order:
             pending[i] = scan_entries(build, nodes[i], work, automatic, write_response, dependency_names, pool)
-        if automatic and asynchronous and early is not None and not (discovery and early.pending):
+        if automatic and asynchronous and early is not None and not (discovery and (early.pending or early.deferred)):
             early.start(build, [nodes[i] for i in order if callable(pending[i])])
         results = [item() if callable(item) else item for item in pending]
     if discovery:

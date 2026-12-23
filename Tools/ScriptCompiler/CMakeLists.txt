@@ -51,6 +51,19 @@ target_link_libraries(UEClingFileCompileCloneWorker PRIVATE clangInterpreter cla
   clangFrontend clangDriver LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser)
 target_link_options(UEClingFileCompileCloneWorker PRIVATE /INCREMENTAL:NO)
 
+# Source builds can opt into the CodeGen hooks. Prebuilt SDKs without
+# the exact matching sources continue to build a normal clone worker.
+set(UECLING_CLANG_SOURCE "${LLVM_BUILD_MAIN_SRC_DIR}/../clang" CACHE PATH "Matching Clang 22.1.1 source directory")
+set(companion_default OFF)
+if(MSVC AND NOT BUILD_SHARED_LIBS AND NOT LLVM_LINK_LLVM_DYLIB AND NOT CLANG_LINK_CLANG_DYLIB
+    AND EXISTS "${UECLING_CLANG_SOURCE}/lib/CodeGen/CGDebugInfo.cpp")
+  set(companion_default ON)
+endif()
+option(UECLING_BUILD_PCM_COMPANIONS "Enable per-file PCM companion support in the Win64 worker" ${companion_default})
+if(UECLING_BUILD_PCM_COMPANIONS)
+  add_subdirectory(PcmCompanions)
+endif()
+
 # Optional Notebook experiment, deliberately separate from ClingRuntime.
 add_library(UEClingMemoryLink SHARED NotebookMemoryLink.cpp Win64Allocation.cpp)
 target_compile_features(UEClingMemoryLink PRIVATE cxx_std_17)

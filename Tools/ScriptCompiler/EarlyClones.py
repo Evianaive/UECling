@@ -78,6 +78,7 @@ class EarlyClones:
         self.temporary = None
         self.pending = {}
         self.ready = {}
+        self.deferred = {}
         self.modules = {}
         self.discovery = None
 
@@ -124,26 +125,58 @@ class EarlyClones:
                 if len(recipes) > 16:
                     del recipes[next(iter(recipes))]
 
-    def start(self, build, misses):
+    def start(self, build, misses, *, allow_defer=False):
         if not misses or not getattr(build, "changed_script_stems", None):
             return
         cores = getattr(os, "process_cpu_count", os.cpu_count)() or 1
-        budget = overlap_budget(build.scan_jobs, cores, self.before, cpu_sample(), memory_available())
+        memory = memory_available()
+        budget = overlap_budget(build.scan_jobs, cores, self.before, cpu_sample(), memory)
         cap = os.environ.get("UECLING_OVERLAP_LIMIT", "6")
         budget = min(budget, int(cap) if cap in ("4", "5", "6") else build.scan_jobs)
         scans = min(build.scan_jobs, len(misses))
         limit = budget - scans
+        normal = build.scan_jobs
         if limit <= 0:
             build.report(f"early clones skipped budget={budget} scans={scans}")
+        else:
+            self._dispatch(build, misses, limit, budget, scans)
+        # Trial only. When scanners take some or all of the spare slots,
+        # schedule the rest after the scans. Reserve one ordinary slot for
+        # the package version. Never retry a failed dispatch in this job.
+        if (allow_defer and memory is not None and memory >= (4 + len(misses)) << 30
+                and len(misses) < normal and len(misses) <= len(self.pool.slots)
+                and len(self.pending) == max(0, limit) < len(misses)):
+            active = {prev.name for prev, _, _ in self.pending.values()}
+            self.deferred = {n["id"]: n for n in misses if n["id"] + ".obj" not in active}
+
+    def start_deferred(self, build):
+        if not self.deferred:
             return
+        selected = [n for name, n in self.deferred.items() if name in self.discovery.proposals]
+        self.deferred.clear()
+        if not selected:
+            return
+        # This runs in EditorBuild.objects, after all scans and map writes.
+        # The normal proof check retries with full scans if any slot is lost.
+        memory = memory_available()
+        if memory is None or memory < (4 + len(selected)) << 30:
+            return
+        build.report(f"compile discovery deferred to object stage count={len(selected)}")
+        normal = self.normal if self.pending else build.scan_jobs
+        self._dispatch(build, selected, normal - 1, normal, 0)
+
+    def _dispatch(self, build, misses, limit, budget, scans):
         start = time.perf_counter()
+        active = len(self.pending)
         available = {s.previous_tu.name: s for s in [self.pool.registration, *self.pool.slots]
                      if s.previous_tu is not None and s.process and s.process.poll() is None}
-        # Prefer already warm parents. Restore at most one evicted recipe
-        # on an idle slot, only for an actual edit of the matching header.
+        # Only restore one evicted recipe while competing with scans. Once
+        # scans have drained, each ordinary compile slot can prepare its TU.
         # Never displace a parent that could serve another current miss.
         requested = {node["id"] + ".obj" for node in misses}
-        spare = next((s for s in self.pool.slots if not s.previous_tu or s.previous_tu.name not in requested), None)
+        spares = iter(s for s in self.pool.slots if s not in self.pending
+                      and (not s.previous_tu or s.previous_tu.name not in requested))
+        spare = next(spares, None)
         for node in sorted(misses, key=lambda n: n["id"] + ".obj" not in available):
             name = node["id"] + ".obj"
             slot = available.get(name)
@@ -169,7 +202,7 @@ class EarlyClones:
                     worker = build.scan_executable
                     if build.snapshot([worker, prev.header, *build.global_inputs]) != prev.key[4]:
                         continue
-                    spare = None
+                    spare = None if scans else next(spares, None)
                     slot.prepare(build, worker, prev.header, prev.key[2], prev.key[3],
                                  write_clone_response, read_dependencies)
                     if slot.key != prev.key:
@@ -183,6 +216,8 @@ class EarlyClones:
                     self.temporary = tempfile.TemporaryDirectory(prefix="early-", dir=build.cache)
                 folder = Path(self.temporary.name) / node["id"]
                 folder.mkdir()
+                if cache := getattr(build, "pcm_companions", None):
+                    cache.begin(slot, prev.source, folder)
                 slot.dispatch(prev.source, folder)
             except (OSError, ValueError) as exc:
                 slot.close()
@@ -191,9 +226,10 @@ class EarlyClones:
             self.pending[slot] = (prev, receipts, folder)
         # Native map discovery may start while children are still running.
         if self.pending:
-            self.normal = build.scan_jobs
+            if not active:
+                self.normal = build.scan_jobs
             build.scan_jobs = min(self.normal, budget - len(self.pending))
-        build.report(f"early clones launched={len(self.pending)} budget={budget} scans={scans} "
+        build.report(f"early clones launched={len(self.pending) - active} budget={budget} scans={scans} "
                      f"dispatch_ms={(time.perf_counter()-start)*1000:.3f}")
 
     def drain(self, build):
@@ -240,9 +276,11 @@ class EarlyClones:
             return None
         # Same volume, inside the locked build cache. Publish through the
         # usual compile_action only, including its fresh dependency graph.
+        if cache := getattr(build, "pcm_companions", None):
+            cache.move(obj, output)
         obj.replace(output)
         deps.replace(depfile)
-        for name in ("clone-result", "clone.log", "compile-includes.json"):
+        for name in ("clone-result", "clone.log", "compile-includes.json", "clone.obj.pcm-receipt"):
             if (obj.parent / name).is_file():
                 (obj.parent / name).replace(output.parent / name)
         build.report(f"early clone accepted {output.name} dependencies={len(observed)}")

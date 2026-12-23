@@ -131,6 +131,62 @@ class EarlyCloneTests(unittest.TestCase):
             self.slot.prepare.assert_not_called()
             self.slot.dispatch.assert_not_called()
 
+    def test_no_overlap_still_requires_a_real_child_at_the_object_stage(self):
+        with EarlyClones(self.pool) as job, patch("EarlyClones.overlap_budget", return_value=0), \
+                patch("EarlyClones.memory_available", return_value=8 << 30):
+            job.modules = {"A": {"modules": ["Foo"]}}
+            job.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+            job.discovery = SimpleNamespace(proposals={"A": self.slot.previous_tu}, verify=False)
+            job.start(self.build, [self.node], allow_defer=True)
+            self.slot.dispatch.assert_not_called()
+            self.assertEqual(self.build.scan_jobs, 4)
+            self.assertIn("A", job.deferred)
+            job.start_deferred(self.build)
+            self.slot.dispatch.assert_called_once()
+            self.assertNotIn("A", job.deferred)
+            job.drain(self.build)
+            self.assertEqual(self.take(job), self.paths)
+            self.assertEqual(self.build.scan_jobs, 4)
+
+    def test_partial_overlap_never_reuses_a_busy_parent_or_loses_the_slot_limit(self):
+        sibling = Mock(previous_tu=None, inputs={}, key=self.slot.key)
+        sibling.process.poll.return_value = None
+        sibling.receive.side_effect = self.receive
+        self.pool.slots.append(sibling)
+        with EarlyClones(self.pool) as job, patch("EarlyClones.memory_available", return_value=12 << 30), \
+                patch("EarlyClones.overlap_budget", return_value=3):
+            job.modules = {"A": {}, "B": {}}
+            job.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+            job.remember(sibling, self.build, self.warm, self.src, self.obj.with_name("B.obj"), self.paths)
+            job.discovery = SimpleNamespace(proposals=job.modules, verify=False)
+            job.start(self.build, [self.node, dict(id="B", source=str(self.src))], allow_defer=True)
+            self.assertEqual(list(job.pending), [self.slot])
+            self.assertEqual(list(job.deferred), ["B"])
+            self.assertEqual(self.build.scan_jobs, 2)
+            sibling.dispatch.assert_not_called()
+            job.start_deferred(self.build)
+            self.assertFalse(job.deferred)
+            self.assertEqual(len(job.pending), 2)
+            for slot in self.pool.slots:
+                slot.dispatch.assert_called_once()
+            job.drain(self.build)
+            self.assertEqual(self.build.scan_jobs, 4)
+            self.assertEqual(set(job.ready), {"A.obj", "B.obj"})
+
+    def test_no_deferred_child_without_memory_or_proposal(self):
+        with patch("EarlyClones.overlap_budget", return_value=0):
+            for start, later, proposed in ((4, 9, True), (9, 4, True), (9, 9, False)):
+                with EarlyClones(self.pool) as job:
+                    job.modules = {"A": {}}
+                    job.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+                    job.discovery = SimpleNamespace(proposals={"A": object()} if proposed else {}, verify=False)
+                    with patch("EarlyClones.memory_available", return_value=start << 30):
+                        job.start(self.build, [self.node], allow_defer=True)
+                    with patch("EarlyClones.memory_available", return_value=later << 30):
+                        job.start_deferred(self.build)
+                    self.slot.dispatch.assert_not_called()
+                    self.assertFalse(job.pending)
+
     def test_authoritative_miss_claims_the_checked_result_once(self):
         with EarlyClones(self.pool) as job:
             self.launch(job)

@@ -344,6 +344,10 @@ int wmain(int argc, wchar_t **argv) {
     }
     parentInputs = DependencyFile(*file.Dependencies, anchor);
   }
+#ifdef UECLING_PCM_COMPANIONS
+  if (mainFile && !WriteOutput(session / L"pcm-companions-v1", "1"))
+    return 14;
+#endif
   const DWORD parent = GetCurrentProcessId();
   if (!WriteOutput(session / L"preamble.d", parentInputs) ||
       !Publish(session / L"ready", llvm::formatv("{0}\t{1:F6}\n", parent, Elapsed(started)).str()))

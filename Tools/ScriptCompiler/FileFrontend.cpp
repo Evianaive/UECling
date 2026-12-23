@@ -14,6 +14,9 @@
 #include "clang/Serialization/ObjectFilePCHContainerReader.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#ifdef UECLING_PCM_COMPANIONS
+#include "PcmCompanions.h"
+#endif
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/TargetParser/Host.h"
 
@@ -82,13 +85,24 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
   CI.createDiagnostics(&Messages, false);
   CI.addDependencyCollector(std::move(Dependencies));
   CI.setOutputStream(std::make_unique<llvm::raw_svector_ostream>(Bytes));
+#ifdef UECLING_PCM_COMPANIONS
+  pcm::Session Companions(Output);
+#endif
+  bool OK;
   if (Trace) {
     trace::Action Action(Log);
-    bool OK = CI.ExecuteAction(Action) && !CI.getDiagnostics().hasErrorOccurred() && !Bytes.empty();
-    Log.write(Source, Output, OK);
-    return OK;
+    OK = CI.ExecuteAction(Action);
+  } else {
+    EmitObjAction Action;
+    OK = CI.ExecuteAction(Action);
   }
-  EmitObjAction Action;
-  return CI.ExecuteAction(Action) && !CI.getDiagnostics().hasErrorOccurred() && !Bytes.empty();
+  OK = OK && !CI.getDiagnostics().hasErrorOccurred() && !Bytes.empty();
+  if (Trace)
+    Log.write(Source, Output, OK);
+#ifdef UECLING_PCM_COMPANIONS
+  if (OK)
+    Companions.finish();
+#endif
+  return OK;
 }
 } // namespace uecling

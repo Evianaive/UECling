@@ -95,6 +95,7 @@ class FileClone:
             raise ValueError("Warm header missing from parent dependencies")
         self.inputs = build.snapshot(inputs)
         self.key = key
+        self.pcm_supported = main and (self.session / "pcm-companions-v1").is_file()
         build.report(f"file parent ready pid={pid} prepare_ms={(time.perf_counter()-start)*1000:.3f} "
                      f"native_ms={internal} session={self.session}")
 
@@ -107,6 +108,8 @@ class FileClone:
                 write_response, read_deps, *, on_dispatched=None):
         try:
             self.prepare(build, worker, header, flags, inventory, write_response, read_deps)
+            if cache := getattr(build, "pcm_companions", None):
+                cache.begin(self, source, output.parent)
             self.dispatch(source, output.parent)
             if on_dispatched is not None:
                 on_dispatched()
@@ -147,6 +150,8 @@ class FileClone:
             obj = output.parent / "clone.obj"
             if not obj.stat().st_size:
                 raise ValueError(f"File clone emitted an empty object for {source}")
+            if cache := getattr(build, "pcm_companions", None):
+                cache.finish(self, output, obj, provisional)
             deps.replace(depfile)
             if obj != output:
                 obj.replace(output)
@@ -157,6 +162,8 @@ class FileClone:
         except FileDiagnostic:
             raise
         except (OSError, ValueError) as error:
+            if cache := getattr(build, "pcm_companions", None):
+                cache.attached.pop(output, None)
             # A missing or failed reply must never be used by the next request.
             self.close()
             build.report(f"file clone fallback for {source}: {error}")
