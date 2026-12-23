@@ -59,6 +59,8 @@ class UhtHost:
     def __init__(self):
         self.process = self.key = None
         self.native_inputs = None
+        self.resident = self.checked_seed = None
+        self.disabled_resident = None
 
     def __enter__(self):
         return self
@@ -67,7 +69,14 @@ class UhtHost:
         self.close()
 
     def close(self):
+        if self.resident:
+            self.resident.close()
+            self.resident = None
+        self._close_worker()
+
+    def _close_worker(self):
         self.native_inputs = None
+        self.checked_seed = None
         process, self.process = self.process, None
         if process:
             try:
@@ -78,22 +87,29 @@ class UhtHost:
                     process.kill()
                 process.wait()
 
-    def run(self, build, dotnet, ubt, project, manifest, stamp, log):
-        key = project, ubt, stamp
+    def run(self, build, dotnet, ubt, project, manifest, stamp, log, *, seed=None):
+        key = project, ubt, stamp, bool(seed)
         if self.key != key or not self.process or self.process.poll() is not None:
-            self.close()
+            self._close_worker()
             with log.with_suffix(".host.log").open("w", encoding="utf-8") as output:
-                host = _helper(build.cache, dotnet, ubt, stamp, output)
-            args = [dotnet, "exec", "--runtimeconfig", ubt.with_suffix(".runtimeconfig.json"),
-                    "--depsfile", ubt.with_suffix(".deps.json"), host, project,
-                    "-rootdirectory="+str(ubt.parents[4])]
+                if seed:
+                    from ResidentUht import helper
+                    host = helper(build.cache, dotnet, ubt, stamp, output)
+                else:
+                    host = _helper(build.cache, dotnet, ubt, stamp, output)
+            args = [dotnet, "exec", "--runtimeconfig", ubt.with_suffix(".runtimeconfig.json")]
+            if not seed:
+                args.extend(["--depsfile", ubt.with_suffix(".deps.json")])
+            args.extend([host, project, "-rootdirectory="+str(ubt.parents[4])])
+            if seed:
+                args.append(ubt)
             self.process = subprocess.Popen(args, cwd=host.parent, env=environment(dotnet),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
             self.messages = Queue()
             Thread(target=_read_lines, args=(self.process.stdout, self.messages), daemon=True).start()
             self.key = key
-        self.process.stdin.write(str(manifest)+"\n")
+        self.process.stdin.write((seed + " " if seed else "") + str(manifest)+"\n")
         self.process.stdin.flush()
         with log.open("w", encoding="utf8") as output:
             while True:
@@ -104,6 +120,8 @@ class UhtHost:
                 if line is None:
                     raise OSError("UHT host exited without reporting a result")
                 output.write(line)
+                if seed and line.startswith("UECLING_SEED "):
+                    build.report("UHT resident " + line.split(" ", 1)[1].strip())
                 if line.startswith("UECLING_UHT_RESULT "):
                     _, status, elapsed, count, written = line.split()
                     build.report(f"uht pid={self.process.pid} headers={count} written={written} uht_ms={elapsed}")

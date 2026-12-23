@@ -428,6 +428,13 @@ def _run(build, dotnet, ubt, project, plan, stamp, data, expected, native):
     host = getattr(build, "uht_host", None)
     if host is not None:
         try:
+            if getattr(build, "resident_mode", None) and host.disabled_resident != stamp:
+                import ResidentUht
+                if ResidentUht.eligible(data, native):
+                    status = ResidentUht.run(build, host, dotnet, ubt, project, plan, stamp, log,
+                                             data, expected, native)
+                    if status is not None:
+                        return status, log
             status = _host_pass(build, host, dotnet, ubt, project, plan, stamp, log, data, expected, native)
         except (OSError, subprocess.TimeoutExpired) as error:
             host.close()
@@ -487,6 +494,16 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
     bridge = Path(__file__).with_name("NativeUhtBridge.inl").resolve()
     host_inputs = [project, ubt, ubt.with_name("EpicGames.UHT.dll"), dotnet, engine/"Build/Build.version",
                    Path(NativeUhtHost.__file__).resolve(), NativeUhtHost.SOURCE]
+    mode = os.environ.get("UECLING_RESIDENT_UHT", "off")
+    if (mode in ("on", "verify") and getattr(build, "uht_host", None) is not None
+            and os.environ.get("UECLING_SERIAL_BUILD") != "1"
+            and os.environ.get("UECLING_UHT_INPUT_CACHE", "on").lower() not in ("off", "0")):
+        import ResidentUht
+        if ResidentUht.SEED.is_file() and ResidentUht.HOST.is_file():
+            host_inputs.extend([ResidentUht.ADAPTER, ResidentUht.SEED, ResidentUht.HOST])
+            build.resident_mode = mode
+        else:
+            build.report("UHT resident sources unavailable. Using stock UHT.")
     for ini in [project.parent/"Config/DefaultEngine.ini", project.parent/"Config/DefaultEditor.ini",
                 engine/"Config/BaseEngine.ini", engine/"Config/BaseEditor.ini"]:
         if ini.is_file():
@@ -502,6 +519,8 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
         inputs.append(dependencies)
     key = dict(backend="UE5.9-UHT", module=module, full=force_full, split=split,
                headers=list(map(str, headers)), inputs=build.snapshot(inputs))
+    if getattr(build, "resident_mode", None):
+        key["resident"] = build.resident_mode
 
     def output(destination):
         # Select declarations, derive source lines and decide schema support

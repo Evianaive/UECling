@@ -281,6 +281,14 @@ Declare directories with `include_dirs` and `system_include_dirs`. The automatic
 
 A successful dependency list omits negative probes such as a false `__has_include`. Reusing typed Clang metadata, an object or a PCM also checks the previous headers and the actual search inventory. Parent paths, indirect project probes and quoted searches beside an untracked header can require fresh work. The lookup check is saved with verified inputs to avoid re-reading unchanged headers at Editor startup. A validated older index can be upgraded without rewriting the object or PCM. A newly tracked wrapper or script header directory can cause a one-time rebuild. For both a single class and a multi-header UHT registration, header directories are watched for sibling lookups without adding compiler search paths. The lexical checks are conservative for macro-heavy headers. Native SDKs should use ordinary search paths, with optional headers inside their declared directories.
 
+### Editing a reflected header in a warm Editor
+
+When a script declaration changes, the service can send a previous translation unit to its warm parent while Clang rediscovers includes. This is limited to read-only native PCMs. The child writes its object and real compiler dependency file to a private temporary directory. The normal build still decides the module set, ordered flags, search inventory and object cache hits. An actual miss can use that object only when its inputs, environment and dependency set agree. A new include, different flags or a diagnostic can cause a retry on the ordinary path. If the compiler's text inputs change during the request, the candidate is rejected. Rebuild with the latest sources. The independent scan still covers missing files and module discovery. This does not change object migration or reload policy.
+
+On Win64 the overlap budget samples CPU idle time during reflection and available physical and commit memory. It allows at most six simultaneous scans and provisional compilations combined, leaves two logical CPUs and 4 GiB of headroom in the estimate, and keeps the original four-slot ceiling when samples are unavailable. Busy machines can skip provisional work entirely. The four-worker limits for normal compilation and the scan pool are unchanged. This setting does not change UBT.
+
+Optional resident UHT support targets the exact Win64 UE 5.9 CL 61469031 assembly and matching C# sources. On first use it builds a private helper in the project cache with the engine's .NET SDK. That step can take several seconds. It never writes to the engine or loads the helper into UE. A separate process keeps parsed native types and makes a new script session for each generation. The first generation per native input set also runs stock UHT and compares every output byte. The stock result wins. Later runs still verify the recorded inputs. Incompatible installations, unsupported manifests, full-target passes and disabled native input caching use the stock path. A script diagnostic is checked in stock UHT and invalidates the session. A comparison failure disables the helper for that tool configuration in the current service.
+
 ### Editor comparison switches
 
 Set these environment variables before starting the Editor. They affect the automatic file-build service. Notebook and manual file-server plans keep their own scheduling.
@@ -291,6 +299,10 @@ Set these environment variables before starting the Editor. They affect the auto
 | `UECLING_DEPENDENCY_SCAN=off` | Disable the persistent scan processes. Only identical sources can reuse disk discovery actions. |
 | `UECLING_PERSISTENT_SEARCH=off` | Turn off reading and saving directory inventories across Editor restarts. In-process caching and other action caches remain active. |
 | `UECLING_UHT_INPUT_CACHE=off` | Parse native headers from source on each UHT invocation. Full generation hits can still skip UHT. |
+| `UECLING_RESIDENT_UHT=on` | Opt into retaining native types after a successful byte comparison. Default is `off`. |
+| `UECLING_RESIDENT_UHT=verify` | Compare both UHT implementations on each actual generation and publish stock output. Full cache hits still skip generation. |
+| `UECLING_EARLY_CLONES=off` | Wait for discovery before compiling. Early compilation is enabled by default on eligible builds. Serial builds and dependency scan modes `off` and `verify` also exclude it. |
+| `UECLING_OVERLAP_LIMIT=4` | Limit combined scans and provisional clones to four. Values 4, 5 and 6 are supported. The default maximum is 6 and never forces a launch. |
 | `UECLING_SPLIT_REGISTRATION=off` | Compile the generated registrars and package entry together as one object. |
 | `UECLING_REGISTRATION_CLONE=off` | Keep the ordinary registration compiler alongside the authored pool. |
 | `UECLING_PARALLEL_CLONES=off` | Keep one authored parent. Ordinary registration can still run alongside it. |
