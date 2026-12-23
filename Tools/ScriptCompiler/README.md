@@ -302,7 +302,7 @@ The private registration fragments pass UHT's native function array and its comp
 
 ### Editor comparison switches
 
-Set these environment variables before starting the Editor. They affect the automatic file-build service. Notebook and manual file-server plans keep their own scheduling.
+Under **Project Settings → Plugins → Cling → Script Files**, the Editor enables verified resident UHT, compile-based dependency reuse and PCM debug type reuse by default. PCM math methods are optional. The two PCM options require fast debug mode. The service key includes these options so a prior process cannot silently keep a different configuration. Set the variables below before starting the Editor to override those settings for diagnosis. Direct Python callers without the corresponding command-line switches still opt in explicitly. Notebook and manual file-server plans keep their own scheduling.
 
 | Variable | Effect |
 | --- | --- |
@@ -310,15 +310,17 @@ Set these environment variables before starting the Editor. They affect the auto
 | `UECLING_DEPENDENCY_SCAN=off` | Disable the persistent scan processes. Only identical sources can reuse disk discovery actions. |
 | `UECLING_PERSISTENT_SEARCH=off` | Turn off reading and saving directory inventories across Editor restarts. In-process caching and other action caches remain active. |
 | `UECLING_UHT_INPUT_CACHE=off` | Parse native headers from source on each UHT invocation. Full generation hits can still skip UHT. |
-| `UECLING_RESIDENT_UHT=on` | Opt into retaining native types after a successful byte comparison. Default is `off`. |
+| `UECLING_RESIDENT_UHT=on` | Retain native types after a successful byte comparison. Use `off` for stock UHT. |
+| `UECLING_UHT_PREWARM=off` | Skip the isolated startup comparison on a restored, cached job. A later generation must still verify a new native environment before reuse. |
 | `UECLING_RESIDENT_UHT=verify` | Compare both UHT implementations on each actual generation and publish stock output. Full cache hits still skip generation. |
 | `UECLING_REQUEST_WAKE=poll` | Disable the Win64 file service's queue notification. The service checks for requests on its normal 15 ms timeout. |
 | `UECLING_RESULT_WAKE=poll` | Disable the Win64 Editor's per-job directory notification. Progress and completion checks still run on the game thread. |
 | `UECLING_EARLY_CLONES=off` | Wait for discovery before compiling. Early compilation is enabled by default on eligible builds. Serial builds and dependency scan modes `off` and `verify` also exclude it. |
+| `UECLING_RESTORE_RECIPES=off` | Skip restoring early compile plans on Editor restart. Normal in-session plans and OBJ reuse remain active. Restoration needs a verified OBJ hit, matching PCM and flags, and an include trace from the same successful build. Older caches without this evidence keep using regular discovery until a new compile records it. |
 | `UECLING_TRACE_INCLUDES=1` | Request a local `compile-includes.json` next to each newly compiled typed clone OBJ. Requires a trace-capable clone Worker. |
 | `UECLING_COMPILE_DISCOVERY=verify` | Compare the current clone's observations with its last complete compile and repeat the normal scan for eligible edits. Always use the normal scan. |
-| `UECLING_COMPILE_DISCOVERY=trial` | Experimental. Reuse a prior ordered scan for narrow property edits after checking fresh compile observations. Default is off. |
-| `UECLING_PCM_TYPES=1` | Opt into reusable CodeView type objects for eligible UE PCM specializations. |
+| `UECLING_COMPILE_DISCOVERY=trial` | Reuse a prior ordered scan for narrow property edits after checking fresh compile observations. Use `off` for ordinary scanning. |
+| `UECLING_PCM_TYPES=1` | Reuse CodeView type objects for eligible UE PCM specializations. Use `0` to disable. |
 | `UECLING_PCM_METHODS=1` | Opt into reuse of three verified unoptimized UECore math methods. |
 | `UECLING_OVERLAP_LIMIT=4` | Limit combined scans and provisional clones to four. Values 4, 5 and 6 are supported. The default maximum is 6 and never forces a launch. |
 | `UECLING_SPLIT_REGISTRATION=off` | Compile the generated registrars and package entry together as one object. |
@@ -340,7 +342,7 @@ When measuring a structural change in the Actor property automation, `PROPERTY_F
 
 ### Reusing native PCM debug types and selected math code on Win64
 
-Both options are experimental and **off by default**. Set them before starting an Editor using the automatic typed file service. They are independent of resident UHT and compile discovery. They do not affect Notebook, manual plans or packaged games.
+Fast debug builds use verified type objects by default. Math methods remain experimental and disabled by default. Both settings are independent of resident UHT and compile discovery. They do not affect Notebook, manual plans or packaged games.
 
 * `UECLING_PCM_TYPES=1` records complete implicit template specializations actually seen by CodeView. An idle clone compiles a small helper against the same explicit PCMs. The driver checks the size, alignment, offsets and nested by-value records, then keeps only the `.debug$T` section. The first link can include these definitions too. A later compile may refer to the complete definitions in that OBJ. Locals, line tables and script types remain in each translation unit.
 * `UECLING_PCM_METHODS=1` additionally permits a separate code OBJ at `-O0`. The only candidates are the three-double `TVector<double>` constructor, the translation-vector `TTransform<double>` constructor and `GetTranslation() const`. The full compile must produce all three eligible COMDATs. Each context has to prove that the machine code, relocations and referenced constants match. A matching module name alone cannot authorize reuse. Other functions, including `ScaleTranslation`, follow normal code generation.

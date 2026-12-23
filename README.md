@@ -17,7 +17,7 @@
 
 ## 先运行一个脚本
 
-准备能正常构建的 C++ 工程。使用此分支的完整集成包时，解压后直接使用包内的插件和配套工具。单独检出源码时请按[构建说明](#从源码准备编译工具)准备同代工具。较早的[公开预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-api-20261215)有独立的源码和工具版本，请勿混装。
+准备能正常构建的 C++ 工程。从[脚本资产集成预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224)下载 `UECling-UE5.9-Win64.zip`，其中包含插件源码和配套工具。已有该标签的源码时，只需将同一版的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
 
 1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。
@@ -88,6 +88,19 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 
 同一工程的片段共用一个 clice 客户端。切换焦点会关闭上一个片段的文档。首次打开较大的 UE 头时，分析需要预热。C++ 函数体中跳到同类的其他方法会打开全文。单行 Cell 和节点使用浮动补全列表。片段诊断只覆盖当前可见代码，最终编译结果仍以 UECling 为准。
 
+## 调整文件脚本的编译选项
+
+打开 **Project Settings → Plugins → Cling → Script Files**。改完设置后重启 Editor。以下选项面向插件自动管理的 Win64 Editor 文件脚本。Notebook、手写编译计划和导出的游戏目标各有自己的配置。
+
+| 设置 | 默认 | 使用条件 |
+| --- | --- | --- |
+| Reuse Verified UHT Session | 开 | 只在匹配的 UE 5.9 UHT 上保留原生类型。先用原版 UHT 对照生成文件，条件不符时使用原版流程。 |
+| Reuse Verified Script Dependencies | 开 | 修改简单的反射字段时，当前编译看到的包含关系、模块及输入均通过检查，才复用上次扫描结果。新增头或信息不足会重新扫描。 |
+| Reuse PCM Debug Types | 开 | 开启 Fast Script Debug Info 时，在兼容的编译环境里共享已核验的 CodeView 类型记录。 |
+| Reuse PCM Math Methods (Experimental) | 关 | 仅尝试复用三个已比对机器码与重定位的 UE 数学方法。首次建立验证数据有开销。 |
+
+再次打开项目时，若能恢复最近一次有效脚本，已有资产可以先使用该版本。后台会核对当前源码和构建输入。启用常驻 UHT 时，服务可以在这段时间内准备并比对本次会话的反射环境。更换工具或引擎后可能需要等到编译完成，才能加载硬引用脚本类型的地图。
+
 ## 怎样判断模块缓存是否正常
 
 第一次使用一组 UE 头文件和编译选项时，状态栏可能显示 **Preparing UE header modules**。插件把适合模块化的原生头编译成 PCM，保存在该工程的 `Saved/UECling/TypedActions-*/pcm` 下。日常编辑保留这个目录，重启 Editor 后仍可使用。普通脚本头按文本编译。同目录脚本头使用 `#include "Helper.h"`，子目录用相对路径。
@@ -97,9 +110,13 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 - 只改方法体、加普通辅助文件，通常无需重建原有的 UE 模块。第一次引入 UMG 等额外依赖时，编译器可能需要另一套模块。同名模块在不同宏、头文件搜索顺序或模块映射下可以有多个版本。
 - 修改目标、工具链、原生头、编译宏或调试模式后，允许重新准备模块。若多次只改同一方法体仍看到新建 PCM，请保留相邻任务的 **Build Log** 和 `Saved/UECling/FileScripts/<任务 ID>/result.json`。其中的 `pcm_cache` 可用于核对具体路径。
 
+**Build Log** 中的 `native search` 还会分别显示目录清单命中数 `inventory_hits`、重新枚举数 `scanned`、缓存查询命中次数 `directory_hits` 以及去重目录数 `unique_directories`。同一次构建中，搜索顺序一致且目录均有有效 NTFS 日志覆盖的编译单元可以共享路径展开结果。`expansion_hits` 记录这种共享的次数。无法证明日志连续、路径存在别名或卷不支持时，会回到实际文件检查。
+
 评估保存速度时，分别记录首次准备、重启后使用现有缓存和连续修改到原对象执行新版的耗时。
 
 ## 从源码准备编译工具
+
+预览包的克隆 Worker 使用带本地 `FileManager` 修正的 Clang 22.1.1，并启用 PCM 调试信息复用。该 LLVM 修正尚未发布。以下步骤用于自行构建工具，无法逐字节复现预览包。要使用经过本版验证的工具，请选择同一标签的二进制附件。配置可选的 PCM 功能时请参阅[编译器构建条件](Tools/ScriptCompiler/README.md)。
 
 - 准备 Visual Studio 2022 C++ 工具链、Windows SDK、CMake 3.24 以上、Python 3.12 以上和匹配的 LLVM、Clang、LLD 22.1.1。测试使用了引擎自带的 Python 3.13。初始化 [CppInterOp 子模块](.gitmodules)，对照[版本记录](Source/ThirdParty/ClingLibrary/CppInterOp.lock.json)准备同一代 Win64 RelWithDebInfo SDK。
 - 对 LLVM 22.1.1 的 Clang 应用[错误清理修正](Tools/ScriptCompiler/patches/llvm22-using-directive-cleanup.patch)，重建 clangInterpreter 及其依赖后构建下列工具。下面的 PowerShell 示例从插件根目录运行。将 `$Llvm` 指向有三个 CMake 包的构建或安装根目录，`$Sdk` 指向已准备的 CppInterOp SDK。
