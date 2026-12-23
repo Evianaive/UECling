@@ -1,4 +1,24 @@
-// Included after the two generated translation units have been joined.
+// Shared with each registration unit. Only that unit needs the script class.
+namespace UEClingNative
+{
+struct FClassBinding
+{
+    SIZE_T DataSize;
+    SIZE_T Size;
+    SIZE_T Alignment;
+    UClass::ClassConstructorType Constructor;
+    UClass::ClassVTableHelperCtorCallerType VTableHelper;
+};
+
+template <class T>
+constexpr FClassBinding BindingFor()
+{
+    return {DataSizeOf<T>(), sizeof(T), alignof(T), InternalConstructor<T>, InternalVTableHelperCtorCaller<T>};
+}
+}
+// UECLING_END_CLASS_BINDING
+@CLASS_BINDINGS@
+
 // UECling defers both automatic registrars until the host accepts a cold install.
 // Body-only updates reuse reflection objects. A property edit has its own
 // explicit class-only registration path scoped by the host FReload.
@@ -11,16 +31,15 @@ struct FReplacement
     FNativeFuncPtr Pointer;
 };
 
-template <class T>
-bool CheckClass(UClass* Class, UClass* Super, const FClassRegistrationInfo& Info,
+bool CheckClass(const FClassBinding& Binding, UClass* Class, UClass* Super, const FClassRegistrationInfo& Info,
                 TConstArrayView<UE::CodeGen::FClassNativeFunction> Functions,
                 TArray<FReplacement>& Plan)
 {
     if (!Class || !Super || Class->GetSuperClass() != Super
         || !Class->HasAllClassFlags(CLASS_Constructed | CLASS_Native)
         || Class->HasAnyClassFlags(CLASS_NewerVersionExists | CLASS_CompiledFromBlueprint)
-        || Class->GetPropertiesSize() != int32(DataSizeOf<T>())
-        || Class->GetStructureSize() != int32(sizeof(T)) || Class->GetMinAlignment() != int32(alignof(T))
+        || Class->GetPropertiesSize() != int32(Binding.DataSize)
+        || Class->GetStructureSize() != int32(Binding.Size) || Class->GetMinAlignment() != int32(Binding.Alignment)
         || (Info.InnerSingleton && Info.InnerSingleton != Class)
         || (Info.OuterSingleton && Info.OuterSingleton != Class)
         || Class->NativeFunctionLookupTable.Num() != Functions.Num())
@@ -43,14 +62,27 @@ bool CheckClass(UClass* Class, UClass* Super, const FClassRegistrationInfo& Info
     return true;
 }
 
+template <class T>
+bool CheckClass(UClass* Class, UClass* Super, const FClassRegistrationInfo& Info,
+                TConstArrayView<UE::CodeGen::FClassNativeFunction> Functions,
+                TArray<FReplacement>& Plan)
+{
+    return CheckClass(BindingFor<T>(), Class, Super, Info, Functions, Plan);
+}
+
 // Only after a structural install. New instances of an unchanged sibling
 // must use constructors compiled against the new StaticClass/StaticStruct
 // bindings. Never rewrite vtables or destructors of existing objects.
+void AdoptConstructor(const FClassBinding& Binding, FClassRegistrationInfo& Info)
+{
+    Info.OuterSingleton->ClassConstructor = Binding.Constructor;
+    Info.OuterSingleton->ClassVTableHelperCtorCaller = Binding.VTableHelper;
+}
+
 template <class T>
 void AdoptConstructor(FClassRegistrationInfo& Info)
 {
-    Info.OuterSingleton->ClassConstructor = InternalConstructor<T>;
-    Info.OuterSingleton->ClassVTableHelperCtorCaller = InternalVTableHelperCtorCaller<T>;
+    AdoptConstructor(BindingFor<T>(), Info);
 }
 
 template <class T, class V>

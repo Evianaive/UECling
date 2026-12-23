@@ -73,6 +73,7 @@ class TypedBuild(Build):
         self.script_header_root = None
         self.script_owner_root = None
         self.registration_directory = None
+        self.package_version_directory = None
         self.registration_header_roots = ()
         self.registration_parts = []
         self.registration_sources = {}
@@ -108,9 +109,9 @@ class TypedBuild(Build):
         return False
 
     def inventory(self, root):
-        if root not in (self.generated_include, self.registration_directory):
+        if root not in (self.generated_include, self.registration_directory, self.package_version_directory):
             return super().inventory(root)
-        # Only the driver-owned include and registration directories belong here.
+        # Only the driver-owned generated directories belong here.
         return fingerprint(sorted(path.name for path in root.iterdir()))
 
     def record_log(self, path):
@@ -153,8 +154,17 @@ class TypedBuild(Build):
         paths = [folder / "Package.cpp", *(folder / (h.stem + ".generated.cpp") for h in headers)]
         if len(set(paths)) != len(paths) or any(p not in paths for p in folder.iterdir()):
             raise ValueError(f"Unexpected file in generated registration directory: {folder}")
-        for i, path in enumerate(paths):
-            original = generated["source" if not i else f"part{i-1}"]
+        pairs = [(path, generated["source" if not i else f"part{i-1}"]) for i, path in enumerate(paths)]
+        if "package_version" in generated:
+            # A new UHT job has a new UUID, even for a comment-only edit.
+            # Keep the tiny data TU stable too, outside script lookup roots.
+            self.package_version_directory = self.cache / "typed-version" / self.generated_include.name
+            self.package_version_directory.mkdir(parents=True, exist_ok=True)
+            version = self.package_version_directory / "PackageVersion.cpp"
+            if any(p != version for p in self.package_version_directory.iterdir()):
+                raise ValueError("Unexpected input in generated package version directory")
+            pairs.append((version, generated["package_version"]))
+        for path, original in pairs:
             text = original.read_bytes()
             expected = self.file_hash(original)
             if hashlib.sha256(text).hexdigest() != expected:
@@ -456,7 +466,12 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
         raise ValueError("Expected one standalone reflection owner in the generated profile")
     generation = build.actions[f"generate-{token}"]
     registration = build.actions[f"obj-{token}"]
-    for action in (generation, registration):
+    # A detached package does not include class headers. In that mode each
+    # script header still has to be present in its own compiled part below.
+    detached = "package_version" in generated
+    if detached and not getattr(build, "registration_parts", None):
+        raise ValueError("Missing registration parts for the package version")
+    for action in ((generation,) if detached else (generation, registration)):
         for path in [header, *(build.path(p) for p in declaration.get("additional_headers", []))]:
             if str(path) not in action["inputs"]:
                 raise ValueError(f"Missing class declaration dependency in the registration plan: {path}")
@@ -480,6 +495,13 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
     outputs = set(generation["outputs"].values())
     output_maps = {module_map}
     dependencies = set(generation["inputs"]).union(registration["inputs"])
+    if detached:
+        data = build.actions["obj-" + token + "-version"]
+        version = str(build.package_version_directory / "PackageVersion.cpp")
+        if (version not in data["inputs"]
+                or build.registration_sources.get(version) != build.file_hash(generated["package_version"])):
+            raise ValueError("Missing generated package version dependency")
+        dependencies.update(data["inputs"])
     parts = getattr(build, "registration_parts", ())
     if parts:
         context["parts"] = _part_contexts(build)
@@ -850,6 +872,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         # Reuse its resolved search order, macros and module cache verbatim.
         link_inputs = [name for name in link["objects"] if name != declaration["id"]]
         discovery = list(authored_nodes)
+        version_node = None
         # Both the single-header generator and UHT can include a declaration
         # by absolute path. Check its siblings for quoted lookups without
         # adding the script directory to Clang's include search order.
@@ -873,6 +896,15 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                     link_inputs.append(part["id"])
                 validate_names(discovery, "object")
                 link = dict(link, objects=[*link["objects"], *(n["id"] for n in build.registration_parts)])
+                if "package_version" in generated:
+                    # Two literal uint32s generated from UHT. No headers,
+                    # script macros or import libraries are needed for data.
+                    version = build.package_version_directory / "PackageVersion.cpp"
+                    version_node = dict(id=declaration["id"] + "-version", source=str(version),
+                                        arguments=["-std=c++20", "-fms-runtime-lib=dll"])
+                    validate_names([*discovery, version_node], "object")
+                    link["objects"].append(version_node["id"])
+                    build.report("UHT class bindings in parts, package version in data object")
                 build.report(f"UHT registration parts={len(build.registration_parts)}")
         resolved_link = {**link, "objects": link_inputs, "libraries": list(link.get("libraries", []))}
         plan = {**profile, "objects": discovery, "links": [resolved_link]}
@@ -902,6 +934,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         joined = (managed_profile and native_uht and additional and not layers
                   and registration["id"] == "registration" and getattr(build, "clone_registration", False))
         files = [*authored_nodes, *build.registration_parts]
+        if version_node is not None:
+            files.append(version_node)
         prepare_clones(build, profile, [*files, registration] if joined else files)
         lifetime = nullcontext(file_parent)
         if build.clone_objects and file_parent is None:

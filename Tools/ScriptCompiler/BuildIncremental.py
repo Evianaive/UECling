@@ -165,6 +165,25 @@ def bind_pcm_paths(dependencies, module_inputs, logical_root, physical_root):
             dependencies.add(candidate)
 
 
+def observed_module_names(arguments, module_inputs, discovered):
+    """Match Clang's .d to the exact, read-only module bindings of this job."""
+    if "-fno-implicit-modules" not in arguments:
+        return None
+    bindings = {}
+    for arg in arguments:
+        if arg.startswith("-fmodule-file="):
+            name, sep, path = arg[len("-fmodule-file="):].partition("=")
+            if (not sep or not name or path not in module_inputs or not path.endswith(".pcm")
+                    or path in bindings or name in bindings.values()):
+                return None
+            bindings[path] = name
+    # Unbound / external PCMs and a missing witness must not be confused
+    # with reading zero PCMs. Never guess a module from the file's basename.
+    paths = {str(p) for p in discovered if p.suffix == ".pcm"}
+    if bindings and paths.issubset(bindings):
+        return sorted(bindings[p] for p in paths)
+
+
 def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -957,14 +976,18 @@ class Build:
                         raise ValueError(f"Clang dependency list omitted {source}")
                 if module_map:
                     bind_pcm_paths(discovered, module_inputs, pcm_root, pcm_storage)
+                    observed = observed_module_names(arguments, module_inputs, discovered)
                     # Both Clang's explicit -fmodule-file mode and the clone
                     # can list a PCM without listing its original headers. A
                     # cache hit skips header_modules(), so the OBJ must own
                     # those input digests even if its C++ text never changed.
                     discovered.update(map(Path, module_inputs))
                     context = destination / "module-context.json"
-                    write_json(context, {"arguments": arguments[1:],
-                                         "pcm": sorted(p for p in module_inputs if p.endswith(".pcm"))})
+                    record = {"arguments": arguments[1:],
+                              "pcm": sorted(p for p in module_inputs if p.endswith(".pcm"))}
+                    if observed is not None:
+                        record["depfile_modules"] = observed
+                    write_json(context, record)
             if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
             outputs = {suffix: output}

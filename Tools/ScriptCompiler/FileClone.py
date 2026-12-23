@@ -196,6 +196,9 @@ class FileClonePool:
         self.slots = [FileClone() for _ in range(limit)]
         self.available = list(self.slots)
         self.registration = FileClone()
+        # Bounded, process-local discovery recipes. No OBJ bytes or extra
+        # processes survive a slot change.
+        self.recipes = {}
         self.joined = False
         self.fill = None
         self.remaining = 0

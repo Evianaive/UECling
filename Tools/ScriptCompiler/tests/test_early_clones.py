@@ -61,7 +61,7 @@ class EarlyCloneTests(unittest.TestCase):
         self.slot = Mock(previous_tu=None, inputs={})
         self.slot.process.poll.return_value = None
         self.slot.key = root, root, self.flags, self.inv, snapshot([self.worker, self.warm]), True
-        self.pool = SimpleNamespace(registration=Mock(previous_tu=None), slots=[self.slot])
+        self.pool = SimpleNamespace(registration=Mock(previous_tu=None), slots=[self.slot], recipes={})
         self.paths = {self.src, self.local, self.warm, self.pcm}
         self.node = dict(id="A", source=str(self.src))
         self.slot.receive.side_effect = self.receive
@@ -83,6 +83,53 @@ class EarlyCloneTests(unittest.TestCase):
     def take(self, job, *, inventory=None, flags=None):
         return job.take(self.build, self.worker, self.warm, flags or self.flags, inventory or self.inv,
                         self.src, self.obj, self.deps)
+
+    def test_link_report_does_not_change_the_previous_compile_plan(self):
+        with EarlyClones(self.pool) as job:
+            self.launch(job)
+            job.modules["A"].update(depfile_pcm_modules=["Foo"], import_dependencies=["Bar"])
+            job.modules["A"]["libraries"].append("Bar.lib")
+            job.modules = {"A": {"modules": ["Foo"], "libraries": ["Foo.lib"]}}
+            job.drain(self.build)
+            self.assertEqual(self.take(job), self.paths)
+
+    def test_evicted_file_recipe_uses_an_idle_slot_and_keeps_final_validation(self):
+        self.build.typed_clones = True
+        self.build.scan_executable = self.worker
+        with EarlyClones(self.pool) as first:
+            first.modules = {"A": {"modules": ["Foo"]}}
+            first.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+        self.slot.previous_tu = None
+        self.local.write_text("Edited")
+        with EarlyClones(self.pool) as job, patch("EarlyClones.overlap_budget", return_value=4):
+            job.start(self.build, [self.node])
+            self.slot.prepare.assert_called_once()
+            self.slot.dispatch.assert_called_once()
+            job.drain(self.build)
+            job.modules = {"A": {"modules": ["Changed"]}}
+            self.assertIsNone(self.take(job))
+            self.assertFalse(self.obj.exists())
+
+    def test_evicted_recipes_are_bounded_and_require_the_same_worker_and_pcm(self):
+        self.build.typed_clones = True
+        self.build.scan_executable = self.worker
+        with EarlyClones(self.pool) as job, patch("EarlyClones.overlap_budget", return_value=4):
+            for i in range(24):
+                name = "Older" + str(i)
+                job.modules[name] = {}
+                job.remember(self.slot, self.build, self.warm, self.src, self.obj.with_name(name + ".obj"), self.paths)
+            self.assertEqual(len(self.pool.recipes), 16)
+            self.assertNotIn("Older0.obj", self.pool.recipes)
+            job.modules["A"] = {}
+            job.remember(self.slot, self.build, self.warm, self.src, self.obj, self.paths)
+            self.slot.previous_tu = None
+            self.build.scan_executable = self.local
+            job.start(self.build, [self.node])
+            self.build.scan_executable = self.worker
+            self.pcm.write_text("New PCM")
+            job.start(self.build, [self.node])
+            self.slot.prepare.assert_not_called()
+            self.slot.dispatch.assert_not_called()
 
     def test_authoritative_miss_claims_the_checked_result_once(self):
         with EarlyClones(self.pool) as job:

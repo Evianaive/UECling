@@ -1,6 +1,7 @@
 """The automatic link resolver must require both symbol and public-header evidence."""
 from pathlib import Path
 import gc
+import json
 import struct
 import sys
 import tempfile
@@ -9,10 +10,10 @@ import unittest
 import weakref
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from BuildIncremental import digest
+from BuildIncremental import digest, observed_module_names
 from BuildTypedScripts import collect_diagnostics
 from ResolveUeModules import ModuleIndex
-from Win64UeImports import library_imports, object_imports, resolve_imports
+from Win64UeImports import library_imports, object_imports, record_pcm_owners, resolve_imports
 
 LOOKUP = b"__imp_?Lookup@FCollection@@QEAAHXZ"
 OTHER = b"__imp_?Unused@FCollection@@QEAAHXZ"
@@ -99,11 +100,56 @@ class CppImportTests(unittest.TestCase):
         lib.write_bytes(lib.read_bytes()[:-1])
         self.assertFalse(library_imports(lib, digest(lib)))
 
+    def test_pcm_witness_matches_the_real_path_before_expansion(self):
+        pcm = self.root / "anything.pcm"
+        unused = self.root / "unused.pcm"
+        flags = ["-fno-implicit-modules", f"-fmodule-file=UEWorld={pcm}", f"-fmodule-file=UEOther={unused}"]
+        inputs = {str(pcm), str(unused)}
+        self.assertEqual(observed_module_names(flags, inputs, {pcm, self.obj}), ["UEWorld"])
+        self.assertEqual(observed_module_names(flags, inputs, {self.obj}), [])
+        self.assertIsNone(observed_module_names(flags[1:], inputs, {pcm}))
+        self.assertIsNone(observed_module_names(flags, inputs, {self.root / "alternate" / pcm.name}))
+        self.assertIsNone(observed_module_names(flags + [flags[1]], inputs, {pcm}))
+        self.assertIsNone(observed_module_names(flags, set(), {pcm}))
+
+    def test_only_an_exact_generated_map_can_name_pcm_owners(self):
+        context = self.root / "module-context.json"
+        mapping = self.root / "module.modulemap"
+        build = SimpleNamespace(file_contexts={"TU": context}, path=Path,
+                                native_module_sets={mapping: ("UEWorld", "UEOther")})
+        report = {"TU": dict(pcm_candidates=["World", "Other"], header_module_map=str(mapping))}
+        for data in ({}, {"depfile_modules": ["UEUnknown"]}):
+            context.write_text(json.dumps(data))
+            record_pcm_owners(build, report)
+            self.assertNotIn("depfile_pcm_modules", report["TU"])
+        context.write_text(json.dumps({"depfile_modules": ["UEWorld"]}))
+        build.native_module_sets[mapping] = ()
+        record_pcm_owners(build, report)
+        self.assertNotIn("depfile_pcm_modules", report["TU"])
+        build.native_module_sets[mapping] = ("UEWorld", "UEOther")
+        record_pcm_owners(build, report)
+        self.assertEqual(report["TU"]["depfile_pcm_modules"], ["World"])
+        self.assertNotIn("import_dependencies", report["TU"])
+
     def test_transitive_header_and_cpp_import(self):
         self.assertEqual(self.discover(), ([str(self.libs["World"])], ["World"]))
         self.assertEqual(self.discover([self.libs["World"]]), ([], []))
         self.inputs.pop(1)  # Still declared by UBT, but no longer in the Clang dependencies.
         self.assertEqual(self.discover(), ([], []))
+
+    def test_single_header_registrar_cannot_overwrite_authored_pcm_evidence(self):
+        mapping = self.root / "module.modulemap"
+        source, registrar = self.root / "source.json", self.root / "registrar.json"
+        source.write_text(json.dumps({"depfile_modules": ["UEOther"]}))
+        registrar.write_text(json.dumps({"depfile_modules": ["UEWorld"]}))
+        for order in (["TU", "Registration"], ["Registration", "TU"]):
+            entry = dict(pcm_candidates=["World", "Other"], header_module_map=str(mapping))
+            report = {"TU": entry, "Registration": entry}
+            contexts = {k: source if k == "TU" else registrar for k in order}
+            build = SimpleNamespace(file_contexts=contexts, path=Path,
+                                    native_module_sets={mapping: ("UEWorld", "UEOther")})
+            self.assertEqual(record_pcm_owners(build, report), {"TU": ["Other"], "Registration": ["World"]})
+            self.assertEqual(entry["depfile_pcm_modules"], ["Other"])
 
     def test_generated_object_must_consume_its_own_headers(self):
         body = self.root / "body.obj"

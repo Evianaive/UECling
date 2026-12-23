@@ -6,6 +6,7 @@ from B, and one matching import library in A's public dependency closure.
 The linker still decides whether a reference is live and resolves its ABI.
 """
 from functools import lru_cache
+import json
 from pathlib import Path
 import struct
 from weakref import ref
@@ -97,9 +98,36 @@ def consumed_public_modules(index_ref, modules, inputs):
     return tuple(sorted(found))
 
 
+def record_pcm_owners(build, report):
+    """Reverse a generated UE map for diagnostics, without adding link inputs."""
+    contexts = getattr(build, "file_contexts", {})
+    observed = {}
+    seen = set()
+    for key, entry in report.items():
+        # A single-header plan appends a generated registrar as an alias
+        # of its authored TU. Both have their own compiler dependency file.
+        # Keep the authored report independent of OBJ completion order.
+        alias = id(entry) in seen
+        seen.add(id(entry))
+        if key not in contexts or not entry.get("pcm_candidates"):
+            continue
+        mapping = build.path(entry["header_module_map"])
+        owners = {"UE" + name: name for name in entry["pcm_candidates"]}
+        if set(build.native_module_sets.get(mapping, ())) != owners.keys():
+            continue
+        context = json.loads(contexts[key].read_bytes())
+        names = context.get("depfile_modules")
+        if names is not None and set(names).issubset(owners):
+            observed[key] = [owners[name] for name in names]
+            if not alias:
+                entry["depfile_pcm_modules"] = observed[key]
+    return observed
+
+
 def resolve_imports(build, index, report, link, objects):
     if index.target.get("Platform") != "Win64":
         return
+    observed = record_pcm_owners(build, report)
     refs = {key: object_imports(objects[key], build.file_hash(objects[key]))
             for key in link["objects"] if key in report}
     missing = set().union(*refs.values())
@@ -145,5 +173,10 @@ def resolve_imports(build, index, report, link, objects):
         for key, imports in refs.items():
             if not symbols.isdisjoint(imports) and name not in report[key].get("import_dependencies", ()):
                 report[key].setdefault("import_dependencies", []).append(name)
-        build.report(f"UE C++ imports ({link['id']}): {name} ({len(symbols)} symbols)")
+        # Keep the header, public-closure and unique-symbol checks even
+        # for an observed PCM. Textual includes remain valid providers.
+        via_pcm = any(name in observed.get(k, ())
+                      and not symbols.isdisjoint(refs[k]) for k in refs)
+        detail = " [also in Clang PCM dependencies]" if via_pcm else ""
+        build.report(f"UE C++ imports ({link['id']}): {name} ({len(symbols)} symbols){detail}")
         link.setdefault("libraries", []).append(str(path))

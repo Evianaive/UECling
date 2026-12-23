@@ -1,9 +1,10 @@
-"""Overlap *warm*, read-only file compilation with real include discovery.
+"""Overlap read-only file compilation with real include discovery.
 
 The build thread owns every cache, parent and reply. A provisional child
 has a private destination and can never publish an action. Only an actual
 OBJ miss with the same resolved environment can claim its output.
 """
+from copy import deepcopy
 import ctypes
 from dataclasses import dataclass
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from BuildIncremental import digest, read_dependencies
+from BuildIncremental import digest, read_dependencies, write_clone_response
 from FileClone import FileDiagnostic, readonly_modules
 
 
@@ -100,15 +101,24 @@ class EarlyClones:
         if not readonly_modules(flags) or not slot.key[-1] or output.stem not in self.modules:
             return
         # Raw clang deps, before the OBJ driver adds transitive PCM inputs.
-        # Keep just one recipe per live parent, never executable outputs.
+        # A later batch may evict this parent before the next edit.
         roots = (build.directory / "Scripts", build.registration_directory, build.script_header_root)
         editable = tuple(p for p in deps if any(r and p.is_relative_to(r) for r in roots))
         fixed = set(deps).difference(editable)
         fixed.update(Path(a.split("=", 2)[2]) for a in flags if a.startswith("-fmodule-file=") and a.count("=") >= 2)
         fixed.update(Path(a.split("=", 1)[1]) for a in flags if a.startswith("-fmodule-map-file="))
         if source in editable:
+            # The linker enriches the result with observed PCM names and
+            # import providers after compilation. Freeze the discovery plan
+            # here, before those output-only fields can mutate it.
             slot.previous_tu = Previous(slot.key, header, source, output.name, frozenset(deps),
-                                        build.snapshot(fixed), editable, self.modules[output.stem])
+                                        build.snapshot(fixed), editable, deepcopy(self.modules[output.stem]))
+            if slot is not self.pool.registration:
+                recipes = self.pool.recipes
+                recipes.pop(output.name, None)
+                recipes[output.name] = slot.previous_tu
+                if len(recipes) > 16:
+                    del recipes[next(iter(recipes))]
 
     def start(self, build, misses):
         if not misses or not getattr(build, "changed_script_stems", None):
@@ -125,17 +135,44 @@ class EarlyClones:
         start = time.perf_counter()
         available = {s.previous_tu.name: s for s in [self.pool.registration, *self.pool.slots]
                      if s.previous_tu is not None and s.process and s.process.poll() is None}
-        for node in misses:
-            slot = available.get(node["id"] + ".obj")
-            if not slot or len(self.pending) >= limit:
-                continue
-            prev = slot.previous_tu
-            if (prev.key != slot.key or prev.key[:2] != (build.cache, build.directory)
+        # Prefer already warm parents. Restore at most one evicted recipe
+        # on an idle slot, only for an actual edit of the matching header.
+        # Never displace a parent that could serve another current miss.
+        requested = {node["id"] + ".obj" for node in misses}
+        spare = next((s for s in self.pool.slots if not s.previous_tu or s.previous_tu.name not in requested), None)
+        for node in sorted(misses, key=lambda n: n["id"] + ".obj" not in available):
+            name = node["id"] + ".obj"
+            slot = available.get(name)
+            if len(self.pending) >= limit:
+                break
+            restore = slot is None
+            if restore:
+                prev = self.pool.recipes.get(name)
+                if (not spare or not prev or not getattr(build, "typed_clones", False)
+                        or prev.source.stem.casefold().removesuffix(".generated") not in build.changed_script_stems):
+                    continue
+                slot = spare
+            else:
+                prev = slot.previous_tu
+            if (slot in self.pending or (not restore and prev.key != slot.key)
+                    or prev.key[:2] != (build.cache, build.directory)
                     or str(prev.source) != str(build.path(node["source"]))):
                 continue
             try:
-                if not (build.unchanged(prev.key[4]) and build.unchanged(slot.inputs)
-                        and build.unchanged(prev.fixed)):
+                if not (build.unchanged(prev.key[4]) and build.unchanged(prev.fixed)):
+                    continue
+                if restore:
+                    worker = build.scan_executable
+                    if build.snapshot([worker, prev.header, *build.global_inputs]) != prev.key[4]:
+                        continue
+                    spare = None
+                    slot.prepare(build, worker, prev.header, prev.key[2], prev.key[3],
+                                 write_clone_response, read_dependencies)
+                    if slot.key != prev.key:
+                        continue
+                    slot.previous_tu = prev
+                    build.report(f"early clone restored parent for {name}")
+                elif not build.unchanged(slot.inputs):
                     continue
                 receipts = build.snapshot(prev.editable)
                 if not self.temporary:

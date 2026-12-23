@@ -105,16 +105,52 @@ def _defer(code, kind, suffix=""):
     return code[:m.start()] + f"static void UEClingRegister{kind}{suffix}()\n{{\n" + m[0] + "\n}\n" + code[m.end():]
 
 
+def split_package_version(text, module):
+    """Detach exactly the two matching UE 5.9 Params version fields, never metadata."""
+    params = list(re.finditer(
+        r"(?m)^[ \t]*static const UECodeGen_Private::FPackageParams PackageParams = \{\n"
+        r"(?:[^\n]*\n){3}[ \t]*PKG_CompiledIn \| 0x[\da-fA-F]{8},\n"
+        r"[ \t]*(0x[\da-fA-F]{8}),\n[ \t]*(0x[\da-fA-F]{8}),\n", text))
+    registrars = list(re.finditer(
+        r"(?m)^[ \t]*static FRegisterCompiledInInfo Z_CompiledInDeferPackage_\w+\([^\n]+"
+        r"CONSTRUCT_RELOAD_VERSION_INFO\(FPackageReloadVersionInfo, "
+        r"(0x[\da-fA-F]{8}), (0x[\da-fA-F]{8})\)\);[ \t]*$", text))
+    if (len(params) != 1 or len(registrars) != 1 or params[0].groups() != registrars[0].groups()
+            or params[0].end() > registrars[0].start()):
+        return text, None
+    # The values remain those of the original UHT. Both uses are inside
+    # deferred functions. Linking a new object updates both without an init
+    # callback, a mutable global, or changing the previously loaded DLL.
+    name = "UEClingPackageVersion_" + module
+    for m in (registrars[0], params[0]):
+        for pos in (2, 1):
+            text = text[:m.start(pos)] + name + f"[{pos-1}]" + text[m.end(pos):]
+    declaration = f"extern const unsigned int {name}[2]"
+    data = declaration + " = {" + ", ".join(params[0].groups()) + "};\n"
+    return declaration + ";\n" + text, data
+
+
 class _RegistrationPart:
     """Expose only the deferred registrar and views of UHT's original private tables."""
-    def __init__(self, header, index):
+    def __init__(self, header, index, layout=None):
         self.entry = f"void UEClingRegisterFile_{index}()"
-        self.declarations = [f'#include "{header.as_posix()}"', self.entry + ";"]
-        self.accessors = []
+        self.declarations = [] if layout else [f'#include "{header.as_posix()}"']
+        self.declarations.append(self.entry + ";")
+        self.accessors = [layout] if layout else []
 
     def declare_class(self, name):
         self.declarations.extend([f"extern FClassRegistrationInfo Z_Registration_Info_UClass_{name};",
                                   f"UClass* Z_Construct_UClass_{name}(ETypeConstructPhase);"])
+
+    def bind_class(self, name, native_super):
+        declaration = f"const UEClingNative::FClassBinding& UEClingBinding_{name}()"
+        self.accessors.append(f"{declaration} {{ static constexpr auto Binding = "
+                              f"UEClingNative::BindingFor<{name}>(); return Binding; }}")
+        if native_super:
+            signature = f"UClass* UEClingSuper_{name}()"
+            self.declarations.append(signature + ";")
+            self.accessors.append(f"{signature} {{ return {name}::Super::StaticClass(); }}")
+        return declaration + ";"
 
     def view(self, name, element, table):
         call = f"UEClingTable_{name}()"
@@ -132,7 +168,7 @@ class _RegistrationPart:
         return PropertyReload.package_part("\n".join([code, *self.accessors]), module)
 
 
-def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=None):
+def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=None, version=None):
     if sources is None:
         sources = {h: h.read_text(encoding="utf-8-sig") for h, _, _ in units}
     package = "Z_Registration_Info_UPackage__Script_" + module
@@ -159,7 +195,16 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
                     raise ValueError(f"{header}:1: cannot locate declaration for {cpp_name}")
                 structures.append(dict(path=f"/Script/{module}.{short_name}", source=dict(path=str(header), line=line)))
     classes, bindings, checks, class_entries = [], [], [], []
-    per_header = ({h: _RegistrationPart(h, i) for i, (h, _, _) in enumerate(units)}
+    declarations = []
+    layout = None
+    if version is not None and split is not None and len(units) > 1 and ordered:
+        init, data = split_package_version(init, module)
+        if data:
+            layout, marker, _ = bridge.partition("// UECLING_END_CLASS_BINDING")
+            if not marker or not layout or "@CLASS_BINDINGS@" not in bridge:
+                raise ValueError("Missing UECling class binding declarations")
+            version.append(data)
+    per_header = ({h: _RegistrationPart(h, i, layout) for i, (h, _, _) in enumerate(units)}
                   if split is not None and len(units) > 1 else {})
     if package not in init or not (ordered or structures) or (ordered and ordered[0][1] != units[0][0]):
         raise ValueError(f"{units[0][0]}:1: expected a script UCLASS or USTRUCT and a UE 5.9 Params registration")
@@ -184,10 +229,14 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
         base = names[name]
         parent = (f'FindObject<UClass>(Package, TEXT("{base[1:]}"))' if base in names
                   else f"{name}::Super::StaticClass()")
+        if layout:
+            declarations.append(per_header[header].bind_class(name, base not in names))
+            if base not in names:
+                parent = f"UEClingSuper_{name}()"
         class_entries.append((name, parent, funcs))
         obj = 'Existing' if not n else f'FindObject<UClass>(Package, TEXT("{name[1:]}"))'
-        checks.append(f"    UClass* C{n} = {obj};\n"
-                      f"    if (!UEClingNative::CheckClass<{name}>(C{n}, {parent}, {info}, {funcs}, Plan)) return false;")
+        check = PropertyReload.native_call("CheckClass", name, f"C{n}, {parent}, {info}, {funcs}, Plan", bool(layout))
+        checks.append(f"    UClass* C{n} = {obj};\n    if (!{check}) return false;")
         bindings.append(f"    UEClingNative::Bind({info}, C{n});")
     # Keep each file's registrar deferred until the entire package is accepted.
     # UHT can repeat a parent header in the child's gen.cpp using the
@@ -257,16 +306,18 @@ extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
 ''')
         return PropertyReload.package_source("\n".join(parts), module, package), classes
     primary = ordered[0][0]
-    for tag, value in dict(MODULE=module, PRIMARY="Z_Registration_Info_UClass_"+primary,
+    for tag, value in dict(MODULE=module, CLASS_BINDINGS="\n".join(declarations),
+                           PRIMARY="Z_Registration_Info_UClass_"+primary,
                            NAME=primary[1:], PACKAGE=package, CHECKS="\n".join(checks),
                            BINDINGS="\n".join(bindings)).items():
         bridge = bridge.replace("@"+tag+"@", value)
     # Per-class checks and bindings precede the immutable structs and enums.
-    bridge += PropertyReload.exports(primary, module, native=True, classes=class_entries,
+    bridge += PropertyReload.exports(primary, module, native=True, classes=class_entries, detached=bool(layout),
                                      type_checks="\n".join(checks[len(classes):]),
                                      type_bindings="\n".join(bindings[len(classes):]))
     if struct_tables and any("UEClingSchemaOnly" in sources[h] for h, _, _ in units):
-        bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries)
+        bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries,
+                                                detached=bool(layout))
     return PropertyReload.package_source("\n".join([*parts, bridge]), module, package), classes
 
 
@@ -519,6 +570,9 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
         inputs.append(dependencies)
     key = dict(backend="UE5.9-UHT", module=module, full=force_full, split=split,
                headers=list(map(str, headers)), inputs=build.snapshot(inputs))
+    detach = split and os.getenv("UECLING_PACKAGE_DISPATCH", "on").lower() not in ("0", "off")
+    if detach:
+        key["package_dispatch"] = 1
     if getattr(build, "resident_mode", None):
         key["resident"] = build.resident_mode
 
@@ -581,9 +635,10 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
         def read(name):
             return (folder/name).read_text(encoding="utf-8-sig")
         units = [(p, read(p.stem+".generated.h"), read(p.stem+".gen.cpp")) for p in headers]
-        structs, pieces = [], []
+        structs, pieces, version = [], [], []
         cpp, classes = _adapt(module, units, read(module+".init.gen.cpp"), bridge.read_text(encoding="utf-8"),
-                              structures=structs, sources=sources, split=pieces if split else None)
+                              structures=structs, sources=sources, split=pieces if split else None,
+                              version=version if detach else None)
         (destination/"include").mkdir()
         outputs = {}
         for i, (path, generated, _) in enumerate(units):
@@ -600,7 +655,12 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
                 part = destination/"parts"/(path.stem+".generated.cpp")
                 part.write_text(text, encoding="utf-8", newline="\n")
                 outputs[f"part{i}"] = part
-            glue = json.dumps([cpp, *pieces], ensure_ascii=False).encode("utf-8")
+            if version:
+                data = destination/"version"/"PackageVersion.cpp"
+                data.parent.mkdir()
+                data.write_text(version[0], encoding="utf-8", newline="\n")
+                outputs["package_version"] = data
+            glue = json.dumps([cpp, *pieces, *version], ensure_ascii=False).encode("utf-8")
         metadata = destination/"metadata.json"
         metadata.write_text(json.dumps(dict(classes=classes, structs=structs, source=(classes or structs)[0]["source"], defaults={},
             fields=[], additive_base_header_sha256="", compatibility_header_sha256=key["inputs"][str(header)],

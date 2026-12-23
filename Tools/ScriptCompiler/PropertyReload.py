@@ -260,12 +260,18 @@ def describe_schema(text, package):
         return None
 
 
-def _constructors(classes):
-    return '\n'.join(f'    UEClingNative::AdoptConstructor<{name}>(Z_Registration_Info_UClass_{name});'
+def native_call(operation, name, args, detached):
+    if detached:
+        return f'UEClingNative::{operation}(UEClingBinding_{name}(), {args})'
+    return f'UEClingNative::{operation}<{name}>({args})'
+
+
+def _constructors(classes, detached):
+    return '\n'.join('    ' + native_call('AdoptConstructor', name, 'Z_Registration_Info_UClass_' + name, detached) + ';'
                      for name, _, _ in classes)
 
 
-def exports(name, module, *, native=False, type_checks='', type_bindings='', classes=()):
+def exports(name, module, *, native=False, type_checks='', type_bindings='', classes=(), detached=False):
     """Enqueue one class. Siblings keep their class, package, structs and enums."""
     package = 'Z_Registration_Info_UPackage__Script_' + module if native else 'PackageRegistration'
     super_class = f'{name}::Super::StaticClass()' if native else 'ResolveTypedScriptSuper()'
@@ -274,19 +280,21 @@ def exports(name, module, *, native=False, type_checks='', type_bindings='', cla
     multi = len(entries) > 1
     for i, (current, parent, functions) in enumerate(entries):
         info = 'Z_Registration_Info_UClass_' + current if native else 'ClassRegistration'
+        size = f'UEClingBinding_{current}().Size' if detached else f'sizeof({current})'
         owners.append(f'    if (FCString::Strcmp(Path, TEXT("/Script/{module}.{current[1:]}")) == 0) return &{info};')
         registration.append(f'''    if (Edit.Next == &{info})
     {{
         RegisterCompiledInInfo(Z_Construct_UClass_{current}, TEXT("/Script/{module}"), TEXT("{current}"), {info},
-            CONSTRUCT_RELOAD_VERSION_INFO(FClassReloadVersionInfo, sizeof({current}), NextVersion));
+            CONSTRUCT_RELOAD_VERSION_INFO(FClassReloadVersionInfo, {size}, NextVersion));
     }}''')
         if multi:
+            check = native_call('CheckClass', current, f'C{i}, {parent}, {info}, {functions}, Siblings', detached)
             checks.append(f'''        UClass* C{i} = FindObject<UClass>(Package, TEXT("{current[1:]}"));
         if (Next == &{info})
         {{
             if (C{i} != Existing || Existing->GetSuperClass() != {parent}) return false;
         }}
-        else if (!UEClingNative::CheckClass<{current}>(C{i}, {parent}, {info}, {functions}, Siblings)) return false;''')
+        else if (!{check}) return false;''')
             bindings.append(f'            if (C{i} != Existing) UEClingNative::Bind({info}, C{i});')
         else:
             checks.append(f'        if (Existing->GetSuperClass() != {parent}) return false;')
@@ -367,14 +375,14 @@ extern "C" __declspec(dllexport) UClass* UEClingReplaceProperties(
     ProcessNewlyLoadedUObjects(FName(TEXT("{module}")));
     {disable}
     if (!Edit.Next->OuterSingleton || Edit.Next->OuterSingleton == Existing) return nullptr;
-{_constructors(entries) if multi else ''}{sibling_update}
+{_constructors(entries, detached) if multi else ''}{sibling_update}
     return Edit.Next->OuterSingleton;
 }}
 #endif
 '''
 
 
-def schema_exports(module, package, checks, bindings, tables, classes):
+def schema_exports(module, package, checks, bindings, tables, classes, *, detached=False):
     """Bind all class/function records, but enqueue only the selected struct."""
     lines = '\n'.join
     select = [f'''    for (const auto& R : {table})
@@ -425,7 +433,7 @@ extern "C" __declspec(dllexport) UScriptStruct* UEClingExtendSchema(UClass* Exis
     ProcessNewlyLoadedUObjects(FName(TEXT("{module}")));
     UScriptStruct* Next = Selected->Info->OuterSingleton;
     if (!Next || Next == Previous || SIZE_T(Next->GetStructureSize()) != Selected->VersionInfo.Size) return nullptr;
-{_constructors(classes)}
+{_constructors(classes, detached)}
     for (const auto& Update : Plan)
     {{
         Update.Entry->Pointer = Update.Pointer;

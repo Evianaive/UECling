@@ -85,6 +85,80 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Test{
         src.touch()
         self.assertEqual(discover_package(self.root), (cls, [src], [self.header]))
 
+    def versioned_init(self):
+        return self.init.replace('"/Script/Scripts", nullptr, 0', '''"/Script/Scripts",
+    nullptr,
+    0,
+    PKG_CompiledIn | 0x00000000,
+    0x00112233,
+    0xAAbbCCdd,
+    METADATA_PARAMS(0, nullptr)''').replace(
+            ', info);', ', info, CONSTRUCT_RELOAD_VERSION_INFO(FPackageReloadVersionInfo, 0x00112233, 0xAAbbCCdd));')
+
+    def test_package_version_only_detaches_matching_hash_fields(self):
+        meta = 'const char* Note = "0x00112233";\n'
+        original = self.versioned_init() + meta
+        cpp, version = NativeUht.split_package_version(original, "Scripts")
+        self.assertIn(meta, cpp)
+        self.assertIn("PKG_CompiledIn | 0x00000000", cpp)
+        self.assertEqual(cpp.count("UEClingPackageVersion_Scripts[0]"), 2)
+        self.assertEqual(cpp.count("UEClingPackageVersion_Scripts[1]"), 2)
+        self.assertEqual(version, "extern const unsigned int UEClingPackageVersion_Scripts[2] = "
+                                  "{0x00112233, 0xAAbbCCdd};\n")
+        changed, other = NativeUht.split_package_version(
+            self.versioned_init().replace("0x00112233", "0x00000000") + meta, "Scripts")
+        self.assertEqual(cpp, changed)
+        self.assertNotEqual(other, version)
+        for bad in (self.init, original * 2, original.replace("0x00112233", "0x12345678", 1),
+                    original.replace("static const UE", "static constexpr UE"),
+                    original.replace("PKG_CompiledIn | ", "")):
+            self.assertEqual(NativeUht.split_package_version(bad, "Scripts"), (bad, None))
+
+    def test_detached_entry_uses_per_class_bindings_and_keeps_script_inheritance(self):
+        def unit(name, parent):
+            header = self.root / (name + ".h")
+            header.write_text(f"UCLASS() class {name} : public {parent} {{}};", encoding="utf-8")
+            generated = f'DECLARE_CLASS({name}, {parent}, 0, 0, TEXT("/Script/Scripts"), Factory)'
+            cpp = f'''
+#include "{name}.h"
+FClassRegistrationInfo Z_Registration_Info_UClass_{name};
+#define UHT_STATICS Z_Construct_UClass_{name}_Statics
+static constexpr FClassNativeFunction Funcs[] = {{ Foo }};
+#undef UHT_STATICS
+static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_{name}{{ TEXT("/Script/Scripts"), ClassInfo, 1 }};
+'''
+            return header, generated, cpp
+
+        bridge = Path(NativeUht.__file__).with_name("NativeUhtBridge.inl").read_text(encoding="utf-8")
+        self.header.write_text(self.header.read_text(encoding="utf-8").replace(
+            "USTRUCT()", "USTRUCT(meta=(UEClingSchemaOnly))"), encoding="utf-8")
+        units = [unit("ACharacter", "AActor"), unit("AHero", "ACharacter"), (self.header, "", self.cpp)]
+        pieces, data = [], []
+        code, _ = NativeUht._adapt("Scripts", units, self.versioned_init(), bridge, split=pieces, version=data)
+        self.assertEqual(len(data), 1)
+        self.assertEqual(len(pieces), 3)
+        self.assertIn("UEClingSuper_ACharacter()", code)
+        self.assertIn("ACharacter::Super::StaticClass()", pieces[0])
+        self.assertIn('FindObject<UClass>(Package, TEXT("Character"))', code)
+        self.assertNotIn("UEClingSuper_AHero", code)
+        self.assertNotIn("@CLASS_BINDINGS@", code)
+        self.assertIn("UEClingExtendSchema(", code)
+        for i, name in enumerate(("ACharacter", "AHero")):
+            self.assertIn(f"BindingFor<{name}>()", pieces[i])
+            self.assertNotIn(f"BindingFor<{name}>()", pieces[1-i])
+            self.assertNotIn(f"sizeof({name})", code)
+            self.assertIn(f"CheckClass(UEClingBinding_{name}(),", code)
+            self.assertIn(f"AdoptConstructor(UEClingBinding_{name}(),", code)
+            self.assertNotIn(f"AdoptConstructor<{name}>", code)
+        for header, _, _ in units:
+            self.assertNotIn(header.as_posix(), code)
+        for init, selected in ((self.init, units), (self.versioned_init(), units[:1])):
+            fallback = []
+            old, _ = NativeUht._adapt("Scripts", selected, init, bridge, split=[], version=fallback)
+            self.assertEqual(fallback, [])
+            self.assertIn("CheckClass<ACharacter>", old)
+            self.assertNotIn("UEClingPackageVersion_Scripts", old)
+
     def test_split_preserves_package_order_private_tables_and_unchanged_sibling(self):
         cls = self.root / "Character.h"
         cls.write_text("UCLASS() class ACharacter : public AActor {};", encoding="utf-8")

@@ -425,6 +425,9 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                         if (build.clone_registration and os.getenv("UECLING_EARLY_CLONES") != "off"
                                 and os.getenv("UECLING_DEPENDENCY_SCAN") != "verify"):
                             from EarlyClones import EarlyClones
+                            # An idle slot may need to prepare its previous
+                            # read-only file frontend before discovery ends.
+                            build.typed_clones = True
                             build.early_clones = EarlyClones(parent)
             if native_search and profile.get("win64_header_journal") is True:
                 native_search.begin()
