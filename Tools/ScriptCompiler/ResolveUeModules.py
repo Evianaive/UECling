@@ -277,7 +277,31 @@ class ModuleIndex:
     def expand(self, node, names, *, native_search=None, cache=None):
         args = node.setdefault("arguments", [])
         defined = {arg[2:].split("=")[0] for arg in args if arg.startswith(("-D", "-U"))}
-        paths = {self._include_path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
+        # Only share a complete ordered suffix within this request. Public
+        # macros are filtered separately for each TU so a local -U or -D wins.
+        names = tuple(names)
+        start = tuple(node.get("include_dirs", ())), tuple(node.get("system_include_dirs", ()))
+        identity = self, cache, names, start
+        expansion = native_search.expansions.get(identity) if native_search else None
+        if expansion is None:
+            dirs, definitions, guarded = self._expand_public(names, start, native_search, cache)
+            if guarded:
+                native_search.expansions[identity] = dirs, definitions
+        else:
+            dirs, definitions = expansion
+            native_search.expansion_hits += 1
+            native_search.expansion_roots += sum(map(len, dirs.values()))
+        for key, values in dirs.items():
+            node.setdefault(key, []).extend(values)
+        for macro, flag in definitions:
+            if macro not in defined:
+                args.append(flag)
+                defined.add(macro)
+
+    def _expand_public(self, names, start, search, cache):
+        paths = {self._include_path(p) for group in start for p in group}
+        dirs, definitions = {}, []
+        guarded = bool(search)
         for name in self.compile_modules(names):
             module = self.modules[name]
             roots = list(module["PublicIncludePaths"])
@@ -291,17 +315,20 @@ class ModuleIndex:
                         continue
                     # Only skip is_dir() for a canonical root whose directory
                     # and ancestors are covered by this build's journal delta.
-                    if ((native_search and native_search.resolved_directory(path, cache)) or path.is_dir()):
-                        paths.add(path)
-                        node.setdefault(key, []).append(value)
+                    if not (search and search.resolved_directory(path, cache)):
+                        # Even a *missing* untracked directory can appear
+                        # before the next TU. Keep probing those roots.
+                        guarded = False
+                        if not path.is_dir():
+                            continue
+                    paths.add(path)
+                    dirs.setdefault(key, []).append(value)
             defs = list(module["PublicDefinitions"])
             if module["Type"] == "CPlusPlus":
                 defs.extend(name.upper() + end + "=DLLIMPORT" for end in ("_API", "_NON_ATTRIBUTED_API"))
             for definition in defs:
-                macro = definition.split("=")[0]
-                if macro not in defined:
-                    args.append("-D" + definition)
-                    defined.add(macro)
+                definitions.append((definition.split("=", 1)[0], "-D" + definition))
+        return dirs, definitions, guarded
 
 
 def scan_args(node, resolve):

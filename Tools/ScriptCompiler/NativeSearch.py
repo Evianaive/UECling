@@ -38,11 +38,17 @@ class NativeSearch:
         self.deltas = {}
         self.info = {}
         self.owners = self.partial_owners = self.roots = self.scans = 0
-        self.resolutions = 0
+        # Both maps are strictly per request. Never serialize these shortcuts
+        # or carry them over a failed/retried action or a new USN interval.
+        self.verified_paths = {}
+        self.expansions = {}
+        self.resolutions = self.expansion_hits = self.expansion_roots = 0
 
     def rollback(self):
         """Discard this request's partial inventories, including its cursors."""
         self.cursors, self.records, self.paths = self.old_cursors, self.old, self.old_paths
+        self.verified_paths.clear()
+        self.expansions.clear()
         self._uht = None
         # A scanner may already have observed this failed build. Force a
         # gap so no temporary VFS state can leak into the next request.
@@ -165,9 +171,13 @@ class NativeSearch:
         # Only a canonical spelling which was itself enumerated can skip
         # GetFinalPathNameByHandle. Aliases and reparse points never qualify.
         key = (str(path), cache)
+        root = self.verified_paths.get(key)
+        if root is not None:
+            self.resolutions += 1
+            return root
         root = self.old_paths.get(key)
         if root is not None and self.get((root, cache)) is not None:
-            self.paths[key] = root
+            self.verified_paths[key] = self.paths[key] = root
             self.resolutions += 1
             return root
         return None

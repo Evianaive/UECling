@@ -164,6 +164,65 @@ class NativeSearchTests(unittest.TestCase):
         self.search.begin()
         self.assertIsNone(self.search.resolved_directory(self.a, self.b))
 
+    def set_up_module_paths(self):
+        for module in self.index.modules.values():
+            module.update(PublicDefinitions=["LOCAL=42", "SHARED=1"], PublicDependencyModules=[])
+        self.search.begin()
+        for path in (self.a, self.b):
+            self.search.paths[str(path), self.root] = path
+            self.search.records[path, self.root] = ({}, ("verified", set()))
+        self.search.begin()
+
+    def test_request_shares_only_ordered_verified_roots_and_respects_local_flags(self):
+        self.set_up_module_paths()
+        first = {"arguments": ["-DLOCAL=17"]}
+        second = {"arguments": ["-USHARED"]}
+        for node in (first, second):
+            self.index.expand(node, ["Alpha", "Beta"], native_search=self.search, cache=self.root)
+        self.assertEqual(self.search.expansion_hits, 1)
+        self.assertEqual(self.search.expansion_roots, 2)
+        self.assertEqual(len(self.search.verified_paths), 2)
+        self.assertIn("-DSHARED=1", first["arguments"])
+        self.assertNotIn("-DLOCAL=42", first["arguments"])
+        self.assertNotIn("-DSHARED=1", second["arguments"])
+        self.assertIn("-DLOCAL=42", second["arguments"])
+        first["include_dirs"].clear()
+        second["arguments"].clear()
+        again = {}
+        self.index.expand(again, ["Alpha", "Beta"], native_search=self.search, cache=self.root)
+        self.assertEqual(again["include_dirs"], [str(self.a), str(self.b)])
+        self.assertEqual(again["arguments"].count("-DSHARED=1"), 1)
+        self.assertEqual(second["include_dirs"], again["include_dirs"])
+        reverse = {}
+        self.index.expand(reverse, ["Beta", "Alpha"], native_search=self.search, cache=self.root)
+        self.assertEqual(reverse["include_dirs"], [str(self.b), str(self.a)])
+        prefilled = {"system_include_dirs": [str(self.a)]}
+        self.index.expand(prefilled, ["Alpha", "Beta"], native_search=self.search, cache=self.root)
+        self.assertEqual(prefilled["include_dirs"], [str(self.b)])
+        self.assertEqual(self.search.expansion_hits, 2)
+        self.search.rollback()
+        self.assertFalse(self.search.verified_paths)
+        self.assertFalse(self.search.expansions)
+
+    def test_changed_cache_and_missing_untracked_directory_are_probed_again(self):
+        self.set_up_module_paths()
+        self.index.expand({}, ["Alpha"], native_search=self.search, cache=self.root)
+        self.index.expand({}, ["Alpha"], native_search=self.search, cache=self.b)
+        self.assertEqual(self.search.expansion_hits, 0)
+        self.search.begin()
+        self.assertFalse(self.search.verified_paths)
+        self.assertFalse(self.search.expansions)
+        self.search.old_paths.clear()
+        self.b.rmdir()
+        missing = {}
+        self.index.expand(missing, ["Alpha", "Beta"], native_search=self.search, cache=self.root)
+        self.assertEqual(missing["include_dirs"], [str(self.a)])
+        self.b.mkdir()
+        added = {}
+        self.index.expand(added, ["Alpha", "Beta"], native_search=self.search, cache=self.root)
+        self.assertEqual(added["include_dirs"], [str(self.a), str(self.b)])
+        self.assertEqual(self.search.expansion_hits, 0)
+
     def test_manual_profile_is_read_only(self):
         project = self.root / "Sample.uproject"
         profile = self.root / "Config/UEClingTypedScripts.json"

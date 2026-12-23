@@ -595,7 +595,9 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
             if build.native_search:
                 search = build.native_search
                 build.note(f"native search inventory_hits={search.roots} scanned={search.scans} "
-                           f"owner_hits={search.owners} checked_paths={search.resolutions}"
+                           f"owner_hits={search.owners} directory_hits={search.resolutions} "
+                           f"unique_directories={len(search.verified_paths)} expansion_hits={search.expansion_hits} "
+                           f"shared_roots={search.expansion_roots}"
                            + (f" partial_owner_hits={search.partial_owners}" if search.partial_owners else ""))
                 if not result["ok"]:
                     search.rollback()
