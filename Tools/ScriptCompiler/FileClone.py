@@ -23,6 +23,7 @@ class FileClone:
     def __init__(self):
         self.process = None
         self.unsupported_main = None
+        self.previous_tu = None
 
     def __enter__(self):
         return self
@@ -31,6 +32,7 @@ class FileClone:
         self.close()
 
     def close(self):
+        self.previous_tu = None
         process, self.process = self.process, None
         if process and process.poll() is None:
             try:
@@ -96,15 +98,29 @@ class FileClone:
         build.report(f"file parent ready pid={pid} prepare_ms={(time.perf_counter()-start)*1000:.3f} "
                      f"native_ms={internal} session={self.session}")
 
+    def dispatch(self, source, directory):
+        pending = self.session / "pending"
+        pending.write_bytes(f"{source.as_posix()}\n{directory.as_posix()}\n".encode("utf-8"))
+        pending.replace(self.session / "request")
+
     def compile(self, build, worker, header, flags, inventory, source, output, depfile,
                 write_response, read_deps, *, on_dispatched=None):
         try:
             self.prepare(build, worker, header, flags, inventory, write_response, read_deps)
-            pending = self.session / "pending"
-            pending.write_bytes(f"{source.as_posix()}\n{output.parent.as_posix()}\n".encode("utf-8"))
-            pending.replace(self.session / "request")
+            self.dispatch(source, output.parent)
             if on_dispatched is not None:
                 on_dispatched()
+        except (OSError, ValueError) as error:
+            self.close()
+            build.report(f"file clone fallback for {source}: {error}")
+            return None
+        result = self.receive(build, header, flags, source, output, depfile, read_deps)
+        if result is not None and getattr(build, "early_clones", None) is not None:
+            build.early_clones.remember(self, build, header, source, output, result)
+        return result
+
+    def receive(self, build, header, flags, source, output, depfile, read_deps, *, provisional=False):
+        try:
             result = self.wait(output.parent / "clone-result", 60)
             code, pid, child, native, clone_ms, child_ms, write_ms, total_ms = result
             messages = output.parent / "clone.log"
@@ -118,7 +134,7 @@ class FileClone:
                     if missing:
                         build.report(f"building cold module {missing[1]} before cloning {source.name}")
                         return None
-                if hasattr(build, "record_log"):
+                if not provisional and hasattr(build, "record_log"):
                     build.record_log(messages)
                 build.report(f"file clone diagnostic parent={pid} child={child} child_ms={child_ms}")
                 raise FileDiagnostic(f"Clang rejected {source}. See {messages}")
@@ -134,7 +150,8 @@ class FileClone:
             deps.replace(depfile)
             if obj != output:
                 obj.replace(output)
-            build.report(f"file clone {output.name} parent={pid} child={child} clone_ms={clone_ms} "
+            kind = "provisional" if provisional else "file"
+            build.report(f"{kind} clone {output.name} parent={pid} child={child} clone_ms={clone_ms} "
                          f"child_ms={child_ms} write_ms={write_ms} total_ms={total_ms}")
             return discovered
         except FileDiagnostic:
@@ -224,6 +241,11 @@ class FileClonePool:
         args = build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps
         if self.fill is None:
             return self.slots[0].compile(*args)
+        early = getattr(build, "early_clones", None)
+        if early is not None:
+            result = early.take(build, worker, header, flags, inventory, source, output, depfile)
+            if result is not None:
+                return result
         # This is only an affinity hint. FileClone.prepare revalidates the
         # entire key, worker, header and actual input digests on every use.
         if self.joined and output.stem == "registration":

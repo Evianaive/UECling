@@ -283,6 +283,9 @@ class EditorBuild(TypedBuild):
         return output
 
     def objects(self, nodes, layers):
+        early = getattr(self, "early_clones", None)
+        if early is not None:
+            early.drain(self)
         if (not getattr(self, "overlap_registration", False) or layers or len(nodes) < 2
                 or nodes[-1]["id"] != "registration" or not nodes[-1].get("header_module_map")):
             return super().objects(nodes, layers)
@@ -419,6 +422,10 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                         build.binary_paths.add(path)
                         build.scan_executable = path
                         build.scan_pool = scan_pool
+                        if (build.clone_registration and os.getenv("UECLING_EARLY_CLONES") != "off"
+                                and os.getenv("UECLING_DEPENDENCY_SCAN") != "verify"):
+                            from EarlyClones import EarlyClones
+                            build.early_clones = EarlyClones(parent)
             if native_search and profile.get("win64_header_journal") is True:
                 native_search.begin()
                 build.native_search = native_search

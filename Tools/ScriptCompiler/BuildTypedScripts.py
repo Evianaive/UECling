@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -52,6 +53,14 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 def fingerprint(value):
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=16384)
+def _script_input(name, roots):
+    # Lexical containment only, identical to the original pathlib check.
+    # Never cache an inventory, a resolved symlink or a file digest here.
+    path = Path(name)
+    return any(path.is_relative_to(root) for root in roots)
 
 
 class TypedBuild(Build):
@@ -204,7 +213,8 @@ class TypedBuild(Build):
                     files = (Path(path) for path in inputs if path.endswith(".pcm"))
                 if sorted(p.stem.split("-", 1)[0] for p in files) != sorted(names):
                     raise ValueError("Incomplete native module set")
-            if any(Path(path).is_relative_to(root) for root in [self.script_header_root, *quotes] for path in inputs):
+            private_roots = (self.script_header_root, *quotes)
+            if any(_script_input(path, private_roots) for path in inputs):
                 raise ValueError("A native module unexpectedly used a script-only header")
         except ValueError as error:
             # Never offer a partial native set to a consumer. Keep the
@@ -547,12 +557,14 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
             continue
         own = source.get(name[4:])
         for path in action["inputs"]:
-            if path in excluded or path == own:
+            if path in excluded or path == own or path in paths:
                 continue
-            p = Path(path)
-            if p.suffix == ".pcm" and p.is_relative_to(build.cache / "pcm"):
-                modules.add(p.stem.split("-", 1)[0])
-            elif path not in build.generated_map_declarations:
+            if path.endswith(".pcm"):
+                p = Path(path)
+                if p.suffix == ".pcm" and p.is_relative_to(build.cache / "pcm"):
+                    modules.add(p.stem.split("-", 1)[0])
+                    continue
+            if path not in build.generated_map_declarations:
                 paths.add(path)
     # The generated module map and the mutable cache path can acquire
     # different names. The declarations and native input digests must agree.
@@ -781,7 +793,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                *(build.path(path) for path in profile.get("target_inputs", {}))]
     source_snapshot = build.snapshot(tracked)
     authored_ids = set(declaration["objects"])
-    with locked_cache(build.cache):
+    with locked_cache(build.cache), getattr(build, "early_clones", nullcontext()):
         initialize_caches(build, profile)
         persist_search = (managed_profile and modules and build.native_search
                           and os.environ.get("UECLING_PERSISTENT_SEARCH") != "off")
@@ -868,6 +880,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             build, plan, reflection_owner=implementation["id"] if managed_profile else None)
         if resolved is not None:
             result["ue_modules"] = resolved
+            if getattr(build, "early_clones", None) is not None:
+                build.early_clones.modules = resolved
         consumer = next(node for node in authored_nodes if node["id"] == implementation["id"])
         if preview:
             build.stage = "generate"

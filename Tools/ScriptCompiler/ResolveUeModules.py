@@ -636,6 +636,9 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     with (ThreadPoolExecutor(max_workers=concurrency) if asynchronous else nullcontext()) as pool:
         for i in order:
             pending[i] = scan_entries(build, nodes[i], work, automatic, write_response, dependency_names, pool)
+        early = getattr(build, "early_clones", None)
+        if automatic and asynchronous and early is not None:
+            early.start(build, [nodes[i] for i in order if callable(pending[i])])
         results = [item() if callable(item) else item for item in pending]
     if automatic and getattr(build, "scan_pool", None) is not None:
         build.scan_pool.advance(build)

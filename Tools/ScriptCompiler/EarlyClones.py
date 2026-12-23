@@ -1,0 +1,205 @@
+"""Overlap *warm*, read-only file compilation with real include discovery.
+
+The build thread owns every cache, parent and reply. A provisional child
+has a private destination and can never publish an action. Only an actual
+OBJ miss with the same resolved environment can claim its output.
+"""
+import ctypes
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import tempfile
+import time
+
+from BuildIncremental import digest, read_dependencies
+from FileClone import FileDiagnostic, readonly_modules
+
+
+def cpu_sample():
+    if os.name == "nt":
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return idle.value, kernel.value + user.value
+    return None
+
+
+def memory_available():
+    if os.name != "nt":
+        return None
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("free", ctypes.c_uint64),
+                    ("commit", ctypes.c_uint64), ("remaining", ctypes.c_uint64),
+                    ("reserved", ctypes.c_uint64 * 3)]
+
+    info = Status()
+    info.length = ctypes.sizeof(info)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info)):
+        return min(info.free, info.remaining)
+    return None
+
+
+def overlap_budget(normal, cores, before, after, memory):
+    # No sleep or probe workload. Measure the interval that already elapsed
+    # while generating reflection. Only scans + readers can exceed four.
+    if not before or not after or memory is None:
+        return normal
+    elapsed = after[1] - before[1]
+    idle = after[0] - before[0]
+    if elapsed <= 0 or not 0 <= idle <= elapsed:
+        return normal
+    # Keep two cores and 4 GiB available. Allow at most two extra readers,
+    # and only on a machine with substantial unused CPU and commit space.
+    available = min(cores - 2, int(cores * idle / elapsed) - 2, memory // (1 << 30) - 4)
+    return max(0, min(6 if idle * 2 >= elapsed else normal, available))
+
+
+@dataclass(frozen=True)
+class Previous:
+    key: tuple
+    header: Path
+    source: Path
+    name: str
+    dependencies: frozenset
+    fixed: dict
+    editable: tuple
+    modules: dict
+
+
+class EarlyClones:
+    """One request. No speculative paths or failed diagnostics escape it."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.before = cpu_sample()
+        self.temporary = None
+        self.pending = {}
+        self.ready = {}
+        self.modules = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # A scan or map can fail after dispatch. Do not reuse a parent
+        # with an unconsumed reply or race cleanup against a live child.
+        for slot, (_, _, folder) in self.pending.items():
+            try:
+                slot.wait(folder / "clone-result", 60)
+            except (OSError, ValueError):
+                pass
+            slot.close()
+        self.pending.clear()
+        if self.temporary:
+            self.temporary.cleanup()
+
+    def remember(self, slot, build, header, source, output, deps):
+        slot.previous_tu = None
+        flags = slot.key[2]
+        if not readonly_modules(flags) or not slot.key[-1] or output.stem not in self.modules:
+            return
+        # Raw clang deps, before the OBJ driver adds transitive PCM inputs.
+        # Keep just one recipe per live parent, never executable outputs.
+        roots = (build.directory / "Scripts", build.registration_directory, build.script_header_root)
+        editable = tuple(p for p in deps if any(r and p.is_relative_to(r) for r in roots))
+        fixed = set(deps).difference(editable)
+        fixed.update(Path(a.split("=", 2)[2]) for a in flags if a.startswith("-fmodule-file=") and a.count("=") >= 2)
+        fixed.update(Path(a.split("=", 1)[1]) for a in flags if a.startswith("-fmodule-map-file="))
+        if source in editable:
+            slot.previous_tu = Previous(slot.key, header, source, output.name, frozenset(deps),
+                                        build.snapshot(fixed), editable, self.modules[output.stem])
+
+    def start(self, build, misses):
+        if not misses or not getattr(build, "changed_script_stems", None):
+            return
+        cores = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        budget = overlap_budget(build.scan_jobs, cores, self.before, cpu_sample(), memory_available())
+        cap = os.environ.get("UECLING_OVERLAP_LIMIT", "6")
+        budget = min(budget, int(cap) if cap in ("4", "5", "6") else build.scan_jobs)
+        scans = min(build.scan_jobs, len(misses))
+        limit = budget - scans
+        if limit <= 0:
+            build.report(f"early clones skipped budget={budget} scans={scans}")
+            return
+        start = time.perf_counter()
+        available = {s.previous_tu.name: s for s in [self.pool.registration, *self.pool.slots]
+                     if s.previous_tu is not None and s.process and s.process.poll() is None}
+        for node in misses:
+            slot = available.get(node["id"] + ".obj")
+            if not slot or len(self.pending) >= limit:
+                continue
+            prev = slot.previous_tu
+            if (prev.key != slot.key or prev.key[:2] != (build.cache, build.directory)
+                    or str(prev.source) != str(build.path(node["source"]))):
+                continue
+            try:
+                if not (build.unchanged(prev.key[4]) and build.unchanged(slot.inputs)
+                        and build.unchanged(prev.fixed)):
+                    continue
+                receipts = build.snapshot(prev.editable)
+                if not self.temporary:
+                    self.temporary = tempfile.TemporaryDirectory(prefix="early-", dir=build.cache)
+                folder = Path(self.temporary.name) / node["id"]
+                folder.mkdir()
+                slot.dispatch(prev.source, folder)
+            except (OSError, ValueError) as exc:
+                slot.close()
+                build.report(f"early clone skipped {prev.name}: {exc}")
+                continue
+            self.pending[slot] = (prev, receipts, folder)
+        # Native map discovery may start while children are still running.
+        if self.pending:
+            self.normal = build.scan_jobs
+            build.scan_jobs = min(self.normal, budget - len(self.pending))
+        build.report(f"early clones launched={len(self.pending)} budget={budget} scans={scans} "
+                     f"dispatch_ms={(time.perf_counter()-start)*1000:.3f}")
+
+    def drain(self, build):
+        if not self.pending:
+            return
+        build.scan_jobs = self.normal
+        start = time.perf_counter()
+        for slot, (prev, receipts, folder) in list(self.pending.items()):
+            obj = folder / prev.name
+            depfile = folder / "dependencies.d"
+            try:
+                observed = slot.receive(build, prev.header, prev.key[2], prev.source, obj, depfile,
+                                        read_dependencies, provisional=True)
+            except FileDiagnostic:
+                observed = None  # The authoritative compiler will report any real error.
+            del self.pending[slot]
+            if observed is None or frozenset(observed) != prev.dependencies:
+                build.report(f"early clone discarded {prev.name}: diagnostic or different dependency set")
+                continue
+            self.ready[prev.name] = (prev, receipts, obj, depfile, observed)
+        build.report(f"early clones ready={len(self.ready)} wait_ms={(time.perf_counter()-start)*1000:.3f}")
+
+    def take(self, build, worker, header, flags, inventory, source, output, depfile):
+        candidate = self.ready.pop(output.name, None)
+        if candidate is None:
+            return None
+        prev, receipts, obj, deps, observed = candidate
+        snapshot = build.snapshot([worker, header, *build.global_inputs])
+        # An edit during discovery can also invalidate the chosen module
+        # set and the build's digest memo. Retrying just the OBJ with those
+        # stale decisions would be wrong. Leave the last good action intact.
+        for inputs in (receipts, prev.fixed):
+            for path, expected in inputs.items():
+                # PCM generations are validated by the normal compile action.
+                if not path.endswith(".pcm") and digest(Path(path)) != expected:
+                    raise ValueError(f"Input changed during early compilation: {path}. Rebuild the script.")
+        if (prev.key != (build.cache, build.directory, flags, inventory, snapshot, True)
+                or str(prev.source) != str(source) or header != prev.header
+                or self.modules.get(output.stem) != prev.modules):
+            build.report(f"early clone discarded {output.name}: environment changed")
+            return None
+        # Same volume, inside the locked build cache. Publish through the
+        # usual compile_action only, including its fresh dependency graph.
+        obj.replace(output)
+        deps.replace(depfile)
+        for name in ("clone-result", "clone.log"):
+            if (obj.parent / name).is_file():
+                (obj.parent / name).replace(output.parent / name)
+        build.report(f"early clone accepted {output.name} dependencies={len(observed)}")
+        return observed

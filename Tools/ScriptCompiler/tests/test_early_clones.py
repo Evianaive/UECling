@@ -1,0 +1,157 @@
+"""Cold, cancelled and stale provisional replies can never satisfy an OBJ action."""
+from pathlib import Path
+from types import SimpleNamespace
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from BuildIncremental import digest
+from BuildTypedScripts import _script_input
+from EarlyClones import EarlyClones, overlap_budget
+from FileClone import FileDiagnostic
+
+
+def snapshot(paths):
+    return {str(p): digest(p) for p in paths}
+
+
+class EarlyCloneTests(unittest.TestCase):
+    def test_only_use_spare_resources(self):
+        def count(idle=94, cores=36, gb=40):
+            return overlap_budget(4, cores, (10, 50), (10 + idle, 150), gb << 30)
+        self.assertEqual(count(), 6)
+        self.assertEqual(count(gb=9), 5)
+        self.assertLessEqual(count(gb=6), 2)
+        self.assertLessEqual(count(cores=6), 4)
+        self.assertLessEqual(count(idle=40), 4)
+        self.assertEqual(count(idle=2), 0)
+        self.assertEqual(overlap_budget(4, 36, None, None, None), 4)
+        self.assertEqual(overlap_budget(3, 36, (10, 10), (10, 10), 12 << 30), 3)
+
+    def test_private_directories_are_lexical_and_isolated(self):
+        for a in ("Scripts", "Scratch", "ScriptsPlus", "Scripts/nested", "other/scripts"):
+            for b in ("Scripts", "SCRIPTS", "ScriptsPlus", "Scripts/nested"):
+                roots = (Path(b), "Generated")
+                name = str(Path(a) / "Member.h")
+                self.assertEqual(_script_input(name, roots), any(Path(name).is_relative_to(r) for r in roots))
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.src = root / "Scripts/A.cpp"
+        self.local = root / "Scripts/A.h"
+        self.worker = root / "Compiler.exe"
+        self.warm = root / "Empty.h"
+        self.pcm = root / "Foo.pcm"
+        self.obj = root / "normal/A.obj"
+        self.deps = self.obj.with_suffix(".d")
+        self.src.parent.mkdir()
+        self.obj.parent.mkdir()
+        for f in (self.src, self.local, self.warm, self.pcm, self.worker):
+            f.write_text(f.name)
+        self.flags = ["-fno-implicit-modules", f"-fmodule-file=Foo={self.pcm}"]
+        self.inv = {"scripts": "unchanged"}
+        self.build = SimpleNamespace(cache=root, directory=root, scan_jobs=4, registration_directory=None,
+            script_header_root=None, global_inputs=[], changed_script_stems={"a"}, report=Mock(),
+            snapshot=snapshot, path=Path, unchanged=lambda d: all(digest(Path(k)) == v for k,v in d.items()))
+        self.slot = Mock(previous_tu=None, inputs={})
+        self.slot.process.poll.return_value = None
+        self.slot.key = root, root, self.flags, self.inv, snapshot([self.worker, self.warm]), True
+        self.pool = SimpleNamespace(registration=Mock(previous_tu=None), slots=[self.slot])
+        self.paths = {self.src, self.local, self.warm, self.pcm}
+        self.node = dict(id="A", source=str(self.src))
+        self.slot.receive.side_effect = self.receive
+
+    def receive(self, _build, _header, _flags, _src, obj, depfile, _read, *, provisional):
+        self.assertTrue(provisional)
+        obj.write_bytes(b"object")
+        depfile.write_bytes(b"real compiler dependencies")
+        return self.paths
+
+    def launch(self, job, count=1, cap="6"):
+        job.modules = {"A": {"modules": ["Foo"], "libraries": ["Foo.lib"]}}
+        job.remember(self.slot, self.build, self.warm, self.src, self.obj, set(self.paths))
+        self.local.write_text("Edited")
+        with patch("EarlyClones.overlap_budget", return_value=6), patch.dict(os.environ, UECLING_OVERLAP_LIMIT=cap):
+            job.start(self.build, [self.node] + [dict(id=str(i)) for i in range(count-1)])
+        self.assertFalse(self.obj.exists())
+
+    def take(self, job, *, inventory=None, flags=None):
+        return job.take(self.build, self.worker, self.warm, flags or self.flags, inventory or self.inv,
+                        self.src, self.obj, self.deps)
+
+    def test_authoritative_miss_claims_the_checked_result_once(self):
+        with EarlyClones(self.pool) as job:
+            self.launch(job)
+            self.slot.dispatch.assert_called_once()
+            job.drain(self.build)
+            self.assertFalse(self.obj.exists())
+            self.assertEqual(self.take(job), self.paths)
+            self.assertEqual(self.obj.read_bytes(), b"object")
+            self.assertEqual(self.deps.read_bytes(), b"real compiler dependencies")
+            self.assertIsNone(self.take(job))
+        self.assertFalse(list(self.build.cache.glob("early-*")))
+
+    def test_no_spare_slot_or_no_header_edit(self):
+        with EarlyClones(self.pool) as job:
+            self.launch(job, count=4, cap="4")
+            self.build.changed_script_stems.clear()
+            job.start(self.build, [self.node])
+            self.slot.dispatch.assert_not_called()
+
+    def test_drain_after_discovery_error(self):
+        with self.assertRaisesRegex(ValueError, "discovery"):
+            with EarlyClones(self.pool) as job:
+                self.launch(job)
+                raise ValueError("discovery")
+        self.slot.wait.assert_called_once()
+        self.slot.close.assert_called_once()
+        self.assertFalse(self.obj.exists())
+        self.assertFalse(list(self.build.cache.glob("early-*")))
+
+    def test_changed_input_plan_or_real_dependency_forces_retry(self):
+        for change in ("pcm", "scan", "macro", "order", "worker", "new-include", "diagnostic"):
+            with self.subTest(change=change), EarlyClones(self.pool) as job:
+                self.slot.receive.side_effect = self.receive
+                self.launch(job)
+                if change == "new-include":
+                    self.paths.add(self.obj.with_name("Unseen.h"))
+                if change == "diagnostic":
+                    self.slot.receive.side_effect = FileDiagnostic("speculation failed")
+                job.drain(self.build)
+                self.paths.discard(self.obj.with_name("Unseen.h"))
+                options = {}
+                if change == "scan":
+                    job.modules = {"A": {"modules": ["Bar"], "libraries": ["Bar.lib"]}}
+                if change in ("macro", "pcm"):
+                    options["flags"] = [*self.flags, "-DFLAG=1" if change == "macro" else "-fmodule-file=Bar=b"]
+                if change == "order":
+                    options["inventory"] = {"scripts": "earlier candidate"}
+                if change == "worker":
+                    self.worker.write_bytes(b"new")
+                self.assertIsNone(self.take(job, **options))
+                self.assertFalse(self.obj.exists())
+                self.worker.write_text(self.worker.name)
+
+    def test_edit_between_dispatch_and_take_invalidates_the_whole_plan(self):
+        for path in (self.local, self.warm):
+            with self.subTest(path=path), EarlyClones(self.pool) as job:
+                self.launch(job)
+                job.drain(self.build)
+                path.write_text("A second edit during discovery")
+                with self.assertRaisesRegex(ValueError, "Input changed during early compilation"):
+                    self.take(job)
+                self.assertFalse(self.obj.exists())
+                self.assertFalse(self.deps.exists())
+
+    def test_stale_parent_or_pcm_is_not_dispatched(self):
+        with EarlyClones(self.pool) as job:
+            self.launch(job, count=4, cap="4")
+            self.pcm.write_text("changed")
+            with patch("EarlyClones.overlap_budget", return_value=6):
+                job.start(self.build, [self.node])
+            self.slot.dispatch.assert_not_called()
