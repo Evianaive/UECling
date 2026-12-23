@@ -245,6 +245,7 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 	const bool bCreate = FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyCreate"));
 	const bool bLive = FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyLive"));
 	const bool bUpdated = FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyUpdated"));
+	const int32 Power = bUpdated ? 12 : (FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyPower13")) ? 13 : 10);
 	const bool bSlot = FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyExtraSlot"));
 	const FString Package = ClingFileScripts::GetStartupPackage().ToString();
 	auto* Parent = ClingFileScripts::FindLatestClass(Package + TEXT(".ScriptPanelActor"));
@@ -339,15 +340,15 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 				Binding(BP->GeneratedClass) == Key)) return false;
 			if (I)
 			{
-				auto* Power = FindFProperty<FIntProperty>(Parent, TEXT("Power"));
-				if (!Power) return false;
-				Power->SetPropertyValue_InContainer(BP->GeneratedClass->GetDefaultObject(), 75);
+				auto* PowerField = FindFProperty<FIntProperty>(Parent, TEXT("Power"));
+				if (!PowerField) return false;
+				PowerField->SetPropertyValue_InContainer(BP->GeneratedClass->GetDefaultObject(), 75);
 				FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
 			}
 			if (!TestTrue(TEXT("Save this configuration"), Save(*Ed, *BP))) return false;
 		}
 		if (!TestTrue(TEXT("Script reads the correct component by reference AND tag"),
-			Verify(*this, BP, Key, Radius, I ? 75 : bUpdated ? 12 : 10, bUpdated ? 7 : MIN_int32))) return false;
+			Verify(*this, BP, Key, Radius, I ? 75 : Power, bUpdated ? 7 : MIN_int32))) return false;
 		if (bUpdated && bSlot && !TestTrue(TEXT("Panel-created binding survives reopening"),
 			CheckAddedSlot(*this, *BP, Key, I != 0, TEXT("reopen")))) return false;
 	}
@@ -360,7 +361,6 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 		Pane.Sources[0].RelativePath == TEXT("Scripts/ScriptPanelActor.h") && PanelView->Doc.Fields.Num() >= 2 &&
 		PanelView->Doc.Fields[0].Value.Name == TEXT("Power") && !Pane.HasSourceEdits())) return false;
 	const FString Original = Pane.Sources[0].Text;
-	const int32 Power = bUpdated ? 12 : 10;
 	const auto SetPower = [&Pane, Original, Power](int32 Next)
 	{
 		const FString Initial = FString::Printf(TEXT("int32 Power = %d;"), Power);
@@ -423,6 +423,88 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 				ClingViewTest::Capture(OtherWindow->GetContent(), Screens, TEXT("fields-boss.png")));
 		}
 		else AddError(TEXT("Could not display the second child."));
+	}
+	// Compare an otherwise identical default edit with forced reinstancing.
+	// Also keep an overridden live instance independent of its Blueprint CDO.
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingPropertyDefault")))
+	{
+		const auto Before = ClingFileScripts::GetStatus();
+		if (bUpdated || bLive || !World || Before.ActiveGeneration.IsEmpty() || Before.Phase != TEXT("active")) return false;
+		auto* Scout = World->SpawnActor<AActor>(Assets[0]->GeneratedClass);
+		auto* Custom = World->SpawnActor<AActor>(Assets[0]->GeneratedClass);
+		auto* Boss = World->SpawnActor<AActor>(Assets[1]->GeneratedClass);
+		const auto* Field = FindFProperty<FIntProperty>(Parent, TEXT("Power"));
+		if (!Scout || !Custom || !Boss || !Field) return false;
+		Field->SetPropertyValue_InContainer(Custom, 91);
+		const bool bControl = FParse::Param(FCommandLine::Get(), TEXT("UEClingReinstanceDefaults"));
+		const int32 Next = Power == 10 ? 13 : 10;
+		const auto Compiles = MakeShared<int32>(0);
+		const auto Listener = GEditor->OnBlueprintPreCompile().AddLambda([Assets, Compiles](UBlueprint* BP)
+		{
+			if (BP && (BP == Assets[0].Get() || BP == Assets[1].Get())) ++*Compiles;
+		});
+		SetPower(Next);
+		const double Start = FPlatformTime::Seconds();
+		if (!Pane.SaveEditedAsset())
+		{
+			GEditor->OnBlueprintPreCompile().Remove(Listener);
+			Scout->Destroy();
+			Custom->Destroy();
+			Boss->Destroy();
+			return false;
+		}
+		bDiscard = bClose = false;
+		AddCommand(new FFunctionLatentCommand([this, Before, Next, Assets, Listener, Compiles, Close, Start, bControl,
+			OldClass = TWeakObjectPtr<UClass>(Parent), FirstClass = TWeakObjectPtr<UClass>(Scout->GetClass()),
+			SecondClass = TWeakObjectPtr<UClass>(Boss->GetClass()), OldScout = TWeakObjectPtr<AActor>(Scout),
+			OldCustom = TWeakObjectPtr<AActor>(Custom), OldBoss = TWeakObjectPtr<AActor>(Boss)]()
+		{
+			const auto State = ClingFileScripts::GetStatus();
+			const double Elapsed = FPlatformTime::Seconds() - Start;
+			const bool bActive = State.Phase == TEXT("active") && !State.ActiveGeneration.IsEmpty() &&
+				State.ActiveGeneration != Before.ActiveGeneration;
+			if (!bActive && Elapsed < 120 && !State.Phase.EndsWith(TEXT("failed")) &&
+				!State.Phase.EndsWith(TEXT("required"))) return false;
+			GEditor->OnBlueprintPreCompile().Remove(Listener);
+			ON_SCOPE_EXIT
+			{
+				if (OldScout.IsValid()) OldScout->Destroy();
+				if (OldCustom.IsValid()) OldCustom->Destroy();
+				if (OldBoss.IsValid()) OldBoss->Destroy();
+				Close(Assets);
+			};
+			if (!TestTrue(TEXT("Applied the changed literal"), bActive && Assets[0].IsValid() && Assets[1].IsValid())) return true;
+			auto* Current = Assets[0]->ParentClass.Get();
+			const bool bSame = OldClass.IsValid() && Current == OldClass.Get() && FirstClass.IsValid() && SecondClass.IsValid() &&
+				FirstClass.Get() == Assets[0]->GeneratedClass && SecondClass.Get() == Assets[1]->GeneratedClass;
+			const auto Read = [](AActor* Actor)
+			{
+				const auto* Property = Actor ? FindFProperty<FIntProperty>(Actor->GetClass(), TEXT("Power")) : nullptr;
+				return Property ? Property->GetPropertyValue_InContainer(Actor) : MIN_int32;
+			};
+			const int32 Inherited = Read(OldScout.Get()), CustomValue = Read(OldCustom.Get()), Overridden = Read(OldBoss.Get());
+			auto* EditorWorld = GEditor->GetEditorWorldContext().World();
+			auto* Fresh = EditorWorld ? EditorWorld->SpawnActor<AActor>(Assets[0]->GeneratedClass) : nullptr;
+			auto* FreshParent = EditorWorld && Current ? EditorWorld->SpawnActor<AActor>(Current) : nullptr;
+			auto* FreshBoss = EditorWorld ? EditorWorld->SpawnActor<AActor>(Assets[1]->GeneratedClass) : nullptr;
+			AddInfo(FString::Printf(TEXT("PROPERTY_DEFAULT expected=%d same_class=%d precompiles=%d old=%d custom=%d boss=%d fresh=%d base=%d new_boss=%d seconds=%.6f"),
+				Next, bSame, *Compiles, Inherited, CustomValue, Overridden, Read(Fresh), Read(FreshParent), Read(FreshBoss), Elapsed));
+			TestTrue(TEXT("New objects and child defaults use the right constructors and overrides"),
+				Current && Value(Current, TEXT("Power")) == Next && Value(Assets[0]->GeneratedClass, TEXT("Power")) == Next &&
+				Value(Assets[1]->GeneratedClass, TEXT("Power")) == 75 && Read(Fresh) == Next && Read(FreshParent) == Next &&
+				Read(FreshBoss) == 75 && Invoke(Fresh, TEXT("ReadHitZone")) == 37 && Invoke(FreshBoss, TEXT("ReadHitZone")) == 83);
+			if (Fresh) Fresh->Destroy();
+			if (FreshParent) FreshParent->Destroy();
+			if (FreshBoss) FreshBoss->Destroy();
+			if (!bControl)
+			{
+				TestTrue(TEXT("Default-only edits avoid Blueprint compilation and preserve the same live objects"),
+					bSame && !*Compiles && Inherited == Next && CustomValue == 91 && Overridden == 75 &&
+					Invoke(OldScout.Get(), TEXT("ReadHitZone")) == 37 && Invoke(OldBoss.Get(), TEXT("ReadHitZone")) == 83);
+			}
+			return true;
+		}));
+		return true;
 	}
 	// An invalid reflected member must be rejected before it changes the
 	// class of a live object. Restore only the exact draft written below.

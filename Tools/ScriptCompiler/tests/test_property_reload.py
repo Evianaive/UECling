@@ -35,6 +35,39 @@ def header(fields=FIELD):
 
 
 class PropertyReloadTests(unittest.TestCase):
+    def test_default_proof_is_byte_exact_except_for_plain_int32_literals(self):
+        def proof(source):
+            return PropertyReload.describe("// 记录默认值\n" + source, PATH, defaults=True)
+        old = proof(header())
+        new = proof(header(FIELD.replace("7", "-18")))
+        self.assertEqual(new["default_shell"], old["default_shell"])
+        self.assertEqual(old["fields"][0]["literal"], 7)
+        self.assertEqual(new["fields"][0]["literal"], -18)
+        self.assertNotIn("literal", old["fields"][1])
+        self.assertNotIn("default_shell", PropertyReload.describe(header(), PATH))
+        for text in ("017", "2147483648", "-2147483649", "7 * 2", "7u", "FValue()"):
+            with self.subTest(text=text):
+                result = proof(header(FIELD.replace("7", text)))
+                self.assertNotIn("default_shell", result)
+                self.assertNotIn("literal", result["fields"][0])
+        for other in ("int32 Limit = Value + 1;", "float Cost = 1.f;", "int32 X{7};"):
+            result = proof(header(FIELD + " UPROPERTY() " + other))
+            self.assertNotIn("default_shell", result)
+            self.assertNotIn("literal", result["fields"][0])
+        for change in (header().replace("counter", "stats"), header().replace("Value =", "Value  ="),
+                       header().replace("1.f", "2.f"), header().replace("Point;", "Point; // note")):
+            self.assertNotEqual(proof(change)["default_shell"], old["default_shell"])
+
+    def test_constructor_export_is_native_and_uses_the_correct_registration_unit(self):
+        for split in (False, True):
+            code = PropertyReload.exports("USample", "Test", native=True, detached=split,
+                                          classes=[("USample", "First", "A"), ("AOther", "Next", "B")])
+            self.assertIn("UEClingDefaultConstructorForClass", code)
+            for name in ("USample", "AOther"):
+                binding = f"UEClingBinding_{name}()" if split else f"UEClingNative::BindingFor<{name}>()"
+                self.assertIn(f'TEXT("/Script/Test.{name[1:]}")) == 0) return {binding}.Constructor;', code)
+        self.assertNotIn("UEClingDefaultConstructorForClass", PropertyReload.exports("USample", "Test"))
+
     def setUp(self):
         self.first = PropertyReload.describe(header(), PATH)
 
@@ -137,8 +170,18 @@ class PropertyReloadTests(unittest.TestCase):
         def layout(plan=profile, flags=()):
             return property_layout(build, plan, h, meta, {"flags": list(flags)})
         before = layout()
+        self.assertNotIn("default_base", before)
+        def proof():
+            return property_layout(build, profile, h, meta, {}, native_defaults=True)["default_base"]
+        previous = proof()
+        h.write_text(header(FIELD.replace("7", "17")), encoding="utf-8")
+        self.assertEqual(previous, proof())
+        h.write_text(header(), encoding="utf-8-sig")
+        self.assertNotEqual(previous, proof())
+        h.write_text(header(), encoding="utf-8")
         gen.write_text("generated again")
         cpp.write_text("new body")
+        self.assertNotEqual(previous, proof())
         h.write_text(header(FIELD.replace("7", "17")), encoding="utf-8")
         self.assertEqual(before["base"], layout()["base"])
         self.assertNotEqual(before["fields"], layout()["fields"])

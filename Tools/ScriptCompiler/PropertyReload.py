@@ -174,7 +174,38 @@ def _method(items, pos, class_name):
     return _end(items, i, '{', '}')
 
 
-def describe(text, class_path):
+def _default_proof(text, tokens, fields, ranges):
+    """Keep every byte except the digits of independent int32 initializers.
+
+    In particular, a second initializer could read the changed member. Do
+    not update one value in isolation when that expression would need to run.
+    """
+    if re.search(r'\\[ \t]*[\r\n]|\?\?|%:|##|\x00|R"', text):
+        return None
+    data = text.encode("utf-8")
+    pieces, literals, cursor = [], [], 0
+    for field, (start, end) in zip(fields, ranges):
+        if not any(t.text in ("=", "{") for t in tokens[start:end]):
+            continue
+        if field["cpp_type"] != "int32":
+            return None
+        offset = tokens[start].offset
+        match = re.fullmatch(rb'int32\s+' + field["name"].encode("ascii")
+                             + rb'\s*=\s*(-?(?:0|[1-9][0-9]{0,9}))\s*', data[offset:tokens[end].offset])
+        if not match or not -(2**31) <= int(match[1]) < 2**31:
+            return None
+        pieces.append(data[cursor:offset + match.start(1)])
+        cursor = offset + match.end(1)
+        literals.append((field, int(match[1])))
+    if not literals:
+        return None
+    for field, value in literals:
+        field["literal"] = value
+    pieces.append(data[cursor:])
+    return hashlib.sha256(b"\0".join(pieces)).hexdigest()
+
+
+def describe(text, class_path, *, defaults=False):
     """Fingerprint the unchanged shell, including any sibling USTRUCT / UENUM."""
     try:
         tokens = list(_tokens(text))
@@ -194,10 +225,12 @@ def describe(text, class_path):
         if any(t.kind == 'directive' for t in tokens[start:end]):
             return None
         i = start + 1
-        fields, shell = [], items[:i]
+        fields, shell, ranges = [], items[:i], []
         while i < end:
             if items[i] == 'UPROPERTY':
+                start_field = _end(items, i + 1, '(', ')')
                 i, field = _field(items, i)
+                ranges.append((start_field, i - 1))
                 fields.append(field)
                 continue
             first = i
@@ -213,7 +246,12 @@ def describe(text, class_path):
         if i != end or len({x['name'].casefold() for x in fields}) != len(fields):
             return None
         shell.extend(items[end:])
-        return dict(shell=_hash(shell), fields=fields)
+        result = dict(shell=_hash(shell), fields=fields)
+        if defaults:
+            proof = _default_proof(text, tokens, fields, ranges)
+            if proof:
+                result["default_shell"] = proof
+        return result
     except (IndexError, ValueError):
         return None
 
@@ -276,12 +314,16 @@ def exports(name, module, *, native=False, type_checks='', type_bindings='', cla
     package = 'Z_Registration_Info_UPackage__Script_' + module if native else 'PackageRegistration'
     super_class = f'{name}::Super::StaticClass()' if native else 'ResolveTypedScriptSuper()'
     entries = classes or [(name, super_class, '')]
-    owners, checks, bindings, registration = [], [], [], []
+    owners, checks, bindings, registration, constructors = [], [], [], [], []
     multi = len(entries) > 1
     for i, (current, parent, functions) in enumerate(entries):
         info = 'Z_Registration_Info_UClass_' + current if native else 'ClassRegistration'
         size = f'UEClingBinding_{current}().Size' if detached else f'sizeof({current})'
         owners.append(f'    if (FCString::Strcmp(Path, TEXT("/Script/{module}.{current[1:]}")) == 0) return &{info};')
+        if native:
+            binding = f'UEClingBinding_{current}()' if detached else f'UEClingNative::BindingFor<{current}>()'
+            constructors.append(f'    if (FCString::Strcmp(Path, TEXT("/Script/{module}.{current[1:]}")) == 0) '
+                                f'return {binding}.Constructor;')
         registration.append(f'''    if (Edit.Next == &{info})
     {{
         RegisterCompiledInInfo(Z_Construct_UClass_{current}, TEXT("/Script/{module}"), TEXT("{current}"), {info},
@@ -309,8 +351,17 @@ def exports(name, module, *, native=False, type_checks='', type_bindings='', cla
     }''' if multi else ''
     enable, disable = ('', '') if native else ('bAllowClassConstruction = true;', 'bAllowClassConstruction = false;')
     lines = '\n'.join
+    constructor_export = f'''
+extern "C" __declspec(dllexport) UClass::ClassConstructorType UEClingDefaultConstructorForClass(const TCHAR* Path)
+{{
+    if (!Path) return nullptr;
+{lines(constructors)}
+    return nullptr;
+}}
+''' if native else ''
     return f'''
 #if WITH_RELOAD
+{constructor_export}
 static FClassRegistrationInfo* UEClingPropertyRegistration(const TCHAR* Path)
 {{
     if (!Path) return nullptr;

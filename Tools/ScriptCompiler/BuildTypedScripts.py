@@ -532,7 +532,7 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
                         "header": build.file_hash(generated["header"]), "glue": metadata["glue_abi_sha256"]})
 
 
-def property_layout(build, profile, header, metadata, owner, *, schema_result=None):
+def property_layout(build, profile, header, metadata, owner, *, schema_result=None, native_defaults=False):
     """Separate key used only when the ordinary body compatibility check fails.
 
     The class is reconstructed by UE. Preserve the effective compilation
@@ -549,6 +549,7 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
     excluded.update(getattr(build, "registration_sources", {}))
     shells, targets, fields = {}, [], []
     schema_shells, schemas = {}, []
+    default_shells = {}
     for source_header in headers:
         payload = source_header.read_bytes()
         digest = hashlib.sha256(payload).hexdigest()
@@ -557,7 +558,10 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
         owners = [item["path"] for item in metadata["classes"]
                   if Path(item.get("source", {}).get("path", header)) == source_header]
         text = payload.decode("utf-8-sig")
-        shape = PropertyReload.describe(text, owners[0]) if len(owners) == 1 else None
+        shape = PropertyReload.describe(text, owners[0], defaults=native_defaults) if len(owners) == 1 else None
+        if native_defaults:
+            default_shells[str(source_header)] = ((shape["default_shell"], payload.startswith(b"\xef\xbb\xbf"))
+                                                   if shape and "default_shell" in shape else digest)
         if schema_result is not None and metadata["classes"]:
             schema = PropertyReload.describe_schema(text, metadata["classes"][0]["path"].split(".")[0])
             if schema:
@@ -614,7 +618,13 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
                              targets=[path], fields=[dict(f, owner=path) for f in schemas[0]["fields"]])
     if not targets:
         return None
-    return {"base": fingerprint(dict(common, shells=shells, targets=targets)), "targets": targets, "fields": fields}
+    result = {"base": fingerprint(dict(common, shells=shells, targets=targets)), "targets": targets, "fields": fields}
+    if native_defaults and any("literal" in f for f in fields):
+        # Reinstance can also change method bodies. In-place default edits
+        # require the whole authored implementation to be byte-identical.
+        bodies = {path: build.hashes.get(path) or build.file_hash(Path(path)) for path in source.values()}
+        result["default_base"] = fingerprint({"headers": default_shells, "bodies": bodies})
+    return result
 
 
 def build_compatibility(build, profile, authored, header, generated, metadata, *, managed_owner=None):
@@ -967,7 +977,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if managed_profile:
             schema = {}
             result["property_reload"] = property_layout(build, original_profile, header, metadata, consumer,
-                                                        schema_result=schema)
+                                                        schema_result=schema, native_defaults=native_uht)
             if schema:
                 result["schema_reload"] = schema
         result["compatibility_scope"] = "registration" if managed_profile else "full-profile"

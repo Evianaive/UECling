@@ -81,6 +81,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Class.h"
+#include "UObject/PropertyAccessUtil.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/UObjectIterator.h"
@@ -172,12 +173,14 @@ struct FStructuralField
 	FString Declaration;
 	FString CppType;
 	FString Owner;
+	TOptional<int32> Literal;
 	bool operator==(const FStructuralField&) const = default;
 };
 
 struct FStructuralProfile
 {
 	FString Base;
+	FString DefaultBase;
 	TArray<FString> Targets;
 	TArray<FStructuralField> Fields;
 };
@@ -658,6 +661,7 @@ TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result, const TCH
 	{
 		return {};
 	}
+	(*Object)->TryGetStringField(TEXT("default_base"), Structure.DefaultBase);
 	TSet<FName> Names;
 	for (const TSharedPtr<FJsonValue>& Value : *Fields)
 	{
@@ -670,6 +674,11 @@ TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result, const TCH
 				!(*Field)->TryGetStringField(TEXT("owner"), Record.Owner) || !Structure.Targets.Contains(Record.Owner))))
 		{
 			return {};
+		}
+		int32 Literal;
+		if (!Structure.DefaultBase.IsEmpty() && (*Field)->TryGetNumberField(TEXT("literal"), Literal))
+		{
+			Record.Literal = Literal;
 		}
 		const FName ScopedName(Record.Owner + TEXT(".") + Record.Name);
 		if (Names.Contains(ScopedName))
@@ -884,6 +893,111 @@ bool CanMigratePropertyValues(UClass* Target, const FStructuralProfile& Candidat
 	return OnCheckScriptPropertyUsers().Execute(Target, Added, RemovedOrRetyped, Reason);
 }
 
+// Only for generated UHT classes. The normal migration checks have already
+// validated the field list and excluded native descendants. Collect the entire
+// old archetype chain before changing any value or binding a new constructor.
+struct FNativeDefaultPlan
+{
+	struct FUpdate
+	{
+		const FIntProperty* Property;
+		int32 Value;
+		TArray<UObject*> Objects;
+	};
+
+	UClass::ClassConstructorType Constructor = nullptr;
+	TArray<UClass*> Classes;
+	TArray<FUpdate> Updates;
+
+	void Apply() const
+	{
+		for (UClass* Class : Classes)
+		{
+			Class->ClassConstructor = Constructor;
+		}
+		for (const FUpdate& Update : Updates)
+		{
+			for (UObject* Object : Update.Objects)
+			{
+				Update.Property->SetPropertyValue_InContainer(Object, Update.Value);
+			}
+		}
+	}
+};
+
+TOptional<FNativeDefaultPlan> PlanNativeDefaults(void* Library, UClass* Target, const FStructuralProfile& Candidate)
+{
+	const FStructuralProfile& Previous = ActivePropertyLayout.GetValue();
+	if (Candidate.DefaultBase.IsEmpty() || Candidate.DefaultBase != Previous.DefaultBase ||
+		Candidate.Fields.Num() != Previous.Fields.Num() || !Target->ClassConstructor || IsLoading() ||
+		FParse::Param(FCommandLine::Get(), TEXT("UEClingReinstanceDefaults")))
+	{
+		return {};
+	}
+	const auto Ready = [](const UObject* Object)
+	{
+		return IsValid(Object) && !Object->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects |
+			RF_BeginDestroyed | RF_FinishDestroyed);
+	};
+	UObject* CDO = Target->GetDefaultObject(false);
+	const FString Path = Target->GetPathName();
+	using FConstructorForClass = UClass::ClassConstructorType (*)(const TCHAR*);
+	const auto GetConstructor = reinterpret_cast<FConstructorForClass>(
+		FPlatformProcess::GetDllExport(Library, TEXT("UEClingDefaultConstructorForClass")));
+	FNativeDefaultPlan Plan;
+	Plan.Constructor = GetConstructor ? GetConstructor(*Path) : nullptr;
+	if (!Ready(CDO) || !Plan.Constructor)
+	{
+		return {};
+	}
+	Plan.Classes.Add(Target);
+	TArray<UClass*> Derived;
+	GetDerivedClasses(Target, Derived);
+	for (UClass* Child : Derived)
+	{
+		if (Child->HasAnyClassFlags(CLASS_NewerVersionExists)) continue;
+		if (!Ready(Child) || Child->HasAnyClassFlags(CLASS_Native) ||
+			(Child->ClassConstructor && Child->ClassConstructor != Target->ClassConstructor))
+		{
+			return {};
+		}
+		if (Child->ClassConstructor) Plan.Classes.Add(Child);
+	}
+	for (int32 I = 0; I < Candidate.Fields.Num(); ++I)
+	{
+		const FStructuralField& Old = Previous.Fields[I];
+		const FStructuralField& Next = Candidate.Fields[I];
+		if (Old == Next) continue;
+		if (Next.Owner != Path || Next.Owner != Old.Owner || Next.Name != Old.Name || Old.CppType != TEXT("int32") ||
+			Next.CppType != Old.CppType || !Old.Literal || !Next.Literal || Old.Literal == Next.Literal)
+		{
+			return {};
+		}
+		const auto* Property = FindFProperty<FIntProperty>(Target, FName(Next.Name), EFieldIterationFlags::None);
+		if (!Property || Property->ArrayDim != 1 || Property->HasAnyPropertyFlags(CPF_Config | CPF_GlobalConfig) ||
+			Property->GetPropertyValue_InContainer(CDO) != Old.Literal.GetValue())
+		{
+			return {};
+		}
+		auto& Update = Plan.Updates.Add_GetRef({Property, Next.Literal.GetValue(), {}});
+		if (!PropertyAccessUtil::GetArchetypeInstancesInheritingPropertyValue(Property, CDO, Update.Objects))
+		{
+			return {};
+		}
+		for (const UObject* Object : Update.Objects)
+		{
+			if (!Ready(Object) || !Object->IsA(Target)) return {};
+		}
+		Update.Objects.RemoveAll([](const UObject* Object)
+		{
+			return Object->GetClass()->HasAnyClassFlags(CLASS_NewerVersionExists);
+		});
+		Update.Objects.Add(CDO);
+	}
+	if (Plan.Updates.IsEmpty()) return {};
+	return Plan;
+}
+
 bool IsAdditiveStructure(const TOptional<FStructuralProfile>& Candidate, const TMap<FName, int32>& Defaults)
 {
 	if (!ActiveStructure || !Candidate || ActiveStructure->Base != Candidate->Base ||
@@ -1071,7 +1185,13 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		return;
 	}
 	bool bBlueprintErrors = false;
-	const bool bInstallClass = !ActiveClass || (bStructural && !Schema);
+	TOptional<FNativeDefaultPlan> NativeDefaults;
+	if (bPropertyEdit)
+	{
+		NativeDefaults = PlanNativeDefaults(Handle, EditedClass, PropertyLayout.GetValue());
+	}
+	const bool bReinstance = bStructural && !NativeDefaults;
+	const bool bInstallClass = !ActiveClass || (bReinstance && !Schema);
 	TMap<FString, const FClassRegistrationInfo*> NewOwners;
 	if (bInstallClass && PropertyLayout)
 	{
@@ -1120,7 +1240,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			return;
 		}
 	}
-	else if (bStructural)
+	else if (bReinstance)
 	{
 		using FValidate = bool (*)(UClass*);
 		using FInstall = UClass* (*)(UClass*);
@@ -1215,10 +1335,16 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		}
 		ActiveClass = InstalledClass;
 	}
-	if (!ChangedDefaults.IsEmpty())
+	if (NativeDefaults)
+	{
+		// All class bindings and UFunctions are now validated. Keep the
+		// real registrar and existing object/vtable identities unchanged.
+		NativeDefaults->Apply();
+	}
+	if (NativeDefaults || !ChangedDefaults.IsEmpty())
 	{
 		TArray<UClass*> DerivedClasses;
-		GetDerivedClasses(ActiveClass, DerivedClasses);
+		GetDerivedClasses(NativeDefaults ? EditedClass : ActiveClass, DerivedClasses);
 		for (UClass* DerivedClass : DerivedClasses)
 		{
 			if (UBlueprintGeneratedClass* BlueprintClass = Cast<UBlueprintGeneratedClass>(DerivedClass);
@@ -1278,7 +1404,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	// Includes the game-thread checks and synchronous callbacks. The Worker
 	// and any wait for a safe point finish before this invocation of Adopt.
 	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : (Schema ? TEXT("schema") :
-		(bStructural ? TEXT("properties") : (ChangedDefaults.IsEmpty() ? TEXT("body") : TEXT("defaults"))));
+		(bReinstance ? TEXT("properties") : (NativeDefaults || !ChangedDefaults.IsEmpty() ? TEXT("defaults") : TEXT("body"))));
 	UE_LOG(LogCling, Display, TEXT("file_script adoption=%s generation=%s game_thread_ms=%.3f"),
 		Mode, *Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
 }
