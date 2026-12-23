@@ -1,6 +1,7 @@
 """Cold, cancelled and stale provisional replies can never satisfy an OBJ action."""
 from pathlib import Path
 from types import SimpleNamespace
+import json
 import os
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from BuildIncremental import digest
+from BuildIncremental import compiler_arguments, digest, module_flags, readonly_module_args
 from BuildTypedScripts import _script_input
 from EarlyClones import EarlyClones, overlap_budget
 from FileClone import FileDiagnostic
@@ -135,6 +136,68 @@ class EarlyCloneTests(unittest.TestCase):
             job.modules = {"A": {"modules": ["Foo"], "libraries": ["Foo.lib"]}}
             job.drain(self.build)
             self.assertEqual(self.take(job), self.paths)
+
+    def test_restart_recreates_a_proof_only_from_verified_context_and_current_inputs(self):
+        b = self.build
+        b.clone_worker, b.clone_header = self.worker, self.warm
+        module = b.cache / "module.modulemap"
+        module.write_text("module Foo {}")
+        pcm = b.cache / "pcm" / self.pcm.name
+        pcm.parent.mkdir()
+        pcm.write_bytes(self.pcm.read_bytes())
+        deps = [str(p) for p in (self.src, self.warm, self.local, pcm, module)]
+        b.actions = {"obj-A": {"inputs": deps}}
+        context = self.obj.with_name("module-context.json")
+        key = dict(arguments=["-DCURRENT=1"], include_dirs=[], system_include_dirs=[],
+                   inventory=self.inv, header_module_map=str(module))
+        flags = compiler_arguments(key) + readonly_module_args(module_flags(module), [str(pcm)])
+        outputs = {"obj": self.obj, "context": context}
+
+        def restore(*, corrupt=False, **replace):
+            record = dict(pcm=[str(pcm)], arguments=flags[1:],
+                          clone_evidence={"dependencies": deps, "trace": "verified"})
+            context.write_text(json.dumps({**record, **replace}))
+            b.hashes = snapshot([context])
+            if corrupt:
+                context.write_bytes(context.read_bytes() + b" ")
+            self.pool.recipes.clear()
+            with EarlyClones(self.pool) as job:
+                job.modules = {"A": {}}
+                job.discovery = Mock(seeds={"A": ()})
+                job.discovery.capture.return_value = SimpleNamespace(trace="verified")
+                job.restore(b, key, self.src, outputs)
+                return self.pool.recipes.get("A.obj")
+
+        restored = restore()
+        self.assertEqual(restored.key[2], flags)
+        self.assertEqual(restored.key[4], snapshot([self.worker, self.warm]))
+        self.assertIsNone(restore(corrupt=True))
+        self.assertIsNone(restore(arguments=["-DDIFFERENT=1"]))
+        self.assertIsNone(restore(pcm=[str(self.pcm)]))
+        self.assertIsNone(restore(clone_evidence=None))
+        self.assertIsNone(restore(clone_evidence={"dependencies": deps, "trace": "changed"}))
+        self.assertIsNone(restore(clone_evidence={"dependencies": deps + ["extra.h"], "trace": "verified"}))
+        self.assertIsNone(restore(clone_evidence={"dependencies": deps[1:], "trace": "verified"}))
+        self.slot.dispatch.assert_not_called()
+
+    def test_empty_pool_restores_two_verified_tus_in_one_bounded_batch(self):
+        self.build.typed_clones = True
+        self.build.scan_executable = self.worker
+        sibling = Mock(previous_tu=None, process=None, key=self.slot.key)
+        self.slot.process = None
+        self.pool.slots.append(sibling)
+        nodes = [self.node, dict(id="B", source=str(self.src))]
+        with EarlyClones(self.pool) as job, patch("EarlyClones.memory_available", return_value=12 << 30), \
+                patch("EarlyClones.overlap_budget", return_value=4):
+            job.modules = {"A": {}, "B": {}}
+            for slot, name in zip(self.pool.slots, ("A", "B")):
+                job.remember(slot, self.build, self.warm, self.src, self.obj.with_name(name + ".obj"), self.paths)
+                slot.previous_tu = None
+            job.start(self.build, nodes, allow_defer=True)
+            self.assertEqual(len(job.pending), 2)
+            self.assertEqual(self.build.scan_jobs + len(job.pending), 4)
+            for slot in self.pool.slots:
+                slot.dispatch.assert_called_once()
 
     def test_evicted_file_recipe_uses_an_idle_slot_and_keeps_final_validation(self):
         self.build.typed_clones = True

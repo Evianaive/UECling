@@ -1010,6 +1010,12 @@ class Build:
                     if source not in discovered:
                         raise ValueError(f"Clang dependency list omitted {source}")
                 if module_map:
+                    # Save observations with the hashed context. Never use
+                    # an unverified .d file or response file on service restart.
+                    trace = destination / "compile-includes.json"
+                    evidence = None
+                    if typed_clone and trace.is_file() and getattr(self, "early_clones", None):
+                        evidence = {"trace": digest(trace), "dependencies": sorted(map(str, discovered))}
                     bind_pcm_paths(discovered, module_inputs, pcm_root, pcm_storage)
                     observed = observed_module_names(arguments, module_inputs, discovered)
                     # Both Clang's explicit -fmodule-file mode and the clone
@@ -1020,6 +1026,8 @@ class Build:
                     context = destination / "module-context.json"
                     record = {"arguments": arguments[1:],
                               "pcm": sorted(p for p in module_inputs if p.endswith(".pcm"))}
+                    if evidence is not None:
+                        record["clone_evidence"] = evidence
                     if observed is not None:
                         record["depfile_modules"] = observed
                     write_json(context, record)
@@ -1035,6 +1043,9 @@ class Build:
         outputs = self.action(f'{action_kind or suffix}-{node["id"]}', key, compile_action, source=source)
         if module_map:
             self.file_contexts[node["id"]] = outputs["context"]
+            if (clone and not action_kind and getattr(self, "restore_recipes", False)
+                    and "obj-" + node["id"] not in self.built_actions):
+                self.early_clones.restore(self, key, source, outputs)
         return outputs[suffix]
 
     def pch_layers(self, nodes):

@@ -6,13 +6,16 @@ OBJ miss with the same resolved environment can claim its output.
 """
 from copy import deepcopy
 import ctypes
+import hashlib
+import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import tempfile
 import time
 
-from BuildIncremental import digest, read_dependencies, write_clone_response
+from BuildIncremental import (compiler_arguments, digest, module_flags, read_dependencies,
+                              readonly_module_args, write_clone_response)
 from FileClone import FileDiagnostic, readonly_modules
 
 
@@ -99,9 +102,13 @@ class EarlyClones:
             self.temporary.cleanup()
 
     def remember(self, slot, build, header, source, output, deps):
-        slot.previous_tu = None
-        flags = slot.key[2]
-        if not readonly_modules(flags) or not slot.key[-1] or output.stem not in self.modules:
+        slot.previous_tu = self._previous(slot.key, build, header, source, output, deps)
+        if slot.previous_tu and slot is not self.pool.registration:
+            self._save(slot.previous_tu)
+
+    def _previous(self, key, build, header, source, output, deps):
+        flags = key[2]
+        if not readonly_modules(flags) or not key[-1] or output.stem not in self.modules:
             return
         # Raw clang deps, before the OBJ driver adds transitive PCM inputs.
         # A later batch may evict this parent before the next edit.
@@ -116,14 +123,61 @@ class EarlyClones:
             # here, before those output-only fields can mutate it.
             modules = deepcopy(self.modules[output.stem])
             proof = self.discovery.capture(build, output, deps, modules) if self.discovery else None
-            slot.previous_tu = Previous(slot.key, header, source, output.name, frozenset(deps),
-                                        build.snapshot(fixed), editable, modules, proof)
-            if slot is not self.pool.registration:
-                recipes = self.pool.recipes
-                recipes.pop(output.name, None)
-                recipes[output.name] = slot.previous_tu
-                if len(recipes) > 16:
-                    del recipes[next(iter(recipes))]
+            return Previous(key, header, source, output.name, frozenset(deps),
+                            build.snapshot(fixed), editable, modules, proof)
+
+    def _save(self, previous):
+        recipes = self.pool.recipes
+        recipes.pop(previous.name, None)
+        recipes[previous.name] = previous
+        if len(recipes) > 16:
+            del recipes[next(iter(recipes))]
+
+    def restore(self, build, key, source, outputs):
+        """Seed a new service from a validated OBJ hit, never from saved flags.
+
+        Reconstruct the read-only command from this job. Both the raw clone
+        dependencies and the trace digest belong to its verified context.
+        The discovery proof is re-created against the current target. A
+        future edit still needs its own observations and ordinary OBJ checks.
+        """
+        output = outputs["obj"]
+        name = output.stem
+        if (not self.discovery or name not in self.discovery.seeds or name not in self.modules
+                or output.name in self.pool.recipes or key.get("untracked_search")):
+            return
+        try:
+            path = outputs["context"]
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != build.hashes.get(str(path)):
+                return
+            context = json.loads(raw)
+            evidence = context.get("clone_evidence")
+            if not evidence:
+                return
+            inputs = set(build.actions["obj-" + name]["inputs"])
+            pcm = context["pcm"]
+            if (not pcm or not set(pcm).issubset(inputs)
+                    or any(not p.endswith(".pcm") or not Path(p).is_relative_to(build.cache / "pcm") for p in pcm)):
+                return
+            header = build.clone_header
+            deps = {Path(p) for p in evidence["dependencies"]}
+            if not {source, header}.issubset(deps) or not all(str(p) in inputs for p in deps):
+                return
+            module_map = Path(key["header_module_map"])
+            flags = compiler_arguments(key) + readonly_module_args(module_flags(module_map), pcm)
+            if context["arguments"] != flags[1:] or str(module_map) not in inputs:
+                return
+            snapshot = build.snapshot([build.clone_worker, header, *build.global_inputs])
+            binding = build.cache, build.directory, flags, key["inventory"], snapshot, True
+            previous = self._previous(binding, build, header, source, output, deps)
+            if previous and previous.proof and previous.proof.trace == evidence["trace"]:
+                self._save(previous)
+                build.report(f"restored clone recipe {output.name}")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError):
+            # Optional evidence only. Missing / legacy data leaves the
+            # ordinary dependency scan and object cache in charge.
+            return
 
     def start_body(self, build, nodes):
         """Fill one spare slot for a changed .cpp while discovery still runs."""
@@ -157,7 +211,12 @@ class EarlyClones:
         if limit <= 0:
             build.report(f"early clones skipped budget={budget} scans={scans}")
         else:
-            self._dispatch(build, misses, limit, budget, scans, body=body)
+            # On a restored session there are no live parents to evict.
+            # Use available slots for the implementation and its registrar
+            # together, subject to the same combined CPU and memory budget.
+            empty = (allow_defer and memory is not None and memory >= (4 + len(misses)) << 30
+                     and not self.pending and all(s.process is None for s in self.pool.slots))
+            self._dispatch(build, misses, limit, budget, scans, body=body, empty=empty)
         # Trial only. When scanners take some or all of the spare slots,
         # schedule the rest after the scans. Reserve one ordinary slot for
         # the package version. Never retry a failed dispatch in this job.
@@ -183,13 +242,13 @@ class EarlyClones:
         normal = self.normal if self.pending else build.scan_jobs
         self._dispatch(build, selected, normal - 1, normal, 0)
 
-    def _dispatch(self, build, misses, limit, budget, scans, *, body=False):
+    def _dispatch(self, build, misses, limit, budget, scans, *, body=False, empty=False):
         start = time.perf_counter()
         active = len(self.pending)
         available = {s.previous_tu.name: s for s in [self.pool.registration, *self.pool.slots]
                      if s.previous_tu is not None and s.process and s.process.poll() is None}
-        # Only restore one evicted recipe while competing with scans. Once
-        # scans have drained, each ordinary compile slot can prepare its TU.
+        # With a warm pool, replace at most one parent while scans run.
+        # Empty pools and the later object stage can fill multiple slots.
         # Never displace a parent that could serve another current miss.
         requested = {node["id"] + ".obj" for node in misses}
         spares = iter(s for s in self.pool.slots if s not in self.pending
@@ -220,7 +279,7 @@ class EarlyClones:
                     worker = build.scan_executable
                     if build.snapshot([worker, prev.header, *build.global_inputs]) != prev.key[4]:
                         continue
-                    spare = None if scans else next(spares, None)
+                    spare = None if scans and not empty else next(spares, None)
                     slot.prepare(build, worker, prev.header, prev.key[2], prev.key[3],
                                  write_clone_response, read_dependencies)
                     if slot.key != prev.key:

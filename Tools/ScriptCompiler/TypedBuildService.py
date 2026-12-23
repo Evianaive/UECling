@@ -546,9 +546,9 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                 build.overlap_registration = build.scan_jobs > 1
                 build.clone_registration = (build.overlap_registration and isinstance(parent, FileClonePool)
                                             and os.environ.get("UECLING_REGISTRATION_CLONE") != "off")
-                if (not retry and build.clone_registration and not parent.recipes and uht_host is not None
-                        and os.getenv("UECLING_UHT_PREWARM") != "off"
-                        and (directory / "restored-generation").is_file()):
+                restored = (not retry and build.clone_registration and not parent.recipes
+                            and (directory / "restored-generation").is_file())
+                if restored and uht_host is not None and os.getenv("UECLING_UHT_PREWARM") != "off":
                     build.uht_startup = ExitStack()
                 build.batch_reflection = True
                 if byte_cache and not serial:
@@ -576,6 +576,7 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                             build.early_clones = EarlyClones(parent)
                             if mode in ("verify", "trial"):
                                 build.early_clones.discovery = CompileDiscovery(build.early_clones, mode)
+                                build.restore_recipes = restored and os.getenv("UECLING_RESTORE_RECIPES") != "off"
             if native_search and profile.get("win64_header_journal") is True:
                 native_search.begin()
                 build.native_search = native_search
