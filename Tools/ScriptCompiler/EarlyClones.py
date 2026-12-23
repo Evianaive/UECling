@@ -66,6 +66,7 @@ class Previous:
     fixed: dict
     editable: tuple
     modules: dict
+    proof: object = None
 
 
 class EarlyClones:
@@ -78,6 +79,7 @@ class EarlyClones:
         self.pending = {}
         self.ready = {}
         self.modules = {}
+        self.discovery = None
 
     def __enter__(self):
         return self
@@ -111,8 +113,10 @@ class EarlyClones:
             # The linker enriches the result with observed PCM names and
             # import providers after compilation. Freeze the discovery plan
             # here, before those output-only fields can mutate it.
+            modules = deepcopy(self.modules[output.stem])
+            proof = self.discovery.capture(build, output, deps, modules) if self.discovery else None
             slot.previous_tu = Previous(slot.key, header, source, output.name, frozenset(deps),
-                                        build.snapshot(fixed), editable, deepcopy(self.modules[output.stem]))
+                                        build.snapshot(fixed), editable, modules, proof)
             if slot is not self.pool.registration:
                 recipes = self.pool.recipes
                 recipes.pop(output.name, None)
@@ -229,13 +233,16 @@ class EarlyClones:
         if (prev.key != (build.cache, build.directory, flags, inventory, snapshot, True)
                 or str(prev.source) != str(source) or header != prev.header
                 or self.modules.get(output.stem) != prev.modules):
+            if self.discovery and not self.discovery.verify and output.stem in self.discovery.proposals:
+                from CompileDiscovery import RetryDiscovery
+                raise RetryDiscovery(f"{output.name} changed compile environment")
             build.report(f"early clone discarded {output.name}: environment changed")
             return None
         # Same volume, inside the locked build cache. Publish through the
         # usual compile_action only, including its fresh dependency graph.
         obj.replace(output)
         deps.replace(depfile)
-        for name in ("clone-result", "clone.log"):
+        for name in ("clone-result", "clone.log", "compile-includes.json"):
             if (obj.parent / name).is_file():
                 (obj.parent / name).replace(output.parent / name)
         build.report(f"early clone accepted {output.name} dependencies={len(observed)}")

@@ -307,6 +307,9 @@ Set these environment variables before starting the Editor. They affect the auto
 | `UECLING_RESIDENT_UHT=on` | Opt into retaining native types after a successful byte comparison. Default is `off`. |
 | `UECLING_RESIDENT_UHT=verify` | Compare both UHT implementations on each actual generation and publish stock output. Full cache hits still skip generation. |
 | `UECLING_EARLY_CLONES=off` | Wait for discovery before compiling. Early compilation is enabled by default on eligible builds. Serial builds and dependency scan modes `off` and `verify` also exclude it. |
+| `UECLING_TRACE_INCLUDES=1` | Request a local `compile-includes.json` next to each newly compiled typed clone OBJ. Requires a trace-capable clone Worker. |
+| `UECLING_COMPILE_DISCOVERY=verify` | Compare the current clone's observations with its last complete compile and repeat the normal scan for eligible edits. Always use the normal scan. |
+| `UECLING_COMPILE_DISCOVERY=trial` | Experimental. Reuse a prior ordered scan for narrow property edits after checking fresh compile observations. Default is off. |
 | `UECLING_OVERLAP_LIMIT=4` | Limit combined scans and provisional clones to four. Values 4, 5 and 6 are supported. The default maximum is 6 and never forces a launch. |
 | `UECLING_SPLIT_REGISTRATION=off` | Compile the generated registrars and package entry together as one object. |
 | `UECLING_PACKAGE_DISPATCH=off` | Keep per-header registrars, but include every script declaration and both package version values in the entry. The default separates these inputs when the UHT output supports it. |
@@ -322,6 +325,16 @@ The default is to read and hash untracked files. On a machine with spare memory,
 * Normal journal checks run first. In the automatic parallel file-build service, a batch that needs full reads can retain files of at least 256 KiB in memory. Each subsequent hit still reopens and reads the whole file. It checks every byte and the end of file before reusing a SHA-256 digest. Length and timestamps alone never qualify.
 * A mismatch recomputes SHA-256. An unavailable comparison handle, a failed comparison or insufficient cache space uses the normal full read. Files outside these batches keep their usual checks. Headers and source files do not use this option. Manual plans, serial builds and Notebook cells keep their existing behavior.
 * The limit covers retained file contents. Allow extra memory for the compiler, temporary reads and Python. The service retires unused entries between builds and drops cached contents after two minutes without a job. Nothing is added to the disk cache. The `binary byte checks` log gives the number of exact matches and the retained bytes. A larger limit can help when the same PCM collection is checked often. It does not reduce disk traffic on a match.
+
+### Observing UE header discovery during compilation
+
+Build `UEClingFileCompileCloneWorker` from the same checkout and install it with the matching toolchain. Both discovery modes request traces automatically. The service needs early clones and at least one normal scan and successful typed compile in its process. Older Workers, ordinary cold module writers and jobs without a proven recipe keep the existing path. Setting these options does not invalidate OBJ hits or force an Editor restart to apply a script edit.
+
+The observer records the requesting file and line, expanded include name, chosen file, search root, direct Clang module imports and `__has_include` results. It lists failed VFS operations separately. A search cache can answer without a filesystem access. The log can contain absolute paths. Keep it local. A partial trace cannot seed a recipe. To run the native observer test, set `UECLING_TEST_WORKER` and point `UECLING_TEST_TRACE_WORKER` at the rebuilt companion.
+
+The trial considers simple two-line `UPROPERTY` declarations in a top-level `Scripts/Name.h`, its unchanged `Name.cpp` and the matching UHT registrar. It preserves the initial scan's order, since bootstrap discovery can resolve missing UE headers later than the fully configured compile. It checks the target, include search inventories, directives, other file contents, PCM inputs, actual header and lookup events, and final compile plan. The candidate must supply the real OBJ. A disagreement discards the plan and triggers one normal build before linking. No provisional scan is published to the disk cache. The linker still examines the new OBJ imports, which can change without an include edit.
+
+Use `compile discovery verify` for comparisons and `compile discovery confirmed` together with `early clone accepted` for a trial hit. Measure the whole edit. Module preparation overlaps the compilation, so `scan_wall_ms` alone cannot predict the reduction in user wait time.
 
 ### Warm Worker and on-disk checkpoints
 

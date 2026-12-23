@@ -549,6 +549,11 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
                compiler=build.snapshot(compiler))
 
     action = "include-scan-" + name
+    discovery = getattr(getattr(build, "early_clones", None), "discovery", None)
+    if discovery:
+        proposed = discovery.propose(build, name, source, content, key)
+        if proposed:
+            return proposed
 
     def accept(paths):
         # Only these keys already cover the entire source. All other hits
@@ -559,6 +564,10 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
 
     cached, destination, publish = build.prepare_action(action, key, accept_outputs=accept)
     if cached is not None:
+        if discovery and discovery.verify and name in discovery.proposals:
+            # Compare against newly observed -M/-H output even if reverting
+            # the header would also satisfy a previous disk cache entry.
+            return scan(work)
         if pool is not None and build.environment.get("UECLING_DEPENDENCY_SCAN") == "verify":
             # Verify hot .d hits as well as cold session results. The job's
             # workspace is distinct from the immutable action directory.
@@ -620,6 +629,10 @@ def submission_priority(build, node):
 def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_names):
     # A -M -MG job writes only its own trace and depfile. No PCM is built at
     # this stage. Keep inventory, USN, diagnostics and cache commits ordered.
+    early = getattr(build, "early_clones", None)
+    discovery = getattr(early, "discovery", None) if automatic else None
+    if discovery:
+        discovery.start(build, index, nodes)
     concurrency = min(4, len(nodes), getattr(build, "scan_jobs", 1)) if automatic else 1
     pending = [None] * len(nodes)
     asynchronous = concurrency > 1 or (automatic and getattr(build, "scan_pool", None) is not None)
@@ -636,10 +649,11 @@ def scan_nodes(build, index, nodes, work, automatic, write_response, dependency_
     with (ThreadPoolExecutor(max_workers=concurrency) if asynchronous else nullcontext()) as pool:
         for i in order:
             pending[i] = scan_entries(build, nodes[i], work, automatic, write_response, dependency_names, pool)
-        early = getattr(build, "early_clones", None)
-        if automatic and asynchronous and early is not None:
+        if automatic and asynchronous and early is not None and not (discovery and early.pending):
             early.start(build, [nodes[i] for i in order if callable(pending[i])])
         results = [item() if callable(item) else item for item in pending]
+    if discovery:
+        discovery.scans = {node["id"]: result for node, result in zip(nodes, results)}
     if automatic and getattr(build, "scan_pool", None) is not None:
         build.scan_pool.advance(build)
     return results

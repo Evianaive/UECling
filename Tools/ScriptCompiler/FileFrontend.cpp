@@ -1,4 +1,5 @@
 #include "FileFrontend.h"
+#include "CompileTrace.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/CodeGen/CodeGenAction.h"
@@ -12,6 +13,7 @@
 #include "clang/Frontend/Utils.h"
 #include "clang/Serialization/ObjectFilePCHContainerReader.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/TargetParser/Host.h"
 
@@ -70,11 +72,22 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
   if (!CodeGen.ObjectFilenameForDebug.empty())
     CodeGen.ObjectFilenameForDebug = Output.str();
 
+  trace::Record Log;
+  bool Trace = llvm::sys::Process::GetEnv("UECLING_TRACE_INCLUDES") == "1";
+  auto FS = llvm::vfs::getRealFileSystem();
+  if (Trace)
+    FS = llvm::makeIntrusiveRefCnt<trace::Files>(FS, Log);
   CompilerInstance CI(std::move(Invocation), fileContainers());
-  CI.createVirtualFileSystem(llvm::vfs::getRealFileSystem(), &Messages);
+  CI.createVirtualFileSystem(FS, &Messages);
   CI.createDiagnostics(&Messages, false);
   CI.addDependencyCollector(std::move(Dependencies));
   CI.setOutputStream(std::make_unique<llvm::raw_svector_ostream>(Bytes));
+  if (Trace) {
+    trace::Action Action(Log);
+    bool OK = CI.ExecuteAction(Action) && !CI.getDiagnostics().hasErrorOccurred() && !Bytes.empty();
+    Log.write(Source, Output, OK);
+    return OK;
+  }
   EmitObjAction Action;
   return CI.ExecuteAction(Action) && !CI.getDiagnostics().hasErrorOccurred() && !Bytes.empty();
 }

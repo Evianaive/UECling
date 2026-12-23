@@ -17,6 +17,7 @@ import traceback
 
 from BuildIncremental import Build, MissingReadOnlyModule, digest, validate_names, write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
+from CompileDiscovery import CompileDiscovery, RetryDiscovery
 from CreateTypedProfile import create, discover_package
 from FileClone import FileClone, FileClonePool, MISSING_PCM
 
@@ -286,6 +287,15 @@ class EditorBuild(TypedBuild):
         early = getattr(self, "early_clones", None)
         if early is not None:
             early.drain(self)
+        discovery = getattr(early, "discovery", None)
+        if discovery:
+            discovery.check(self)
+        outputs = self._compile_objects(nodes, layers)
+        if discovery:
+            discovery.check_consumed()
+        return outputs
+
+    def _compile_objects(self, nodes, layers):
         if (not getattr(self, "overlap_registration", False) or layers or len(nodes) < 2
                 or nodes[-1]["id"] != "registration" or not nodes[-1].get("header_module_map")):
             return super().objects(nodes, layers)
@@ -375,12 +385,24 @@ class EditorBuild(TypedBuild):
 
 def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, scan_pool=None,
             byte_cache=None, binary_session=None):
+    args = (project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
+            byte_cache, binary_session, time.perf_counter())
+    try:
+        return _attempt(*args, retry=False)
+    except RetryDiscovery:
+        # The previous build left its locked cache and disposed all children.
+        # Re-read the profile and create a fresh plan. Publish only this job.
+        return _attempt(*args, retry=True)
+
+
+def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
+             byte_cache, binary_session, start, *, retry):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
-    start = time.perf_counter()
     build = None
-    with (directory / "compiler.log").open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
+    with ((directory / "compiler.log").open("a" if retry else "w", encoding="utf-8") as log,
+          redirect_stdout(log), redirect_stderr(log)):
         try:
             profile_path = ensure_profile(project, job_root, fast)
             text = profile_path.read_text(encoding="utf-8-sig")
@@ -422,19 +444,28 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
                         build.binary_paths.add(path)
                         build.scan_executable = path
                         build.scan_pool = scan_pool
-                        if (build.clone_registration and os.getenv("UECLING_EARLY_CLONES") != "off"
+                        if (not retry and build.clone_registration and os.getenv("UECLING_EARLY_CLONES") != "off"
                                 and os.getenv("UECLING_DEPENDENCY_SCAN") != "verify"):
                             from EarlyClones import EarlyClones
                             # An idle slot may need to prepare its previous
                             # read-only file frontend before discovery ends.
                             build.typed_clones = True
                             build.early_clones = EarlyClones(parent)
+                            mode = os.getenv("UECLING_COMPILE_DISCOVERY")
+                            if mode in ("verify", "trial"):
+                                build.environment["UECLING_TRACE_INCLUDES"] = "1"
+                                build.early_clones.discovery = CompileDiscovery(build.early_clones, mode)
             if native_search and profile.get("win64_header_journal") is True:
                 native_search.begin()
                 build.native_search = native_search
             build_candidate(build, profile, profile_path, result, job_root / "compile_commands.json", parent,
                             managed_profile=profile_path.parent == job_root)
             result["allocation_library"] = build.allocation_provider.name
+        except RetryDiscovery as error:
+            if build.native_search:
+                build.native_search.rollback()
+            build.note(f"compile discovery retry with normal scans: {error}")
+            raise
         except Exception as error:
             result["ok"] = False
             result["stage"] = build.stage if build else "profile"

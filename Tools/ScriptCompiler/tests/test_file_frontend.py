@@ -17,6 +17,80 @@ from TypedBuildService import EditorBuild
 
 
 class FileFrontendTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_TRACE_WORKER"),
+                         "Set the Win64 Worker and a trace-capable clone Worker")
+    def test_typed_compile_observes_actual_imports_failed_queries_and_shadowing(self):
+        with tempfile.TemporaryDirectory() as tmp, FileClone() as parent:
+            root = Path(tmp).resolve()
+            src = root / "Scripts"
+            first, last = src / "First", src / "Last"
+            first.mkdir(parents=True)
+            last.mkdir()
+            (src / "Empty.h").write_text("#pragma once\n")
+            (src / "Core.h").write_text("#pragma once\nconstexpr int N = 1;\n")
+            (src / "module.modulemap").write_text('module Core { header "Core.h" export * }\n')
+            (last / "Choice.h").write_text("#define VALUE 2\n")
+            node = dict(id="Ship", source="Ship.cpp", include_dirs=[".", "First", "Last"],
+                        arguments=["-std=c++20"], header_module_map="module.modulemap")
+            source = src / node["source"]
+            program = ('#include "Core.h"\n#define NAME "Choice.h"\n#include NAME\n'
+                       '#if __has_include("Optional.h")\n#include "Optional.h"\n#endif\n'
+                       '#if 0\n#include "Never.h"\n#endif\nint Read(){return N + VALUE;}\n')
+
+            def run(index, text):
+                source.write_text(text)
+                job = root / str(index)
+                job.mkdir()
+                profile = dict(version=1, worker=os.environ["UECLING_TEST_WORKER"], directory=str(src),
+                               cache=str(root / "Cache"), objects=[node])
+                if index:
+                    profile["win64_clone"] = dict(worker=os.environ["UECLING_TEST_TRACE_WORKER"],
+                                                  header="Empty.h", objects=["Ship"])
+                build = EditorBuild(root / "plan.json", profile, job)
+                build.environment["UECLING_TRACE_INCLUDES"] = "1"
+                build.typed_clones = build.versioned_images = True
+                build.file_parent = parent
+                with locked_cache(build.cache):
+                    obj = build.objects([node], {})["Ship"]
+                if index == 2:
+                    # A new search hit invalidates this fixture's PCM. Only
+                    # the ordinary Worker may write the cold generation.
+                    self.assertTrue(any("building cold modules" in e for e in build.events))
+                    self.assertFalse(obj.with_name("compile-includes.json").exists())
+                elif index:
+                    report = json.loads(obj.with_name("compile-includes.json").read_bytes())
+                    self.assertTrue(report["success"])
+                    self.assertFalse(report["truncated"])
+                    return report
+
+            run(0, program)
+            initial = run(1, program + "// first\n")
+            items = {e["name"]: e for e in initial["includes"]}
+            self.assertTrue(items["Core.h"]["imported"])
+            self.assertEqual(items["Core.h"]["module"], "Core")
+            self.assertEqual(Path(items["Core.h"]["pcm"]).suffix, ".pcm")
+            self.assertEqual(Path(items["Choice.h"]["from"]), source)
+            self.assertEqual(items["Choice.h"]["line"], 3)
+            self.assertEqual(Path(items["Choice.h"]["file"]), last / "Choice.h")
+            self.assertIn(first / "Choice.h", [Path(e["path"]) for e in initial["misses"]])
+            self.assertEqual(items["Optional.h"]["kind"], "has_include")
+            self.assertFalse(items["Optional.h"]["file"])
+            self.assertNotIn("Never.h", items)
+            (first / "Choice.h").write_text("#define VALUE 3\n")
+            (first / "Optional.h").write_text("#pragma once\n")
+            run(2, program + "// rebuild\n")
+            second = run(3, program + "// next\n")
+            items = {e["name"]: e for e in second["includes"]}
+            self.assertEqual(Path(items["Choice.h"]["file"]), first / "Choice.h")
+            self.assertEqual(Path(items["Optional.h"]["file"]), first / "Optional.h")
+            with self.assertRaises(FileDiagnostic):
+                run(4, program + '#include "Missing.h"\n')
+            error, = (root / "Cache" / "obj-Ship").glob("*/clone.log")
+            failed = json.loads(error.with_name("compile-includes.json").read_bytes())
+            self.assertFalse(failed["success"])
+            self.assertTrue(any(e["name"] == "Missing.h" and not e["file"] for e in failed["includes"]))
+            self.assertFalse(error.with_name("Ship.obj").exists())
+
     def test_multiline_failure_keeps_the_message_location_and_following_note(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
