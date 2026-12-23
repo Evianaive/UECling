@@ -1,4 +1,4 @@
-"""Opt-in UE 5.9 resident native types. Only build in the managed project's cache.
+"""Verified UE 5.9 resident native types. Only build in the managed project's cache.
 
 The adapter uses private UHT implementation details. Do not attempt a best-
 effort transformation on another UHT, or write to an engine checkout.
@@ -183,6 +183,86 @@ def helper(cache, dotnet, ubt, stamp, output):
             (work / path.name).replace(path)
         receipt.write_text(json.dumps([_sha(host), _sha(library)]), encoding="utf-8")
     return host
+
+
+def prime(build, dotnet, ubt, project, stamp, original, headers, key, metadata):
+    """Prepare only the in-memory UHT state behind a restored Editor receipt.
+
+    A hit supplies the ordered module names and expected inputs. Recreate the
+    manifest from this target, then run both generators in a disposable tree.
+    Nothing from that tree may become the job's registration output.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from NativeUht import _cache_key, _native_headers, make_manifest
+    from NativeUhtPlan import FIELDS
+    import time
+
+    owner = build.uht_host
+    if (owner.resident or owner.process or owner.disabled_resident == stamp or build.scan_jobs < 3
+            or build.resident_mode != "on" or not build.native_uht_headers):
+        return
+    native = dict(build.native_uht_headers)
+    messages = []
+    context = SimpleNamespace(cache=build.cache, report=messages.append, resident_mode="on")
+
+    def prepare():
+        receipt = json.loads(metadata.read_bytes()).get("warmup")
+        if not receipt:
+            return False
+        modules = {m["Name"]: m for m in original["Modules"]}
+        # The dependency index can select only some headers in each module.
+        # Preserve the manifest's order, spelling and visibility groups.
+        selected = []
+        for name in receipt["modules"]:
+            module = dict(modules[name], SaveExportedHeaders=False)
+            for group in FIELDS:
+                if group in module:
+                    module[group] = [p for p in module[group] if str(Path(p)) in native]
+            selected.append(module)
+        if {str(p) for p in _native_headers(selected)} != set(native):
+            messages.append("UHT warmup skipped (native inputs changed)")
+            return False
+        expected = {**native, **{str(p): key["inputs"][str(p)] for p in headers}}
+        with tempfile.TemporaryDirectory(dir=context.cache, prefix="prime-uht-") as temp:
+            directory = Path(temp)
+            data = make_manifest(original, key["module"], headers[0], directory, headers[1:])
+            data["Modules"] = [*selected, data["Modules"][-1]]
+            seed = _cache_key(data, stamp, native)
+            if seed != receipt["seed"] or not eligible(data, native):
+                messages.append("UHT warmup skipped (manifest or environment changed)")
+                return False
+            (directory / "uht").mkdir()
+            status = run(context, owner, dotnet, ubt, project, directory / "script.uhtmanifest",
+                         stamp, directory / "generator.log", data, expected, native)
+            return status == 0 and owner.resident and owner.resident.checked_seed == seed
+
+    # The service checks the action graph on the other slots. It drains this
+    # future before any OBJ miss, retry or unlock, even if a scan fails.
+    start = time.perf_counter()
+    pool = build.uht_startup.enter_context(ThreadPoolExecutor(max_workers=1))
+    try:
+        task = pool.submit(prepare)
+    except RuntimeError:
+        return
+    build.scan_jobs -= 1
+
+    def finish():
+        wait = time.perf_counter()
+        build.scan_jobs += 1
+        try:
+            ready = bool(task.result())
+        except Exception as error:
+            messages.append(f"UHT warmup skipped ({type(error).__name__})")
+            ready = False
+        if not ready:
+            owner.close()
+        for line in messages:
+            build.report(line)
+        end = time.perf_counter()
+        build.report(f"UHT startup ready={int(ready)} elapsed_ms={(end-start)*1000:.3f} wait_ms={(end-wait)*1000:.3f}")
+
+    build.uht_startup.callback(finish)
 
 
 def _files(directory):

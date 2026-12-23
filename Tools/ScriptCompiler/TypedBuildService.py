@@ -1,7 +1,7 @@
 """Serialized Editor-side build queue. This process owns the disposable TU parent."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -319,6 +319,14 @@ class EditorBuild(TypedBuild):
 
     def compile(self, node, parent, suffix, action_kind=None, *, overlap=None, before_miss=None):
         start = time.perf_counter()
+        if getattr(self, "uht_startup", None) is not None:
+            previous = before_miss
+
+            def before_miss():
+                self.uht_startup.close()
+                if previous:
+                    previous()
+
         output = super().compile(node, parent, suffix, action_kind, overlap=overlap, before_miss=before_miss)
         if suffix == "obj" and node["id"] == "registration" and not overlap:
             mode = "batch" if getattr(self.file_parent, "joined", False) else "serial"
@@ -538,6 +546,10 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                 build.overlap_registration = build.scan_jobs > 1
                 build.clone_registration = (build.overlap_registration and isinstance(parent, FileClonePool)
                                             and os.environ.get("UECLING_REGISTRATION_CLONE") != "off")
+                if (not retry and build.clone_registration and not parent.recipes and uht_host is not None
+                        and os.getenv("UECLING_UHT_PREWARM") != "off"
+                        and (directory / "restored-generation").is_file()):
+                    build.uht_startup = ExitStack()
                 build.batch_reflection = True
                 if byte_cache and not serial:
                     byte_cache.begin()

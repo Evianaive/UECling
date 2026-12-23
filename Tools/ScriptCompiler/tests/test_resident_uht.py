@@ -1,4 +1,5 @@
 """Only a verified private native environment can serve a script edit."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
@@ -65,6 +66,51 @@ class ResidentTests(unittest.TestCase):
         return ResidentUht.run(self.build, self.owner, None, None, None, self.job / "script.uhtmanifest",
                                "tool-id", self.log, self.data,
                                {**self.native, str(self.header): digest(self.header)}, self.native)
+
+    def prime(self, *, seed=None, slots=4):
+        self.modules[0]["PublicHeaders"] = [str(self.engine)]
+        self.job = self.root / "current"
+        metadata = self.root / "metadata.json"
+        key = _cache_key(self.data, "tool-id", self.native)
+        metadata.write_text(json.dumps({"warmup": {"modules": ["Core"], "seed": seed or key}}))
+        # The original target contains headers outside the selected closure.
+        original = {"Modules": [dict(self.modules[0], PublicHeaders=[str(self.engine), str(self.root / "Unused.h")])]}
+        owner = SimpleNamespace(resident=None, process=None, disabled_resident=None, close=Mock())
+        build = self.build
+        build.uht_host, build.cache = owner, self.root
+        build.native_uht_headers = self.native
+        build.scan_jobs = slots
+        with patch("NativeUht.make_manifest", return_value=dict(self.data)), \
+                patch("NativeUhtHost.UhtHost", return_value=self.worker), ExitStack() as stack:
+            build.uht_startup = stack
+            ResidentUht.prime(build, None, None, None, "tool-id", original, [self.header],
+                              {"module": "GameScripts", "inputs": {str(self.header): digest(self.header)}}, metadata)
+            self.assertEqual(build.scan_jobs, slots - int(slots >= 3))
+        self.assertEqual(build.scan_jobs, slots)
+        self.assertFalse(list(self.root.glob("prime-uht-*")))
+        return owner, key
+
+    def test_startup_warmup_uses_one_slot_and_keeps_only_the_verified_host(self):
+        owner, key = self.prime()
+        self.assertEqual(owner.resident.checked_seed, key)
+        owner.close.assert_not_called()
+        self.assertEqual(self.stock_call.call_count, 1)
+        self.assertFalse(self.job.exists())
+
+    def test_startup_rejects_stale_environment_and_bad_receipts(self):
+        owner, _ = self.prime(seed="0" * 64)
+        owner.close.assert_called_once()
+        self.worker.run.assert_not_called()
+        self.bad_receipt = True
+        owner, _ = self.prime()
+        owner.close.assert_called_once()
+        self.worker.run.assert_called_once()
+        self.assertIsNone(owner.resident.checked_seed)
+
+    def test_startup_leaves_small_budgets_alone(self):
+        owner, _ = self.prime(slots=2)
+        owner.close.assert_not_called()
+        self.worker.run.assert_not_called()
 
     def test_only_one_read_write_module_with_native_dependencies(self):
         self.assertTrue(ResidentUht.eligible(self.data, self.native))

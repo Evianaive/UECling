@@ -827,7 +827,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                *(build.path(path) for path in profile.get("target_inputs", {}))]
     source_snapshot = build.snapshot(tracked)
     authored_ids = set(declaration["objects"])
-    with locked_cache(build.cache), getattr(build, "early_clones", nullcontext()):
+    with (locked_cache(build.cache), getattr(build, "early_clones", nullcontext()),
+          getattr(build, "uht_startup", nullcontext())):
         initialize_caches(build, profile)
         persist_search = (managed_profile and modules and build.native_search
                           and os.environ.get("UECLING_PERSISTENT_SEARCH") != "off")

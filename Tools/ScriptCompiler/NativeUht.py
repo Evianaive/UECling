@@ -685,13 +685,16 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
                 part.write_text(text, encoding="utf-8", newline="\n")
                 outputs[f"part{i}"] = part
             if version:
-                data = destination/"version"/"PackageVersion.cpp"
-                data.parent.mkdir()
-                data.write_text(version[0], encoding="utf-8", newline="\n")
-                outputs["package_version"] = data
+                version_path = destination/"version"/"PackageVersion.cpp"
+                version_path.parent.mkdir()
+                version_path.write_text(version[0], encoding="utf-8", newline="\n")
+                outputs["package_version"] = version_path
             glue = json.dumps([cpp, *pieces, *version], ensure_ascii=False).encode("utf-8")
         metadata = destination/"metadata.json"
-        metadata.write_text(json.dumps(dict(classes=classes, structs=structs, source=(classes or structs)[0]["source"], defaults={},
+        warmup = None
+        if selection is not None and getattr(build, "resident_mode", None) == "on":
+            warmup = dict(modules=[m["Name"] for m in selection], seed=_cache_key(data, stamp, observed))
+        metadata.write_text(json.dumps(dict(warmup=warmup, classes=classes, structs=structs, source=(classes or structs)[0]["source"], defaults={},
             fields=[], additive_base_header_sha256="", compatibility_header_sha256=key["inputs"][str(header)],
             glue_abi_sha256=hashlib.sha256(glue).hexdigest())), encoding="utf-8")
         return dict(source=source, metadata=metadata, **outputs), [*inputs, *native_headers]
@@ -721,6 +724,10 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
     # Check those headers again after compiling and linking the candidate.
     build.native_uht_headers = {k: build.hashes[k] for k in build.actions[action]["inputs"]
                                 if k not in key["inputs"]}
+    if (getattr(build, "uht_startup", None) is not None and getattr(build, "resident_mode", None) == "on"
+            and action not in build.built_actions):
+        import ResidentUht
+        ResidentUht.prime(build, dotnet, ubt, project, stamp, original, headers, key, result["metadata"])
     for name in primed.difference(build.native_uht_headers):
         del build.hashes[name]
     build.report(f"UHT native headers={len(build.native_uht_headers)} "

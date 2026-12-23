@@ -527,6 +527,12 @@ bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 		return false;
 	}
 	const bool bFast = UseFastDebugInfo();
+	if (!bDebugReload && !Status.ActiveGeneration.IsEmpty() && !Service.CanReuse(Python, Driver, bFast))
+	{
+		// A working class has already been restored. This is an optional
+		// scheduling hint for its background validation, never a cache key.
+		FFileHelper::SaveStringToFile(Status.JobId, *(Directory / TEXT("restored-generation")));
+	}
 	Status.DebugInfo = FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")) ?
 		TEXT("Custom") : (bFast ? TEXT("Fast PDB") : TEXT("Full PDB"));
 	auto Watch = MakeUnique<FResultWatch>(Directory);
