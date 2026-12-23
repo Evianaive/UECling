@@ -1,6 +1,7 @@
 #include "ClingTypedBuildService.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+#include "ClingSetting.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -39,10 +40,33 @@ void FClingTypedBuildService::Stop()
 	Identity.Reset();
 }
 
+static FString ScriptBuildOptions(bool bFast)
+{
+	const UClingSetting* Settings = GetDefault<UClingSetting>();
+	FString Args = bFast ? TEXT(" --fast-debug") : TEXT(" --full-debug");
+	if (Settings->bReuseScriptUhtSession)
+	{
+		Args += TEXT(" --resident-uht");
+	}
+	if (Settings->bReuseScriptDependencies)
+	{
+		Args += TEXT(" --reuse-dependencies");
+	}
+	if (bFast && Settings->bReuseScriptPcmTypes)
+	{
+		Args += TEXT(" --pcm-types");
+	}
+	if (bFast && Settings->bReuseScriptPcmMethods)
+	{
+		Args += TEXT(" --pcm-methods");
+	}
+	return Args;
+}
+
 static FString BuildServiceKey(const FString& Python, const FString& Driver, bool bFast)
 {
 	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
-	return Python + TEXT("|") + Driver + TEXT("|") + Project + (bFast ? TEXT("|fast") : TEXT("|full"));
+	return Python + TEXT("|") + Driver + TEXT("|") + Project + ScriptBuildOptions(bFast);
 }
 
 bool FClingTypedBuildService::CanReuse(const FString& Python, const FString& Driver, bool bFast)
@@ -65,7 +89,7 @@ bool FClingTypedBuildService::Submit(const FString& Python, const FString& Drive
 			return false;
 		}
 		const FString Args = FString::Printf(TEXT("-B -u \"%s\" \"%s\" \"%s\" %u%s"),
-			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), bFast ? TEXT(" --fast-debug") : TEXT(" --full-debug"));
+			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), *ScriptBuildOptions(bFast));
 		Handle = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0, *Directory, nullptr);
 		if (!Handle.IsValid())
 		{

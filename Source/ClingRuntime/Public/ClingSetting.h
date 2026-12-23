@@ -155,6 +155,23 @@ public:
 	/** Let Clang defer file queries by storing header sizes in generated module maps. Changing this rebuilds the affected cached inputs. */
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (DisplayName = "Lazy Module Header Lookup"))
 	bool bLazyModuleHeaderLookup = true;
+
+	/** Reuse native reflection types only on a matching engine after comparing the generated files with stock UHT. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reuse Verified UHT Session"))
+	bool bReuseScriptUhtSession = true;
+
+	/** Reuse the last module scan for eligible property edits after the current compile confirms the dependencies. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reuse Verified Script Dependencies"))
+	bool bReuseScriptDependencies = true;
+
+	/** Share verified CodeView type records between file builds with Fast Script Debug Info. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "bFastScriptDebugInfo", DisplayName = "Reuse PCM Debug Types"))
+	bool bReuseScriptPcmTypes = true;
+
+	/** Experimental. Reuse verified code for three unoptimized UE math methods on the fast debug path. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "bFastScriptDebugInfo", DisplayName = "Reuse PCM Math Methods (Experimental)"))
+	bool bReuseScriptPcmMethods = false;
+
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winvalid-offsetof (Enable warning when using offsetof macro on non-standard-layout (non-POD) types, which is undefined behavior per C++ standard)")
 	bool bEnableInvalidOffsetOf{false};
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winconsistent-missing-override (Enable warning when some overrides of a virtual function use override keyword while others omit it in the same inheritance hierarchy)")

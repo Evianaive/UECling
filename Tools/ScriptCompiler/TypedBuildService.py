@@ -737,7 +737,7 @@ def serve(project, session, owner, fast):
         win.CloseHandle(handle)
 
 
-if __name__ == "__main__":
+def service_options(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("project", type=Path)
     cli.add_argument("session", type=Path)
@@ -745,7 +745,29 @@ if __name__ == "__main__":
     debug = cli.add_mutually_exclusive_group()
     debug.add_argument("--fast-debug", action="store_true", default=True)
     debug.add_argument("--full-debug", dest="fast_debug", action="store_false")
-    args = cli.parse_args()
+    cli.add_argument("--resident-uht", action="store_true")
+    cli.add_argument("--reuse-dependencies", action="store_true")
+    cli.add_argument("--pcm-types", action="store_true")
+    cli.add_argument("--pcm-methods", action="store_true")
+    return cli.parse_args(argv)
+
+
+def configure_service(args, environment):
+    # Apply project settings to this service and its children only. Explicit
+    # diagnostic or opt-out overrides inherited from the Editor take priority.
+    if args.resident_uht:
+        environment.setdefault("UECLING_RESIDENT_UHT", "on")
+    if args.reuse_dependencies:
+        environment.setdefault("UECLING_COMPILE_DISCOVERY", "trial")
+    if args.fast_debug and args.pcm_types:
+        environment.setdefault("UECLING_PCM_TYPES", "1")
+    if args.fast_debug and args.pcm_methods:
+        environment.setdefault("UECLING_PCM_METHODS", "1")
+
+
+if __name__ == "__main__":
+    args = service_options()
+    configure_service(args, os.environ)
     try:
         serve(args.project.resolve(strict=True), args.session.resolve(strict=True), args.owner, args.fast_debug)
     except Exception:
