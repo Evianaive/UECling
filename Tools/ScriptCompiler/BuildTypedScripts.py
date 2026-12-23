@@ -902,6 +902,7 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                     version = build.package_version_directory / "PackageVersion.cpp"
                     version_node = dict(id=declaration["id"] + "-version", source=str(version),
                                         arguments=["-std=c++20", "-fms-runtime-lib=dll"])
+                    build.package_version_node = version_node
                     validate_names([*discovery, version_node], "object")
                     link["objects"].append(version_node["id"])
                     build.report("UHT class bindings in parts, package version in data object")

@@ -130,6 +130,27 @@ def split_package_version(text, module):
     return declaration + ";\n" + text, data
 
 
+def _native_function_view(table):
+    # UHT emits a real, fixed-size array. Keep its element type and length,
+    # bypassing UE's generic range/concept instantiations in each private TU.
+    return f"MakeConstArrayView({table}, UE_ARRAY_COUNT({table}))"
+
+
+def _native_function_views(cpp):
+    # Only adapt UE 5.9's exact native registration line inside a known
+    # class block. Leave stock UHT output, metadata and unknown forms alone.
+    def adapt(match):
+        block = match[0]
+        if not re.search(r"(?m)^[ \t]*static constexpr UE::CodeGen::FClassNativeFunction Funcs\[\] = \{", block):
+            return block
+        return re.sub(
+            r"(?m)^([ \t]*FNativeFunctionRegistrar::RegisterFunctions\(Class,[ \t]*)"
+            r"MakeConstArrayView\(UHT_STATICS::Funcs\)(\);[ \t]*)$",
+            lambda m: m[1] + _native_function_view("UHT_STATICS::Funcs") + m[2], block)
+
+    return re.sub(r"(?ms)^#define UHT_STATICS Z_Construct_UClass_\w+_Statics\n.*?^#undef UHT_STATICS$", adapt, cpp)
+
+
 class _RegistrationPart:
     """Expose only the deferred registrar and views of UHT's original private tables."""
     def __init__(self, header, index, layout=None):
@@ -156,7 +177,9 @@ class _RegistrationPart:
         call = f"UEClingTable_{name}()"
         signature = f"TConstArrayView<{element}> {call}"
         self.declarations.append(signature + ";")
-        self.accessors.append(f"{signature} {{ return MakeConstArrayView({table}); }}")
+        view = (_native_function_view(table) if element == "UE::CodeGen::FClassNativeFunction"
+                else f"MakeConstArrayView({table})")
+        self.accessors.append(f"{signature} {{ return {view}; }}")
         return call
 
     def source(self, module, deferred):
@@ -165,6 +188,7 @@ class _RegistrationPart:
         code = deferred.replace("static " + self.entry, self.entry, 1)
         if code == deferred:
             raise ValueError("Missing deferred UHT file registration")
+        code = _native_function_views(code)
         return PropertyReload.package_part("\n".join([code, *self.accessors]), module)
 
 
@@ -345,6 +369,11 @@ def _core_only(header, index, source=None):
     return True
 
 
+# The plan, receipts and native manifest repeat the same path spellings.
+# Share immutable Path objects only. Read and compare fresh receipts every time.
+_header_path = lru_cache(maxsize=4096)(Path)
+
+
 def _check_reads(plan, expected, native=None):
     # Only accept the complete set from this pass, including script headers.
     # Each action gets its own new directory. A missing receipt is an error.
@@ -352,15 +381,15 @@ def _check_reads(plan, expected, native=None):
     cached = plan.with_suffix(".cached.json")
     try:
         raw = json.loads(receipt.read_bytes())
-        actual = {Path(k): v.lower() for k, v in raw.items()}
-        expected = {Path(k): v for k, v in expected.items()}
+        actual = {_header_path(k): v.lower() for k, v in raw.items()}
+        expected = {_header_path(k): v for k, v in expected.items()}
         restored = json.loads(cached.read_bytes()) if native is not None else []
         if not isinstance(restored, list) or len(set(restored)) != len(restored):
             raise ValueError("Invalid UHT input cache receipt")
-        restored = list(map(Path, restored))
+        restored = list(map(_header_path, restored))
     except (OSError, AttributeError, TypeError, ValueError) as error:
         raise ValueError("UHT did not report a complete source snapshot") from error
-    allowed = {Path(k): v for k, v in (native or {}).items()}
+    allowed = {_header_path(k): v for k, v in (native or {}).items()}
     for path in restored:
         if path not in allowed or allowed[path] != expected.get(path):
             raise ValueError(f"UHT restored an unverified header: {path}")
@@ -514,7 +543,7 @@ def _native_headers(modules):
             raise ValueError("Expected read-only native UHT modules")
         for group in FIELDS:
             for name in entry.get(group, ()):
-                path = Path(name)
+                path = _header_path(name)
                 if not path.is_absolute():
                     raise ValueError(f"Expected an absolute native UHT header path: {name}")
                 result.setdefault(path, None)

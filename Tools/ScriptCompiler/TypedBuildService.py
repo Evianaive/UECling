@@ -275,9 +275,9 @@ class EditorBuild(TypedBuild):
         Build.run_worker(self, "--compile-only", response, log)
         return (time.perf_counter() - start) * 1000
 
-    def compile(self, node, parent, suffix, action_kind=None, *, overlap=None):
+    def compile(self, node, parent, suffix, action_kind=None, *, overlap=None, before_miss=None):
         start = time.perf_counter()
-        output = super().compile(node, parent, suffix, action_kind, overlap=overlap)
+        output = super().compile(node, parent, suffix, action_kind, overlap=overlap, before_miss=before_miss)
         if suffix == "obj" and node["id"] == "registration" and not overlap:
             mode = "batch" if getattr(self.file_parent, "joined", False) else "serial"
             self.note(f"registration {mode} action_ms={(time.perf_counter()-start)*1000:.3f}")
@@ -285,15 +285,64 @@ class EditorBuild(TypedBuild):
 
     def objects(self, nodes, layers):
         early = getattr(self, "early_clones", None)
-        if early is not None:
-            early.drain(self)
         discovery = getattr(early, "discovery", None)
-        if discovery:
-            discovery.check(self)
-        outputs = self._compile_objects(nodes, layers)
+
+        def confirm():
+            nonlocal early
+            if early is not None:
+                early.drain(self)
+                if discovery:
+                    discovery.check(self)
+                early = None
+
+        version = getattr(self, "package_version_node", None)
+        if (early and early.pending and version is not None and not layers and len(nodes) > 2
+                and nodes[-2] is version and nodes[-1]["id"] == "registration"
+                and "registration" in self.clone_objects and isinstance(self.file_parent, FileClonePool)
+                and self.clone_registration and self.overlap_registration):
+            validate_names(nodes, "object")
+            outputs = self._overlap_version(nodes, confirm)
+        else:
+            confirm()
+            outputs = self._compile_objects(nodes, layers)
         if discovery:
             discovery.check_consumed()
         return outputs
+
+    def _overlap_version(self, nodes, confirm):
+        """Hide the UHT data TU and ordinary OBJ lookups under in-flight clones."""
+        from ResolveUeModules import submission_priority
+        version, package = nodes[-2:]
+        pending = {prev.name for prev, _, _ in self.early_clones.pending.values()}
+        ordered = sorted(nodes[:-2], key=lambda n: (n["id"] + ".obj" in pending, submission_priority(self, n)))
+        outputs = {}
+
+        def batch(reader=None):
+            def join():
+                confirm()
+                if reader is not None:
+                    reader.result()
+
+            def compile_one(node):
+                return self.compile(node, None, "obj", before_miss=join)
+
+            outputs.update(self.file_parent.objects(ordered, compile_one, registration=package))
+            join()  # Even if every ordinary OBJ hit the cache.
+
+        def overlap(response, log):
+            # Scans are over. Reuse one freed slot for the two UHT constants.
+            # No other compiler starts until both it and all clones have ended.
+            self.record_log(log)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                reader = pool.submit(self.compile_registration, response, log)
+                batch(reader)
+                self.note(f"package version overlap worker_ms={reader.result():.3f}")
+
+        obj = self.compile(version, None, "obj", overlap=overlap)
+        if not outputs:
+            batch()  # Version cache hit.
+        outputs[version["id"]] = obj
+        return {n["id"]: outputs[n["id"]] for n in nodes}
 
     def _compile_objects(self, nodes, layers):
         if (not getattr(self, "overlap_registration", False) or layers or len(nodes) < 2

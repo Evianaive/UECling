@@ -332,7 +332,7 @@ def read_dependencies(path, directory, regular_files=(), *, missing=None):
             continue
         # Exact matches came from this build's scan below a resolved root.
         # Relative paths, aliases and reparse points still need resolution.
-        paths.add(Path(name) if name in regular_files else (directory / name).resolve())
+        paths.add(_input_path(name) if name in regular_files else (directory / name).resolve())
     return paths
 
 
@@ -853,7 +853,7 @@ class Build:
                 covered_queries(record, token, identity["search"], (), self.lookup_prefixes())
             write_json(index, record)
 
-    def compile(self, node, parent, suffix, action_kind=None, *, overlap=None):
+    def compile(self, node, parent, suffix, action_kind=None, *, overlap=None, before_miss=None):
         source = self.path(node["source"])
         user_includes = [self.path(path) for path in node.get("include_dirs", [])]
         system_includes = [self.path(path) for path in node.get("system_include_dirs", [])]
@@ -916,6 +916,10 @@ class Build:
                 key["typed_file_frontend"] = 1
 
         def compile_action(destination):
+            if before_miss is not None:
+                # A batch may check cache hits while read-only children run.
+                # Join them before entering any module writer or compiler.
+                before_miss()
             output = destination / f'{node["id"]}.{suffix}'
             depfile = destination / "dependencies.d"
             response = destination / "compile.rsp"
@@ -968,6 +972,11 @@ class Build:
                                 # the implicit writer after the other TU jobs.
                                 write_response(response, ordinary + tail)
                                 self.run_worker("--compile-only", response, destination / "retry.log")
+                        elif (overlap is not None and node is getattr(self, "package_version_node", None)
+                              and not module_map and not parent and not clone):
+                            # A standalone data TU has no implicit PCM writer.
+                            write_response(response, ordinary + tail)
+                            overlap(response, destination / "worker.log")
                         else:
                             write_response(response, ordinary + tail)
                             self.run_worker("--compile-only", response, destination / "worker.log")
@@ -981,7 +990,7 @@ class Build:
                     # can list a PCM without listing its original headers. A
                     # cache hit skips header_modules(), so the OBJ must own
                     # those input digests even if its C++ text never changed.
-                    discovered.update(map(Path, module_inputs))
+                    discovered.update(map(_input_path, module_inputs))
                     context = destination / "module-context.json"
                     record = {"arguments": arguments[1:],
                               "pcm": sorted(p for p in module_inputs if p.endswith(".pcm"))}
@@ -1123,7 +1132,7 @@ def compiler_arguments(key):
             *key["arguments"]]
     for kind, option in (("include_dirs", "-I"), ("system_include_dirs", "-isystem")):
         for path in key[kind]:
-            args.extend([option, Path(path).as_posix()])
+            args.extend([option, _input_path(path).as_posix()])
     return args
 
 

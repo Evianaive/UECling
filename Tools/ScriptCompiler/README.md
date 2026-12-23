@@ -294,6 +294,12 @@ On Win64 the overlap budget samples CPU idle time during reflection and availabl
 
 Optional resident UHT support targets the exact Win64 UE 5.9 CL 61469031 assembly and matching C# sources. On first use it builds a private helper in the project cache with the engine's .NET SDK. That step can take several seconds. It never writes to the engine or loads the helper into UE. A separate process keeps parsed native types and makes a new script session for each generation. The first generation per native input set also runs stock UHT and compares every output byte. The stock result wins. Later runs still verify the recorded inputs. Incompatible installations, unsupported manifests, full-target passes and disabled native input caching use the stock path. A script diagnostic is checked in stock UHT and invalidates the session. A comparison failure disables the helper for that tool configuration in the current service.
 
+### Registration work during a warm edit
+
+When a split UHT package has read-only clones in flight, the Editor service can compile the two version constants in `PackageVersion.cpp` on one slot freed by the scans. It checks the ordinary OBJ cache on the build thread, leaving pending objects until last. The first ordinary cache miss waits for all outstanding workers and confirms discovery before any new compiler or PCM writer can start. A version cache hit skips that worker. Even an all-hit batch drains the pending replies. Link order, source checks and debug flags are unchanged. Look for `package version overlap` and `early clones ready` in the compiler log. The worker time can overlap other stages.
+
+The private registration fragments pass UHT's native function array and its compile-time count to `MakeConstArrayView`. This avoids instantiating the generic range overload. Stock UHT output stays intact. The service also reuses parsed path strings across requests. It still checks actual filesystem state, header contents and the UHT receipt.
+
 ### Editor comparison switches
 
 Set these environment variables before starting the Editor. They affect the automatic file-build service. Notebook and manual file-server plans keep their own scheduling.
@@ -335,6 +341,8 @@ The observer records the requesting file and line, expanded include name, chosen
 The trial considers simple two-line `UPROPERTY` declarations in a top-level `Scripts/Name.h`, its unchanged `Name.cpp` and the matching UHT registrar. It preserves the initial scan's order, since bootstrap discovery can resolve missing UE headers later than the fully configured compile. It checks the target, include search inventories, directives, other file contents, PCM inputs, actual header and lookup events, and final compile plan. The candidate must supply the real OBJ. A disagreement discards the plan and triggers one normal build before linking. No provisional scan is published to the disk cache. The linker still examines the new OBJ imports, which can change without an include edit.
 
 Use `compile discovery verify` for comparisons and `compile discovery confirmed` together with `early clone accepted` for a trial hit. Measure the whole edit. Module preparation overlaps the compilation, so `scan_wall_ms` alone cannot predict the reduction in user wait time.
+
+Clang invokes `PPCallbacks` on the child compiling the real translation unit. For example, with `#define H "GameFramework/Actor.h"` followed by `#include H`, `InclusionDirective` sees the expanded name and the winning path. Check `imported` before treating the suggested module as an import. An inactive `#if 0` include produces no request. A failed `__has_include` can matter even when the compile succeeds. The callbacks do not replay preprocessing inside a previously built PCM or supply missing options before a first compile. Use the compiler dependency file for the consumed PCM set and the object imports for link decisions.
 
 ### Warm Worker and on-disk checkpoints
 

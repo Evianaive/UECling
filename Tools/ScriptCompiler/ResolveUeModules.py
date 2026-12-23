@@ -67,6 +67,9 @@ class ModuleIndex:
         self.target = target
         self.modules = target["Modules"]
         self.scan_reports = OrderedDict()
+        # A public include root can recur in every TU. Cache only lexical
+        # Path parsing, never the directory check or its resolution.
+        self._include_path = lru_cache(maxsize=4096)(Path)
         self.generated = {}
         self.headers = {}
         for entry in manifest["Modules"]:
@@ -274,7 +277,7 @@ class ModuleIndex:
     def expand(self, node, names, *, native_search=None, cache=None):
         args = node.setdefault("arguments", [])
         defined = {arg[2:].split("=")[0] for arg in args if arg.startswith(("-D", "-U"))}
-        paths = {Path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
+        paths = {self._include_path(p) for key in ("include_dirs", "system_include_dirs") for p in node.get(key, [])}
         for name in self.compile_modules(names):
             module = self.modules[name]
             roots = list(module["PublicIncludePaths"])
@@ -283,7 +286,7 @@ class ModuleIndex:
             for key, values in (("include_dirs", roots),
                                 ("system_include_dirs", module.get("PublicSystemIncludePaths", []))):
                 for value in values:
-                    path = Path(value)
+                    path = self._include_path(value)
                     if path in paths:
                         continue
                     # Only skip is_dir() for a canonical root whose directory

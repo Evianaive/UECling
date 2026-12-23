@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 from threading import Event, get_ident
@@ -159,6 +160,18 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_{name}{{ TEXT("/Script/
             self.assertIn("CheckClass<ACharacter>", old)
             self.assertNotIn("UEClingPackageVersion_Scripts", old)
 
+    def test_only_the_known_uht_native_array_uses_the_pointer_count_overload(self):
+        call = "FNativeFunctionRegistrar::RegisterFunctions(Class, \t\tMakeConstArrayView(UHT_STATICS::Funcs));"
+        body = ("#define UHT_STATICS Z_Construct_UClass_AHero_Statics\n"
+                "\tstatic constexpr UE::CodeGen::FClassNativeFunction Funcs[] = {\n\t};\n"
+                '\tconst char* Annotation = "' + call + '";\n'
+                "\t" + call + "\n#undef UHT_STATICS\n")
+        spelling = "MakeConstArrayView(UHT_STATICS::Funcs, UE_ARRAY_COUNT(UHT_STATICS::Funcs))"
+        changed = body.replace("\t" + call, "\t" + call.replace("MakeConstArrayView(UHT_STATICS::Funcs)", spelling))
+        unknown = body.replace("FClassNativeFunction", "OtherTable")
+        self.assertEqual(NativeUht._native_function_views(body + unknown + body + call),
+                         changed + unknown + changed + call)
+
     def test_split_preserves_package_order_private_tables_and_unchanged_sibling(self):
         cls = self.root / "Character.h"
         cls.write_text("UCLASS() class ACharacter : public AActor {};", encoding="utf-8")
@@ -182,6 +195,8 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Character{ TEXT("/Scrip
         self.assertIn("UEClingTable_ScriptStructInfo_1()", source)
         self.assertNotIn("Z_Construct_UClass_ACharacter_Statics::Funcs", source)
         self.assertIn("Z_Construct_UClass_ACharacter_Statics::Funcs", pieces[0])
+        self.assertIn("UE_ARRAY_COUNT(Z_Construct_UClass_ACharacter_Statics::Funcs)", pieces[0])
+        self.assertNotIn("UE_ARRAY_COUNT(Z_CompiledInDeferFile_FID_Test_Statics::ScriptStructInfo)", pieces[1])
         self.assertIn("Z_CompiledInDeferFile_FID_Test_Statics::ScriptStructInfo", pieces[1])
         self.assertEqual(source.count("UEClingSelectSessionPackage("), 1)
         self.assertIn("    UEClingRegisterFile_0();\n    UEClingRegisterFile_1();", source)
@@ -437,6 +452,73 @@ class BuildOwnershipTests(unittest.TestCase):
         editor.overlap_registration = True
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             editor.objects([dict(id="Registration"), dict(id="registration", header_module_map="a")], {})
+
+    def test_version_worker_and_hits_finish_before_any_new_obj_compiler(self):
+        for case in ("edit", "other-miss", "all-hit", "version-hit", "version-error", "retry"):
+            with self.subTest(case=case), TypedBuildService.FileClonePool(2) as pool:
+                main, started, release, finished = get_ident(), Event(), Event(), Event()
+                editor = TypedBuildService.EditorBuild.__new__(TypedBuildService.EditorBuild)
+                editor.file_parent = pool
+                editor.clone_registration = editor.overlap_registration = True
+                editor.clone_objects = {"A", "B", "registration"}
+                editor.note = editor.record_log = lambda _: None
+                nodes = [dict(id=k) for k in ("A", "B", "registration-version", "registration")]
+                editor.package_version_node = nodes[-2]
+                calls = []
+
+                def confirm(_):
+                    calls.append("check")
+                    if case == "retry":
+                        raise TypedBuildService.RetryDiscovery("receipt")
+
+                editor.early_clones = SimpleNamespace(
+                    pending={0: (SimpleNamespace(name="A.obj"), {}, None)},
+                    drain=lambda _: calls.append("drain"),
+                    discovery=SimpleNamespace(check=confirm, check_consumed=lambda: calls.append("consumed")))
+
+                def worker(response, log):
+                    self.assertNotEqual(main, get_ident())
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                    finished.set()
+                    if case == "version-error":
+                        raise ValueError("data compiler")
+                    return 1.
+
+                def compile_unit(node, parent, suffix, *, overlap=None, before_miss=None):
+                    self.assertEqual(main, get_ident())
+                    name = node["id"]
+                    if node is editor.package_version_node:
+                        if case != "version-hit":
+                            overlap("data.rsp", "data.log")
+                    else:
+                        calls.append(name)
+                        if name == "registration" and case != "version-hit":
+                            self.assertTrue(started.wait(5))
+                            release.set()
+                        if name == ("B" if case == "other-miss" else "A") and case != "all-hit":
+                            before_miss()
+                            self.assertIn("check", calls)
+                            self.assertTrue(finished.is_set() or case == "version-hit")
+                            calls.append("compile")
+                    return name + ".obj"
+
+                editor.compile, editor.compile_registration = compile_unit, worker
+                if case in ("version-error", "retry"):
+                    error = ValueError if case == "version-error" else TypedBuildService.RetryDiscovery
+                    with self.assertRaises(error):
+                        editor.objects(nodes, {})
+                    self.assertNotIn("compile", calls)
+                    self.assertNotIn("consumed", calls)
+                    self.assertTrue(finished.is_set())
+                else:
+                    self.assertEqual(list(editor.objects(nodes, {})), [n["id"] for n in nodes])
+                    self.assertEqual(calls[-1], "consumed")
+                    self.assertEqual(calls.count("compile"), int(case != "all-hit"))
+                self.assertEqual(calls[:2], ["registration", "B"])
+                self.assertEqual(calls.count("drain"), 1)
+                self.assertEqual(calls.count("check"), 1)
+                self.assertIsNone(pool.fill)
 
     def test_registration_missing_pcm_retries_but_a_cpp_error_propagates(self):
         nodes = [dict(id="Body"), dict(id="registration", header_module_map="a")]
