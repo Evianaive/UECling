@@ -248,6 +248,11 @@ FString FClingScriptDocument::AppendMethod(const FString& Signature) const
 	return Text.Left(InsertAt) + TEXT("\n") + ClingScriptDeclaration::MethodText(Signature, Body) + Text.Mid(InsertAt);
 }
 
+FString FClingScriptDocument::DefaultMethodBody(const FClingMethodSignature& Signature)
+{
+	return Signature.HasReturn() ? TEXT("\t\treturn {};") : TEXT("\t\t");
+}
+
 FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMethodSignature& Signature) const
 {
 	// The form completes imports while editing. The compiler only sees
@@ -275,7 +280,7 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 	if (Text.Contains(TEXT("\r\n"))) Macro.ReplaceInline(TEXT("\n"), TEXT("\r\n"));
 	if (!Member)
 	{
-		const FString Body = Signature.HasReturn() ? TEXT("\t\treturn {};") : TEXT("\t\t");
+		const FString Body = DefaultMethodBody(Signature);
 		const FString Method = TEXT("\n\t") + Macro + TEXT("\n\t") + Signature.Declaration() + TEXT("\n\t{\n") + Body + TEXT("\n\t}\n");
 		return Prefix + Text.Left(InsertAt) + Method + Text.Mid(InsertAt);
 	}

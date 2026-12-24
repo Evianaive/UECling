@@ -41,6 +41,7 @@ struct FClingScriptDocument
 	FString Replace(const FMember& Member, const FString& NewContent) const;
 	FString AppendField(const FString& Type, const FString& Name) const;
 	FString AppendMethod(const FString& Signature) const;
+	static FString DefaultMethodBody(const FClingMethodSignature& Signature);
 	FString WriteMethod(const FMember* Member, const FClingMethodSignature& Signature) const;
 	bool HasSignatureComments(const FMember& Member) const;
 	FString ReplaceSignature(const FMember& Member, const FString& Signature) const;

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "ClingMethodSignature.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Widgets/SCompoundWidget.h"
 
+class SBox;
 class SEditableTextBox;
 class SVerticalBox;
 class FClingSignatureGraph;
@@ -14,6 +16,9 @@ class SClingMethodForm : public SCompoundWidget
 public:
 	SLATE_BEGIN_ARGS(SClingMethodForm) {}
 		SLATE_ARGUMENT(const FClingMethodSignature*, Method)
+		SLATE_ARGUMENT(FString, Body)
+		SLATE_EVENT(SClingCodeEditor::FBuildContext, BuildContext)
+		SLATE_EVENT(FOnTextChanged, OnBodyChanged)
 		SLATE_ARGUMENT(bool, LockName)
 		SLATE_EVENT(FOnClicked, OnApply)
 		SLATE_EVENT(FOnClicked, OnCancel)
@@ -21,6 +26,9 @@ public:
 
 	void Construct(const FArguments& Args);
 	bool TryRead(FClingMethodSignature& Method, FString& Error) const;
+	TOptional<FString> EditedBody() const;
+	static TSharedRef<SWidget> FrameBody(TAttribute<FText> Signature, TSharedRef<SWidget> Editor,
+		TSharedPtr<SWidget> Action = nullptr);
 	TSharedPtr<SEditableTextBox> NameBox;
 	static TSharedRef<SWidget> FieldPicker(TSharedPtr<FClingMethodParameter> Row);
 
@@ -34,6 +42,13 @@ public:
 
 private:
 	friend class FClingMethodKindsViewTest;
+	friend class FClingScriptSignatureViewTest;
+	TSharedPtr<SBox> BodySlot;
+	TSharedPtr<SClingCodeEditor> BodyEditor;
+	SClingCodeEditor::FBuildContext BuildContext;
+	FOnTextChanged OnBodyChanged;
+	TOptional<FString> OriginalBody;
+	FString InitialBuffer;
 	TSharedPtr<FClingSignatureGraph> Model;
 	TSharedPtr<SVerticalBox> Rows;
 	TSharedPtr<SVerticalBox> ParameterRows;
@@ -49,6 +64,7 @@ private:
 	TSharedRef<SWidget> MetadataRow(TSharedPtr<FClingFunctionMeta> Item, TSharedPtr<FUserPinInfo> Pin = nullptr);
 	TSharedRef<SWidget> PrecisionPicker(TSharedPtr<FUserPinInfo> Pin, bool bMapValue);
 	void AddMetadata(FClingFunctionMeta Item);
-	FText Preview() const;
+	void SelectPage(int32 Value);
+	FText Preview(bool bMacro) const;
 	TSharedRef<SWidget> MetadataPanel();
 };

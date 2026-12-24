@@ -1,8 +1,10 @@
 #include "Asset/SClingMethodForm.h"
 
 #include "Asset/ClingFunctionMetadata.h"
+#include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingSignatureGraph.h"
+#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "EdGraphSchema_K2.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "K2Node_FunctionEntry.h"
@@ -53,6 +55,9 @@ void SClingMethodForm::Construct(const FArguments& Args)
 	FClingMethodSignature Initial;
 	if (Args._Method) Initial = *Args._Method;
 	else Initial.Type = TEXT("void");
+	if (Args._Method) OriginalBody = Args._Body;
+	BuildContext = Args._BuildContext;
+	OnBodyChanged = Args._OnBodyChanged;
 	bAuthorityOnly = Initial.bAuthorityOnly;
 	bCosmetic = Initial.bCosmetic;
 	for (const auto& Item : Initial.Metadata)
@@ -83,12 +88,12 @@ void SClingMethodForm::Construct(const FArguments& Args)
 			[
 				SNew(SSegmentedControl<int32>)
 				.Value_Lambda([this] { return Page; })
-				.OnValueChanged_Lambda([this](int32 Value) { Page = Value; if (Page == 3) RebuildParameters(); })
+				.OnValueChanged(this, &SClingMethodForm::SelectPage)
 				.UniformPadding(FMargin(10, 4))
 				+ SSegmentedControl<int32>::Slot(0).Text(LOCTEXT("Details", "Signature"))
 				+ SSegmentedControl<int32>::Slot(3).Text(LOCTEXT("Parameters", "Parameters & precision"))
 				+ SSegmentedControl<int32>::Slot(1).Text(LOCTEXT("Metadata", "Metadata"))
-				+ SSegmentedControl<int32>::Slot(2).Text(LOCTEXT("Preview", "C++ preview"))
+				+ SSegmentedControl<int32>::Slot(2).Text(LOCTEXT("Body", "C++ body"))
 			]
 			+ SVerticalBox::Slot().FillHeight(1)
 			[
@@ -126,9 +131,18 @@ void SClingMethodForm::Construct(const FArguments& Args)
 				+ SWidgetSwitcher::Slot()[MetadataPanel()]
 				+ SWidgetSwitcher::Slot()
 				[
-					SNew(SScrollBox)
-					+ SScrollBox::Slot().Padding(10)
-					[SNew(STextBlock).AutoWrapText(true).Font(FAppStyle::GetFontStyle("MonoFont")).Text(this, &SClingMethodForm::Preview)]
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight()
+					[
+						SNew(SBox).MaxDesiredHeight(88)
+						[
+							SNew(SScrollBox)
+							+ SScrollBox::Slot().Padding(10, 4)
+							[SNew(STextBlock).AutoWrapText(true).Font(FCoreStyle::GetDefaultFontStyle("Mono", 9))
+								.ColorAndOpacity(FSlateColor::UseSubduedForeground()).Text(this, &SClingMethodForm::Preview, true)]
+						]
+					]
+					+ SVerticalBox::Slot().FillHeight(1)[SAssignNew(BodySlot, SBox)]
 				]
 				+ SWidgetSwitcher::Slot()
 				[
@@ -419,12 +433,80 @@ bool SClingMethodForm::TryRead(FClingMethodSignature& Method, FString& Error) co
 	return ClingFunctionMetadata::Validate(Method, Error);
 }
 
-FText SClingMethodForm::Preview() const
+// These two lines never enter the editable buffer, undo stack, or source offsets.
+TSharedRef<SWidget> SClingMethodForm::FrameBody(TAttribute<FText> Signature, TSharedRef<SWidget> Editor,
+	TSharedPtr<SWidget> Action)
+{
+	const auto Font = FCoreStyle::GetDefaultFontStyle("Mono", 10);
+	const auto* Background = FAppStyle::GetBrush("ToolPanel.DarkGroupBorder");
+	return SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder).BorderImage(Background).Padding(36, 6, 10, 6)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+				[
+					SNew(SBox).MaxDesiredHeight(120)
+					[
+						SNew(SMultiLineEditableText).IsReadOnly(true).AutoWrapText(true).Font(Font)
+						.Marshaller(FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument())
+						.Text_Lambda([Signature] { return FText::FromString(Signature.Get().ToString() + TEXT(" {")); })
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+				[Action ? Action.ToSharedRef() : SNullWidget::NullWidget]
+			]
+		]
+		+ SVerticalBox::Slot().FillHeight(1)[Editor]
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder).BorderImage(Background).Padding(36, 6, 10, 6)
+			[SNew(STextBlock).Font(Font).Text(INVTEXT("}"))]
+		];
+}
+
+void SClingMethodForm::SelectPage(int32 Value)
+{
+	Page = Value;
+	if (Page == 3) RebuildParameters();
+	if (Page != 2) return;
+
+	// Open the provider only when needed. Keep a local buffer until Apply.
+	// A return pin can change the suggested stub, never replace authored text.
+	FClingMethodSignature Method;
+	FString Error;
+	TryRead(Method, Error);
+	const FString Suggested = OriginalBody.IsSet() ? OriginalBody.GetValue() : FClingScriptDocument::DefaultMethodBody(Method);
+	if (BodyEditor)
+	{
+		if (!OriginalBody.IsSet() && !EditedBody().IsSet() && Suggested != InitialBuffer)
+		{
+			BodyEditor->SetText(FText::FromString(Suggested));
+			InitialBuffer = BodyEditor->GetText().ToString();
+		}
+		return;
+	}
+	SAssignNew(BodyEditor, SClingCodeEditor).Text(FText::FromString(Suggested))
+		.BuildContext(BuildContext).OnTextChanged(OnBodyChanged);
+	InitialBuffer = BodyEditor->GetText().ToString();
+	BodySlot->SetContent(FrameBody(TAttribute<FText>::CreateSP(this, &SClingMethodForm::Preview, false), BodyEditor.ToSharedRef()));
+}
+
+TOptional<FString> SClingMethodForm::EditedBody() const
+{
+	if (!BodyEditor) return {};
+	const FString Current = BodyEditor->GetText().ToString();
+	if (Current.Equals(InitialBuffer, ESearchCase::CaseSensitive)) return {};
+	return Current;
+}
+
+FText SClingMethodForm::Preview(bool bMacro) const
 {
 	FClingMethodSignature Method;
 	FString Error;
-	if (!TryRead(Method, Error)) return FText::FromString(Error);
-	return FText::FromString(Method.FunctionMacro(true) + TEXT("\n") + Method.Declaration());
+	if (!TryRead(Method, Error)) return bMacro ? FText::FromString(Error) : INVTEXT("/* ... */");
+	return FText::FromString(bMacro ? Method.FunctionMacro(true) : Method.Declaration());
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

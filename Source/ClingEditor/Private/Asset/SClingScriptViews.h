@@ -48,6 +48,7 @@ private:
 	void ShowSelection();
 	TSharedRef<SWidget> MakeDefaultValue(const FClingScriptDocument::FMember& Field);
 	void OnCodeChanged(const FText& Text);
+	void OnFormBodyChanged(const FText& Text);
 	void UpdateSearch(const FText& Text);
 	void JumpTo(int32 LineIndex, int32 Column);
 	void Collect(FGraphActionListBuilderBase& Actions);

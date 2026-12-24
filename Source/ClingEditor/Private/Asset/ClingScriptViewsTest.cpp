@@ -517,7 +517,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	Form->Page = 1;
 	Form->AddMetadata({TEXT("AdvancedDisplay"), TEXT("Extra")});
 	if (!Shot(TEXT("Metadata.png"))) return false;
-	Form->Page = 2;
+	Form->SelectPage(2);
 	if (!Shot(TEXT("Declaration.png"))) return false;
 	Form->AddMetadata({TEXT("tag"), TEXT("duplicate")});
 	V->AddMember();
@@ -605,10 +605,18 @@ bool FClingScriptSignatureViewTest::RunTest(const FString&)
 	Form->MoveParameter(1, -1);
 	Form->AddParameter({TEXT("bool"), TEXT("Discarded")});
 	Form->RemoveParameter(2);
+	const FString Body = TEXT("\t\t// Damage uses the active multiplier.\n\t\treturn Base * Multiplier;");
+	Form->SelectPage(2);
+	if (!TestTrue(TEXT("New body page offers only the generated stub"), Form->BodyEditor &&
+		Form->BodyEditor->GetText().ToString() == TEXT("\t\treturn {};"))) return false;
+	Form->BodyEditor->SetText(FText::FromString(Body));
+	Form->SelectPage(0);
+	Form->SelectPage(2);
+	if (!TestTrue(TEXT("Switching tabs preserves a private body buffer"), !BP->bHasMethodDraft &&
+		Form->BodyEditor->GetText().ToString() == Body)) return false;
 	Views->AddMember();
 	if (!TestTrue(TEXT("Applied function to draft"), !Views->MethodForm && Views->Code && Views->Selected == TEXT("CalculateDamage"))) return false;
-	const FString Body = TEXT("\t\t// Damage uses the active multiplier.\n\t\treturn Base * Multiplier;");
-	Views->Code->SetText(FText::FromString(Body));
+	TestEqual(TEXT("Only the body reaches the member editor"), Views->Code->GetText().ToString(), Body);
 	Views->SwitchTo(EView::Text);
 	const FString Original = BP->MethodDraft;
 	TestTrue(TEXT("Source matches preview"), Original.Contains(TEXT("double CalculateDamage(double Base, float Multiplier = 1.5f)")));
@@ -619,13 +627,31 @@ bool FClingScriptSignatureViewTest::RunTest(const FString&)
 	FString Screens;
 	const bool bScreen = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens);
 	if (bScreen) TestTrue(TEXT("Signature editor screenshot"), ClingViewTest::Capture(Views.ToSharedRef(), Screens, TEXT("EditSignature.png")));
+	Views->MethodForm->SelectPage(2);
+	const FString Preview = Views->MethodForm->Preview(false).ToString();
+	TestTrue(TEXT("Body header shows unapplied parameters and defaults"),
+		Preview.Contains(TEXT("double CalculateDamage(double Base, float Multiplier = 1.5f, int32 Bonus = 0)")));
+	FString Before, After;
+	Views->BuildContext(Before, After);
+	TestTrue(TEXT("Completion sees the proposed signature once"), Before.Contains(Preview) &&
+		!Before.Contains(Body) && After.TrimStart().StartsWith(TEXT("}")));
+	Views->MethodForm->BodyEditor->SetText(INVTEXT("return 99;"));
 	Views->CancelSignature();
 	TestEqual(TEXT("Cancel made no edits"), BP->MethodDraft, Original);
 	Views->EditSignature(false);
 	Views->MethodForm->AddParameter({TEXT("int32"), TEXT("Bonus"), EClingParameterMode::Value, TEXT("0")});
+	Views->MethodForm->SelectPage(2);
+	if (!TestEqual(TEXT("Reopen keeps the original body"), Views->MethodForm->BodyEditor->GetText().ToString(), Body)) return false;
+	Views->MethodForm->BodyEditor->SetText(INVTEXT("return 0; } void Other() {"));
 	Views->AddMember();
-	if (!TestTrue(TEXT("Body preserved by signature edit"), Views->Code && Views->Code->GetText().ToString() == Body)) return false;
-	Views->Code->SetText(FText::FromString(Body.Replace(TEXT("Multiplier;"), TEXT("Multiplier + Bonus;"))));
+	if (!TestTrue(TEXT("Body cannot escape its function"), Views->bError && Views->MethodForm && BP->MethodDraft == Original)) return false;
+	const FString EditedBody = Body.Replace(TEXT("Multiplier;"), TEXT("Multiplier + Bonus;"));
+	Views->MethodForm->BodyEditor->SetText(FText::FromString(EditedBody));
+	TestFalse(TEXT("Editing clears the previous body validation error"), Views->bError);
+	if (bScreen) TestTrue(TEXT("Body page screenshot"), ClingViewTest::Capture(Views.ToSharedRef(), Screens, TEXT("EditBody.png")));
+	Views->AddMember();
+	if (!TestTrue(TEXT("Body and pins applied together"), !Views->MethodForm && Views->Code &&
+		Views->Code->GetText().ToString() == EditedBody && BP->MethodDraft.Contains(Preview))) return false;
 	Views->Compile();
 	if (Views->bError)
 	{

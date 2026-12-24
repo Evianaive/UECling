@@ -345,6 +345,22 @@ void SClingScriptViews::BuildContext(FString& Before, FString& After) const
 	Before = ScriptAnalysisPrelude(*Asset);
 	if (View == EView::Members)
 	{
+		if (MethodForm)
+		{
+			// Let completion see the proposed parameters without changing the asset.
+			FClingMethodSignature Signature;
+			FClingScriptDocument Preview;
+			FString Error;
+			if (!MethodForm->TryRead(Signature, Error) || !ClingScriptMethodEditor::IsMemberName(Signature.Name)) return;
+			const FString Proposed = Doc.WriteMethod(bNewMethod ? nullptr : Doc.Find(Selected), Signature);
+			if (!FClingScriptDocument::Parse(*Asset, Proposed, Preview, Error)) return;
+			if (const auto* Method = Preview.Find(Signature.Name); Method && Method->bMethod)
+			{
+				Before += Proposed.Left(Method->Begin);
+				After = Proposed.Mid(Method->End);
+			}
+			return;
+		}
 		const auto* M = Doc.Find(Selected);
 		if (!M || !M->bMethod) return;
 		Before += Doc.Text.Left(M->Begin);
@@ -551,11 +567,16 @@ void SClingScriptViews::ShowSelection()
 	TSharedPtr<SWidget> Editor;
 	if (M->bMethod)
 	{
-		Editor = SAssignNew(Code, SClingCodeEditor)
+		SAssignNew(Code, SClingCodeEditor)
 			.DocumentKey(Asset->GetPathName())
 			.BuildContext(this, &SClingScriptViews::BuildContext)
 			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
 			.Text(Value).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
+		Right->SetContent(SClingMethodForm::FrameBody(FText::FromString(M->Signature()), Code.ToSharedRef(),
+			SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
+			.IsEnabled(this, &SClingScriptViews::CanEdit)
+			.OnClicked(this, &SClingScriptViews::EditSignature, false)));
+		return;
 	}
 	else
 	{
@@ -586,16 +607,7 @@ void SClingScriptViews::ShowSelection()
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(12, 9)
 		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-			[SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold")).AutoWrapText(true).Text(FText::FromString(M->Signature()))]
-			+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
-			[
-				SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
-				.Visibility(M->bMethod ? EVisibility::Visible : EVisibility::Collapsed)
-				.IsEnabled(this, &SClingScriptViews::CanEdit)
-				.OnClicked(this, &SClingScriptViews::EditSignature, false)
-			]
+			SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold")).AutoWrapText(true).Text(FText::FromString(M->Signature()))
 		]
 		+ SVerticalBox::Slot().FillHeight(1)
 		[Editor.ToSharedRef()]);
@@ -676,6 +688,11 @@ void SClingScriptViews::OnCodeChanged(const FText& Text)
 	SetStatus(LOCTEXT("Changed", "Source changed. Compile to apply the draft."));
 }
 
+void SClingScriptViews::OnFormBodyChanged(const FText&)
+{
+	if (MethodForm && bError) SetStatus(LOCTEXT("FormChanged", "Body edited. Apply to update the draft."));
+}
+
 FReply SClingScriptViews::EditSignature(bool bNew)
 {
 	if (!CanEdit() || !ReadDraft() || !Right || MethodForm) return FReply::Handled();
@@ -708,6 +725,9 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 	Right->SetContent(
 		SAssignNew(MethodForm, SClingMethodForm)
 		.Method(Member)
+		.Body(Member ? Doc.Content(*Member) : FString())
+		.BuildContext(this, &SClingScriptViews::BuildContext)
+		.OnBodyChanged(this, &SClingScriptViews::OnFormBodyChanged)
 		.LockName(Member && Asset->FunctionGraphs.ContainsByPredicate([Member](const UEdGraph* Graph)
 		{
 			return Graph && Graph->GetFName() == FName(*Member->Name);
@@ -715,7 +735,7 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 		.OnApply(this, &SClingScriptViews::AddMember)
 		.OnCancel(this, &SClingScriptViews::CancelSignature));
 	NewName = MethodForm->NameBox;
-	SetStatus(LOCTEXT("SignatureTip", "Apply the signature or cancel to return to the method body."));
+	SetStatus(LOCTEXT("SignatureTip", "Apply updates the signature and body together. Cancel discards both."));
 	return FReply::Handled().SetUserFocus(NewName.ToSharedRef(), EFocusCause::SetDirectly);
 }
 
@@ -813,6 +833,26 @@ FReply SClingScriptViews::AddMember()
 	{
 		SetStatus(LOCTEXT("InvalidForm", "Enter one type per row and edit the function body in the code editor."), true);
 		return FReply::Handled();
+	}
+	if (MethodForm)
+	{
+		if (const auto Body = MethodForm->EditedBody(); Body.IsSet())
+		{
+			// Validate the declaration first. The body must remain inside its own
+			// braces, even if pasted code introduces another method.
+			Updated = Candidate.Replace(*Result, Body.GetValue());
+			if (!FClingScriptDocument::Parse(*Asset, Updated, Candidate, Error))
+			{
+				SetStatus(FText::FromString(Error), true);
+				return FReply::Handled();
+			}
+			Result = Candidate.Find(Name);
+			if (!Result || !Result->bMethod || !Candidate.Content(*Result).Equals(Body.GetValue(), ESearchCase::CaseSensitive))
+			{
+				SetStatus(LOCTEXT("InvalidBody", "Enter only the code inside this function's braces."), true);
+				return FReply::Handled();
+			}
+		}
 	}
 	if (Updated.Equals(FClingScriptDocument::Read(*Asset), ESearchCase::CaseSensitive)) return CancelSignature();
 	Updated = Candidate.WithTypeIncludes(*Result);

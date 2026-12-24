@@ -8,8 +8,8 @@
 
 1. 在内容浏览器新建 **Cling Script Blueprint**。从 UE 父类选择器选择可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
 2. 在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
-3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**，在 **C++ preview** 确认声明，点 **Apply**。
-4. 在右侧输入 `return (Base - Score) * Multiplier;`。成员视图只填写函数体。点 **Compile C++** 或按 **F7**，成功后保存资产。
+3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**。
+4. 进入第四页 **C++ body**。顶部显示当前签名和左花括号，底部显示右花括号。只把中间的默认实现换成 `return (Base - Score) * Multiplier;`，点 **Apply**。再点 **Compile C++** 或按 **F7**，成功后保存资产。
 5. 在普通蓝图中引用这个实例，调用 `Scale`。只接 `Base = 12` 时应得到 `6`。也可从这个脚本创建普通蓝图子类，覆盖子类默认值或修改实例属性。
 
 切换到 **C++ Source** 可看到同一份声明。例如下面的 Actor 脚本包含一个纯函数和一个有两个输出参数的普通方法。
@@ -115,7 +115,8 @@ double AddScore(
 - `Flag` 表示只写键名，例如 `MyFlag`。不勾选时写键值，例如 `MyValue="1,2=3"`。空字符串与标志分开处理。值中的引号、反斜杠及换行会在声明中转义。
 - `AdvancedDisplay` 可用参数名列表或数目。`DefaultToSelf`、`WorldContext`、`AutoCreateRefTerm` 等需要匹配的参数名和类型。`CallInEditor` 只接受没有参数和返回值的函数。自定义键会写进生成的 `UFunction`，具体行为取决于读取该键的 UE 模块或插件。
 - 重复键、与 K2 输入默认值重名的键、无效引脚名和冲突的标记会提示修正。`Latent`、`CustomThunk`、`BlueprintThreadSafe` 等会改变调用约定或执行线程，不能通过填写元数据开启。
-- **C++ preview** 显示准备写入的声明。**Apply** 更新草稿，**Compile C++** 通过后才更新反射信息。只改元数据时保留现有图、节点和图标识。
+- **C++ body** 显示准备写入的宏、完整签名和函数体。切换到其他页调整参数再回来，已输入的正文保留。**Apply** 把签名和正文一起写入草稿，**Cancel** 放弃这次表单中的修改。已有代码里的参数名要自行更新。**Compile C++** 通过后才更新反射信息。
+- 直接在 **Members** 选择已有函数，就能在只读首尾之间修改正文。这里沿用即时草稿，不需要再次点 **Apply**。行号从正文第一行开始。需要完整修改声明、注释或普通 C++ 方法时用 **C++ Source**。旧预览包 `2026.12.24.1` 的第四页仍叫 **C++ preview**，只能预览声明。
 
 ### C++ 方法的范围
 
