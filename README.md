@@ -17,12 +17,21 @@
 
 ## 先运行一个脚本
 
-准备能正常构建的 C++ 工程。从[脚本资产集成预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224)下载 `UECling-UE5.9-Win64.zip`，其中包含插件源码和配套工具。已有该标签的源码时，只需将同一版的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
+准备能正常构建的 C++ 工程。从[脚本资产集成预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)下载 `UECling-UE5.9-Win64.zip`，其中包含插件源码和配套工具。已有该标签的源码时，只需将同一版的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
 
 1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。
 3. 在内容浏览器的 **Miscellaneous** 中创建 **UECling Typed Script**，双击打开。若尚无脚本，选 **Create UObject Draft** 或 **Create Actor Draft**，检查头文件和实现文件，再点 **Save and Build**。草稿保存时才会写入项目的 `Scripts` 目录。
 4. 状态变为 **Active** 后，修改示例的 `Compute` 函数体，按 Ctrl+S 或 F7。用蓝图或反射调用同一对象，观察返回值。编译出错时可点诊断跳回源码，已有成功版本继续工作。
+
+### 什么时候需要等编译
+
+- **安装插件**。源码包需要先构建一次工程的 Editor 目标，生成 UE 可以加载的插件模块，并导出本项目的头文件、宏和模块信息。安装包已带编译工具，无需自行构建 LLVM。
+- **还没有脚本**。默认启动不会创建 `Scripts/`，也不会预先生成脚本 PCM 或控制台 PCH。可先编辑关卡、创建草稿。打开一个空的 Notebook 也无需执行单元格。
+- **保存第一个脚本**。在 UE 中点 **Save and Build**，或直接用 IDE 在 `Scripts/` 里添加反射头。例如 `Health.h` 需要包含 `#include "Health.generated.h"`。自动模式会发现刚创建的目录。编译服务在后台按需准备 UE 头模块，期间可以继续编辑和保存。旧任务会收尾，只应用最新一次构建成功的结果。查看 **Script Build Status**，等 **Active** 再引用新类型。单独添加普通辅助头和实现文件不会启动第一个反射包。
+- **再次打开已有项目**。有有效的脚本快照时优先恢复类型，随后在后台检查并准备下次编译。只切换 `DefaultEngine.ini` 中的 `EditorStartupMap` 或 `GameDefaultMap` 不会使快照失效。如果启动地图等资产依赖脚本类且没有有效快照，加载该资产要等类型注册完成。
+
+如果首次构建 Editor 目标时，UBT 日志中的 `[Adaptive Build]` 列出了几乎所有插件源码，且项目支持 Unity Build，可以在该次构建命令上试用 `-DisableAdaptiveUnity`。它允许 UBT 合并原本因工作集判定而单独编译的源文件，会影响整个目标。无需修改引擎或全局配置。脚本保存时由独立 Worker 编译，和此开关无关。
 
 脚本使用普通 C++ 头文件、实现文件和模板。引入 `#include "Blueprint/UserWidget.h"` 等原生头时，插件根据工程目标导出和实际包含关系查找可见模块、头文件与导入库。自动发现模式下无需单独编写脚本 Build.cs、模块列表或逐函数绑定。已有 `Config/UEClingTypedScripts.json` 的项目优先使用手写配置。
 
@@ -36,7 +45,9 @@
 UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->GetName());
 ```
 
-插件从工程生成的公共类型索引中找到 `Blueprint/UserWidget.h`。按 Tab 可以先展开 `#include`，直接按 Enter 会把完整代码提交给 Worker，历史记录保留当时的输入。用 `.r` 重置这个会话。Notebook 有自己的变量和函数。该功能无需 UECppEditor。
+插件从工程生成的公共类型索引中找到 `Blueprint/UserWidget.h`。按 Tab 可以先展开 `#include`。按 Enter 后命令按提交顺序在后台编译，依次回到 UE 游戏线程执行。可以继续输入，执行耗时的 C++ 仍会占用游戏线程。用 `.r` 重置会话、取消排队和还没开始执行的命令。已开始的编译可能需要收尾，已经执行的操作不会撤销。Notebook 有自己的变量和函数。该功能无需 UECppEditor。
+
+首次执行时，默认控制台和外部 Worker Notebook 优先尝试复用已就绪的文件脚本环境。如果它没有覆盖所需的编辑器模块，或者项目还没有脚本，则单独准备默认 PCH。再次打开工程时，若生成的头文件、宏和编译参数内容未变，且工具与 PCH 的记录仍匹配，可以跳过重复生成。
 
 编辑器设置中的 **Console Auto Include** 默认开启。它识别公开的 UHT 类型和部分常用的 Core、Slate 类型，例如 `FPaths` 和 `FSlateApplication`。没有唯一匹配、没有索引或涉及条件编译时，请手动指定头文件。头文件可见与当前会话能够链接对应模块是两个条件。使用当前脚本环境或默认 PCH 时，可用的模块可能不同。
 

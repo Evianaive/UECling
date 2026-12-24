@@ -16,6 +16,16 @@ Match each ownership convention. Pair `new[]` with `delete[]`, keep custom alloc
 
 For the native regression tests, set `UECLING_TEST_WORKER`, `UECLING_TEST_CLONE_WORKER` and `UECLING_TEST_MEMORY_LINK` to the three matching tool binaries. Run `python -m unittest discover -s Tools/ScriptCompiler/tests` from the plugin root.
 
+The UE 5.9 Script Assets preview's file clone worker also supports the include trace and PCM companion tests. Set `UECLING_TEST_TRACE_WORKER` and `UECLING_TEST_PCM_WORKER` to the same executable as `UECLING_TEST_CLONE_WORKER` to run those two cases.
+
+For first-use Editor automation, use a separate disposable C++ project per scenario. Run with `-Unattended -NullRHI -NoSound` and `-ExecCmds="Automation RunTests <test>"`. Start without a `Scripts` directory, a manual script profile or a previous script cache. These opt-in tests write files or change the console session.
+
+| Test | Extra command line | Check |
+| --- | --- | --- |
+| `UECling.FileScripts.FirstUse` | `-ClingFirstUse -ClingLooseFilesFirst` | Creating files outside the Editor triggers a build only after the first reflected header arrives. |
+| `UECling.TypedScriptAssets.Starter` | `-UEClingTestStarter -UEClingTestColdModules -UEClingTestSaveDuringPcm` | A save during module preparation supersedes the first request. The same instance returns 17 and then 42. |
+| `UECling.Integration.ConsoleIncludes` | `-UEClingTestConsole -UEClingTestConsoleCancel` | The Editor keeps ticking while queued commands compile. Check the log for the UMG result 42 and the Slate offset. Reset must prevent both pending commands from executing. |
+
 For Win64 UE module plans, the driver checks explicit `WITH_LIVE_CODING` flags when the target's CoreUObject `Definitions.h` is available. This macro changes the offset of `UFunction::Func`. If the installed engine was built with `WITH_LIVE_CODING=1`, remove `-NoLiveCoding` from the UBT build command. Live Coding can stay disabled at runtime.
 
 ## Standalone build plans
