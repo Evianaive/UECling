@@ -79,6 +79,8 @@ auto InvokeArtifactOnGameThread(Work Operation)
 
 struct FClingInterpreterSession::FState
 {
+	FString CompilerLabel;
+	FString CompilerDetail;
 	virtual ~FState() = default;
 	virtual FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call = nullptr) = 0;
 	virtual bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) = 0;
@@ -244,7 +246,7 @@ struct FClingInterpreterSession::FExternal final : FState
 	using FReply = FClingWorkerReply;
 
 	bool Open(FName Profile, const TArray<FString>& Arguments, FString& OutError,
-		const ClingFileScripts::FNotebookEnvironment& Environment)
+		const ClingFileScripts::FNotebookEnvironment& Environment, const TCHAR* Consumer)
 	{
 		const FClingPCHProfile& Settings = GetDefault<UClingSetting>()->GetProfile(Profile);
 		const FString PCH = Environment.Identity.IsEmpty() && Settings.bEnabled ? Settings.GetPCHBinaryPath(true) : FString();
@@ -261,7 +263,7 @@ struct FClingInterpreterSession::FExternal final : FState
 			ObjectLinker = &Bridge;
 		}
 		return Worker.Open(Settings.ProfileName, PCH, Arguments, OutputDirectory, OutError, Environment.Libraries,
-			Environment.Identity, ObjectLinker != nullptr);
+			Environment.Identity, ObjectLinker != nullptr, Consumer);
 	}
 
 	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call) override
@@ -538,8 +540,62 @@ private:
 };
 #endif
 
+#if WITH_EDITOR && PLATFORM_WINDOWS
+// Preview and compilation must agree. This selection has no disk writes, PCH
+// generation or Worker startup, and never mutates a published PCM environment.
+static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEnvironment& Environment, FString& Reason)
+{
+	FString Phase;
+	const bool bAutomatic = Profile.IsNone() || Profile == TEXT("Default");
+	if (!bAutomatic)
+	{
+		Reason = FString::Printf(TEXT("Explicit profile '%s' selected."), *Profile.ToString());
+	}
+	else if (!ClingFileScripts::GetNotebookEnvironment(Environment, &Phase))
+	{
+		if (Phase == TEXT("waiting_for_sources"))
+			Reason = TEXT("No reflected file scripts yet. There is no shared PCM environment.");
+		else if (Phase.IsEmpty())
+			Reason = TEXT("No file script PCM environment has been published in this session.");
+		else
+			Reason = FString::Printf(TEXT("No shared PCM environment available (file scripts: %s)."), *Phase);
+	}
+	else
+	{
+		// Do not append new macro definitions or change lookup order under a
+		// validated PCM. Select a complete context before executing any cell.
+		FString Missing;
+		if (FClingInterpreterWorker::MissingEditorModule(Environment.Arguments, &Missing))
+		{
+			Reason = TEXT("File script PCM environment lacks ") + Missing + TEXT(". Its inputs are unchanged.");
+			Environment = {};
+		}
+	}
+	const bool bUseModules = !Environment.Identity.IsEmpty();
+	const auto& Settings = GetDefault<UClingSetting>()->GetProfile(Profile);
+	if (bUseModules) Reason = FString::Printf(TEXT("Using the file script environment (%d PCM files available)."), Environment.Modules.Num());
+	return bUseModules ? FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num()) :
+		Settings.bEnabled ? TEXT("PCH · ") + Settings.ProfileName.ToString() : FString(TEXT("Text includes"));
+}
+#endif
+
+FString FClingInterpreterSession::PreviewMethodCompiler()
+{
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	ClingFileScripts::FNotebookEnvironment Environment;
+	FString Reason;
+	const FString Label = SelectExternalInputs(TEXT("Default"), Environment, Reason);
+	const auto& Settings = GetDefault<UClingSetting>()->GetProfile(TEXT("Default"));
+	if (Environment.Identity.IsEmpty() && Settings.bEnabled && !FPaths::FileExists(Settings.GetPCHBinaryPath(true)))
+		Reason += TEXT("\nThe first compile will build a PCH and may take a while.");
+	return Label + TEXT("\n") + Reason;
+#else
+	return {};
+#endif
+}
+
 FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBackend Backend, FName Profile,
-	FString& OutError, bool bRefillOnHit)
+	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer)
 {
 	return RunInterpreterCallOnBackground([&]()
 	{
@@ -554,6 +610,8 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 			if (Interpreter.IsValid())
 			{
 				Session.State = MakeShared<FEmbedded, ESPMode::ThreadSafe>(Interpreter, Profile);
+				Session.State->CompilerLabel = TEXT("Embedded");
+				Session.State->CompilerDetail = TEXT("Embedded interpreter profile: ") + Profile.ToString();
 			}
 			else
 			{
@@ -565,18 +623,12 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 #if WITH_EDITOR && PLATFORM_WINDOWS
 		{
 			ClingFileScripts::FNotebookEnvironment Environment;
-			if ((Profile.IsNone() || Profile == TEXT("Default")) && ClingFileScripts::GetNotebookEnvironment(Environment))
-			{
-				// Do not append new macro definitions or change lookup order under a
-				// validated PCM. Select a complete context before executing any cell.
-				if (const TCHAR* Missing = FClingInterpreterWorker::MissingEditorModule(Environment.Arguments))
-				{
-					UE_LOG(LogTemp, Display, TEXT("Notebook using the default profile. File script environment lacks %s."), Missing);
-					Environment = {};
-				}
-			}
+			FString Reason, Action;
+			const FString Label = SelectExternalInputs(Profile, Environment, Reason);
 			const bool bUseModules = !Environment.Identity.IsEmpty();
-			if (bUseModules || Runtime.PrepareCompilerProfile(Profile, true))
+			if (!bUseModules)
+				UE_LOG(LogTemp, Display, TEXT("UECling compiler [%s] selected %s. %s"), Consumer, *Label, *Reason);
+			if (bUseModules || Runtime.PrepareCompilerProfile(Profile, true, &Action))
 			{
 				TArray<FString> Arguments;
 				if (bUseModules)
@@ -585,27 +637,30 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 					{
 						if (!FPaths::FileExists(Module))
 						{
-							OutError = TEXT("A shared module was removed. Rebuild the file scripts and restart the Notebook.");
+							OutError = TEXT("A shared PCM is missing: ") + Module + TEXT(". Rebuild file scripts and retry.");
 							return Session;
 						}
 					}
 					Arguments = Environment.Arguments;
-					UE_LOG(LogTemp, Display, TEXT("Notebook using adopted file environment %s modules=%d"),
-						*Environment.Identity, Environment.Modules.Num());
+					UE_LOG(LogTemp, Display, TEXT("%s using adopted file environment %s modules=%d"),
+						Consumer, *Environment.Identity, Environment.Modules.Num());
 				}
 				else
 				{
 					Runtime.BuildInterpreterArguments(Profile, Arguments, true);
 				}
 				const auto Worker = MakeShared<FExternal, ESPMode::ThreadSafe>();
-				if (Worker->Open(Profile, Arguments, OutError, Environment))
+				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer))
 				{
+					Worker->CompilerLabel = Label;
+					Worker->CompilerDetail = Action.IsEmpty() ? Reason : Reason + TEXT("\n") + Action;
+					UE_LOG(LogTemp, Display, TEXT("UECling compiler [%s] ready: %s. %s %s"), Consumer, *Label, *Reason, *Action);
 					Session.State = Worker;
 				}
 			}
 			else
 			{
-				OutError = TEXT("Could not prepare the PCH profile for the external interpreter.");
+				OutError = FString::Printf(TEXT("Could not prepare %s for %s. %s See the PCH log for details."), *Label, Consumer, *Reason);
 			}
 		}
 #else
@@ -618,6 +673,16 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 		}
 		return Session;
 	});
+}
+
+FString FClingInterpreterSession::GetCompilerLabel() const
+{
+	return State ? State->CompilerLabel : FString();
+}
+
+FString FClingInterpreterSession::GetCompilerDetail() const
+{
+	return State ? State->CompilerDetail : FString();
 }
 
 FGuid FClingInterpreterSession::GetId() const

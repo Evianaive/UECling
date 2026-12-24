@@ -721,7 +721,7 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 					.Padding(15.0f, 0.0f, 5.0f, 0.0f)
 					[
 						SNew(STextBlock)
-						.Text(INVTEXT("PCH Profile:"))
+						.Text(INVTEXT("Profile"))
 					]
 					
 					+SHorizontalBox::Slot()
@@ -730,11 +730,20 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 						SNew(SComboButton)
 						.IsEnabled_Lambda([this]() { return NotebookAsset && !NotebookAsset->bIsCompiling; })
 						.OnGetMenuContent(this, &SNumericNotebook::GeneratePCHProfileMenu)
+						.ToolTipText_Lambda([this]
+						{
+							if (NotebookAsset && NotebookAsset->GetInterpreter().IsValid())
+								return FText::FromString(NotebookAsset->GetInterpreter().GetCompilerDetail());
+							return INVTEXT("Default uses compatible file script PCMs when available. Other profiles use their own settings.");
+						})
 						.ButtonContent()
 						[
 							SNew(STextBlock)
 							.Text_Lambda([this]()
 							{
+								if (NotebookAsset && NotebookAsset->GetInterpreter().IsValid() &&
+									NotebookAsset->GetInterpreterBackend() == EClingInterpreterBackend::ExternalWorker)
+									return FText::FromString(NotebookAsset->GetInterpreter().GetCompilerLabel());
 								if (NotebookAsset && !NotebookAsset->PCHProfile.IsNone())
 								{
 									return FText::FromName(NotebookAsset->PCHProfile);

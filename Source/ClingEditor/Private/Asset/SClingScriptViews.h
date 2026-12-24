@@ -35,12 +35,16 @@ private:
 	friend class FClingScriptFieldsTest;
 	friend class FClingScriptSignatureViewTest;
 	friend class FClingScriptPairTest;
+	friend class FClingScriptWorkflowTest;
 	enum class EView { Members, Text };
 	enum { Variables = 1, Functions = 2, CppFunctions = 3 };
 
 	void OpenDocument();
 	void SwitchTo(EView Target);
 	bool ReadDraft();
+	TSharedPtr<SClingCodeEditor> ActiveEditor() const;
+	void RefreshCompilerHint();
+	FText CompilerHint;
 	void BuildContext(FString& Before, FString& After) const;
 	bool OnContextLocation(int32 Line, int32 Column);
 	void ShowText();
@@ -56,6 +60,10 @@ private:
 	TSharedRef<SWidget> MakeSection(TSharedRef<SWidget> Row, int32 Section);
 	void OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& Actions, ESelectInfo::Type Cause);
 	FReply BeginAdd(int32 Section);
+	bool HasSelectedMethod() const;
+	TSharedPtr<SWidget> OpenMemberMenu();
+	FReply DeleteMethod(bool bConfirm);
+	FReply ChangeParent();
 	FReply EditSignature(bool bNew);
 	FReply CancelSignature();
 	FReply AddMember();

@@ -35,6 +35,7 @@ public class ClingEditor : ModuleRules
                 "ClingLibrary",
                 "ClingKismet",
                 "ClassViewer",
+                "BlueprintEditorLibrary",
                 "Kismet",
                 "KismetCompiler",
                 "SubobjectEditor",

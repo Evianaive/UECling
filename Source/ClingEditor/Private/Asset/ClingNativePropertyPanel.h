@@ -16,7 +16,9 @@ public:
 	void Tick(const FGeometry& Geometry, double Now, float Delta) override;
 
 private:
+	friend class FClingScriptSourcePane;
 #if WITH_DEV_AUTOMATION_TESTS
+	friend class FClingFileReparentTest;
 	friend class FClingNativePropertyTest;
 #endif
 	enum class EChoice { Type, Edit, Blueprint };

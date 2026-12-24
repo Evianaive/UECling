@@ -39,6 +39,8 @@ public:
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
 	static bool OpenExternalSource(const FString& Path, int32 Line, int32 Column);
 	TSharedPtr<IHostedCppEditor> GetHosted() const { return Hosted; }
+	FText GetProviderLabel() const;
+	FText GetProviderDetail() const;
 	TSharedPtr<SMultiLineEditableText> GetTextWidget() const;
 	FText GetText() const { return GetTextWidget()->GetText(); }
 	FText GetSelectedText() const { return GetTextWidget()->GetSelectedText(); }
@@ -49,6 +51,7 @@ public:
 
 private:
 	TSharedPtr<IHostedCppEditor> Hosted;
+	FText ProviderDetail;
 	TSharedPtr<SCppMultiLineEditableTextBox> Basic;
 	TAttribute<FText> BoundText;
 	FText LastBoundValue;

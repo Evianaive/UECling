@@ -57,8 +57,9 @@ TArray<FString> FindEditorImportLibraries()
 }
 }
 
-const TCHAR* FClingInterpreterWorker::MissingEditorModule(const TArray<FString>& Arguments)
+const TCHAR* FClingInterpreterWorker::MissingEditorModule(const TArray<FString>& Arguments, FString* OutDetail)
 {
+	if (OutDetail) OutDetail->Reset();
 	TSet<FString> PublicModules;
 	for (int32 Index = 1; Index < Arguments.Num(); ++Index)
 	{
@@ -73,9 +74,16 @@ const TCHAR* FClingInterpreterWorker::MissingEditorModule(const TArray<FString>&
 	for (const TCHAR* Module : EditorImports)
 	{
 		const FString Macro = TEXT("-D") + FString(Module).ToUpper() + TEXT("_API=DLLIMPORT");
-		if (!PublicModules.Contains(Module) || !Arguments.ContainsByPredicate([&Macro](const FString& Arg)
-			{ return Arg.Equals(Macro, ESearchCase::CaseSensitive); }))
+		const bool bPublic = PublicModules.Contains(Module);
+		const bool bMacro = Arguments.ContainsByPredicate([&Macro](const FString& Arg)
+			{ return Arg.Equals(Macro, ESearchCase::CaseSensitive); });
+		if (!bPublic || !bMacro)
 		{
+			if (OutDetail)
+			{
+				*OutDetail = !bPublic ? FString(Module) + TEXT("/Public") : FString();
+				if (!bMacro) *OutDetail += (bPublic ? FString() : FString(TEXT(" and "))) + Macro;
+			}
 			return Module;
 		}
 	}
@@ -290,7 +298,8 @@ FClingWorkerReply FClingInterpreterWorker::Link(const TSharedRef<FJsonObject>& R
 }
 
 bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments,
-	const FString& OutputDirectory, FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink)
+	const FString& OutputDirectory, FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink,
+	const TCHAR* Consumer)
 {
 	const FString Worker = FindClingCompilerWorker();
 	if (!FPaths::FileExists(Worker))
@@ -341,8 +350,9 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 				{
 					NewTemplate->Identity = MoveTemp(Identity);
 					Found = NewTemplate;
-					UE_LOG(LogTemp, Display, TEXT("Notebook compiler template profile=%s PID %u warm_ms=%.3f"),
-						*Profile.ToString(), Found->Pid, (FPlatformTime::Seconds() - WarmStart) * 1000.0);
+					UE_LOG(LogTemp, Display, TEXT("%s compiler template profile=%s PID %u warm_ms=%.3f inputs=%s"),
+						Consumer, *Profile.ToString(), Found->Pid, (FPlatformTime::Seconds() - WarmStart) * 1000.0,
+						!EnvironmentId.IsEmpty() ? TEXT("PCM") : !PCH.IsEmpty() ? TEXT("PCH") : TEXT("text"));
 				}
 				else
 				{
@@ -376,8 +386,8 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 					const auto ChildReady = Process->Send(TEXT("attach"), Attach, 5000);
 					if (ChildReady.bSuccess)
 					{
-						UE_LOG(LogTemp, Display, TEXT("Notebook compiler transport=shared-memory mode=clone parent=%u Worker PID %u clone_ms=%.3f"),
-							Template->Pid, Process->Pid, (FPlatformTime::Seconds() - CloneStart) * 1000.0);
+						UE_LOG(LogTemp, Display, TEXT("%s compiler transport=shared-memory mode=clone parent=%u Worker PID %u clone_ms=%.3f"),
+							Consumer, Template->Pid, Process->Pid, (FPlatformTime::Seconds() - CloneStart) * 1000.0);
 						return true;
 					}
 					CloneError = ChildReady.Error;
@@ -389,7 +399,7 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 			}
 		}
 	}
-	UE_LOG(LogTemp, Display, TEXT("Notebook compiler starting an independent Worker after clone unavailable: %s"), *CloneError);
+	UE_LOG(LogTemp, Display, TEXT("%s compiler starting an independent Worker after clone unavailable: %s"), Consumer, *CloneError);
 	Process = MakeUnique<FProcess>();
 	if (!Process->Start(Worker, TEXT("--notebook-shared-interpreter"), OutError))
 	{
@@ -403,7 +413,7 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	OutError = MoveTemp(Reply.Error);
 	if (Reply.bSuccess)
 	{
-		UE_LOG(LogTemp, Display, TEXT("Notebook compiler transport=shared-memory mode=fresh Worker PID %u"), Process->Pid);
+		UE_LOG(LogTemp, Display, TEXT("%s compiler transport=shared-memory mode=fresh Worker PID %u"), Consumer, Process->Pid);
 	}
 	return Reply.bSuccess;
 }

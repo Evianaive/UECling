@@ -20,6 +20,12 @@
 
 `Combat` 是示例目录。子类路径由实际资产位置决定。C++ 调用方可用 `TSubclassOf<AScriptWeapon>` 持有要生成的配置类，再调用 `World->SpawnActor<AScriptWeapon>(WeaponClass, Transform, Params)`。文件父类名和项目名决定了原生类型的路径，改名时还需要处理既有引用。
 
+## 更换配置资产的脚本父类
+
+先保存共享源码并完成文件脚本编译。打开配置资产，在 **Shared C++** 页点 **Parent**，选另一个已编译且能定位项目头文件的兼容脚本类。确认后 UE 立即重编译当前子类，源码页切换到新父类的头文件和实现。原来的共享文件和使用它的其他配置资产保留原样。
+
+切换前先检查原父类独有的属性和组件，脱离原继承链时它们的覆盖值可能丢失。正在运行 PIE 或共享文件有未保存改动时无法切换。需要改变共享 C++ 类自身的继承关系时，请编辑那个类的声明。此操作不会在配置资产与内嵌源码资产之间转换。
+
 ## 在 Actor 配置资产里搭建组件
 
 选择已注册的脚本 Actor 作为父类。例如将 [计分板示例](examples/ActorAndNative/README.zh-CN.md) 编译后，在内容浏览器新建 **Cling Script Blueprint**，父类选 `ScriptScoreBoard`。也可以直接打开上面的武器配置。

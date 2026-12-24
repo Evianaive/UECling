@@ -566,6 +566,7 @@ void FClingEditorModule::ShutdownModule()
 	}
 	IncompletePackages.Reset();
 	FEditorDelegates::PreBeginPIE.Remove(BeforeScriptPlayHandle);
+	FClingScriptDocument::DisconnectUndo();
 	BeforeScriptPlayHandle.Reset();
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
 	UnregisterAssetActions();

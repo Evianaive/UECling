@@ -727,7 +727,7 @@ static FString NativePCHReceipt(const FString& Inputs, const FString& Binary)
 	return Inputs + TEXT("-") + LexToString(File.FileSize) + TEXT("-") + LexToString(File.ModificationTime.GetTicks());
 }
 
-bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, bool bForNativeArtifact)
+bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, bool bForNativeArtifact, FString* OutAction)
 {
 	SCOPED_NAMED_EVENT(GeneratePCH, FColor::Red)
 	const double StartSeconds = FPlatformTime::Seconds();
@@ -763,12 +763,20 @@ bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, boo
 		: (FM.FileExists(*PCHBinaryPath) && BuildGlobalDefinesTime <= PCHTime && PCHSourceFileTime <= PCHTime && ResponseFileTime <= PCHTime);
 	if (!bForce && bCurrent)
 	{
+		if (OutAction) *OutAction = TEXT("Reused an up-to-date PCH from disk.");
 		UE_LOG(LogCling, Log, TEXT("PCH [%s] generation skipped in %.3f ms (%s): %s"),
 			*ProfileName.ToString(), (FPlatformTime::Seconds() - StartSeconds) * 1000.0,
 			bForNativeArtifact ? TEXT("generated inputs match") : TEXT("timestamps up to date"), *PCHBinaryPath);
 		return true;
 	}
 
+	const TCHAR* Reason = bForce ? TEXT("forced by request") :
+		!FM.FileExists(*PCHBinaryPath) ? TEXT("no PCH on disk") :
+		!bForNativeArtifact ? TEXT("outdated inputs") :
+		Saved.IsEmpty() ? TEXT("no input record") :
+		!Inputs.IsEmpty() && Saved.StartsWith(Inputs + TEXT("-"), ESearchCase::CaseSensitive)
+			? TEXT("PCH size or timestamp changed") : TEXT("generated inputs or compiler changed");
+	UE_LOG(LogCling, Display, TEXT("PCH [%s] generating: %s"), *ProfileName.ToString(), Reason);
 	const double CompilerStartSeconds = FPlatformTime::Seconds();
 	int32 CompilerExitCode = -1;
 #if PLATFORM_WINDOWS
@@ -818,6 +826,7 @@ bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, boo
 			*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
 		return false;
 	}
+	if (OutAction) *OutAction = FString::Printf(TEXT("Generated PCH in %.2f s (%s)."), TotalMs / 1000.0, Reason);
 	UE_LOG(LogCling, Log, TEXT("PCH [%s] generated (exit=%d, compiler=%.3f ms, total=%.3f ms): %s"),
 		*ProfileName.ToString(), CompilerExitCode, CompilerMs, TotalMs, *PCHBinaryPath);
 	return true;

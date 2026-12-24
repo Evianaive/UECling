@@ -3,6 +3,7 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingInterpreterSession.h"
+#include "ClingInterpreterWorker.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
@@ -29,6 +30,32 @@ bool FClingTypedRegistryTest::RunTest(const FString&)
 	TestTrue(TEXT("Read by literal"), FPtrRegistry::Get<int32>(TEXT("UECling.Automation.TypedRegistry")) == &Second);
 	RawRegister(Key, Previous);
 	TestTrue(TEXT("Raw registration still works"), FPtrRegistry::Get(Key) == Previous);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingEditorModuleInputsTest, "UECling.Integration.EditorModuleInputs",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingEditorModuleInputsTest::RunTest(const FString&)
+{
+	TArray<FString> Args;
+	for (const TCHAR* Module : {TEXT("Core"), TEXT("CoreUObject"), TEXT("Engine"), TEXT("SlateCore"), TEXT("Slate"),
+		TEXT("UMG"), TEXT("ApplicationCore"), TEXT("InputCore"), TEXT("RenderCore"), TEXT("RHI"), TEXT("UnrealEd"),
+		TEXT("Projects"), TEXT("DeveloperSettings"), TEXT("Json")})
+	{
+		Args.Add(TEXT("-I"));
+		Args.Add(TEXT("Engine/") + FString(Module) + TEXT("/Public"));
+		Args.Add(TEXT("-D") + FString(Module).ToUpper() + TEXT("_API=DLLIMPORT"));
+	}
+	FString Detail;
+	TestTrue(TEXT("Complete editor environment"), !FClingInterpreterWorker::MissingEditorModule(Args, &Detail) && Detail.IsEmpty());
+	Args.Remove(TEXT("-DUMG_API=DLLIMPORT"));
+	TestTrue(TEXT("Missing import macro"), FClingInterpreterWorker::MissingEditorModule(Args, &Detail) && Detail == TEXT("-DUMG_API=DLLIMPORT"));
+	Args.Remove(TEXT("Engine/UMG/Public"));
+	TestTrue(TEXT("Both inputs missing"), FClingInterpreterWorker::MissingEditorModule(Args, &Detail) &&
+		Detail.Contains(TEXT("UMG/Public")) && Detail.Contains(TEXT("-DUMG_API=DLLIMPORT")));
+	Args.Add(TEXT("-DUMG_API=DLLIMPORT"));
+	TestTrue(TEXT("Missing public headers"), FClingInterpreterWorker::MissingEditorModule(Args, &Detail) && Detail == TEXT("UMG/Public"));
 	return true;
 }
 

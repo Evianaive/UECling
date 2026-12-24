@@ -1,6 +1,9 @@
 #include "Asset/ClingTypedScriptEditor.h"
 
 #include "Asset/ClingTypedScriptAsset.h"
+#include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptDocument.h"
+#include "Editor.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprint.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -54,6 +57,7 @@ FString AssetSourcePath(const FString& Path)
 
 FClingScriptSourcePane::~FClingScriptSourcePane()
 {
+	if (NativeChild && GEditor) GEditor->UnregisterForUndo(this);
 	ClingFileScripts::OnSourceChanged().RemoveAll(this);
 	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
 	ClingFileScripts::OnActiveClassChanged().RemoveAll(this);
@@ -73,10 +77,21 @@ void FClingScriptSourcePane::Init(UClingTypedScriptAsset* InAsset, UClingScriptB
 {
 	Asset = InAsset;
 	NativeChild = InChild;
+	if (NativeChild && GEditor) GEditor->RegisterForUndo(this);
 	SavePackage = MoveTemp(InSavePackage);
 	ClingFileScripts::OnSourceChanged().AddSP(this, &FClingScriptSourcePane::OnSourceChanged);
 	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &FClingScriptSourcePane::RefreshDiagnostics);
-	if (InChild) ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingScriptSourcePane::RefreshScriptDefaults);
+	if (InChild)
+	{
+		ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingScriptSourcePane::RefreshScriptDefaults);
+		// The source pane may see an undo before UE has rebuilt the generated
+		// class. Refresh the inspector when its new default object is available.
+		InChild->OnCompiled().AddSPLambda(this, [this](UBlueprint*)
+		{
+			RefreshScriptDefaults();
+			OnParentChanged.ExecuteIfBound();
+		});
+	}
 	ReloadSources();
 }
 
@@ -127,8 +142,8 @@ void FClingTypedScriptEditor::RegisterTabSpawners(const TSharedRef<FTabManager>&
 	}
 	InTabManager->RegisterTabSpawner(SourcesTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnSources))
 		.SetDisplayName(NativeChild ? LOCTEXT("SharedCpp", "Shared C++") : LOCTEXT("Sources", "Sources"))
-		.SetTooltipText(NativeChild ? FText::Format(LOCTEXT("SharedCppHint", "Changes to {0} affect all assets that inherit this class."),
-			FText::FromString(NativeChild->NativeScriptHeader)) : LOCTEXT("SourcesHint", "Edit project source files."));
+		.SetTooltipText(NativeChild ? LOCTEXT("SharedCppHint", "Changes affect all assets that inherit the selected parent class.")
+			: LOCTEXT("SourcesHint", "Edit project source files."));
 	InTabManager->RegisterTabSpawner(DetailsTab, FOnSpawnTab::CreateSP(this, &FClingTypedScriptEditor::SpawnDetails))
 		.SetDisplayName(NativeChild ? LOCTEXT("AssetDefaults", "Asset Defaults") : LOCTEXT("Details", "Details"))
 		.SetTooltipText(NativeChild ? FText::Format(LOCTEXT("AssetDefaultsHint", "Override defaults for {0} only."),
@@ -187,6 +202,57 @@ TSharedRef<SDockTab> FClingTypedScriptEditor::SpawnProperties(const FSpawnTabArg
 	}))];
 }
 
+bool FClingScriptSourcePane::MatchesContext(const FTransactionContext&, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const
+{
+	return NativeChild && Objects.ContainsByPredicate([this](const auto& Object) { return Object.Key == NativeChild; });
+}
+
+void FClingScriptSourcePane::PostUndo(bool bSuccess)
+{
+	if (bSuccess && IsValid(NativeChild) &&
+		(DisplayedHeader != NativeChild->NativeScriptHeader || DisplayedParent.Get() != NativeChild->ParentClass)) RefreshParent();
+}
+
+void FClingScriptSourcePane::RefreshParent()
+{
+	if (HasSourceEdits())
+	{
+		bSourcePathsChanged = true;
+		Notice = LOCTEXT("ParentEdits", "Parent changed. Save your current files or reload before switching to the new sources.");
+	}
+	else
+	{
+		SelectedSource = INDEX_NONE;
+		ReloadSources();
+	}
+	RefreshScriptDefaults();
+	RefreshFields();
+	OnParentChanged.ExecuteIfBound();
+}
+
+FReply FClingScriptSourcePane::ChangeParent()
+{
+	if (!IsValid(NativeChild) || !GEditor || GEditor->PlayWorld || HasSourceEdits() || HasUnappliedFields()) return FReply::Handled();
+	if (UClass* Parent = UClingScriptBlueprintFactory::PickNewParent(*NativeChild))
+	{
+		FString Error;
+		if (!ApplyParent(Parent, Error)) Notice = FText::FromString(Error);
+	}
+	return FReply::Handled();
+}
+
+bool FClingScriptSourcePane::ApplyParent(UClass* Parent, FString& Error)
+{
+	if (!IsValid(NativeChild) || HasSourceEdits() || HasUnappliedFields())
+	{
+		Error = TEXT("Apply or reset pending fields and save your shared source files before changing the parent.");
+		return false;
+	}
+	if (!FClingScriptDocument::Reparent(*NativeChild, Parent, Error)) return false;
+	RefreshParent();
+	return true;
+}
+
 TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
 {
 	const TSharedRef<SWidget> View = SNew(SVerticalBox)
@@ -201,6 +267,28 @@ TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
 					FText::FromString(ClingFileScripts::SourceDirectory())))
 				.OnGetMenuContent(this, &FClingScriptSourcePane::MakeFileMenu)
 				.ButtonContent()[ SNew(STextBlock).Text(LOCTEXT("ScriptFiles", "Files")) ]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 4, 0)
+			[
+				SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+				.Visibility(NativeChild ? EVisibility::Visible : EVisibility::Collapsed)
+				.IsEnabled_Lambda([this] { return IsValid(NativeChild) && GEditor && !GEditor->PlayWorld && !HasSourceEdits() && !HasUnappliedFields(); })
+				.ToolTipText_Lambda([this] { return HasSourceEdits() || HasUnappliedFields() ?
+					LOCTEXT("SaveBeforeReparent", "Apply or reset pending fields and save the shared files before changing the parent.")
+					: LOCTEXT("Reparent", "Choose another compiled script parent for this asset. Shared C++ files are not edited."); })
+				.OnClicked(this, &FClingScriptSourcePane::ChangeParent)
+				[
+					SNew(SBox).MaxDesiredWidth(205)
+					[
+						SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+						.Text_Lambda([this]
+						{
+							return IsValid(NativeChild) && NativeChild->ParentClass
+								? FText::Format(LOCTEXT("ParentButton", "Parent: {0}..."), NativeChild->ParentClass->GetDisplayNameText())
+								: FText::GetEmpty();
+						})
+					]
+				]
 			]
 			+ SHorizontalBox::Slot().FillWidth(1.0f)
 			[
@@ -530,6 +618,8 @@ void FClingScriptSourcePane::ReloadSources()
 		}
 	};
 	const FString& HeaderPath = NativeChild ? NativeChild->NativeScriptHeader : Asset->HeaderPath;
+	DisplayedHeader = HeaderPath;
+	DisplayedParent = NativeChild ? NativeChild->ParentClass.Get() : nullptr;
 	AddSource(HeaderPath, TEXT("h"));
 	if (NativeChild && Sources.IsEmpty())
 	{
@@ -871,6 +961,7 @@ bool FClingScriptSourcePane::SaveSourceEdits()
 	}
 	if (bSourcePathsChanged)
 	{
+		if (NativeChild) SelectedSource = INDEX_NONE;
 		ReloadSources();
 	}
 	else

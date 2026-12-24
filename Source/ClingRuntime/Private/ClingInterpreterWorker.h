@@ -22,11 +22,11 @@ public:
 	~FClingInterpreterWorker();
 
 	bool Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments, const FString& OutputDirectory,
-		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink);
+		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink, const TCHAR* Consumer);
 	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
 	FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request);
 	static void InvalidateTemplates(FName Profile = NAME_None);
-	static const TCHAR* MissingEditorModule(const TArray<FString>& Arguments);
+	static const TCHAR* MissingEditorModule(const TArray<FString>& Arguments, FString* OutDetail = nullptr);
 
 private:
 	FString AllocationLibrary;

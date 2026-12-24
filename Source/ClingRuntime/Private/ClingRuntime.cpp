@@ -122,7 +122,7 @@ FClingInterpreterExecutionResult FClingRuntimeModule::ProcessConsoleInput(const 
 	if (!ConsoleInterpreter.IsValid())
 	{
 		FString Error;
-		ConsoleInterpreter = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error);
+		ConsoleInterpreter = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, true, TEXT("Console"));
 		if (!ConsoleInterpreter.IsValid())
 		{
 			return {false, {}, MoveTemp(Error)};
@@ -134,13 +134,13 @@ FClingInterpreterExecutionResult FClingRuntimeModule::ProcessConsoleInput(const 
 FString FClingRuntimeModule::DiagnoseCppSource(const FString& Source)
 {
 	FString Error;
-	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error);
+	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, true, TEXT("Source check"));
 	return Session.IsValid() ? Session.CheckSource(Source).Diagnostics : Error;
 }
 
 int64 FClingRuntimeModule::CompileCppNode(const FString& Source, const FString& LambdaName, FString& OutError)
 {
-	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), OutError);
+	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), OutError, true, TEXT("C++ node"));
 	if (!Session.IsValid())
 	{
 		return 0;
@@ -222,7 +222,7 @@ void FClingRuntimeModule::InvalidatePCHProfile(FName PCHProfile)
 	}
 }
 
-bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact)
+bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact, FString* OutAction)
 {
 	FScopeLock Lock(&CompilerPreparationLock);
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
@@ -235,17 +235,19 @@ bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNati
 	const FClingPCHProfile& Profile = Setting->GetProfile(PCHProfile);
 	if (!Profile.bEnabled)
 	{
+		if (OutAction) *OutAction = TEXT("PCH disabled in this profile. Using text includes.");
 		return true;
 	}
 	TSet<FName>& Prepared = bForNativeArtifact ? PreparedArtifactPCHProfiles : PreparedPCHProfiles;
 	if (!Prepared.Contains(Profile.ProfileName) || !FPaths::FileExists(Profile.GetPCHBinaryPath(bForNativeArtifact)))
 	{
-		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName, false, bForNativeArtifact))
+		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName, false, bForNativeArtifact, OutAction))
 		{
 			return false;
 		}
 		Prepared.Add(Profile.ProfileName);
 	}
+	else if (OutAction) *OutAction = TEXT("Reused the PCH already prepared in this Editor session.");
 	return true;
 }
 

@@ -424,11 +424,15 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	// Data-only classes don't need a worker or a DLL.
 	if (Program.Methods.IsEmpty())
 	{
+		Candidate.CompilerLabel = TEXT("Data only");
+		Candidate.CompilerDetail = TEXT("No methods to compile. No external Worker, PCM or PCH needed.");
 		Candidate.bReady = true;
 		return true;
 	}
-	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false);
+	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"));
 	if (!Session.IsValid()) return false;
+	Candidate.CompilerLabel = Session.GetCompilerLabel();
+	Candidate.CompilerDetail = Session.GetCompilerDetail();
 	const auto Compiled = Session.Process(Code);
 	if (!Compiled.bSuccess)
 	{

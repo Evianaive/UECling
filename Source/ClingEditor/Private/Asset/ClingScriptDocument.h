@@ -21,6 +21,7 @@ struct FClingScriptDocument
 		int32 Line = 1;
 		int32 DeclarationLine = 1;
 		int32 DeclarationOffset = 0;
+		int32 DeclarationEnd = 0;
 		int32 SpecifiersEnd = 0;
 		int32 SignatureBegin = 0;
 		int32 SignatureEnd = 0;
@@ -34,11 +35,14 @@ struct FClingScriptDocument
 	TMap<FString, FString> Imports;
 	TArray<FMember> Members;
 	int32 InsertAt = 0;
+	int32 ParentBegin = 0;
+	int32 ParentEnd = 0;
 
 	const FMember* Find(const FString& Name) const;
 	const FMember* AtLine(int32 Line) const;
 	FString Content(const FMember& Member) const;
 	FString Replace(const FMember& Member, const FString& NewContent) const;
+	FString WithoutMethod(const FMember& Method) const;
 	FString AppendField(const FString& Type, const FString& Name) const;
 	FString AppendMethod(const FString& Signature) const;
 	static FString DefaultMethodBody(const FClingMethodSignature& Signature);
@@ -54,6 +58,8 @@ struct FClingScriptDocument
 	static void DiscardDraft(UClingScriptBlueprint& Asset);
 	static bool Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error);
 	static bool Compile(UClingScriptBlueprint& Asset, FString& Error);
+	static bool Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error);
 	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error);
 	static void BeforePlay(bool bSimulate);
+	static void DisconnectUndo();
 };

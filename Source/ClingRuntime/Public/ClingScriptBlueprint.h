@@ -35,6 +35,8 @@ struct FClingMethodBinding
 		FInvoke Invoke = nullptr;
 	};
 	bool bReady = false;
+	FString CompilerLabel;
+	FString CompilerDetail;
 	FGuid Revision;
 	TMap<FName, FEntry> Entries;
 	// Size and alignment from the actual C++ compiler for every transmitted type.
@@ -90,6 +92,8 @@ public:
 	bool InvokeMethod(UObject* Instance, int32 Value, int32& Result) const;
 	bool InvokeNamedMethod(UObject* Instance, FName Name, int32 Value, int32& Result) const;
 	bool HasCompiledMethod() const { return ActiveBinding() != nullptr; }
+	FString GetCompilerLabel() const { const auto* B = ActiveBinding(); return B ? B->CompilerLabel : FString(); }
+	FString GetCompilerDetail() const { const auto* B = ActiveBinding(); return B ? B->CompilerDetail : FString(); }
 
 	virtual UClass* GetBlueprintClass() const override;
 

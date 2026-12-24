@@ -2,10 +2,15 @@
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/SClingMethodForm.h"
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingScriptBlueprintFactory.h"
 #include "ClingScriptBlueprint.h"
+#include "ClingFileScriptWorkspace.h"
+#include "ClingInterpreterSession.h"
 #include "Editor.h"
 #include "EdGraphSchema_K2.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "Misc/MessageDialog.h"
 #include "ISinglePropertyView.h"
 #include "IStructureDataProvider.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -39,6 +44,8 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 	Asset = InAsset;
 	FString RestoreError;
 	if (InAsset && CanEdit()) FClingScriptDocument::RestoreAccepted(*InAsset, RestoreError);
+	RefreshCompilerHint();
+	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &SClingScriptViews::RefreshCompilerHint);
 	FieldType = MakeShared<FClingMethodParameter>();
 	FieldType->Type = TEXT("int32");
 	if (GEditor) GEditor->RegisterForUndo(this);
@@ -65,9 +72,28 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 						.Text(LOCTEXT("Text", "C++ Source"))
 						.ToolTip(LOCTEXT("TextHint", "Edit all declarations and method bodies in one document."))
 				]
-				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(15, 0)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(10, 0, 0, 0)
+				[
+					SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+					.IsEnabled_Lambda([this] { return CanEdit() && !MethodForm && !Adding; })
+					.ToolTipText(LOCTEXT("ReparentHint", "Change the parent class of this Script Blueprint"))
+					.OnClicked(this, &SClingScriptViews::ChangeParent)
+					[
+						SNew(SBox).MaxDesiredWidth(215)
+						[
+							SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+							.Text_Lambda([this]
+							{
+								return FText::Format(LOCTEXT("Reparent", "Parent: {0}..."),
+									Asset.IsValid() && Asset->ParentClass ? Asset->ParentClass->GetDisplayNameText() : INVTEXT("None"));
+							})
+						]
+					]
+				]
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(10, 0)
 				[
 					SNew(STextBlock)
+					.OverflowPolicy(ETextOverflowPolicy::Ellipsis)
 					.ColorAndOpacity(FSlateColor::UseSubduedForeground())
 					.Text_Lambda([this]
 					{
@@ -88,7 +114,7 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[
 					SNew(SButton).Text(LOCTEXT("Compile", "Compile C++"))
-					.ToolTipText(LOCTEXT("CompileHint", "Compile the script (F7)"))
+					.ToolTipText_Lambda([this] { return CompilerHint; })
 					.ButtonStyle(FAppStyle::Get(), "PrimaryButton")
 					.ContentPadding(FMargin(14, 5))
 					.IsEnabled_Lambda([this] { return !MethodForm && CanEdit(); })
@@ -142,12 +168,37 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 					.Visibility_Lambda([this] { return ErrorLine > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
 					.OnClicked(this, &SClingScriptViews::GoToError)
 				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0).VAlign(VAlign_Center)
+				[
+					SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
+					.Text_Lambda([this]
+					{
+						const auto Editor = ActiveEditor();
+						return Editor ? Editor->GetProviderLabel() : FText::GetEmpty();
+					})
+					.ToolTipText_Lambda([this]
+					{
+						const auto Editor = ActiveEditor();
+						return Editor ? Editor->GetProviderDetail() : FText::GetEmpty();
+					})
+				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(8, 0).VAlign(VAlign_Center)
+				[
+					SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
+					.Text_Lambda([this] { return Asset.IsValid() ? FText::FromString(Asset->GetCompilerLabel()) : FText::GetEmpty(); })
+					.ToolTipText_Lambda([this]
+					{
+						return Asset.IsValid() ? FText::Format(LOCTEXT("LastCompiler", "Last successful compile\n{0}"), FText::FromString(Asset->GetCompilerDetail()))
+							: FText::GetEmpty();
+					})
+				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[
 					SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground()).Text_Lambda([this]
 					{
-						if (!Code) return FText::GetEmpty();
-						const auto Cursor = Code->GetCursorLocation();
+						const auto Editor = ActiveEditor();
+						if (!Editor) return FText::GetEmpty();
+						const auto Cursor = Editor->GetCursorLocation();
 						return FText::Format(LOCTEXT("Cursor", "Ln {0}    Col {1}"), Cursor.GetLineIndex() + 1, Cursor.GetOffset() + 1);
 					})
 				]
@@ -160,7 +211,19 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 
 SClingScriptViews::~SClingScriptViews()
 {
+	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
 	if (GEditor) GEditor->UnregisterForUndo(this);
+}
+
+void SClingScriptViews::RefreshCompilerHint()
+{
+	CompilerHint = FText::Format(LOCTEXT("CompilePreview", "Compile the script (F7)\nCurrent environment for methods: {0}"),
+		FText::FromString(FClingInterpreterSession::PreviewMethodCompiler()));
+}
+
+TSharedPtr<SClingCodeEditor> SClingScriptViews::ActiveEditor() const
+{
+	return MethodForm ? MethodForm->GetBodyEditor() : Code;
 }
 
 bool SClingScriptViews::CanEdit() const
@@ -246,6 +309,9 @@ FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Ev
 {
 	if (MethodForm && Event.GetKey() == EKeys::Escape) return CancelSignature();
 	if (Event.GetKey() == EKeys::F7 && CanEdit()) return Compile();
+	if (Event.GetKey() == EKeys::Delete && !Event.IsRepeat() && Tree && Tree->HasFocusedDescendants() &&
+		!Tree->GetFilterTextBox()->HasKeyboardFocus() && !Tree->GetFilterTextBox()->HasFocusedDescendants() && HasSelectedMethod())
+		return DeleteMethod(true);
 	if (!Code) return FReply::Unhandled();
 	if (Event.GetKey() == EKeys::F && Event.IsControlDown())
 	{
@@ -468,6 +534,7 @@ void SClingScriptViews::ShowMembers()
 					.IsEnabled_Lambda([this] { return !MethodForm; })
 					.AutoExpandActionMenu(true).AlphaSortItems(false).ShowFilterTextBox(true).UseSectionStyling(true)
 					.OnCollectAllActions(this, &SClingScriptViews::Collect)
+					.OnContextMenuOpening(this, &SClingScriptViews::OpenMemberMenu)
 					.OnCollectStaticSections_Lambda([](TArray<int32>& Sections) { Sections.Add(Variables); Sections.Add(Functions); Sections.Add(CppFunctions); })
 					.OnGetSectionTitle_Lambda([](int32 Section)
 					{
@@ -549,6 +616,65 @@ void SClingScriptViews::OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>
 	ShowSelection();
 }
 
+FReply SClingScriptViews::ChangeParent()
+{
+	if (!CanEdit() || MethodForm || Adding || !ReadDraft()) return FReply::Handled();
+	if (UClass* Parent = UClingScriptBlueprintFactory::PickNewParent(*Asset))
+	{
+		FString Error;
+		if (CanEdit() && FClingScriptDocument::Reparent(*Asset, Parent, Error))
+		{
+			OpenDocument();
+			SetStatus(Asset->bHasMethodDraft ? LOCTEXT("ChangedDraftParent", "Parent changed. Your draft is still unpublished.")
+				: LOCTEXT("ChangedParent", "Parent changed and Blueprint recompiled."));
+		}
+		else SetStatus(FText::FromString(Error), true);
+	}
+	return FReply::Handled();
+}
+
+bool SClingScriptViews::HasSelectedMethod() const
+{
+	if (!CanEdit() || View != EView::Members || !Tree || MethodForm || Adding) return false;
+	const auto* Member = Doc.Find(Selected);
+	TArray<TSharedPtr<FEdGraphSchemaAction>> Actions;
+	Tree->GetSelectedActions(Actions);
+	return Member && Member->bMethod && Actions.Num() == 1 && Actions[0] && Actions[0]->GetMenuDescription().ToString() == Selected;
+}
+
+TSharedPtr<SWidget> SClingScriptViews::OpenMemberMenu()
+{
+	if (!HasSelectedMethod()) return nullptr;
+	FMenuBuilder Menu(true, nullptr);
+	Menu.AddMenuEntry(LOCTEXT("DeleteFunction", "Delete function"), LOCTEXT("RemoveFromDraft", "Remove this function from the draft. Compile to publish."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Delete"),
+		FUIAction(FExecuteAction::CreateSPLambda(this, [this, Name = Selected]
+		{
+			if (Selected == Name) DeleteMethod(true);
+		})));
+	return Menu.MakeWidget();
+}
+
+FReply SClingScriptViews::DeleteMethod(bool bConfirm)
+{
+	if (!CanEdit() || View != EView::Members || MethodForm || Adding) return FReply::Handled();
+	const FString Name = Selected;
+	if (!ReadDraft() || Name != Selected) return FReply::Handled();
+	const auto* Member = Doc.Find(Name);
+	if (!Member || !Member->bMethod) return FReply::Handled();
+	const FString Updated = Doc.WithoutMethod(*Member);
+	if (bConfirm && FMessageDialog::Open(EAppMsgType::YesNo, EAppReturnType::No,
+		FText::Format(LOCTEXT("ConfirmDelete", "Delete {0} from the draft?\nThe compiled version stays available until the next successful compile."),
+			FText::FromString(Name))) != EAppReturnType::Yes) return FReply::Handled();
+	if (!CanEdit() || Name != Selected || !Doc.Text.Equals(FClingScriptDocument::Read(*Asset), ESearchCase::CaseSensitive))
+		return FReply::Handled();
+	FScopedTransaction Edit(LOCTEXT("DeleteMethod", "Delete Script Blueprint function"));
+	FClingScriptDocument::SetDraft(*Asset, Updated);
+	OpenDocument();
+	SetStatus(FText::Format(LOCTEXT("Deleted", "Removed {0} from the draft. Compile to apply or undo to restore."), FText::FromString(Name)));
+	return FReply::Handled();
+}
+
 void SClingScriptViews::ShowSelection()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
@@ -573,9 +699,20 @@ void SClingScriptViews::ShowSelection()
 			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
 			.Text(Value).OnTextChanged(this, &SClingScriptViews::OnCodeChanged);
 		Right->SetContent(SClingMethodForm::FrameBody(FText::FromString(M->Signature()), Code.ToSharedRef(),
-			SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
-			.IsEnabled(this, &SClingScriptViews::CanEdit)
-			.OnClicked(this, &SClingScriptViews::EditSignature, false)));
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth()
+			[
+				SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
+				.IsEnabled(this, &SClingScriptViews::CanEdit)
+				.OnClicked(this, &SClingScriptViews::EditSignature, false)
+			]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(4, 0, 0, 0)
+			[
+				SNew(SButton).Text(LOCTEXT("Delete", "Delete"))
+				.ToolTipText(LOCTEXT("RemoveFromDraft", "Remove this function from the draft. Compile to publish."))
+				.IsEnabled_Lambda([this] { return CanEdit() && !Adding; })
+				.OnClicked(this, &SClingScriptViews::DeleteMethod, true)
+			]));
 		return;
 	}
 	else
@@ -875,7 +1012,9 @@ FReply SClingScriptViews::Compile()
 	if (!CanEdit() || !ReadDraft()) return FReply::Handled();
 	FString Error;
 	bEditing = false;
-	if (FClingScriptDocument::Compile(*Asset, Error))
+	const bool bCompiled = FClingScriptDocument::Compile(*Asset, Error);
+	RefreshCompilerHint();
+	if (bCompiled)
 		SetStatus(LOCTEXT("Success", "Compiled. Blueprint variables and C++ methods are up to date."));
 	else SetStatus(FText::FromString(Error), true);
 	return FReply::Handled();

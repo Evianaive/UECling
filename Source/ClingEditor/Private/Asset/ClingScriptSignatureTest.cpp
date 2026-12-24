@@ -726,6 +726,14 @@ bool FClingScriptSignatureTest::RunTest(const FString&)
 		Actor->FindFunction(TEXT("Scale")) == Scale)) return false;
 	Other.Run();
 	TestEqual(TEXT("Caller preserved after incompatible edit"), Other.Ref<double>(), 25.0);
+	FClingScriptDocument Published;
+	if (!FClingScriptDocument::Parse(*BP, V2, Published, Error) || !Published.Find(TEXT("Scale"))) return false;
+	FClingScriptDocument::SetDraft(*BP, Published.WithoutMethod(*Published.Find(TEXT("Scale"))));
+	if (!TestTrue(TEXT("Deleting a connected Blueprint function preserves caller pins"),
+		!ClingScriptMethodEditor::Build(*BP, Error) && Error.Contains(TEXT("delete published function")) &&
+		Actor->FindFunction(TEXT("Scale")) == Scale && BP->MethodDocument == V2)) return false;
+	Other.Run();
+	TestEqual(TEXT("Caller still works after rejected deletion"), Other.Ref<double>(), 25.0);
 	FClingScriptDocument::SetDraft(*BP, V2.Replace(TEXT("return 0.25f;"), TEXT("Score = 123; return 0.25f;")));
 	TestFalse(TEXT("Const cannot write a member via the generated view"), ClingScriptMethodEditor::Build(*BP, Error));
 	TestTrue(TEXT("Read-only view yields a C++ diagnostic"), Error.Contains(TEXT("const")));

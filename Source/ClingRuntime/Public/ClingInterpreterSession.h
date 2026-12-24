@@ -38,10 +38,13 @@ class CLINGRUNTIME_API FClingInterpreterSession
 {
 public:
 	static FClingInterpreterSession Create(EClingInterpreterBackend Backend, FName Profile, FString& OutError,
-		bool bRefillOnHit = true);
+		bool bRefillOnHit = true, const TCHAR* Consumer = TEXT("Notebook"));
 
 	bool IsValid() const { return State.IsValid(); }
 	FGuid GetId() const;
+	FString GetCompilerLabel() const;
+	FString GetCompilerDetail() const;
+	static FString PreviewMethodCompiler();
 	FClingInterpreterExecutionResult Process(const FString& Code) const;
 	bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) const;
 	FClingInterpreterScope GetScope(const FString& Name, FString& OutError) const;

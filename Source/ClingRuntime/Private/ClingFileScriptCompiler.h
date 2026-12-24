@@ -14,7 +14,7 @@ struct FNotebookEnvironment
 };
 
 /** Read a copy of the last adopted file environment. Sessions never borrow compiler pointers. */
-bool GetNotebookEnvironment(FNotebookEnvironment& Out);
+bool GetNotebookEnvironment(FNotebookEnvironment& Out, FString* OutPhase = nullptr);
 #endif
 void StartWatching();
 void StopWatching();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/StrongObjectPtr.h"
 
 class UClingScriptBlueprint;
 class UK2Node_FunctionEntry;
@@ -27,11 +28,13 @@ namespace ClingScriptMethodEditor
 	{
 		TMap<UEdGraph*, TArray<TObjectPtr<UEdGraphNode>>> Replaced;
 		TArray<UEdGraph*> Added;
+		TArray<TPair<int32, TStrongObjectPtr<UEdGraph>>> Removed;
 		TArray<TFunction<void()>> RevertMetadata;
-		bool Changed() const { return !Added.IsEmpty() || !Replaced.IsEmpty() || !RevertMetadata.IsEmpty(); }
+		bool Changed() const { return !Added.IsEmpty() || !Removed.IsEmpty() || !Replaced.IsEmpty() || !RevertMetadata.IsEmpty(); }
 		void Restore(UClingScriptBlueprint& Asset);
+		void CommitRemovals(UClingScriptBlueprint& Asset);
 	};
-	bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FString& Error);
+	bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FString& Error, bool* ChangesGraphs = nullptr);
 	bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FGraphEdits& Edits, FString& Error);
 	bool Build(UClingScriptBlueprint& Asset, FString& Error);
 }

@@ -179,6 +179,7 @@ void FClingActorScriptEditor::Init(EToolkitMode::Type Mode, const TSharedPtr<ITo
 		UToolMenus::Get()->RegisterMenu(GetToolMenuName(), TEXT("MainFrame.MainMenu"));
 	}
 	InitBlueprintEditor(Mode, Host, {Asset}, true, MakeShared<ClingActorEditor::FComponentUI>());
+	Pane->OnParentChanged.BindSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
 	// The stock editor binds keyboard actions independently of tab visibility.
 	// Use the public binding registry, leave normal Blueprint editors untouched.
 	for (FName Name : {FName("AddNewVariable"), FName("AddNewLocalVariable"), FName("AddNewFunction"),
@@ -224,8 +225,8 @@ void FClingActorScriptEditor::RegisterApplicationModes(const TArray<UBlueprint*>
 		SClingComponentPicker::Install(GetDefaultEditor()->GetPropertyView().ToSharedRef(), BP->ParentClass);
 	}
 	const FName Mode = FBlueprintEditorApplicationModes::BlueprintComponentsMode;
-	// Keep UE's compile button but omit Class Settings (reparent, interfaces).
-	// The parent is fixed by the source header recorded on this configuration.
+	// Shared C++ handles reparenting together with the recorded header.
+	// Do not expose the stock Class Settings command that changes only the UClass.
 	if (auto* ModeToolbar = RegisterModeToolbarIfUnregistered(Mode))
 		GetToolbarBuilder()->AddCompileToolbar(ModeToolbar);
 	AddApplicationMode(Mode, MakeShared<ClingActorEditor::FActorMode>(SharedThis(this)));

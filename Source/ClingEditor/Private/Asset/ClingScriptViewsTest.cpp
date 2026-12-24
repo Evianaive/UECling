@@ -642,6 +642,8 @@ bool FClingScriptSignatureViewTest::RunTest(const FString&)
 	Views->MethodForm->AddParameter({TEXT("int32"), TEXT("Bonus"), EClingParameterMode::Value, TEXT("0")});
 	Views->MethodForm->SelectPage(2);
 	if (!TestEqual(TEXT("Reopen keeps the original body"), Views->MethodForm->BodyEditor->GetText().ToString(), Body)) return false;
+	if (!TestTrue(TEXT("The body page identifies the actual editor"), Views->ActiveEditor() == Views->MethodForm->BodyEditor &&
+		!Views->ActiveEditor()->GetProviderDetail().IsEmpty())) return false;
 	Views->MethodForm->BodyEditor->SetText(INVTEXT("return 0; } void Other() {"));
 	Views->AddMember();
 	if (!TestTrue(TEXT("Body cannot escape its function"), Views->bError && Views->MethodForm && BP->MethodDraft == Original)) return false;

@@ -248,7 +248,7 @@ public:
 	void GeneratePCH(bool bForce = false);
 	UFUNCTION(BlueprintCallable, CallInEditor, meta=(DisplayName="Generate PCH (Profile)"))
 	void GeneratePCHForProfile(FName ProfileName, bool bForce = false);
-	bool TryGeneratePCHForProfile(FName ProfileName, bool bForce = false, bool bForNativeArtifact = false);
+	bool TryGeneratePCHForProfile(FName ProfileName, bool bForce = false, bool bForNativeArtifact = false, FString* OutAction = nullptr);
 
 	/** Generate all enabled PCH profiles */
 	UFUNCTION(BlueprintCallable)

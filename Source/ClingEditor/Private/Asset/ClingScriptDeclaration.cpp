@@ -139,7 +139,12 @@ struct FReader : FClingMethodDeclarationReader
 		Doc.Includes += Source.Mid(Start, At - Start);
 		if (!Expect(TEXT("UCLASS")) || !Expect(TEXT("(")) || !Expect(TEXT(")")) ||
 			!Expect(TEXT("class")) || !Expect(*ClassName(Asset)) || !Expect(TEXT(":")) ||
-			!Expect(TEXT("public")) || !Expect(*ParentName(Asset)) || !Expect(TEXT("{")) ||
+			!Expect(TEXT("public"))) return false;
+		Skip();
+		Doc.ParentBegin = At;
+		if (!Expect(*ParentName(Asset))) return false;
+		Doc.ParentEnd = At;
+		if (!Expect(TEXT("{")) ||
 			!Expect(TEXT("GENERATED_BODY")) || !Expect(TEXT("(")) || !Expect(TEXT(")")) ||
 			!Expect(TEXT("public")) || !Expect(TEXT(":"))) return false;
 		TSet<FName> Names;
@@ -155,6 +160,7 @@ struct FReader : FClingMethodDeclarationReader
 				if (!ReadField(Member)) return false;
 			}
 			else if (!ReadMethod(Member, Accept(TEXT("UFUNCTION")))) return false;
+			Member.DeclarationEnd = At;
 
 			if (!ClingScriptMethodEditor::IsMemberName(Member.Name)) return Fail(TEXT("Invalid or reserved C++ member name: ") + Member.Name);
 			const FName Key(*Member.Name);
@@ -186,7 +192,9 @@ struct FReader : FClingMethodDeclarationReader
 		{
 			if (!Graph || Graph->GetFName() == UEdGraphSchema_K2::FN_UserConstructionScript) continue;
 			const auto* Method = Doc.Find(Graph->GetName());
-			if (!Method || !Method->bMethod || Method->IsCppOnly()) return Fail(TEXT("Keep UFUNCTION on published method ") + Graph->GetName() + TEXT("."));
+			// Omitting a complete method is a draft deletion. Check graph ownership
+			// and users when publishing, before changing any live graph.
+			if (Method && (!Method->bMethod || Method->IsCppOnly())) return Fail(TEXT("Keep UFUNCTION on published method ") + Graph->GetName() + TEXT("."));
 		}
 		return true;
 	}
@@ -223,6 +231,20 @@ FString FClingScriptDocument::Replace(const FMember& Member, const FString& NewC
 {
 	const FString Prefix = !Member.bMethod && !Member.bHasInitializer && !NewContent.IsEmpty() ? TEXT(" = ") : TEXT("");
 	return Text.Left(Member.Begin) + Prefix + NewContent + Text.Mid(Member.End);
+}
+
+FString FClingScriptDocument::WithoutMethod(const FMember& Method) const
+{
+	if (!Method.bMethod || Method.DeclarationEnd <= Method.DeclarationOffset || Method.DeclarationEnd > Text.Len()) return Text;
+	int32 Start = Method.DeclarationOffset;
+	int32 End = Method.DeclarationEnd;
+	// Preserve adjacent comments, raw strings, inline neighbours and the file's newline convention.
+	while (Start > 0 && (Text[Start - 1] == ' ' || Text[Start - 1] == '\t')) --Start;
+	while (End < Text.Len() && (Text[End] == ' ' || Text[End] == '\t')) ++End;
+	if (End < Text.Len() && Text[End] == '\r') ++End;
+	if ((Start == 0 || Text[Start - 1] == '\n') && End < Text.Len() && Text[End] == '\n')
+		return Text.Left(Start) + Text.Mid(End + 1);
+	return Text.Left(Method.DeclarationOffset) + Text.Mid(Method.DeclarationEnd);
 }
 
 FString FClingScriptDocument::AppendField(const FString& Type, const FString& Name) const

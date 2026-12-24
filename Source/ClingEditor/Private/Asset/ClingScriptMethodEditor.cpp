@@ -199,14 +199,59 @@ static bool Matches(UEdGraph& Graph, const FClingMethodSignature& Method, bool& 
 		Method.Parameters[0].Default.IsEmpty() && Method.FunctionMacro() == TEXT("UFUNCTION(BlueprintCallable)") && !Method.bConst;
 }
 
-bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FString& Error)
+static bool CanChangeFunction(UClingScriptBlueprint& Asset, FName Name, bool bRemoving, FString& Error)
 {
+	// Recompiling a dependency must not silently disconnect a caller's pins.
+	// Look for both in-memory dependencies and packages not loaded here.
+	TArray<UBlueprint*> Dependents;
+	FBlueprintEditorUtils::GetDependentBlueprints(&Asset, Dependents);
+	TArray<FName> Users;
+	auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+	const FName Package = Asset.GetOutermost()->GetFName();
+	const bool bPersistent = Asset.GetOutermost() != GetTransientPackage() && !Asset.HasAnyFlags(RF_Transient) && Asset.IsAsset();
+	if (bPersistent)
+	{
+		Registry.GetReferencers(Package, Users);
+		Users.Remove(Package);
+	}
+	// Newly wired, unsaved nodes need not be in CachedDependents yet.
+	for (TObjectIterator<UK2Node_CallFunction> It; It; ++It)
+	{
+		if (It->IsTemplate() || It->FunctionReference.GetMemberName() != Name) continue;
+		const UFunction* Target = It->GetTargetFunction();
+		if (Target && Target->GetOuterUClass()->ClassGeneratedBy == &Asset)
+		{
+			Users.AddUnique(It->GetOutermost()->GetFName());
+			break;
+		}
+	}
+	if (!Dependents.IsEmpty() || !Users.IsEmpty() || (bPersistent && Registry.IsLoadingAssets() && Asset.GetOutermost()->GetFileSize() > 0))
+	{
+		const FString Reason = !Dependents.IsEmpty() ? GetNameSafe(Dependents[0]) :
+			!Users.IsEmpty() ? Users[0].ToString() : TEXT("asset discovery is still in progress");
+		Error = FString(bRemoving ? TEXT("Cannot safely delete published function ") : TEXT("Cannot safely change the published signature of ")) + Name.ToString() + TEXT(" (") +
+			Reason + TEXT("). Keep the existing function and add a new one, or migrate callers first.");
+		return false;
+	}
+	return true;
+}
+
+static bool Omitted(const UEdGraph* Graph, TConstArrayView<FClingMethodSignature> Methods)
+{
+	return Graph && Graph->GetFName() != K2::FN_UserConstructionScript &&
+		!Methods.ContainsByPredicate([Graph](const auto& M) { return FName(*M.Name) == Graph->GetFName(); });
+}
+
+bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FString& Error, bool* ChangesGraphs)
+{
+	if (ChangesGraphs) *ChangesGraphs = false;
 	for (const auto& Method : Methods)
 	{
 		const FName Name(*Method.Name);
 		UEdGraph* Graph = FindGraph(Asset, Name);
 		if (!Graph)
 		{
+			if (ChangesGraphs) *ChangesGraphs = true;
 			if (FBlueprintEditorUtils::IsGraphNameUnique(&Asset, Name) &&
 				(!Asset.ParentClass || !Asset.ParentClass->FindFunctionByName(Name))) continue;
 			Error = TEXT("This function name is already in use: ") + Method.Name;
@@ -214,44 +259,31 @@ bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSigna
 		}
 		bool bOwned = false;
 		if (Matches(*Graph, Method, bOwned)) continue;
+		if (ChangesGraphs) *ChangesGraphs = true;
 		if (!bOwned)
 		{
 			Error = TEXT("Cannot replace a graph with custom nodes: ") + Method.Name;
 			return false;
 		}
 		if (MetadataChange(*Graph, Method)) continue;
-		// Recompiling a dependency must not silently disconnect a caller's pins.
-		// Look for both in-memory dependencies and packages not loaded here.
-		TArray<UBlueprint*> Dependents;
-		FBlueprintEditorUtils::GetDependentBlueprints(&Asset, Dependents);
-		TArray<FName> Users;
-		auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
-		const FName Package = Asset.GetOutermost()->GetFName();
-		const bool bPersistent = Asset.GetOutermost() != GetTransientPackage() && !Asset.HasAnyFlags(RF_Transient) && Asset.IsAsset();
-		if (bPersistent)
+		if (!CanChangeFunction(Asset, Name, false, Error)) return false;
+	}
+	for (UEdGraph* Graph : Asset.FunctionGraphs)
+	{
+		if (!Omitted(Graph, Methods)) continue;
+		if (ChangesGraphs) *ChangesGraphs = true;
+		bool bOwned = false;
+		Matches(*Graph, FClingMethodSignature::Legacy(Graph->GetName()), bOwned);
+		TArray<UK2Node_FunctionEntry*> Entries;
+		TArray<UK2Node_FunctionResult*> Results;
+		Graph->GetNodesOfClass(Entries);
+		Graph->GetNodesOfClass(Results);
+		if (!Asset.bHasMethodDraft || !bOwned || Entries.Num() != 1 || Results.Num() != 1)
 		{
-			Registry.GetReferencers(Package, Users);
-			Users.Remove(Package);
-		}
-		// Newly wired, unsaved nodes need not be in CachedDependents yet.
-		for (TObjectIterator<UK2Node_CallFunction> It; It; ++It)
-		{
-			if (It->IsTemplate() || It->FunctionReference.GetMemberName() != Name) continue;
-			const UFunction* Target = It->GetTargetFunction();
-			if (Target && Target->GetOuterUClass()->ClassGeneratedBy == &Asset)
-			{
-				Users.AddUnique(It->GetOutermost()->GetFName());
-				break;
-			}
-		}
-		if (!Dependents.IsEmpty() || !Users.IsEmpty() || (bPersistent && Registry.IsLoadingAssets() && Asset.GetOutermost()->GetFileSize() > 0))
-		{
-			const FString Reason = !Dependents.IsEmpty() ? GetNameSafe(Dependents[0]) :
-				!Users.IsEmpty() ? Users[0].ToString() : TEXT("asset discovery is still in progress");
-			Error = TEXT("Cannot safely change the published signature of ") + Method.Name + TEXT(" (") +
-				Reason + TEXT("). Keep the existing function and add a new one, or migrate callers first.");
+			Error = TEXT("Cannot remove a custom or unedited graph: ") + Graph->GetName();
 			return false;
 		}
+		if (!CanChangeFunction(Asset, Graph->GetFName(), true, Error)) return false;
 	}
 	return true;
 }
@@ -350,11 +382,29 @@ void FGraphEdits::Restore(UClingScriptBlueprint& Asset)
 	for (auto& Undo : RevertMetadata) Undo();
 	for (auto& Pair : Replaced) Pair.Key->Nodes = MoveTemp(Pair.Value);
 	if (!Added.IsEmpty()) FBlueprintEditorUtils::RemoveGraphs(&Asset, Added);
-	if (!Replaced.IsEmpty() || !RevertMetadata.IsEmpty()) FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+	for (int32 I = Removed.Num() - 1; I >= 0; --I)
+		Asset.FunctionGraphs.Insert(Removed[I].Value.Get(), Removed[I].Key);
+	if (!Replaced.IsEmpty() || !RevertMetadata.IsEmpty() || !Removed.IsEmpty())
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+}
+
+void FGraphEdits::CommitRemovals(UClingScriptBlueprint& Asset)
+{
+	for (const auto& Item : Removed)
+		FBlueprintEditorUtils::RemoveGraph(&Asset, Item.Value.Get(), EGraphRemoveFlags::None);
 }
 
 bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSignature> Methods, FGraphEdits& Edits, FString& Error)
 {
+	// Detach only. The original graph, pins and outer must survive a failed compile.
+	for (int32 I = Asset.FunctionGraphs.Num() - 1; I >= 0; --I)
+	{
+		UEdGraph* Graph = Asset.FunctionGraphs[I];
+		if (!Omitted(Graph, Methods)) continue;
+		Asset.Modify();
+		Edits.Removed.Emplace(I, TStrongObjectPtr<UEdGraph>(Graph));
+		Asset.FunctionGraphs.RemoveAt(I);
+	}
 	for (const auto& Method : Methods)
 	{
 		const FName Name(*Method.Name);
@@ -409,6 +459,14 @@ bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSign
 	{
 		Error = TEXT("Blueprint compilation failed. See the Blueprint compiler log.");
 		return false;
+	}
+	for (const auto& Item : Edits.Removed)
+	{
+		if (Asset.GeneratedClass->FindFunctionByName(Item.Value->GetFName(), EIncludeSuperFlag::ExcludeSuper))
+		{
+			Error = TEXT("Blueprint still contains the deleted function ") + Item.Value->GetName();
+			return false;
+		}
 	}
 	for (const auto& Signature : Methods)
 	{

@@ -20,7 +20,20 @@
 
 TSharedRef<SWidget> FClingScriptSourcePane::CreatePropertyView(FSimpleDelegate ShowSource)
 {
-	return SNew(SClingNativePropertyPanel, AsShared(), ShowSource);
+	auto Panel = SNew(SClingNativePropertyPanel, AsShared(), ShowSource);
+	FieldPanel = Panel;
+	return Panel;
+}
+
+bool FClingScriptSourcePane::HasUnappliedFields() const
+{
+	const auto Panel = FieldPanel.Pin();
+	return Panel && Panel->bFormChanged;
+}
+
+void FClingScriptSourcePane::RefreshFields()
+{
+	if (const auto Panel = FieldPanel.Pin()) Panel->Refresh();
 }
 
 void SClingNativePropertyPanel::Construct(const FArguments&, TSharedRef<FClingScriptSourcePane> InPane, FSimpleDelegate InShowSource)
@@ -45,7 +58,7 @@ void SClingNativePropertyPanel::Construct(const FArguments&, TSharedRef<FClingSc
 		[
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight()
-			[SNew(STextBlock).Font(FAppStyle::GetFontStyle("BoldFont")).Text(FText::FromString(ClassName)).AutoWrapText(true)]
+			[SNew(STextBlock).Font(FAppStyle::GetFontStyle("BoldFont")).Text_Lambda([this] { return FText::FromString(ClassName); }).AutoWrapText(true)]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 10)
 			[SNew(STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor::UseSubduedForeground())
 				.Text(LOCTEXT("Scope", "Shared by all children. Use Asset Defaults for this asset only."))]
@@ -191,12 +204,21 @@ bool SClingNativePropertyPanel::Refresh(bool bForce)
 		return false;
 	}
 	const auto& File = P->Sources[0];
-	if (!bForce && !bOutOfDate && File.Text == Doc.Source) return Doc.Error.IsEmpty();
+	const UClass* Parent = P->NativeChild->ParentClass;
+	const FString Current = Parent ? FString(Parent->GetPrefixCPP()) + Parent->GetName() : FString();
+	if (!bForce && !bOutOfDate && Current == ClassName && File.Text == Doc.Source) return Doc.Error.IsEmpty();
 	if (!bForce && bFormChanged)
 	{
 		bOutOfDate = bError = true;
 		Message = TEXT("The header changed. Reset the form to read the latest version before applying.");
 		return false;
+	}
+	if (Current != ClassName)
+	{
+		ClassName = Current;
+		SelectedName.Reset();
+		Before.Reset();
+		After.Reset();
 	}
 	bOutOfDate = false;
 	Doc.Read(File.Text, ClassName);

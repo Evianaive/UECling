@@ -2,6 +2,7 @@
 
 #include "Asset/ClingTypedScriptSource.h"
 #include "Asset/ClingScriptIncludes.h"
+#include "EditorUndoClient.h"
 #include "Framework/Text/TextLayout.h"
 #include "Toolkits/AssetEditorToolkit.h"
 
@@ -16,7 +17,7 @@ class UClingScriptBlueprint;
 struct FPropertyChangedEvent;
 
 /** Shared file buffers and commands. Each host owns its own tabs and package save lifecycle. */
-class FClingScriptSourcePane : public TSharedFromThis<FClingScriptSourcePane>
+class FClingScriptSourcePane : public TSharedFromThis<FClingScriptSourcePane>, public FEditorUndoClient
 {
 public:
 	~FClingScriptSourcePane();
@@ -25,10 +26,18 @@ public:
 	TSharedRef<SWidget> CreatePropertyView(FSimpleDelegate ShowSource);
 	bool ConfirmClose();
 	bool SaveEditedAsset();
+	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const override;
+	virtual void PostUndo(bool bSuccess) override;
+	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }
 
 private:
 	friend class FClingTypedScriptEditor;
+	friend class FClingActorScriptEditor;
 	friend class SClingNativePropertyPanel;
+	TWeakPtr<class SClingNativePropertyPanel> FieldPanel;
+	FSimpleDelegate OnParentChanged;
+	bool HasUnappliedFields() const;
+	void RefreshFields();
 	FSimpleDelegate SavePackage;
 #if WITH_DEV_AUTOMATION_TESTS
 	friend struct FClingTypedEditorProbe;
@@ -38,10 +47,16 @@ private:
 	friend struct FClingStarterProbe;
 	friend struct FClingTypedSaveProbe;
 	friend class FClingNativeChildTest;
+	friend class FClingFileReparentTest;
 	friend class FClingNativePropertyTest;
 #endif
 	void OnDefaultsChanged(const FPropertyChangedEvent& Event);
 	void RefreshScriptDefaults();
+	FReply ChangeParent();
+	bool ApplyParent(UClass* Parent, FString& Error);
+	void RefreshParent();
+	FString DisplayedHeader;
+	TWeakObjectPtr<UClass> DisplayedParent;
 	TWeakPtr<IDetailsView> AssetDefaults;
 	void ReloadSources();
 	bool CanInsertIncludes() const { return Sources.IsValidIndex(SelectedSource) && !Sources[SelectedSource].IsInlineFragment(); }

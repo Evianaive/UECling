@@ -27,6 +27,7 @@ public:
 	void Construct(const FArguments& Args);
 	bool TryRead(FClingMethodSignature& Method, FString& Error) const;
 	TOptional<FString> EditedBody() const;
+	TSharedPtr<SClingCodeEditor> GetBodyEditor() const { return BodyEditor; }
 	static TSharedRef<SWidget> FrameBody(TAttribute<FText> Signature, TSharedRef<SWidget> Editor,
 		TSharedPtr<SWidget> Action = nullptr);
 	TSharedPtr<SEditableTextBox> NameBox;

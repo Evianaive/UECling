@@ -1,7 +1,14 @@
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingScriptBlueprintFactory.h"
+#include "BlueprintEditorLibrary.h"
 #include "ClingScriptBlueprint.h"
+#include "Editor.h"
+#include "EditorUndoClient.h"
+#include "Misc/ITransaction.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "Engine/SCS_Node.h"
 #include "EdGraph/EdGraph.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -33,6 +40,39 @@ void FClingScriptDocument::DiscardDraft(UClingScriptBlueprint& Asset)
 
 namespace ClingScriptDocument
 {
+// Undo serializes the graph, but UFunctions and superclass links on the
+// generated class are derived state. Rebuild them even after the tab closed.
+static constexpr const TCHAR* StructureContext = TEXT("UECling.ScriptBlueprint.Structure");
+class FStructureUndo final : public FSelfRegisteringEditorUndoClient
+{
+	mutable TWeakObjectPtr<UClingScriptBlueprint> Pending;
+public:
+	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>&) const override
+	{
+		if (Context.Context != StructureContext) return false;
+		Pending = Cast<UClingScriptBlueprint>(Context.PrimaryObject);
+		return Pending.IsValid();
+	}
+	virtual void PostUndo(bool bSuccess) override
+	{
+		UClingScriptBlueprint* BP = Pending.Get();
+		Pending.Reset();
+		if (!bSuccess || !BP || !BP->ParentClass || BP->bBeingCompiled) return;
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+		FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave |
+			EBlueprintCompileOptions::UseDeltaSerializationDuringReinstancing |
+			EBlueprintCompileOptions::SkipNewVariableDefaultsDetection);
+	}
+	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }
+};
+static TUniquePtr<FStructureUndo> StructureUndo;
+static const TCHAR* EditContext(bool bStructural)
+{
+	if (!bStructural) return TEXT("UECling.ScriptBlueprint.Method");
+	if (!StructureUndo && GEditor) StructureUndo = MakeUnique<FStructureUndo>();
+	return StructureContext;
+}
+
 static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset)
 {
 	FClingMethodInterface API;
@@ -191,6 +231,117 @@ void FClingScriptDocument::BeforePlay(bool)
 	}
 }
 
+void FClingScriptDocument::DisconnectUndo()
+{
+	ClingScriptDocument::StructureUndo.Reset();
+}
+
+bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error)
+{
+	Error.Reset();
+	if (!Asset.CanCompileMethods(Error)) return false;
+	UClass* Previous = Asset.ParentClass;
+	const bool bInline = Asset.bNativeMethod;
+	if (!GEditor || GEditor->PlayWorld || Asset.bBeingCompiled || !Previous || !Asset.GeneratedClass ||
+		Asset.GeneratedClass->GetSuperClass() != Previous || Asset.Status == BS_Error ||
+		bInline != Asset.NativeScriptHeader.IsEmpty())
+	{
+		Error = TEXT("Stop play and make sure the current Script Blueprint compiles before changing its parent.");
+		return false;
+	}
+	if (Parent == Previous) return true;
+	FString Header;
+	if (!UClingScriptBlueprintFactory::IsSupportedParent(Parent) ||
+		FCString::Strcmp(Previous->GetPrefixCPP(), Parent->GetPrefixCPP()) ||
+		!UBlueprintEditorLibrary::CanReparentBlueprint(&Asset, Parent) ||
+		!UClingScriptBlueprintFactory::ResolveNativeHeader(*Parent, Header) || bInline != Header.IsEmpty())
+	{
+		Error = bInline ? TEXT("Choose a compatible native Blueprint base of the same kind.")
+			: TEXT("Choose a compatible, built C++ script parent with a project header.");
+		return false;
+	}
+
+	// Both documents can contain comments or string literals naming the old
+	// parent. Change the exact base token and leave unfinished method bodies alone.
+	FClingScriptDocument Accepted, Draft;
+	const FString BaseName = FString(Parent->GetPrefixCPP()) + Parent->GetName();
+	auto Prepare = [&](const FString& Source, FClingScriptDocument& Doc)
+	{
+		if (!Parse(Asset, Source, Doc, Error)) return false;
+		for (const FMember& M : Doc.Members)
+		{
+			const FName Name(*M.Name);
+			if (FindFProperty<FProperty>(Parent, Name) || Parent->FindFunctionByName(Name))
+			{
+				Error = TEXT("The new parent already declares ") + M.Name + TEXT(". Choose another parent or resolve the conflict first.");
+				return false;
+			}
+		}
+		Doc.Text = Source.Left(Doc.ParentBegin) + BaseName + Source.Mid(Doc.ParentEnd);
+		return true;
+	};
+	if (bInline && ((!Asset.MethodDocument.IsEmpty() && !Prepare(Asset.MethodDocument, Accepted)) ||
+		(Asset.bHasMethodDraft && !Prepare(Asset.MethodDraft, Draft)))) return false;
+	for (const auto& Var : Asset.NewVariables)
+	{
+		if (FindFProperty<FProperty>(Parent, Var.VarName) || Parent->FindFunctionByName(Var.VarName))
+		{
+			Error = TEXT("The new parent already declares ") + Var.VarName.ToString();
+			return false;
+		}
+	}
+	if (Asset.SimpleConstructionScript)
+	{
+		for (const USCS_Node* Node : Asset.SimpleConstructionScript->GetAllNodes())
+		{
+			if (Node && (FindFProperty<FProperty>(Parent, Node->GetVariableName()) || Parent->FindFunctionByName(Node->GetVariableName())))
+			{
+				Error = TEXT("The new parent conflicts with component ") + Node->GetVariableName().ToString();
+				return false;
+			}
+		}
+	}
+	const FString OldDocument = Asset.MethodDocument;
+	const FString OldDraft = Asset.MethodDraft;
+	const FString OldHeader = Asset.NativeScriptHeader;
+	FScopedTransaction Edit(ClingScriptDocument::EditContext(true), INVTEXT("Reparent Script Blueprint"), &Asset);
+	Asset.Modify();
+	if (Asset.SimpleConstructionScript)
+	{
+		Asset.SimpleConstructionScript->Modify();
+		for (USCS_Node* Node : Asset.SimpleConstructionScript->GetAllNodes())
+			if (Node) Node->Modify();
+	}
+	if (bInline)
+	{
+		if (!OldDocument.IsEmpty()) Asset.MethodDocument = Accepted.Text;
+		if (Asset.bHasMethodDraft) Asset.MethodDraft = Draft.Text;
+	}
+	else Asset.NativeScriptHeader = Header;
+	UBlueprintEditorLibrary::ReparentBlueprint(&Asset, Parent);
+	if (Asset.Status == BS_Error || Asset.ParentClass != Parent || !Asset.GeneratedClass ||
+		Asset.GeneratedClass->GetSuperClass() != Parent || !Asset.SkeletonGeneratedClass ||
+		Asset.SkeletonGeneratedClass->GetSuperClass() != Parent)
+	{
+		Asset.MethodDocument = OldDocument;
+		Asset.MethodDraft = OldDraft;
+		Asset.NativeScriptHeader = OldHeader;
+		if (Asset.ParentClass != Previous) UBlueprintEditorLibrary::ReparentBlueprint(&Asset, Previous);
+		Edit.Cancel();
+		Error = TEXT("Blueprint reparenting failed. See the Blueprint compiler log.");
+		return false;
+	}
+	// Inline bindings receive UObject* and reflected field addresses, never a
+	// baked-in base layout. Parent prefix, fields and method bodies are unchanged.
+	if (bInline && !OldDocument.IsEmpty() && Asset.HasCompiledMethod())
+	{
+		ClingScriptDocument::ExportInterface(Accepted, Asset);
+		ClingScriptDocument::Remember(Asset);
+	}
+	Asset.MarkPackageDirty();
+	return true;
+}
+
 bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 {
 	if (!Asset.CanCompileMethods(Error)) return false;
@@ -202,13 +353,15 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	if (!ClingScriptDocument::MakeProgram(Doc, Asset, Program, Functions, Error)) return false;
 	const int32 ExistingCount = Asset.NewVariables.Num();
 
-	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error)) return false;
+	bool bChangesGraphs = false;
+	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error, &bChangesGraphs)) return false;
 
 	// No graph, GUID, CDO or entry changes if C++ compilation/linking fails.
 	FClingMethodBinding Candidate;
 	if (!Asset.PrepareMethods(Program, Candidate, Error)) return false;
 
-	FScopedTransaction Edit(INVTEXT("Compile Script Blueprint"), Asset.bHasMethodDraft);
+	FScopedTransaction Edit(ClingScriptDocument::EditContext(bChangesGraphs || ExistingCount != Program.Fields.Num()),
+		INVTEXT("Compile Script Blueprint"), &Asset, Asset.bHasMethodDraft);
 	TArray<FName> Added;
 	ClingScriptMethodEditor::FGraphEdits GraphEdits;
 	TMap<FName, FClingScriptDefault> Previous;
@@ -256,6 +409,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	const FGuid Revision = bSameDocument ? Asset.MethodRevision : FGuid::NewGuid();
 	Candidate.Revision = Revision;
 	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
+	GraphEdits.CommitRemovals(Asset);
 	bPublished = true;
 	if (Asset.bHasMethodDraft || !bSameDocument)
 	{

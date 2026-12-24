@@ -12,6 +12,9 @@
 #include "KismetCompilerModule.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "Kismet2/SClassPickerDialog.h"
+#include "Misc/MessageDialog.h"
+#include "Components/ActorComponent.h"
 
 UClingScriptBlueprintFactory::UClingScriptBlueprintFactory()
 {
@@ -60,6 +63,66 @@ bool UClingScriptBlueprintFactory::ConfigureProperties()
 	return true;
 }
 
+UClass* UClingScriptBlueprintFactory::PickNewParent(UClingScriptBlueprint& Asset)
+{
+	if (!Asset.ParentClass || FApp::IsUnattended()) return nullptr;
+	struct FReparentFilter final : IClassViewerFilter
+	{
+		TWeakObjectPtr<UClingScriptBlueprint> Blueprint;
+		virtual bool IsClassAllowed(const FClassViewerInitializationOptions&, const UClass* Candidate,
+			TSharedRef<FClassViewerFilterFuncs>) override
+		{
+			UClingScriptBlueprint* BP = Blueprint.Get();
+			if (!BP || !BP->ParentClass || !Candidate || Candidate == BP->ParentClass ||
+				FCString::Strcmp(BP->ParentClass->GetPrefixCPP(), Candidate->GetPrefixCPP()) ||
+				BP->ParentClass->IsChildOf<UActorComponent>() != Candidate->IsChildOf<UActorComponent>() ||
+				!UClingScriptBlueprintFactory::IsSupportedParent(Candidate)) return false;
+			FString Header;
+			return UClingScriptBlueprintFactory::ResolveNativeHeader(*Candidate, Header) && BP->bNativeMethod == Header.IsEmpty();
+		}
+		virtual bool IsUnloadedClassAllowed(const FClassViewerInitializationOptions&, const TSharedRef<const IUnloadedBlueprintData>,
+			TSharedRef<FClassViewerFilterFuncs>) override { return false; }
+	};
+	FClassViewerInitializationOptions Options;
+	Options.Mode = EClassViewerMode::ClassPicker;
+	// UE's common-class shortcuts bypass the per-picker filter.
+	Options.bShowDefaultClasses = false;
+	Options.bShowObjectRootClass = Asset.ParentClass && !Asset.ParentClass->IsChildOf<AActor>() &&
+		!Asset.ParentClass->IsChildOf<UActorComponent>() && Asset.bNativeMethod;
+	Options.bIsBlueprintBaseOnly = true;
+	Options.bShowUnloadedBlueprints = false;
+	Options.bEnableClassDynamicLoading = false;
+	auto Filter = MakeShared<FReparentFilter>();
+	Filter->Blueprint = &Asset;
+	Options.ClassFilters.Add(Filter);
+	UClass* Selected = nullptr;
+	if (!SClassPickerDialog::PickClass(INVTEXT("Reparent Script Blueprint"), Options, Selected, Asset.GetClass()) ||
+		!IsValid(Selected) || !Asset.ParentClass || Selected == Asset.ParentClass) return nullptr;
+	const FText Prompt = FText::Format(INVTEXT("Change the parent of {0} from {1} to {2}?\nUE will recompile this Blueprint now. Inherited defaults and components that only exist on the old parent may be lost."),
+		FText::FromString(Asset.GetName()), Asset.ParentClass->GetDisplayNameText(), Selected->GetDisplayNameText());
+	return FMessageDialog::Open(EAppMsgType::YesNo, EAppReturnType::No, Prompt) == EAppReturnType::Yes ? Selected : nullptr;
+}
+
+bool UClingScriptBlueprintFactory::ResolveNativeHeader(const UClass& Parent, FString& NativeHeader)
+{
+	// A temporary session class cannot be resolved by the packaged native module.
+	// Bind only the canonical class and the header recorded by the file compiler.
+	NativeHeader.Reset();
+	const auto& Reflected = ClingFileScripts::GetLatestReflection();
+	const FString ParentPath = Parent.GetPathName();
+	const auto* Entry = Reflected.Classes.FindByPredicate([&](const auto& Item) { return Item.ClassPath == ParentPath; });
+	if (Entry || Parent.GetOutermost()->GetFName() == ClingFileScripts::GetStartupPackage() ||
+		(!Reflected.SessionPackage.IsEmpty() && Parent.GetOutermost()->GetName() == Reflected.SessionPackage))
+	{
+		if (!Entry || ClingFileScripts::FindLatestClass(ParentPath) != &Parent ||
+			!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Entry->SourceFile, FPaths::ProjectDir(), NativeHeader) ||
+			!NativeHeader.StartsWith(ClingFileScripts::SourceDirectory() + TEXT("/")) || !NativeHeader.EndsWith(TEXT(".h")) ||
+			!FPaths::FileExists(FPaths::ProjectDir() / NativeHeader))
+			return false;
+	}
+	return true;
+}
+
 UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject* InParent, FName InName, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
 	if (!IsSupportedParent(ParentClass.Get()))
@@ -67,23 +130,11 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Unsupported Script Blueprint parent %s. Choose a native Blueprint base class."), *GetNameSafe(ParentClass.Get()));
 		return nullptr;
 	}
-	// A temporary session class cannot be resolved by the packaged native module.
-	// Bind only the canonical class and the header recorded by the file compiler.
 	FString NativeHeader;
-	const auto& Reflected = ClingFileScripts::GetLatestReflection();
-	const FString ParentPath = ParentClass->GetPathName();
-	const auto* Entry = Reflected.Classes.FindByPredicate([&](const auto& Item) { return Item.ClassPath == ParentPath; });
-	if (Entry || ParentClass->GetOutermost()->GetFName() == ClingFileScripts::GetStartupPackage() ||
-		(!Reflected.SessionPackage.IsEmpty() && ParentClass->GetOutermost()->GetName() == Reflected.SessionPackage))
+	if (!ResolveNativeHeader(*ParentClass.Get(), NativeHeader))
 	{
-		if (!Entry || ClingFileScripts::FindLatestClass(ParentPath) != ParentClass.Get() ||
-			!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Entry->SourceFile, FPaths::ProjectDir(), NativeHeader) ||
-			!NativeHeader.StartsWith(ClingFileScripts::SourceDirectory() + TEXT("/")) || !NativeHeader.EndsWith(TEXT(".h")) ||
-			!FPaths::FileExists(FPaths::ProjectDir() / NativeHeader))
-		{
-			if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Build the canonical script parent and its header under %s before creating a configuration child: %s"), *ClingFileScripts::SourceDirectory(), *ParentPath);
-			return nullptr;
-		}
+		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Build the canonical script parent and its header under %s before creating a configuration child: %s"), *ClingFileScripts::SourceDirectory(), *ParentClass->GetPathName());
+		return nullptr;
 	}
 	UBlueprint* Created = FKismetEditorUtilities::CreateBlueprint(
 		ParentClass.Get(),

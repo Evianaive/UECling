@@ -213,6 +213,8 @@ FStatus Status;
 FClingTypedBuildService Service;
 FCriticalSection EnvironmentLock;
 FNotebookEnvironment ActiveEnvironment;
+// Editor status is game-thread owned. Expose only its phase to background session creation.
+FString EnvironmentPhase;
 
 void PublishEnvironment(const FJsonObject& Result)
 {
@@ -280,6 +282,10 @@ bool SafeArgument(const FString& Value)
 
 void SetStatus(const TCHAR* Phase, FString Message)
 {
+	{
+		FScopeLock Lock(&EnvironmentLock);
+		EnvironmentPhase = Phase;
+	}
 	Status.Phase = Phase;
 	Status.Message = MoveTemp(Message);
 	OnBuildStatusChanged().Broadcast();
@@ -1720,11 +1726,13 @@ bool PrepareWorkspace(FString& OutPath, FString& OutError)
 	return true;
 }
 
-bool GetNotebookEnvironment(FNotebookEnvironment& Out)
+bool GetNotebookEnvironment(FNotebookEnvironment& Out, FString* OutPhase)
 {
 	FScopeLock Lock(&EnvironmentLock);
+	if (OutPhase) *OutPhase = EnvironmentPhase;
 	if (ActiveEnvironment.Identity.IsEmpty())
 	{
+		Out = {};
 		return false;
 	}
 	Out = ActiveEnvironment;
@@ -1873,6 +1881,11 @@ void StartWatching()
 	{
 		StartupPackage = Startup::PackageName();
 		SetStatus(TEXT("configuration_required"), TEXT("No reflected script headers were found. Restore the script sources before opening dependent assets."));
+	}
+	else
+	{
+		FScopeLock Lock(&EnvironmentLock);
+		EnvironmentPhase = TEXT("waiting_for_sources");
 	}
 }
 

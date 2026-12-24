@@ -75,6 +75,10 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 在内容浏览器中新建 **Cling Script Blueprint**，从原生父类创建资产。脚本的字段和函数会出现在蓝图里。可用 **Members** 编辑变量、函数签名和 C++ 函数体，也可直接在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。普通蓝图能继承脚本，脚本之间也可以通过显式 include 互相读写字段、调用方法。
 
+在 **Members** 中选中函数，点签名右侧的 **Delete**，也可以右键该函数或在成员树聚焦时按 Delete。删除先进入草稿，按 **F7** 才生效。点顶部 **Parent** 可换兼容的原生父类。文件脚本配置资产从 **Shared C++** 页的 **Parent** 换另一个已编译的脚本父类。
+
+底栏显示当前代码编辑器和最近一次成功编译的环境。悬停可查看基础编辑器的选择原因、clice 状态、可用的 PCM 数量，或 PCH 的选择与复用情况。没有文件脚本时也可以直接编译资产内的方法。
+
 详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 UE 5.9 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
 
 ## 可选的 UECppEditor

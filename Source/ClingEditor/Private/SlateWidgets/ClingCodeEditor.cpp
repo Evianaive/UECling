@@ -97,7 +97,8 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 {
 	SetCanTick(false);
 	const bool bFile = Args._FileHost.IsValid();
-	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor")))
+	const bool bBasic = FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor"));
+	if (!bBasic)
 	{
 		FString Clice;
 		FParse::Value(FCommandLine::Get(), TEXT("Clice="), Clice);
@@ -140,11 +141,26 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 			}
 		}
 	}
+	const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECppEditor"));
+	const FString Version = Plugin ? TEXT("UECppEditor ") + Plugin->GetDescriptor().VersionName : FString(TEXT("UECppEditor"));
 	if (Hosted)
 	{
+		ProviderDetail = FText::FromString(Version + (bFile ? TEXT(" · file editor") : TEXT(" · embedded C++ editor")));
 		ChildSlot[Hosted->GetWidget()];
 		return;
 	}
+
+	const FName Feature = bFile ? IHostedCppEditorProvider::FeatureName() : IHostedCppFragmentProvider::FeatureName();
+	if (bBasic)
+		ProviderDetail = INVTEXT("The -UEClingBasicEditor option forces the basic editor.");
+	else if (IModularFeatures::Get().GetModularFeatureImplementationCount(Feature) > 1)
+		ProviderDetail = FText::FromString(TEXT("Multiple providers registered for ") + Feature.ToString() + TEXT(". Enable only one and restart UE."));
+	else if (!bFile && FindCodeProvider<IHostedCppEditorProvider>())
+		ProviderDetail = FText::FromString(Version + TEXT(" provides file editing only. Install a version with UECling fragment support (UECppEditor.Fragment.v1) and restart UE."));
+	else if (!Plugin || !Plugin->IsEnabled())
+		ProviderDetail = INVTEXT("Install or enable a compatible UECppEditor plugin, then restart UE. Basic editing and compilation are available now.");
+	else
+		ProviderDetail = FText::FromString(Version + TEXT(" did not register ") + Feature.ToString() + TEXT(". Check the plugin version and restart UE."));
 
 	TSharedPtr<ITextLayoutMarshaller> Marshaller;
 	if (Args._CreateBasicMarshaller.IsBound()) Marshaller = Args._CreateBasicMarshaller.Execute();
@@ -177,6 +193,19 @@ bool SClingCodeEditor::OpenExternalSource(const FString& Path, int32 Line, int32
 		return true;
 	}
 	return false;
+}
+
+FText SClingCodeEditor::GetProviderLabel() const
+{
+	if (!Hosted) return INVTEXT("Basic editor");
+	return Hosted->IsLanguageServerReady() ? INVTEXT("UECppEditor + clice") : INVTEXT("UECppEditor");
+}
+
+FText SClingCodeEditor::GetProviderDetail() const
+{
+	if (!Hosted) return ProviderDetail;
+	const FText Status = Hosted->GetServerStatus();
+	return Status.IsEmpty() ? ProviderDetail : FText::Format(INVTEXT("{0}\n{1}"), ProviderDetail, Status);
 }
 
 TSharedPtr<SMultiLineEditableText> SClingCodeEditor::GetTextWidget() const
