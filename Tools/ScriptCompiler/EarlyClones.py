@@ -11,6 +11,7 @@ import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 
@@ -73,7 +74,7 @@ class Previous:
 
 
 class EarlyClones:
-    """One request. No speculative paths or failed diagnostics escape it."""
+    """One request. Only an authoritative miss can consume a reply."""
 
     def __init__(self, pool):
         self.pool = pool
@@ -81,6 +82,8 @@ class EarlyClones:
         self.temporary = None
         self.pending = {}
         self.ready = {}
+        self.body = None
+        self.diagnostics = {}
         self.deferred = {}
         self.modules = {}
         self.discovery = None
@@ -302,6 +305,8 @@ class EarlyClones:
                 build.report(f"early clone skipped {prev.name}: {exc}")
                 continue
             self.pending[slot] = (prev, receipts, folder)
+            if body:
+                self.body = prev
         # Native map discovery may start while children are still running.
         if self.pending:
             if not active:
@@ -309,6 +314,21 @@ class EarlyClones:
             build.scan_jobs = min(self.normal, budget - len(self.pending))
         build.report(f"early clones launched={len(self.pending) - active} budget={budget} scans={scans} "
                      f"dispatch_ms={(time.perf_counter()-start)*1000:.3f}")
+
+    def _body_diagnostic(self, build, prev, folder):
+        # Only a single error on the edited main file, with a matching
+        # actual input set. Missing modules, header errors, incomplete
+        # replies and older Workers keep the authoritative retry.
+        if prev is not self.body or not hasattr(build, "record_log"):
+            return False
+        try:
+            message = (folder / "clone.log").read_text(encoding="utf-8")
+            if not re.fullmatch(re.escape(prev.source.as_posix()) + r":\d+:\d+: error: [^\r\n]+\n", message):
+                return False
+            inputs = read_dependencies(folder / "clone-error.d", build.directory, build.regular_files)
+            return inputs == prev.dependencies
+        except (OSError, ValueError):
+            return False
 
     def drain(self, build):
         if not self.pending:
@@ -322,16 +342,29 @@ class EarlyClones:
                 observed = slot.receive(build, prev.header, prev.key[2], prev.source, obj, depfile,
                                         read_dependencies, provisional=True)
             except FileDiagnostic:
-                observed = None  # The authoritative compiler will report any real error.
+                if self._body_diagnostic(build, prev, folder):
+                    del self.pending[slot]
+                    # Keep this out of ready. It can never confirm a module
+                    # proposal or satisfy an object cache action.
+                    self.diagnostics[prev.name] = (prev, receipts, obj, depfile, None)
+                    continue
+                observed = None
+                failure = "compiler diagnostic"
+            else:
+                failure = "no usable output"
             del self.pending[slot]
-            if observed is None or frozenset(observed) != prev.dependencies:
-                build.report(f"early clone discarded {prev.name}: diagnostic or different dependency set")
+            if observed is None:
+                build.report(f"early clone discarded {prev.name}: {failure}")
+                continue
+            if observed != prev.dependencies:
+                build.report(f"early clone discarded {prev.name}: dependencies changed "
+                             f"added={len(observed - prev.dependencies)} removed={len(prev.dependencies - observed)}")
                 continue
             self.ready[prev.name] = (prev, receipts, obj, depfile, observed)
         build.report(f"early clones ready={len(self.ready)} wait_ms={(time.perf_counter()-start)*1000:.3f}")
 
     def take(self, build, worker, header, flags, inventory, source, output, depfile):
-        candidate = self.ready.pop(output.name, None)
+        candidate = self.ready.pop(output.name, None) or self.diagnostics.pop(output.name, None)
         if candidate is None:
             return None
         prev, receipts, obj, deps, observed = candidate
@@ -344,21 +377,34 @@ class EarlyClones:
                 # PCM generations are validated by the normal compile action.
                 if not path.endswith(".pcm") and digest(Path(path)) != expected:
                     raise ValueError(f"Input changed during early compilation: {path}. Rebuild the script.")
-        if (prev.key != (build.cache, build.directory, flags, inventory, snapshot, True)
-                or str(prev.source) != str(source) or header != prev.header
-                or self.modules.get(output.stem) != prev.modules):
+        current = (build.cache, build.directory, flags, inventory, snapshot, True,
+                   str(source), header, self.modules.get(output.stem))
+        previous = (*prev.key, str(prev.source), prev.header, prev.modules)
+        if previous != current:
+            fields = ("cache", "directory", "flags", "inventory", "worker inputs", "frontend",
+                      "source", "preamble", "module plan")
+            changes = [field for field, old, new in zip(fields, previous, current, strict=True) if old != new]
+            reason = ", ".join(changes)
             if self.discovery and not self.discovery.verify and output.stem in self.discovery.proposals:
                 from CompileDiscovery import RetryDiscovery
-                raise RetryDiscovery(f"{output.name} changed compile environment")
-            build.report(f"early clone discarded {output.name}: environment changed")
+                raise RetryDiscovery(f"{output.name} changed compile environment ({reason})")
+            build.report(f"early clone discarded {output.name}: environment changed ({reason})")
             return None
+        if observed is None:
+            # All the same checks as for a successful object ran first.
+            # Preserve the real source location after temporary cleanup.
+            messages = output.parent / "clone.log"
+            (obj.parent / "clone.log").replace(messages)
+            build.record_log(messages)
+            build.report(f"early diagnostic accepted {output.name} dependencies={len(prev.dependencies)}")
+            raise FileDiagnostic(f"Clang rejected {source}. See {messages}")
         # Same volume, inside the locked build cache. Publish through the
         # usual compile_action only, including its fresh dependency graph.
         if cache := getattr(build, "pcm_companions", None):
             cache.move(obj, output)
         obj.replace(output)
         deps.replace(depfile)
-        for name in ("clone-result", "clone.log", "compile-includes.json", "clone.obj.pcm-receipt"):
+        for name in ("clone-result", "clone-transfer", "clone.log", "compile-includes.json", "clone.obj.pcm-receipt"):
             if (obj.parent / name).is_file():
                 (obj.parent / name).replace(output.parent / name)
         build.report(f"early clone accepted {output.name} dependencies={len(observed)}")

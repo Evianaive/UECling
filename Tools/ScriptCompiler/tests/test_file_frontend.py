@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from BuildIncremental import locked_cache
+from BuildIncremental import locked_cache, read_dependencies
 from BuildTypedScripts import collect_diagnostics
 from FileClone import FileClone, FileDiagnostic
 from TypedBuildService import EditorBuild
@@ -190,6 +190,9 @@ class FileFrontendTests(unittest.TestCase):
             logs = list((root / "Cache" / "obj-registration").glob("*/clone.log"))
             self.assertEqual(len(logs), 1)
             self.assertIn("Named.generated.cpp:6:", logs[0].read_text(encoding="utf-8"))
+            self.assertIn(source, read_dependencies(logs[0].with_name("clone-error.d"), src))
+            self.assertFalse(logs[0].with_name("clone.d").exists())
+            self.assertFalse(logs[0].with_name("clone.obj").exists())
             source.write_text(program.replace("N + __LINE__", "N - __LINE__"))
             self.assertEqual(run(True), [15, expected[1]])
             self.assertIs(parent.process, identity)

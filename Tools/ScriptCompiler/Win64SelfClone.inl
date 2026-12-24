@@ -48,8 +48,9 @@ constexpr size_t DependencyCapacity = 1024 * 1024;
 struct SharedProgress {
   volatile LONG Stage;
   volatile LONG ChildPid;
-  volatile LONG ArtifactLength;
-  volatile LONG DependencyLength;
+  // Actual byte counts, including results staged outside the inline slots.
+  volatile LONG64 ArtifactLength;
+  volatile LONG64 DependencyLength;
   char Artifact[ArtifactCapacity];
   char Dependencies[DependencyCapacity];
 };
@@ -77,8 +78,8 @@ void SetStage(SharedProgress *progress, Stage stage) {
 
 void ResetProgress(SharedProgress &progress) {
   InterlockedExchange(&progress.ChildPid, 0);
-  InterlockedExchange(&progress.ArtifactLength, 0);
-  InterlockedExchange(&progress.DependencyLength, 0);
+  InterlockedExchange64(&progress.ArtifactLength, 0);
+  InterlockedExchange64(&progress.DependencyLength, 0);
   SetStage(&progress, NoChildMarker);
 }
 

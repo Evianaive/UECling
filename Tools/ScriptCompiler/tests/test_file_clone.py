@@ -7,14 +7,90 @@ import re
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from BuildIncremental import Build, build_plan
+from BuildIncremental import Build, build_plan, digest, read_dependencies, write_clone_response
 from FileClone import FileClone, FileDiagnostic
 
 
 class FileCloneTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("UECLING_TEST_CLONE_WORKER"), "Set the Win64 clone Worker")
+    def test_large_object_uses_private_staging_and_the_same_parent_can_continue(self):
+        with tempfile.TemporaryDirectory() as tmp, FileClone() as slot:
+            root = Path(tmp).resolve()
+            src, header = root / "File.cpp", root / "base.h"
+            header.write_text("#pragma once\n")
+            src.write_text("unsigned char Large[8 * 1024 * 1024 + 1] = {42};\n")
+            build = SimpleNamespace(cache=root, directory=root, global_inputs=[], regular_files=(),
+                                    environment=os.environ.copy(), report=Mock(),
+                                    snapshot=lambda paths: {str(p): digest(p) for p in paths})
+            slot.prepare(build, Path(os.environ["UECLING_TEST_CLONE_WORKER"]), header,
+                         ["clang", "--no-default-config", "-nostdinc", "-std=c++20"], {},
+                         write_clone_response, read_dependencies)
+            pid = slot.process.pid
+            for mode in ("large", "collision", "small"):
+                folder = root / mode
+                folder.mkdir()
+                staged = folder / "clone.obj.part"
+                if mode == "collision":
+                    staged.write_bytes(b"stale")
+                if mode == "small":
+                    src.write_text("int Small() { return 17; }\n")
+                slot.dispatch(src, folder)
+                result = slot.wait(folder / "clone-result", 60)
+                self.assertEqual(len(result), 8)
+                self.assertEqual(int(result[1]), pid)
+                obj, deps = folder / "clone.obj", folder / "clone.d"
+                note = folder / "clone-transfer"
+                if mode == "collision":
+                    self.assertEqual(result[0], "22")
+                    self.assertIn("transfer=failed", note.read_text())
+                    self.assertFalse(obj.exists() or deps.exists())
+                    self.assertEqual(staged.read_bytes(), b"stale")
+                    continue
+                self.assertEqual(result[0], "0")
+                self.assertFalse(staged.exists())
+                self.assertTrue({src, header} <= read_dependencies(deps, root))
+                if mode == "large":
+                    self.assertGreater(obj.stat().st_size, 8 << 20)
+                    self.assertEqual(note.read_text().strip(),
+                                     f"oversize=obj obj_bytes={obj.stat().st_size} obj_limit={8 << 20} "
+                                     f"dep_bytes={deps.stat().st_size} dep_limit={1 << 20} transfer=staged")
+                else:
+                    self.assertLess(obj.stat().st_size, 8 << 20)
+                    self.assertFalse(note.exists())
+
+    def test_transfer_note_cannot_authorize_a_failed_or_incomplete_clone(self):
+        for code, note, complete in (("22", False, True), ("22", True, True),
+                                     ("0", True, False), ("0", True, True), ("0", False, True)):
+            with self.subTest(code=code, note=note, complete=complete), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                src, header = folder / "Body.cpp", folder / "Header.h"
+                obj, deps = folder / "Body.obj", folder / "deps.d"
+                replies = []
+                build = SimpleNamespace(directory=folder, regular_files=(), report=replies.append)
+                slot = FileClone()
+                slot.process = Mock(pid=11)
+                slot.wait = Mock(return_value=[code, "11", "12", "0", "1", "2", "3", "6"])
+                (folder / "clone.d").write_text("dependencies")
+                if complete:
+                    (folder / "clone.obj").write_bytes(b"test")
+                if note:
+                    (folder / "clone-transfer").write_text("oversize=obj obj_bytes=9000000 transfer=staged\n")
+                result = slot.receive(build, header, [], src, obj, deps, lambda *_: {src, header})
+                success = code == "0" and complete
+                self.assertEqual(result, {src, header} if success else None)
+                self.assertEqual(obj.exists(), success)
+                self.assertEqual(deps.exists(), success)
+                if note:
+                    self.assertIn("oversize=obj obj_bytes=9000000", replies[0])
+                elif code == "22":
+                    self.assertIn("oversize=unknown", replies[0])
+                else:
+                    self.assertEqual(len(replies), 1)
+
     @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_CLONE_WORKER"),
                          "Set the Win64 Worker and clone Worker paths")
     def test_implementation_only_import_warms_missing_modules(self):

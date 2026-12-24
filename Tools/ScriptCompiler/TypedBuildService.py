@@ -362,6 +362,10 @@ class EditorBuild(TypedBuild):
             outputs = self._compile_objects(nodes, layers)
         if discovery:
             discovery.check_consumed()
+        if clones := getattr(self, "early_clones", None):
+            for name in clones.ready:
+                reason = "not eligible for cloning" if "obj-" + Path(name).stem in self.built_actions else "OBJ cache hit"
+                self.report(f"early clone unused {name}: {reason}")
         return outputs
 
     def _overlap_version(self, nodes, confirm):

@@ -114,14 +114,46 @@ DWORD EmitObject(CloneInterpreter &interpreter, llvm::StringRef code,
   return Success;
 }
 
-bool WriteOutput(const fs::path &path, llvm::StringRef bytes) {
+bool WriteOutput(const fs::path &path, llvm::StringRef bytes,
+                 llvm::sys::fs::CreationDisposition disposition = llvm::sys::fs::CD_CreateAlways) {
   std::error_code error;
-  llvm::raw_fd_ostream output(path.generic_u8string(), error, llvm::sys::fs::OF_None);
+  llvm::raw_fd_ostream output(path.generic_u8string(), error, disposition);
   if (error)
     return false;
   output.write(bytes.data(), bytes.size());
   output.close();
-  return !output.has_error();
+  if (output.has_error()) {
+    output.clear_error(); // Report a failed transfer instead of aborting the parent.
+    return false;
+  }
+  return true;
+}
+
+fs::path StagedPath(fs::path path) {
+  path += L".part";
+  return path;
+}
+
+// Only an overflowing buffer goes to the request's private directory. The
+// child never publishes clone-result, and never reuses an old staged file.
+template <size_t N>
+bool StageBuffer(const fs::path &path, char (&slot)[N], llvm::StringRef bytes) {
+  if (bytes.size() > N)
+    return WriteOutput(StagedPath(path), bytes, llvm::sys::fs::CD_CreateNew);
+  std::memcpy(slot, bytes.data(), bytes.size());
+  return true;
+}
+
+template <size_t N>
+bool CollectBuffer(const fs::path &path, const char (&slot)[N], LONG64 length) {
+  if (length <= 0)
+    return false;
+  if (size_t(length) <= N)
+    return WriteOutput(path, {slot, size_t(length)});
+  const auto staged = StagedPath(path);
+  std::error_code error;
+  return fs::file_size(staged, error) == size_t(length) && !error &&
+         MoveFileExW(staged.c_str(), path.c_str(), 0);
 }
 
 bool Publish(const fs::path &path, llvm::StringRef bytes) {
@@ -177,20 +209,27 @@ CloneResult CompileInChild(FileCompiler &compiler,
     llvm::SmallVector<char, 0> bytes;
     const auto code = compiler.compile(source, objectPath, messages, bytes);
     if (code != Success) {
+      // Optional evidence for reporting a failed speculative main file.
+      // Never write the normal clone.d or an OBJ for a failed action.
+      if (compiler.Plan && code == ParseError && !messages.Text.empty() &&
+          messages.Text.size() < DependencyCapacity) {
+        const auto inputs = DependencyFile(*compiler.Dependencies, anchor);
+        if (inputs.size() <= DependencyCapacity)
+          Publish(objectPath.parent_path() / "clone-error.d", inputs);
+      }
       // Failed compilations never publish object bytes, so the dependency
       // slot is available for the child's bounded error report.
       const size_t length = std::min(messages.Text.size(), DependencyCapacity);
       std::memcpy(progress.Dependencies, messages.Text.data(), length);
-      InterlockedExchange(&progress.DependencyLength, static_cast<LONG>(length));
+      InterlockedExchange64(&progress.DependencyLength, static_cast<LONG64>(length));
       FinishChild(terminate, code);
     }
     const auto dependencyBytes = DependencyFile(*compiler.Dependencies, anchor);
-    if (bytes.size() > ArtifactCapacity || dependencyBytes.size() > DependencyCapacity)
+    InterlockedExchange64(&progress.ArtifactLength, static_cast<LONG64>(bytes.size()));
+    InterlockedExchange64(&progress.DependencyLength, static_cast<LONG64>(dependencyBytes.size()));
+    if (!StageBuffer(objectPath, progress.Artifact, {bytes.data(), bytes.size()}) ||
+        !StageBuffer(dependencyPath, progress.Dependencies, dependencyBytes))
       FinishChild(terminate, Oversize);
-    std::memcpy(progress.Artifact, bytes.data(), bytes.size());
-    InterlockedExchange(&progress.ArtifactLength, static_cast<LONG>(bytes.size()));
-    std::memcpy(progress.Dependencies, dependencyBytes.data(), dependencyBytes.size());
-    InterlockedExchange(&progress.DependencyLength, static_cast<LONG>(dependencyBytes.size()));
     SetStage(&progress, Complete);
     FinishChild(terminate, Success);
   }
@@ -228,19 +267,16 @@ CloneResult CompileInChild(FileCompiler &compiler,
     return result;
   }
   if (result.Code != Success) {
-    const LONG count = progress.DependencyLength;
+    const LONG64 count = progress.DependencyLength;
     if ((result.Code == ParseError || result.Code == EmitError) &&
         count > 0 && size_t(count) <= DependencyCapacity)
       WriteOutput(objectPath.parent_path() / "clone.log", {progress.Dependencies, size_t(count)});
     return result;
   }
-  const LONG length = progress.ArtifactLength;
-  const LONG dependencyLength = progress.DependencyLength;
   const auto writing = Clock::now();
-  if (progress.Stage != Complete || length <= 0 || size_t(length) > ArtifactCapacity ||
-      dependencyLength <= 0 || size_t(dependencyLength) > DependencyCapacity ||
-      !WriteOutput(objectPath, {progress.Artifact, size_t(length)}) ||
-      !WriteOutput(dependencyPath, {progress.Dependencies, size_t(dependencyLength)}))
+  if (progress.Stage != Complete ||
+      !CollectBuffer(objectPath, progress.Artifact, progress.ArtifactLength) ||
+      !CollectBuffer(dependencyPath, progress.Dependencies, progress.DependencyLength))
     result.Code = EmitError;
   result.WriteMs = Elapsed(writing);
   return result;
@@ -372,6 +408,20 @@ int wmain(int argc, wchar_t **argv) {
     const auto output = fs::u8path(destination);
     const auto result = CompileInChild(file, anchor, *view.Get(), clone, terminate,
                                       job.Get(), fs::u8path(source), output / L"clone.obj", output / L"clone.d");
+    // Keep the eight-field reply readable by older drivers. The optional
+    // receipt is diagnostic only. The parent validates sizes before success.
+    const LONG64 objectBytes = view.Get()->ArtifactLength;
+    const LONG64 dependencyBytes = view.Get()->DependencyLength;
+    const bool largeObject = objectBytes > LONG64(ArtifactCapacity);
+    const bool largeDeps = dependencyBytes > LONG64(DependencyCapacity);
+    if (largeObject || largeDeps) {
+      const auto detail = llvm::formatv(
+          "oversize={0} obj_bytes={1} obj_limit={2} dep_bytes={3} dep_limit={4} transfer={5}\n",
+          largeObject ? (largeDeps ? "both" : "obj") : "deps", objectBytes, ArtifactCapacity,
+          dependencyBytes, DependencyCapacity, result.Code == Success ? "staged" : "failed").str();
+      if (!Publish(output / L"clone-transfer", detail))
+        llvm::errs() << detail;
+    }
     if (!Publish(output / L"clone-result", llvm::formatv("{0}\t{1}\t{2}\t{3}\t{4:F6}\t{5:F6}\t{6:F6}\t{7:F6}\n",
                  result.Code, parent, result.Child, result.Native, result.CloneMs,
                  result.RunMs, result.WriteMs, Elapsed(begin)).str()))

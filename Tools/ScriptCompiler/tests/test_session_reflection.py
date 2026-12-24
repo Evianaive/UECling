@@ -472,6 +472,7 @@ class BuildOwnershipTests(unittest.TestCase):
                         raise TypedBuildService.RetryDiscovery("receipt")
 
                 editor.early_clones = SimpleNamespace(
+                    ready={},
                     pending={0: (SimpleNamespace(name="A.obj"), {}, None)},
                     start_deferred=lambda _: calls.append("deferred"),
                     drain=lambda _: calls.append("drain"),

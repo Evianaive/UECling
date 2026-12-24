@@ -25,7 +25,8 @@
 
 准备能正常构建的 C++ 工程。可在 UE 的插件窗口查看版本。
 
-- **2026.12.25-dev** 是本集成分支。输入时在光标旁显示候选，按 **Tab** 插入。直接按 **Enter** 仍然换行，主动选择候选后可用 **Enter** 接受。使用配套开发包，或检出本分支，将[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。这版继续使用同一套 LLVM 工具。
+- **2026.12.25.1-dev** 是本集成分支。文件脚本只改一个 CPP 时，可以直接复用已校验的提前编译结果。更新后的 `UEClingFileCompileCloneWorker.exe` 还能传回超过 8 MiB 的 OBJ 或超过 1 MiB 的依赖清单，并在证据完整时直接报告源文件错误。请使用配套开发包或从源码构建该 Worker。[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的工具仍可复用正常编译结果，但缺少这两项 Worker 能力。LLVM 和 CppInterOp DLL 保持不变。
+- 本分支的脚本编辑器在光标旁显示候选，按 **Tab** 插入。直接按 **Enter** 仍然换行，主动选择候选后可用 **Enter** 接受。
 - **2026.12.24.1** 的 `UECling-UE5.9-Win64.zip` 自带该版源码和工具。结构体从 **Data Asset** 创建，Script Blueprint 中还没有 **Script API** 按钮。
 
 自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。

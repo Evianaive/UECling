@@ -126,6 +126,19 @@ class FileClone:
         try:
             result = self.wait(output.parent / "clone-result", 60)
             code, pid, child, native, clone_ms, child_ms, write_ms, total_ms = result
+            # The receipt is optional and advisory. Only the parent's final
+            # clone-result and the normal output checks authorize consumption.
+            receipt = output.parent / "clone-transfer"
+            if receipt.is_file():
+                try:
+                    with receipt.open("r", encoding="utf-8", errors="replace") as stream:
+                        detail = stream.readline(256).strip()
+                    build.report(f"clone transfer {output.name} child={child} {detail}")
+                except OSError:
+                    pass
+            elif code == "22":
+                build.report(f"clone transfer {output.name} child={child} oversize=unknown "
+                             "transfer=failed (worker did not report byte counts)")
             messages = output.parent / "clone.log"
             if (int(pid) == self.process.pid and int(child) > 0 and child != pid and int(code) in (20, 21)
                     and messages.is_file() and messages.stat().st_size):
@@ -250,13 +263,15 @@ class FileClonePool:
 
     def compile(self, build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps):
         args = build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps
-        if self.fill is None:
-            return self.slots[0].compile(*args)
+        # A lone implementation can bypass objects() even though discovery
+        # launched and drained its clone. Claim it before choosing a scheduler.
         early = getattr(build, "early_clones", None)
         if early is not None:
             result = early.take(build, worker, header, flags, inventory, source, output, depfile)
             if result is not None:
                 return result
+        if self.fill is None:
+            return self.slots[0].compile(*args)
         # This is only an affinity hint. FileClone.prepare revalidates the
         # entire key, worker, header and actual input digests on every use.
         if self.joined and output.stem == "registration":
