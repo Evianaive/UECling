@@ -43,7 +43,7 @@ struct FJob
 	TUniquePtr<FMonitoredProcess> Process;
 };
 
-TOptional<FRequest> Pending;
+TOptional<FRequest> PendingScriptRequest;
 TOptional<FJob> Running;
 FTSTicker::FDelegateHandle Ticker;
 
@@ -263,7 +263,7 @@ bool Tick(float)
 		}
 		const int32 Code = Job.Process->GetReturnCode();
 		FString Reason;
-		if (Pending.IsSet())
+		if (PendingScriptRequest.IsSet())
 		{
 			Reason = TEXT("superseded");
 		}
@@ -287,14 +287,14 @@ bool Tick(float)
 		Running.Reset();
 	}
 
-	if (Pending.IsSet())
+	if (PendingScriptRequest.IsSet())
 	{
 		if (ClingFileScripts::HasBuildWork())
 		{
 			return true;
 		}
-		FRequest Request = MoveTemp(Pending.GetValue());
-		Pending.Reset();
+		FRequest Request = MoveTemp(PendingScriptRequest.GetValue());
+		PendingScriptRequest.Reset();
 		TSharedPtr<FJsonObject> Profile;
 		if (MatchesCurrentProfile(Request.ProfileText) &&
 			FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Request.ProfileText), Profile) && Profile.IsValid())
@@ -329,7 +329,7 @@ void ClingSavedScriptCompiler::Submit(const FString& PackageName, const FString&
 		UE_LOG(LogCling, Warning, TEXT("saved_script result=package_read_failed path=%s"), *Path);
 		return;
 	}
-	Pending.Emplace(FRequest{ PackageName, Source, MoveTemp(ProfileText), Path, Hash });
+	PendingScriptRequest.Emplace(FRequest{ PackageName, Source, MoveTemp(ProfileText), Path, Hash });
 	if (!Ticker.IsValid())
 	{
 		Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&Tick));
@@ -340,13 +340,13 @@ void ClingSavedScriptCompiler::Shutdown()
 {
 	FTSTicker::RemoveTicker(Ticker);
 	Ticker.Reset();
-	Pending.Reset();
+	PendingScriptRequest.Reset();
 	Running.Reset();
 }
 
 bool ClingSavedScriptCompiler::HasBuildWork()
 {
-	return Pending.IsSet() || Running.IsSet();
+	return PendingScriptRequest.IsSet() || Running.IsSet();
 }
 
 #else

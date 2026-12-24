@@ -2,6 +2,7 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingLog/ClingLog.h"
+#include "Containers/StringView.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "Hash/Blake3.h"
@@ -81,10 +82,65 @@ bool Stamp(FBlake3& Hash, const FString& Path)
 	return true;
 }
 
-bool AddContents(FBlake3& Hash, const FString& Path)
+// Match NativeUht._registration_config. UE 5.9's UhtConfigImpl does not
+// consume these asset paths. Preserve every other byte, including line endings.
+void MaskStartupMaps(TArray<uint8>& Bytes)
+{
+	if (Bytes.IsEmpty() || Bytes.Contains(0)) return;
+	const ANSICHAR* Data = reinterpret_cast<const ANSICHAR*>(Bytes.GetData());
+	constexpr ANSICHAR Replacement[] = "/UECling/Map";
+	TArray<uint8> Filtered;
+	int32 KeepFrom = 0;
+	bool bMaps = false;
+	for (int32 Start = 0; Start < Bytes.Num();)
+	{
+		int32 End = Start;
+		while (End < Bytes.Num() && Data[End] != '\n') ++End;
+		FAnsiStringView Line(Data + Start, End - Start);
+		if (Line.EndsWith('\r')) Line.RemoveSuffix(1);
+		if (End < Bytes.Num() && Line.TrimEnd().EndsWith('\\')) return; // Continuation.
+		if (!Start && Line.StartsWith("\xef\xbb\xbf")) Line.RemovePrefix(3);
+		Start = End + 1;
+		if (Line.TrimStart().StartsWith('['))
+		{
+			bMaps = Line.Equals("[/Script/EngineSettings.GameMapsSettings]", ESearchCase::CaseSensitive);
+			continue;
+		}
+		int32 Equals;
+		if (!bMaps || !Line.FindChar('=', Equals)) continue;
+		const FAnsiStringView Key = Line.Left(Equals);
+		if (!Key.Equals("EditorStartupMap", ESearchCase::CaseSensitive) &&
+			!Key.Equals("GameDefaultMap", ESearchCase::CaseSensitive)) continue;
+		const FAnsiStringView Path = Line.RightChop(Equals + 1);
+		if (Path.Len() < 2 || !Path.StartsWith('/')) continue;
+		bool bSimple = true;
+		for (ANSICHAR C : Path)
+		{
+			if (!((C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') || (C >= '0' && C <= '9') ||
+				C == '_' || C == '.' || C == '/' || C == '-'))
+			{
+				bSimple = false;
+				break;
+			}
+		}
+		if (!bSimple) continue;
+		const int32 Offset = int32(Path.GetData() - Data);
+		Filtered.Append(Bytes.GetData() + KeepFrom, Offset - KeepFrom);
+		Filtered.Append(reinterpret_cast<const uint8*>(Replacement), UE_ARRAY_COUNT(Replacement) - 1);
+		KeepFrom = Offset + Path.Len();
+	}
+	if (KeepFrom)
+	{
+		Filtered.Append(Bytes.GetData() + KeepFrom, Bytes.Num() - KeepFrom);
+		Bytes = MoveTemp(Filtered);
+	}
+}
+
+bool AddContents(FBlake3& Hash, const FString& Path, bool bProjectEngine = false)
 {
 	TArray<uint8> Bytes;
 	if (!FFileHelper::LoadFileToArray(Bytes, *Path)) return false;
+	if (bProjectEngine) MaskStartupMaps(Bytes);
 	Append(Hash, FPaths::ConvertRelativePathToFull(Path));
 	Append(Hash, LexToString(Bytes.Num()));
 	if (!Bytes.IsEmpty()) Hash.Update(Bytes.GetData(), Bytes.Num());
@@ -93,8 +149,8 @@ bool AddContents(FBlake3& Hash, const FString& Path)
 
 bool AddModule(FBlake3& Hash, FName Name)
 {
-	FModuleStatus Status;
-	return FModuleManager::Get().QueryModule(Name, Status) && Stamp(Hash, Status.FilePath);
+	FModuleStatus ModuleStatus;
+	return FModuleManager::Get().QueryModule(Name, ModuleStatus) && Stamp(Hash, ModuleStatus.FilePath);
 }
 
 // A receipt is local build state. It is not a portable package or a substitute
@@ -132,12 +188,11 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 	Append(Hash, FPaths::ConvertRelativePathToFull(FPaths::EngineDir()));
 	Append(Hash, FEngineVersion::Current().ToString());
 	Append(Hash, bManual ? TEXT("manual") : TEXT("managed"));
-	// NativeUht.generate includes these project files in the registration
-	// key. An offline config edit also needs a fresh initial registration.
+	// An offline config edit affecting UHT needs a fresh initial registration.
 	for (const TCHAR* Name : {TEXT("DefaultEngine.ini"), TEXT("DefaultEditor.ini")})
 	{
 		const FString Ini = FPaths::ProjectConfigDir() / Name;
-		if (FPaths::FileExists(Ini) && !AddContents(Hash, Ini)) return {};
+		if (FPaths::FileExists(Ini) && !AddContents(Hash, Ini, FCString::Strcmp(Name, TEXT("DefaultEngine.ini")) == 0)) return {};
 	}
 	if (!AddContents(Hash, FPaths::GetProjectFilePath()) || !AddModule(Hash, TEXT("ClingRuntime")) ||
 		!AddModule(Hash, TEXT("ClingLoadModule")))
@@ -214,7 +269,7 @@ FName PackageName()
 	return DefaultPackage();
 }
 
-void Remember(const FString& Job, const FString& Profile, const FString& ResultText, const FJsonObject& Candidate)
+void Remember(const FString& JobId, const FString& Profile, const FString& ResultText, const FJsonObject& Candidate)
 {
 	const auto Parsed = Parse(Profile);
 	if (!Parsed) return;
@@ -223,8 +278,8 @@ void Remember(const FString& Job, const FString& Profile, const FString& ResultT
 	// Bind the receipt to the exact text accepted by FinishBuild, even if
 	// installation was deferred. Restore checks the disk copy independently.
 	const FString File = Receipt();
-	const FString Temp = File + TEXT(".") + Job + TEXT(".tmp");
-	const FString Text = TEXT("1\n") + Job + TEXT("\n") + InputsDigest(Profile, ResultText) + TEXT("\n") + Signature;
+	const FString Temp = File + TEXT(".") + JobId + TEXT(".tmp");
+	const FString Text = TEXT("1\n") + JobId + TEXT("\n") + InputsDigest(Profile, ResultText) + TEXT("\n") + Signature;
 	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(File), true) ||
 		!FFileHelper::SaveStringToFile(Text, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) ||
 		!IFileManager::Get().Move(*File, *Temp, true, false, false, true))
@@ -251,8 +306,8 @@ TSharedPtr<FJsonObject> Restore(const FString& JobRoot, FString& Profile)
 			(!FFileHelper::LoadFileToString(Manual, *ManualProfile()) || Manual != Profile))) return {};
 	const auto Parsed = Parse(Profile);
 	const auto Candidate = Parse(Result);
-	FString Job;
-	if (!Parsed || !Candidate || !Candidate->TryGetStringField(TEXT("job"), Job) || Job != Parts[1] ||
+	FString JobId;
+	if (!Parsed || !Candidate || !Candidate->TryGetStringField(TEXT("job"), JobId) || JobId != Parts[1] ||
 		HostAndImage(*Parsed, *Candidate) != Parts[3]) return {};
 	return Candidate;
 }

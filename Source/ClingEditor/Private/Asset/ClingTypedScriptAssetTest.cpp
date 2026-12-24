@@ -87,7 +87,7 @@ struct FClingTypedSaveProbe
 
 namespace
 {
-constexpr TCHAR HeaderPath[] = TEXT("Scripts/CounterTypes.h");
+constexpr TCHAR CounterHeaderPath[] = TEXT("Scripts/CounterTypes.h");
 constexpr TCHAR ImplementationPath[] = TEXT("Scripts/CounterTypes.cpp");
 FString FixturePath(const TCHAR* Name)
 {
@@ -171,7 +171,7 @@ struct FTypedAssetTestState
 
 	static bool CheckAssetFiles(FAutomationTestBase& Test, const UClingTypedScriptAsset& Asset)
 	{
-		const bool bHeader = Test.TestEqual(TEXT("The asset references the shared script header"), Asset.HeaderPath, FString(HeaderPath));
+		const bool bHeader = Test.TestEqual(TEXT("The asset references the shared script header"), Asset.HeaderPath, FString(CounterHeaderPath));
 		const bool bImplementation = Test.TestTrue(TEXT("The asset references the original implementation"),
 			Asset.ImplementationPaths.Num() == 1 && Asset.ImplementationPaths[0] == ImplementationPath);
 		return bHeader && bImplementation;
@@ -186,7 +186,7 @@ struct FTypedAssetTestState
 		ClingTypedScriptAssets::FSource Header;
 		ClingTypedScriptAssets::FSource Implementation;
 		FText Error;
-		if (!ClingTypedScriptAssets::LoadSource(HeaderPath, Header, Error) ||
+		if (!ClingTypedScriptAssets::LoadSource(CounterHeaderPath, Header, Error) ||
 			!ClingTypedScriptAssets::LoadSource(ImplementationPath, Implementation, Error))
 		{
 			Test.AddError(Error.ToString());

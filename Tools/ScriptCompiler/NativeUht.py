@@ -556,6 +556,31 @@ def native_matches(build, expected):
     return all(hashlib.sha256(Path(k).read_bytes()).hexdigest() == v for k, v in expected.items())
 
 
+def _registration_config(data):
+    """Keep in sync with ClingFileScriptStartup.cpp. Never rewrite a project ini."""
+    if b"\0" in data or re.search(rb"\\[ \t]*\r?\n", data):
+        return data
+    section = False
+    lines = data.split(b"\n")
+    for i, raw in enumerate(lines):
+        line = raw.removesuffix(b"\r")
+        if i == 0:
+            line = line.removeprefix(b"\xef\xbb\xbf")
+        if line.lstrip(b" \t").startswith(b"["):
+            section = line == b"[/Script/EngineSettings.GameMapsSettings]"
+        elif section and re.fullmatch(rb"(EditorStartupMap|GameDefaultMap)=/[A-Za-z0-9_./-]+", line):
+            lines[i] = line.partition(b"=")[0] + b"=/UECling/Map" + raw[len(line):]
+    return b"\n".join(lines)
+
+
+def _project_engine_stamp(path):
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    return hashlib.sha256(_registration_config(data)).hexdigest()
+
+
 def generate(build, declaration, header, modules, additional=(), *, split=False):
     from ResolveUeModules import target_index
     import NativeUhtHost
@@ -584,11 +609,16 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
             build.resident_mode = mode
         else:
             build.report("UHT resident sources unavailable. Using stock UHT.")
-    for ini in [project.parent/"Config/DefaultEngine.ini", project.parent/"Config/DefaultEditor.ini",
+    # UE 5.9 UhtConfigImpl.ProjectSpecificConfigs does not consume map asset
+    # paths. Keep a separate key so this exception never weakens the generic
+    # input digest table (e.g. a C++ file can itself include an ini).
+    project_engine = project.parent/"Config/DefaultEngine.ini"
+    engine_stamp = _project_engine_stamp(project_engine)
+    for ini in [project.parent/"Config/DefaultEditor.ini",
                 engine/"Config/BaseEngine.ini", engine/"Config/BaseEditor.ini"]:
         if ini.is_file():
             host_inputs.append(ini)
-    stamp = hashlib.sha256(json.dumps(build.snapshot(host_inputs)).encode()).hexdigest()
+    stamp = hashlib.sha256(json.dumps([build.snapshot(host_inputs), engine_stamp]).encode()).hexdigest()
     export = build.path(modules["ubt"])
     dependencies = export.with_name(NativeUhtPlan.INDEX)
     headers = [header, *additional]
@@ -597,7 +627,7 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
     force_full = os.environ.get("UECLING_UHT_FULL_TARGET") == "1"
     if not force_full and dependencies.is_file():
         inputs.append(dependencies)
-    key = dict(backend="UE5.9-UHT", module=module, full=force_full, split=split,
+    key = dict(backend="UE5.9-UHT", module=module, full=force_full, split=split, project_engine=engine_stamp,
                headers=list(map(str, headers)), inputs=build.snapshot(inputs))
     detach = split and os.getenv("UECLING_PACKAGE_DISPATCH", "on").lower() not in ("0", "off")
     if detach:
@@ -658,6 +688,8 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
         for p in headers:
             if hashlib.sha256(p.read_bytes()).hexdigest() != key["inputs"][str(p)]:
                 raise ValueError(f"Script header changed while UHT was running: {p}")
+        if engine_stamp != _project_engine_stamp(project_engine):
+            raise ValueError("Project engine settings changed while UHT was running")
         if not native_matches(build, observed):
             raise ValueError("A native header changed while UHT was running")
 

@@ -14,6 +14,25 @@ from BuildTypedScripts import collect_diagnostics
 
 
 class UhtTests(unittest.TestCase):
+    def test_map_paths_are_not_registration_inputs(self):
+        normal = NativeUht._registration_config
+        section = b"[/Script/EngineSettings.GameMapsSettings]\r\n"
+        for key in (b"EditorStartupMap", b"GameDefaultMap"):
+            a = key + b"=/Engine/Maps/Entry.Entry"
+            b = key + b"=/Game/Levels/Other_2.Other_2"
+            ini = b"\xef\xbb\xbf" + section + a + b"\r\nOther=1\n"
+            self.assertEqual(normal(ini), normal(ini.replace(a, b)))
+            self.assertNotEqual(normal(ini), normal(ini.replace(b"Other=1", b"Other=2")))
+            for prefix in (b"", b"[Other]\n", section + b" [Other]\n", section + b"+",
+                           section + b"Other=\\\r\n", b"\x00" + section):
+                self.assertNotEqual(normal(prefix + a), normal(prefix + b))
+            for suffix in (b"?mode=test", b" ;comment", b"+", b"\\\nNext"):
+                self.assertNotEqual(normal(section + a + suffix), normal(section + b + suffix))
+        path = self.root/"DefaultEngine.ini"
+        self.assertIsNone(NativeUht._project_engine_stamp(path))
+        path.write_bytes(b"")
+        self.assertIsNotNone(NativeUht._project_engine_stamp(path))
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.header = self.root/"With Spaces"/"Probe.h"
