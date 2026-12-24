@@ -164,6 +164,47 @@ class UhtInputTests(unittest.TestCase):
         self.assertIsNot(old, search.uht_headers())
         self.assertFalse(search.uht_headers().reusable())
 
+    def test_rollback_rechecks_the_last_successful_uht_interval(self):
+        drive = self.header.drive
+        cursor = ["vol", 100, 2, 300]
+        guard = {drive: ({7}, {8})}
+        for delta in ((set(), set()), ({7}, set()), (set(), {8}), None):
+            with self.subTest(delta=delta):
+                search = NativeSearch()
+                search.begin()
+                watch = search.uht_headers().watch
+                watch.cursors[drive] = cursor
+                watch.records[drive] = (guard, self.expected)
+                # Two failed requests observe later cursors and different
+                # inputs. Neither may advance the last successful interval.
+                for next_usn in (400, 500):
+                    search.begin()
+                    failed = search.uht_headers().watch
+                    failed.cursors[drive] = ["vol", 100, 2, next_usn]
+                    failed.records.clear()
+                    failed.records[drive] = (guard, {str(self.header): "unverified"})
+                    search.rollback()
+                search.begin()
+                with patch("NativeSearch.volume_delta", return_value=(["vol", 100, 2, 600], delta)) as query:
+                    expected = self.expected if delta == (set(), set()) else {}
+                    self.assertEqual(search.uht_headers().reusable(), expected)
+                    query.assert_called_once_with(drive, cursor)
+
+    def test_live_rollback_cannot_hide_an_edit_during_a_failed_build(self):
+        search = NativeSearch()
+        search.begin()
+        self.assertTrue(search.uht_headers().verify(self.expected))
+        if not search.uht_headers().reusable():
+            self.skipTest("No continuous NTFS journal")
+        search.begin()
+        self.assertEqual(search.uht_headers().reusable(), self.expected)
+        self.change()
+        self.assertFalse(search.uht_headers().verify(self.expected))
+        search.rollback()
+        search.begin()
+        self.assertFalse(search.uht_headers().reusable())
+        self.assertFalse(search.uht_headers().verify(self.expected))
+
     def test_live_journal_rejects_replacement_and_directory_move(self):
         guard = UhtHeaders()
         self.assertTrue(guard.verify(self.expected))

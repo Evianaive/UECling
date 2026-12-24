@@ -35,6 +35,7 @@ class NativeSearch:
         self.old_cursors = self.cursors.copy()
         self.old, self.records = self.records, {}
         self.old_paths, self.paths = self.paths, {}
+        self.old_uht = self._uht.checkpoint() if self._uht is not None else None
         self.deltas = {}
         self.info = {}
         self.owners = self.partial_owners = self.roots = self.scans = 0
@@ -49,7 +50,7 @@ class NativeSearch:
         self.cursors, self.records, self.paths = self.old_cursors, self.old, self.old_paths
         self.verified_paths.clear()
         self.expansions.clear()
-        self._uht = None
+        self._uht = self.old_uht
         # A scanner may already have observed this failed build. Force a
         # gap so no temporary VFS state can leak into the next request.
         self.epoch += 1
@@ -207,6 +208,15 @@ class UhtHeaders:
     """
     def __init__(self):
         self.watch = NativeSearch()
+
+    def checkpoint(self):
+        # UHT has its own USN cursor. Retain only the last successful
+        # per-volume groups with those cursors, never an in-flight delta.
+        # Once installed, a group's guard and digest map are read-only.
+        saved = UhtHeaders()
+        saved.watch.cursors = self.watch.cursors.copy()
+        saved.watch.records = self.watch.records.copy()
+        return saved
 
     def reusable(self):
         self.watch.begin()
