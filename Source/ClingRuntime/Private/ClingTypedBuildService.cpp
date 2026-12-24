@@ -88,8 +88,10 @@ bool FClingTypedBuildService::Submit(const FString& Python, const FString& Drive
 			Error = FString::Printf(TEXT("Could not create %s"), *Directory);
 			return false;
 		}
-		const FString Args = FString::Printf(TEXT("-B -u \"%s\" \"%s\" \"%s\" %u%s"),
-			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), *ScriptBuildOptions(bFast));
+		FString Engine = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+		FPaths::NormalizeDirectoryName(Engine);
+		const FString Args = FString::Printf(TEXT("-B -u \"%s\" \"%s\" \"%s\" %u --engine-dir \"%s\"%s"),
+			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), *Engine, *ScriptBuildOptions(bFast));
 		Handle = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0, *Directory, nullptr);
 		if (!Handle.IsValid())
 		{

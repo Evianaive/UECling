@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from TypedReflectionDiscovery import _tokens
+from EditorTargetPaths import remap_path
 
 
 FIELDS = ("ClassesHeaders", "PublicHeaders", "PrivateHeaders", "InternalHeaders")
@@ -19,7 +20,7 @@ def _id(name):
 
 
 class NativeTypes:
-    def __init__(self, text, fingerprint):
+    def __init__(self, text, fingerprint, move=None):
         lines = iter(text.splitlines())
         magic, stamp, size = next(lines, "").split("\t")
         if magic != "UEClingUHT1" or stamp.lower() != fingerprint.lower():
@@ -29,7 +30,7 @@ class NativeTypes:
         self.types = {}
         for i, row in enumerate(lines):
             name, types, deps = row.split("\t")
-            self.files.append(_id(name))
+            self.files.append(_id(remap_path(name, move)))
             self.edges.append(tuple(int(d) for d in deps.split(",")) if deps else ())
             for spelling in types.split("|"):
                 if spelling:
@@ -95,11 +96,11 @@ class NativeTypes:
 
 
 @lru_cache(maxsize=1)
-def load(path: Path, index_digest: str, manifest_digest: str):
+def load(path: Path, index_digest: str, manifest_digest: str, move=()):
     # The build already fingerprints both inputs. Reuse the parsed index
     # across requests in the same service, but never across a target change.
     import hashlib
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != index_digest:
         raise ValueError("UHT index changed while planning")
-    return NativeTypes(data.decode("utf-8-sig"), manifest_digest)
+    return NativeTypes(data.decode("utf-8-sig"), manifest_digest, move)

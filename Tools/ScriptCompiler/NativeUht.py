@@ -345,11 +345,6 @@ extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
     return PropertyReload.package_source("\n".join([*parts, bridge]), module, package), classes
 
 
-@lru_cache(maxsize=1)
-def _manifest(data):
-    return json.loads(data)
-
-
 def _core_only(header, index, source=None):
     # Only narrow an explicit, self-contained Core/CoreUObject include list.
     # No includes are inferred, added to the script or reordered here.
@@ -592,8 +587,7 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
     dotnet = engine/"Binaries/ThirdParty/DotNet/10.0/win-x64/dotnet.exe"
     module = declaration["module"]
     manifest = build.path(modules["uht"])
-    original = _manifest(build.target_exports[str(manifest)] if str(manifest) in build.target_exports
-                         else manifest.read_bytes())
+    original = index.manifest
     if original["TargetName"] != index.target["Name"] or original["TargetSettings"].get("CompiledInObjectFormat") != "Params":
         raise ValueError("Native script reflection requires a matching UE 5.9 Params Editor target")
     bridge = Path(__file__).with_name("NativeUhtBridge.inl").resolve()
@@ -649,7 +643,7 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
         if dependencies in inputs:
             try:
                 native = NativeUhtPlan.load(dependencies, key["inputs"][str(dependencies)],
-                                            key["inputs"][str(manifest)])
+                                            key["inputs"][str(manifest)], tuple(modules.get("engine_move", ())))
                 subset = native.select("\n".join(sources.values()), original["Modules"])
                 graph = native
                 passes.append(("core" if len(subset) == 1 else "indexed", subset))

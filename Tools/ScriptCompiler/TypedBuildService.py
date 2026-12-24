@@ -165,7 +165,7 @@ def unchanged_text(path, text):
         replace_json(path, text)
 
 
-def ensure_profile(project, job_root, fast):
+def ensure_profile(project, job_root, fast, engine_dir=None):
     # Hand-authored profiles always win and are never rewritten. Generated
     # profiles live under Saved and are derived again from the current exports.
     manual = project.parent / "Config/UEClingTypedScripts.json"
@@ -177,7 +177,8 @@ def ensure_profile(project, job_root, fast):
     header, sources, additional = discover_package(scripts)
     tools = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo"
     worker = tools / "UEClingScriptCompiler.exe"
-    profile = create(project, worker, header, sources, fast=fast, additional_headers=additional, automatic=True)
+    profile = create(project, worker, header, sources, fast=fast, additional_headers=additional, automatic=True,
+                     engine_dir=engine_dir)
     profile["directory"] = str(project.parent)
     clone = tools / "UEClingFileCompileCloneWorker.exe"
     if clone.is_file():
@@ -485,9 +486,9 @@ class EditorBuild(TypedBuild):
 
 
 def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, scan_pool=None,
-            byte_cache=None, binary_session=None):
+            byte_cache=None, binary_session=None, engine_dir=None):
     args = (project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
-            byte_cache, binary_session, time.perf_counter())
+            byte_cache, binary_session, time.perf_counter(), engine_dir)
     try:
         return _attempt(*args, retry=False)
     except (RetryDiscovery, PcmCompanions.Changed) as error:
@@ -508,7 +509,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
 
 
 def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
-             byte_cache, binary_session, start, *, retry, disable_companions=False):
+             byte_cache, binary_session, start, engine_dir, *, retry, disable_companions=False):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -516,7 +517,7 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
     with ((directory / "compiler.log").open("a" if retry else "w", encoding="utf-8") as log,
           redirect_stdout(log), redirect_stderr(log)):
         try:
-            profile_path = ensure_profile(project, job_root, fast)
+            profile_path = ensure_profile(project, job_root, fast, engine_dir)
             text = profile_path.read_text(encoding="utf-8-sig")
             (directory / "profile.json").write_text(text, encoding="utf-8", newline="")
             profile = json.loads(text)
@@ -707,7 +708,7 @@ def _read_request(request):
             time.sleep(0.001)
 
 
-def serve(project, session, owner, fast):
+def serve(project, session, owner, fast, engine_dir=None):
     from BinaryReadSession import BinaryReadSession
     from FileLinker import FileLinker
     from NativeSearch import NativeSearch
@@ -744,7 +745,7 @@ def serve(project, session, owner, fast):
                     raise ValueError("Invalid job ID")
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
-                run_job(project, root, job, parent, fast, native_search, linker, uht_host, scans, byte_cache, binaries)
+                run_job(project, root, job, parent, fast, native_search, linker, uht_host, scans, byte_cache, binaries, engine_dir)
                 last_job = time.monotonic()
     finally:
         win.CloseHandle(handle)
@@ -755,6 +756,7 @@ def service_options(argv=None):
     cli.add_argument("project", type=Path)
     cli.add_argument("session", type=Path)
     cli.add_argument("owner", type=int)
+    cli.add_argument("--engine-dir", type=Path)
     debug = cli.add_mutually_exclusive_group()
     debug.add_argument("--fast-debug", action="store_true", default=True)
     debug.add_argument("--full-debug", dest="fast_debug", action="store_false")
@@ -782,7 +784,7 @@ if __name__ == "__main__":
     args = service_options()
     configure_service(args, os.environ)
     try:
-        serve(args.project.resolve(strict=True), args.session.resolve(strict=True), args.owner, args.fast_debug)
+        serve(args.project.resolve(strict=True), args.session.resolve(strict=True), args.owner, args.fast_debug, args.engine_dir)
     except Exception:
         (args.session / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
         raise

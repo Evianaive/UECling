@@ -9,7 +9,9 @@ import re
 import sys
 
 from BuildIncremental import digest, ue_layout_options, write_json
+from EditorTargetPaths import engine_move, read_manifest
 from ResolveUeModules import export_digest, load_index
+from Win64Toolchain import resolve_sdk_paths, sdk_paths
 
 
 def _reflected_headers(directory):
@@ -97,32 +99,20 @@ def shared_defines(path, base_modules):
     return args
 
 
-def sdk_paths(response, *, contents=None):
-    if contents is None:
-        contents = response.read_text(encoding="utf-8-sig")
-    paths = [Path(p) for p in re.findall(r'^/external:I\s+"([^"]+)"\s*$',
-                                        contents, re.M) if Path(p).is_absolute()]
-    vc, = [p for p in paths if p.name.lower() == "include" and p.parent.parent.name.lower() == "msvc"]
-    ucrt, = [p for p in paths if p.name.lower() == "ucrt" and p.parent.parent.name.lower() == "include"]
-    windows = ucrt.parents[2] / "Lib" / ucrt.parent.name
-    system = [vc, *(ucrt.parent / name for name in ("ucrt", "shared", "um", "winrt"))]
-    crt = dict(vc_lib_dir=str(vc.parent / "lib/x64"), ucrt_lib_dir=str(windows / "ucrt/x64"))
-    return system, crt, windows / "um/x64/kernel32.lib"
-
-
 @lru_cache(maxsize=1)
 def editor_target(export):
     target = json.loads(export)
-    return Path(target["ProjectFile"]), target["Name"]
+    return Path(target["ProjectFile"]), target["Name"], target["Modules"]["Core"]["Directory"]
 
 
-def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=(), automatic=False):
+def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=(), automatic=False,
+           engine_dir=None):
     project_file = project_file.resolve(strict=True)
     project = project_file.parent
     plugin = project / "Plugins/UECling"
     ubt = plugin / "ModuleBuildInfos.json"
     export = ubt.read_bytes()
-    exported_project, name = editor_target(export)
+    exported_project, name, core = editor_target(export)
     if exported_project != project_file:
         raise ValueError(f"Regenerate the UBT export for {project_file}")
     if not re.fullmatch(r"\w+Editor", name):
@@ -130,14 +120,18 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     build = project / "Intermediate/Build/Win64"
     uht = build / name / f"{name}.uhtmanifest"
     manifest = uht.read_bytes()
-    index = load_index(export, manifest)
+    move, identities = engine_move(project, plugin, core, read_manifest(manifest), engine_dir)
+    modules = dict(ubt=str(ubt), uht=str(uht), header_modules=True)
+    if move:
+        modules["engine_move"] = list(move)
+    index = load_index(export, manifest, move) if move else load_index(export, manifest)
     definitions = build / f"x64/{name}/Development/Engine/SharedDefinitions.Engine.Cpp20.h"
     response = build / "x64/UnrealEditor/Development" / project_file.stem / (project_file.stem + ".Shared.rsp")
     resource, = [p for p in (plugin / "Source/ThirdParty/ClingLibrary/LLVM/lib/clang").iterdir()
                  if (p / "include").is_dir()]
     response_bytes = response.read_bytes()
     settings = response_bytes.decode("utf-8-sig")
-    system, crt, kernel = sdk_paths(response, contents=settings)
+    system, crt, kernel = resolve_sdk_paths(response, settings, plugin)
     system.insert(0, resource / "include")
     # Bootstrap only what the UObject generator itself needs.
     native = ["Launch", "Core", "AutoRTFM", "TraceLog", "CoreUObject"]
@@ -204,8 +198,9 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
                     libraries=[index.library("Core"), index.library("CoreUObject"), str(kernel)])],
         win64_dynamic_crt=crt, win64_usn_cache=True, win64_header_journal=True,
         win64_header_usn_roots=list(map(str, roots + system)),
-        win64_ue_modules=dict(ubt=str(ubt), uht=str(uht), header_modules=True),
+        win64_ue_modules=modules,
         target_inputs={str(ubt): export_digest(export), str(uht): export_digest(manifest),
+                       **{str(path): hashlib.sha256(data).hexdigest() for path, data in identities.items()},
                        str(definitions): digest(definitions), str(response): hashlib.sha256(response_bytes).hexdigest()},
     )
 
@@ -214,6 +209,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
     parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--engine-dir", type=Path, help="active Engine folder for a relocated installed build")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--header", type=Path, help="choose a project-relative UCLASS or USTRUCT header")
     inputs.add_argument("--scripts", type=Path, default=Path("Scripts"), help="discover a script package in this folder")
@@ -238,7 +234,7 @@ def main():
         directory.relative_to(args.project.resolve().parent)
         args.header, args.source, additional = discover_package(directory)
     profile = create(args.project, args.worker, args.header, args.source, module=args.module, fast=args.fast_debug,
-                     additional_headers=additional, automatic=automatic)
+                     additional_headers=additional, automatic=automatic, engine_dir=args.engine_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, profile)
     print(path)

@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import DiscoveryProof
+from EditorTargetPaths import localize, read_manifest
 from GenerateHeaderModules import (MSVC_WINDOWS, generate, import_library_path, parse_includes,
                                    public_dependencies, textual_reason, trace_includes, uses_win32_imports)
 
@@ -65,6 +66,7 @@ class ModuleIndex:
         if target["Name"] != manifest["TargetName"] or not target["Name"].endswith("Editor"):
             raise ValueError("Expected UBT and UHT exports for the same Editor target")
         self.target = target
+        self.manifest = manifest
         self.modules = target["Modules"]
         self.scan_reports = OrderedDict()
         # A public include root can recur in every TU. Cache only lexical
@@ -348,9 +350,14 @@ def scan_args(node, resolve):
 
 
 @lru_cache(maxsize=1)
-def load_index(ubt, uht):
+def load_index(ubt, uht, move=None):
     # The file server can reuse the parsed index only for identical exports.
-    return ModuleIndex(json.loads(ubt), json.loads(uht))
+    target = json.loads(ubt)
+    if not move:
+        return ModuleIndex(target, read_manifest(uht))
+    manifest = json.loads(uht)
+    localize(target, manifest, move)
+    return ModuleIndex(target, manifest)
 
 
 @lru_cache(maxsize=2)
@@ -367,6 +374,8 @@ def target_index(build, config):
         path = build.path(config[name])
         return snapshots[str(path)] if str(path) in snapshots else path.read_bytes()
 
+    if move := config.get("engine_move"):
+        return load_index(read("ubt"), read("uht"), tuple(move))
     return load_index(read("ubt"), read("uht"))
 
 

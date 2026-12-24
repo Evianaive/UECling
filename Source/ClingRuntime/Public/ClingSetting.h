@@ -255,6 +255,9 @@ public:
 	
 	void IterThroughIncludePaths(TFunction<void(const FString&)> InFunc);
 private:
+	// Share the checked mapping between the PCH, its consumers and the editor
+	// for this exact pair of exports. An empty string means no remap.
+	TOptional<FString> CachedMovedRoot;
 	bool WritePCHHeader(FName ProfileName, bool bForce, bool bForNativeArtifact);
 
 };

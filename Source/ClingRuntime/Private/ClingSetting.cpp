@@ -17,6 +17,7 @@
 #include "Hash/Blake3.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ScopeExit.h"
+#include "Modules/ModuleManifest.h"
 #include "PluginDescriptor.h"
 #include "ClingCompileSetting.h"
 #if PLATFORM_WINDOWS
@@ -40,9 +41,67 @@ FString GetPCHOutputDirectory()
 	return GetPluginDir();
 }
 
-bool ResolveCompilePath(const FString& Path, FString& Resolved)
+// Notebook, Script Blueprint and the optional fragment editor read the
+// exports directly, without going through the file script build service.
+FString MovedEngineRoot(const UClingSetting& Settings)
+{
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	FString Active = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	FPaths::NormalizeDirectoryName(Active);
+	FString Missing;
+	auto Consider = [&](FString Path, const TCHAR* Suffix)
+	{
+		FPaths::NormalizeDirectoryName(Path);
+		if (Path.RemoveFromEnd(Suffix) && Path.EndsWith(TEXT("/Engine")) && !FPaths::IsRelative(Path) &&
+			!Path.Contains(TEXT("/../")) && !Path.Equals(Active, ESearchCase::IgnoreCase) && !FPaths::DirectoryExists(Path))
+		{
+			Missing = MoveTemp(Path);
+		}
+	};
+	if (const auto* Core = Settings.ModuleBuildInfos.Find(TEXT("Core")))
+	{
+		Consider(Core->Directory, TEXT("/Source/Runtime/Core"));
+	}
+	if (Missing.IsEmpty())
+	{
+		for (const auto& Path : Settings.GeneratedHeaderIncludePaths)
+		{
+			if (Path.Contains(TEXT("CoreUObject")))
+				Consider(Path, TEXT("/Intermediate/Build/Win64/UnrealEditor/Inc/CoreUObject/UHT"));
+		}
+	}
+	if (Missing.IsEmpty()) return {};
+
+	FString Id;
+	for (const FString& Root : {Active, FPaths::ProjectDir(), GetPluginDir()})
+	{
+		FModuleManifest Manifest;
+		if (!FModuleManifest::TryRead(Root / TEXT("Binaries/Win64/UnrealEditor.modules"), Manifest) ||
+			Manifest.BuildId.IsEmpty() || (!Id.IsEmpty() && Id != Manifest.BuildId))
+		{
+			UE_LOG(LogCling, Warning, TEXT("Cannot verify BuildId for moved engine %s. Rebuild the Editor target locally."), *Missing);
+			return {};
+		}
+		Id = Manifest.BuildId;
+	}
+	UE_LOG(LogCling, Display, TEXT("Using local headers for moved engine %s -> %s (BuildId %s)"), *Missing, *Active, *Id);
+	return Missing + TEXT("/");
+#else
+	return {};
+#endif
+}
+
+bool ResolveCompilePath(const FString& Path, const FString& MovedRoot, FString& Resolved)
 {
 	FString Relative = Path;
+	if (!MovedRoot.IsEmpty())
+	{
+		FPaths::NormalizeFilename(Relative);
+		if (Relative.RemoveFromStart(MovedRoot, ESearchCase::IgnoreCase))
+		{
+			Relative = TEXT("$(EngineDir)/") + Relative;
+		}
+	}
 	FString Root;
 	if (Relative.RemoveFromStart(TEXT("$(EngineDir)/")))
 	{
@@ -332,6 +391,7 @@ void GetFileContent(const FString& FileName, T& Result)
 
 void UClingSetting::RefreshModuleIncludePaths()
 {
+	CachedMovedRoot.Reset();
 	// auto& Module = FModuleManager::Get().GetModuleChecked<FClingRuntimeModule>(TEXT("ClingRuntime"));
 	FString JsonString;
 	::GetFileContent(TEXT("ModuleBuildInfos.json"),JsonString);
@@ -369,7 +429,8 @@ void UClingSetting::RefreshModuleIncludePaths()
 }
 
 void UClingSetting::RefreshGeneratedHeaderIncludePaths()
-{	
+{
+	CachedMovedRoot.Reset();
 	GeneratedHeaderIncludePaths.Reset(); 
 	::GetFileContent(TEXT("GeneratedHeaderPaths.txt"),GeneratedHeaderIncludePaths);
 }
@@ -747,10 +808,12 @@ void UClingSetting::GenerateAllPCHProfiles(bool bForce)
 void UClingSetting::IterThroughIncludePaths(TFunction<void(const FString&)> InFunc)
 {	
 	InFunc(FPaths::ConvertRelativePathToFull(FPaths::EngineSourceDir()));
-	const auto AddCompilePath = [&InFunc](const FString& Path)
+	if (!CachedMovedRoot.IsSet()) CachedMovedRoot = MovedEngineRoot(*this);
+	const FString& MovedRoot = CachedMovedRoot.GetValue();
+	const auto AddCompilePath = [&InFunc, &MovedRoot](const FString& Path)
 	{
 		FString Resolved;
-		if (ResolveCompilePath(Path, Resolved))
+		if (ResolveCompilePath(Path, MovedRoot, Resolved))
 		{
 			InFunc(Resolved);
 		}
