@@ -2,6 +2,8 @@
 #include "Asset/ClingScriptStructFactory.h"
 
 #include "Asset/ClingStructDocument.h"
+#include "ClingFileScriptWorkspace.h"
+#include "ClingScriptWorkspaceMenu.h"
 #include "DetailWidgetRow.h"
 #include "Editor.h"
 #include "Framework/Application/SlateApplication.h"
@@ -108,6 +110,8 @@ void FClingStructEditor::Init(UClingScriptStruct* InAsset, TSharedPtr<IToolkitHo
 {
 	Asset = InAsset;
 	bText = FClingStructDocument::HasDraft(*InAsset);
+	RefreshBuildStatus();
+	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &FClingStructEditor::RefreshBuildStatus);
 	if (GEditor) GEditor->RegisterForUndo(this);
 	const auto Layout = FTabManager::NewLayout("ClingScriptStruct_Layout_v2")->AddArea(
 		FTabManager::NewPrimaryArea()->SetOrientation(Orient_Vertical)->Split(
@@ -117,7 +121,37 @@ void FClingStructEditor::Init(UClingScriptStruct* InAsset, TSharedPtr<IToolkitHo
 
 FClingStructEditor::~FClingStructEditor()
 {
+	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
 	if (GEditor) GEditor->UnregisterForUndo(this);
+}
+
+void FClingStructEditor::RefreshBuildStatus()
+{
+	// The file service is project-wide. A successful build does not imply
+	// that this particular asset has exported a header or registered a type.
+	const auto Status = ClingFileScripts::GetStatus();
+	BuildLabel = LOCTEXT("Status", "Script Build Status");
+	BuildDetail = FText::FromString(Status.Message);
+	if (Status.Phase == TEXT("queued")) BuildLabel = LOCTEXT("QueuedStatus", "Build queued");
+	else if (Status.Phase == TEXT("building")) BuildLabel = LOCTEXT("Building", "Building scripts...");
+	else if (Status.Phase == TEXT("waiting_for_safe_update")) BuildLabel = LOCTEXT("Waiting", "Waiting to apply");
+	else if (Status.Phase.EndsWith(TEXT("_failed")) || Status.Phase == TEXT("registration_incomplete"))
+		BuildLabel = LOCTEXT("Failed", "Script build failed");
+	else if (Status.Phase == TEXT("migration_required")) BuildLabel = LOCTEXT("Session", "Migration required");
+	else if (Status.Phase == TEXT("active") && Asset.IsValid() && !Asset->IncludePath.IsEmpty())
+	{
+		const auto& Reflection = ClingFileScripts::GetLatestReflection();
+		const FString File = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory() / Asset->IncludePath;
+		const auto* Native = Reflection.Structs.FindByPredicate([&](const auto& Type)
+		{
+			return FPaths::IsSamePath(Type.SourceFile, File) && Type.ClassPath.EndsWith(TEXT(".") + Asset->CppType.Mid(1));
+		});
+		if (Native && Reflection.SessionPackage.IsEmpty() && Reflection.Generation == Status.ActiveGeneration)
+		{
+			BuildLabel = LOCTEXT("Registered", "Type registered");
+			BuildDetail = FText::FromString(Native->ClassPath + TEXT("\n") + Status.Message);
+		}
+	}
 }
 
 void FClingStructEditor::RegisterTabSpawners(const TSharedRef<FTabManager>& Manager)
@@ -159,6 +193,12 @@ TSharedRef<SDockTab> FClingStructEditor::Spawn(const FSpawnTabArgs&)
 	Args.bShowPropertyMatrixButton = false;
 	Args.NameAreaSettings = FDetailsViewArgs::HideNameArea;
 	Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(Args);
+	// The toolkit owns one Compile button in both views. Keep the CallInEditor
+	// action available in standalone Details panels outside this toolkit.
+	Details->SetIsCustomRowVisibleDelegate(FIsCustomRowVisible::CreateLambda([](FName Row, FName)
+	{
+		return Row != GET_FUNCTION_NAME_CHECKED(UClingScriptStruct, CompileScriptStruct);
+	}));
 	Details->RegisterInstancedCustomPropertyTypeLayout(FClingStructField::StaticStruct()->GetFName(),
 		FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FClingStructFieldDetails::Make));
 	const auto Tab = SNew(SDockTab)
@@ -224,9 +264,8 @@ TSharedRef<SDockTab> FClingStructEditor::Spawn(const FSpawnTabArgs&)
 				+ SHorizontalBox::Slot().AutoWidth()
 				[
 					SNew(SButton).Text(LOCTEXT("Compile", "Compile Script Struct"))
-					.ToolTipText(LOCTEXT("CompileHint", "Generate headers and request compilation (F7)"))
+					.ToolTipText(LOCTEXT("CompileHint", "Generate headers and request compilation. In C++ Source, press F7."))
 					.ButtonStyle(FAppStyle::Get(), "PrimaryButton").ContentPadding(FMargin(14, 5))
-					.Visibility_Lambda([this] { return bText ? EVisibility::Visible : EVisibility::Collapsed; })
 					.OnClicked(this, &FClingStructEditor::Compile).IsEnabled(this, &FClingStructEditor::CanEdit)
 				]
 			]
@@ -235,16 +274,33 @@ TSharedRef<SDockTab> FClingStructEditor::Spawn(const FSpawnTabArgs&)
 		[SAssignNew(Content, SBox)]
 		+ SVerticalBox::Slot().AutoHeight().Padding(10, 6)
 		[
-			SNew(STextBlock).AutoWrapText(true)
-			.ColorAndOpacity_Lambda([this] { return Error.IsEmpty() ? FSlateColor::UseForeground() : FSlateColor(FStyleColors::Error); })
-			.Text_Lambda([this]
-			{
-				if (!Error.IsEmpty()) return FText::FromString(Error);
-				if (Asset.IsValid() && FClingStructDocument::HasDraft(*Asset))
-					return LOCTEXT("Draft", "Save keeps the draft. Switch to Fields to apply, or compile to update the generated header.");
-				if (!RequestStatus.IsEmpty()) return RequestStatus;
-				return LOCTEXT("Hint", "Fields define reflected data. Use Methods to add Blueprint calls or C++ helpers. Compile to update the generated files.");
-			})
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+			[
+				SNew(STextBlock).AutoWrapText(true)
+				.ColorAndOpacity_Lambda([this] { return Error.IsEmpty() ? FSlateColor::UseForeground() : FSlateColor(FStyleColors::Error); })
+				.Text_Lambda([this]
+				{
+					if (!Error.IsEmpty()) return FText::FromString(Error);
+					if (Asset.IsValid() && FClingStructDocument::HasDraft(*Asset))
+						return LOCTEXT("Draft", "Save keeps the draft. Switch to Fields to apply, or compile to update the generated header.");
+					if (!RequestStatus.IsEmpty()) return RequestStatus;
+					return LOCTEXT("Hint", "Edit reflected fields here or use Methods to add Blueprint calls and C++ helpers.");
+				})
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(10, 0)
+			[
+				SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
+				.Text_Lambda([this] { return Code ? Code->GetProviderLabel() : FText::GetEmpty(); })
+				.ToolTipText_Lambda([this] { return Code ? Code->GetProviderDetail() : FText::GetEmpty(); })
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[
+				SNew(SButton)
+				.Text_Lambda([this] { return BuildLabel; })
+				.ToolTipText_Lambda([this] { return BuildDetail; })
+				.OnClicked_Lambda([] { ClingScriptWorkspaceMenu::ShowBuildStatus(); return FReply::Handled(); })
+			]
 		]
 	];
 	Refresh();
@@ -429,7 +485,8 @@ FReply FClingStructEditor::Compile()
 		{
 			// Compilation is asynchronous. Keep this exact text widget (selection,
 			// undo stack and scroll position) until the user switches views.
-			RequestStatus = LOCTEXT("Queued", "Headers ready. Check Script Build Status for compilation. Save the changed definition assets.");
+			RefreshBuildStatus();
+			RequestStatus = LOCTEXT("Queued", "Headers ready. Save the changed definition assets.");
 			Asset->LastRequest = RequestStatus.ToString();
 		}
 	}

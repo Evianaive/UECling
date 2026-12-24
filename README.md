@@ -23,7 +23,12 @@
 
 ## 先运行一个脚本
 
-准备能正常构建的 C++ 工程。从[脚本资产集成预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)下载 `UECling-UE5.9-Win64.zip`，其中包含插件源码和配套工具。已有该标签的源码时，只需将同一版的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
+准备能正常构建的 C++ 工程。可在 UE 的插件窗口查看版本。
+
+- **2026.12.24.2-dev** 是本集成分支。上文的 Script API、自动补头、结构体直接入口和下面的编辑功能在此版本提供。使用已配套的开发包，或检出本分支，将[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。这版继续使用同一套 LLVM 工具。
+- **2026.12.24.1** 的 `UECling-UE5.9-Win64.zip` 自带该版源码和工具。结构体从 **Data Asset** 创建，Script Blueprint 中还没有 **Script API** 按钮。
+
+自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
 
 1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。

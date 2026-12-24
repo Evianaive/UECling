@@ -36,6 +36,7 @@ public:
 
 private:
 	friend class FClingStructViewsTest;
+	friend class FClingStructAppendTest;
 	friend class FClingStructLibraryTest;
 	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const override;
 	virtual void PostUndo(bool bSuccess) override;
@@ -44,6 +45,7 @@ private:
 	TSharedRef<SDockTab> Spawn(const FSpawnTabArgs& Args);
 	void Switch(bool bSource);
 	void Refresh();
+	void RefreshBuildStatus();
 	void Edit(const FText& Text);
 	TSharedRef<SWidget> MethodMenu();
 	void JumpToMethod(int32 Line);
@@ -64,4 +66,6 @@ private:
 	bool bUpdating = false;
 	FString Error;
 	FText RequestStatus;
+	FText BuildLabel;
+	FText BuildDetail;
 };

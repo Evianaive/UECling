@@ -421,7 +421,8 @@ bool FClingStructAppendTest::RunTest(const FString&)
 	const double Deadline = FPlatformTime::Seconds() + 100.;
 	AddCommand(new FFunctionLatentCommand([this, Deadline, Before = ClingFileScripts::FReflection(),
 		Identities = TArray<TWeakObjectPtr<UObject>>(), ValuePath = FString(), BoxPath = FString(),
-		Definition = TWeakObjectPtr<UClingScriptStruct>(), OldType = TWeakObjectPtr<UScriptStruct>(),
+		Definition = TWeakObjectPtr<UClingScriptStruct>(), OpenBox = TWeakObjectPtr<UClingScriptStruct>(),
+		OldType = TWeakObjectPtr<UScriptStruct>(),
 		Active = FString(), NewPath = FString()]() mutable
 	{
 		using namespace ClingStructTest;
@@ -478,7 +479,19 @@ bool FClingStructAppendTest::RunTest(const FString&)
 			Add(*Value, TEXT("Amount"), EClingStructField::Int32).InitialInteger = 37;
 			Add(*Box, TEXT("Hit"), EClingStructField::ScriptStruct).Struct = Value;
 			Definition = Value;
-			Box->CompileScriptStruct();
+			if (FParse::Param(FCommandLine::Get(), TEXT("ClingAppendEditor")))
+			{
+				auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+				if (!TestTrue(TEXT("Open fresh structure"), Editors->OpenEditorForAsset(Box))) return true;
+				auto* Toolkit = Editors->FindEditorForAsset(Box, false);
+				if (!TestTrue(TEXT("Dedicated editor"), Toolkit && Toolkit->GetEditorName() == TEXT("ClingScriptStructEditor"))) return true;
+				auto* Editor = static_cast<FClingStructEditor*>(Toolkit);
+				OpenBox = Box;
+				Editor->Compile();
+				if (!TestTrue(TEXT("Compile directly in Fields"), !Editor->bText && Editor->Error.IsEmpty()
+					&& !Editor->RequestStatus.IsEmpty())) return true;
+			}
+			else Box->CompileScriptStruct();
 			if (!TestTrue(TEXT("Compiled two new declarations"), !Value->CppType.IsEmpty() && !Box->CppType.IsEmpty()
 				&& Save(Value) && Save(Box))) return true;
 			ValuePath = Package + TEXT(".") + Value->CppType.Mid(1);
@@ -502,6 +515,15 @@ bool FClingStructAppendTest::RunTest(const FString&)
 		UScriptStruct* Value = FindObject<UScriptStruct>(nullptr, *ValuePath);
 		UScriptStruct* Box = FindObject<UScriptStruct>(nullptr, *BoxPath);
 		if (!TestTrue(TEXT("Added two canonical types"), Now.Structs.Num() == Before.Structs.Num() + 2 && Value && Box)) return true;
+		if (OpenBox.IsValid())
+		{
+			auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+			auto* Toolkit = Editors->FindEditorForAsset(OpenBox.Get(), false);
+			auto* Editor = Toolkit && Toolkit->GetEditorName() == TEXT("ClingScriptStructEditor")
+				? static_cast<FClingStructEditor*>(Toolkit) : nullptr;
+			TestTrue(TEXT("Fields received native registration path"), Editor && Editor->BuildDetail.ToString().Contains(BoxPath));
+			Editors->CloseAllEditorsForAsset(OpenBox.Get());
+		}
 		const auto* Hit = FindFProperty<FStructProperty>(Box, TEXT("Hit"));
 		const auto* Amount = FindFProperty<FIntProperty>(Value, TEXT("Amount"));
 		if (!TestTrue(TEXT("Nested type resolved to new canonical struct"), Hit && Hit->Struct == Value && Amount)) return true;

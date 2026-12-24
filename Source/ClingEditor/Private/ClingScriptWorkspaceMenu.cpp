@@ -54,6 +54,8 @@ void OpenWorkspace()
 		Title);
 }
 
+}
+
 void ShowBuildStatus()
 {
 	const ClingFileScripts::FStatus Status = ClingFileScripts::GetStatus();
@@ -118,6 +120,8 @@ void ShowBuildStatus()
 	FMessageDialog::Open(EAppMsgType::Ok, Message, LOCTEXT("StatusTitle", "UECling Script Build Status"));
 }
 
+namespace
+{
 void OpenBuildLog()
 {
 	const FString BuildLogFile = ClingFileScripts::GetStatus().LogPath;
