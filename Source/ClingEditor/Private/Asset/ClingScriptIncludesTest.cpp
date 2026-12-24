@@ -8,6 +8,7 @@
 #include "ClingCommandExecutor.h"
 #include "ClingEditorSetting.h"
 #include "ClingFileScriptWorkspace.h"
+#include "ClingRuntime.h"
 #include "Editor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/FileManager.h"
@@ -69,8 +70,45 @@ bool FClingConsoleTest::RunTest(const FString&)
 	TestEqual(TEXT("Warm previews keep finding the same header"), ExpandedCount, 100);
 	AddInfo(FString::Printf(TEXT("Cling console 100 cached-index previews in %.3f ms"), PreviewMs));
 	const double Deadline = FPlatformTime::Seconds() + 300.0;
-	AddCommand(new FFunctionLatentCommand([this, Deadline, Command]()
+	AddCommand(new FFunctionLatentCommand([this, Deadline, Command, Submitted = 0.0, Polls = 0, bReset = false]() mutable
 	{
+		FClingRuntimeModule& Runtime = FClingRuntimeModule::Get();
+		if (Submitted != 0.0)
+		{
+			if (FPlatformTime::Seconds() > Deadline)
+			{
+				Runtime.RestartConsoleInterpreter();
+				AddError(TEXT("Timed out waiting for the console."));
+				return true;
+			}
+			if (bReset)
+			{
+				// Let the worker start, then cancel before either command can run.
+				if (Polls++ == 0) return false;
+				if (Polls == 2) FClingCommandExecutor().Exec(TEXT(".r"));
+				return !Runtime.IsConsoleBusy();
+			}
+			if (Runtime.IsConsoleBusy())
+			{
+				++Polls;
+				return false;
+			}
+			TestTrue(TEXT("The Editor ticked while the console was compiling"), Polls > 1);
+			AddInfo(FString::Printf(TEXT("Console completion %.3f s after submission, %d Editor polls"),
+				FPlatformTime::Seconds() - Submitted, Polls));
+			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestConsoleCancel")))
+			{
+				bReset = true;
+				Polls = 0;
+				for (int32 Index = 0; Index < 2; ++Index)
+				{
+					Runtime.QueueConsoleInput(TEXT("UE_LOG(LogTemp, Error, TEXT(\"Cancelled console command ran\"));"));
+				}
+				return false;
+			}
+			Runtime.RestartConsoleInterpreter();
+			return true;
+		}
 		const auto Status = ClingFileScripts::GetStatus();
 		if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestUnified")) && Status.Phase != TEXT("active"))
 		{
@@ -82,6 +120,7 @@ bool FClingConsoleTest::RunTest(const FString&)
 		TGuardValue<bool> Enabled(GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude, true);
 		FClingCommandExecutor Console;
 		Console.Exec(TEXT(".r"));
+		Submitted = FPlatformTime::Seconds();
 		Console.Exec(TEXT("UE_LOG(LogTemp, Display, TEXT(\"Cling type %s\"), *UUserWidget::StaticClass()->GetName());"));
 		Console.Exec(*Command);
 		TArray<FString> History;
@@ -106,8 +145,9 @@ bool FClingConsoleTest::RunTest(const FString&)
 #endif
 		Console.Exec(*SlateCheck);
 #endif
-		Console.Exec(TEXT(".r"));
-		return true;
+		TestTrue(TEXT("The console returned with input still queued"), Runtime.IsConsoleBusy());
+		AddInfo(FString::Printf(TEXT("Console submission took %.3f ms"), (FPlatformTime::Seconds() - Submitted) * 1000.0));
+		return false;
 	}));
 	return true;
 }

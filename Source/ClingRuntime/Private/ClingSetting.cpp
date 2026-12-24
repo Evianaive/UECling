@@ -14,6 +14,7 @@
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "HAL/PreprocessorHelpers.h"
+#include "Hash/Blake3.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ScopeExit.h"
 #include "PluginDescriptor.h"
@@ -459,6 +460,9 @@ static bool WriteProfileResponseFile(UClingSetting& Settings, const FClingPCHPro
 	if (bForNativeArtifact)
 	{
 		RspLines.Add(TEXT("-fno-delayed-template-parsing"));
+		// Also pass this to the reader. UBT can rewrite a byte-identical
+		// definitions header while changing its mtime.
+		RspLines.Add(TEXT("-fpch-validate-input-files-content"));
 	}
 	if (Profile.bInstantiateTemplates)
 	{
@@ -473,9 +477,18 @@ static bool WriteProfileResponseFile(UClingSetting& Settings, const FClingPCHPro
 	RspLines.Add(TEXT("\"") + PCHPath + TEXT("\""));
 
 	TArray<FString> Existing;
-	if (FFileHelper::LoadFileToStringArray(Existing, *RspPath) && Existing == RspLines)
+	if (FFileHelper::LoadFileToStringArray(Existing, *RspPath) && Existing.Num() == RspLines.Num())
 	{
-		return true;
+		bool bEqual = true;
+		for (int32 Index = 0; Index < Existing.Num(); ++Index)
+		{
+			if (!Existing[Index].Equals(RspLines[Index], ESearchCase::CaseSensitive))
+			{
+				bEqual = false;
+				break;
+			}
+		}
+		if (bEqual) return true;
 	}
 	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(RspPath), true) ||
 		!FFileHelper::SaveStringArrayToFile(RspLines, *RspPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
@@ -540,7 +553,7 @@ bool UClingSetting::WritePCHHeader(FName ProfileName, bool bForce, bool bForNati
 	const FString Content = FString::Join(PCHLines, TEXT("\n")) + TEXT("\n");
 	const FString PCHPath = Profile.GetPCHHeaderPath(bForNativeArtifact);
 	FString Existing;
-	if (!bForce && FFileHelper::LoadFileToString(Existing, *PCHPath) && Existing == Content)
+	if (!bForce && FFileHelper::LoadFileToString(Existing, *PCHPath) && Existing.Equals(Content, ESearchCase::CaseSensitive))
 	{
 		return true;
 	}
@@ -584,6 +597,32 @@ void UClingSetting::GeneratePCHForProfile(FName ProfileName, bool bForce)
 	TryGeneratePCHForProfile(ProfileName, bForce);
 }
 
+// Bound the check to the three generated files. Clang still validates the
+// transitive headers, including content checks for changed timestamps.
+static FString NativePCHInputs(const FString& Header, const FString& Response, const FString& Definitions)
+{
+	FBlake3 Hash;
+	for (const FString* Path : {&Header, &Response, &Definitions})
+	{
+		TArray<uint8> Bytes;
+		if (!FFileHelper::LoadFileToArray(Bytes, **Path)) return {};
+		const int32 Size = Bytes.Num();
+		Hash.Update(&Size, sizeof(Size));
+		if (Size) Hash.Update(Bytes.GetData(), Size);
+	}
+	const auto Worker = IFileManager::Get().GetStatData(*FindClingCompilerWorker());
+	if (!Worker.bIsValid || Worker.bIsDirectory) return {};
+	return LexToString(Hash.Finalize()) + TEXT("-") + LexToString(Worker.FileSize) +
+		TEXT("-") + LexToString(Worker.ModificationTime.GetTicks());
+}
+
+static FString NativePCHReceipt(const FString& Inputs, const FString& Binary)
+{
+	const auto File = IFileManager::Get().GetStatData(*Binary);
+	if (Inputs.IsEmpty() || !File.bIsValid || File.bIsDirectory || File.FileSize <= 0) return {};
+	return Inputs + TEXT("-") + LexToString(File.FileSize) + TEXT("-") + LexToString(File.ModificationTime.GetTicks());
+}
+
 bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, bool bForNativeArtifact)
 {
 	SCOPED_NAMED_EVENT(GeneratePCH, FColor::Red)
@@ -611,10 +650,18 @@ bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, boo
 		UE_LOG(LogCling, Error, TEXT("PCH [%s] is missing generated compile settings"), *ProfileName.ToString());
 		return false;
 	}
-	if (!bForce && FM.FileExists(*PCHBinaryPath) && BuildGlobalDefinesTime <= PCHTime && PCHSourceFileTime <= PCHTime && ResponseFileTime <= PCHTime)
+	const FString ReceiptPath = PCHBinaryPath + TEXT(".inputs");
+	const FString Inputs = bForNativeArtifact ? NativePCHInputs(PCHSourcePath, RspPath, GetGlobalBuildDefinsPath()) : FString();
+	FString Saved;
+	const bool bCurrent = bForNativeArtifact
+		? (!Inputs.IsEmpty() && FFileHelper::LoadFileToString(Saved, *ReceiptPath) && !Saved.IsEmpty() &&
+			Saved.Equals(NativePCHReceipt(Inputs, PCHBinaryPath), ESearchCase::CaseSensitive))
+		: (FM.FileExists(*PCHBinaryPath) && BuildGlobalDefinesTime <= PCHTime && PCHSourceFileTime <= PCHTime && ResponseFileTime <= PCHTime);
+	if (!bForce && bCurrent)
 	{
-		UE_LOG(LogCling, Log, TEXT("PCH [%s] generation skipped in %.3f ms (timestamps up to date): %s"),
-			*ProfileName.ToString(), (FPlatformTime::Seconds() - StartSeconds) * 1000.0, *PCHBinaryPath);
+		UE_LOG(LogCling, Log, TEXT("PCH [%s] generation skipped in %.3f ms (%s): %s"),
+			*ProfileName.ToString(), (FPlatformTime::Seconds() - StartSeconds) * 1000.0,
+			bForNativeArtifact ? TEXT("generated inputs match") : TEXT("timestamps up to date"), *PCHBinaryPath);
 		return true;
 	}
 
@@ -638,12 +685,22 @@ bool UClingSetting::TryGeneratePCHForProfile(FName ProfileName, bool bForce, boo
 	}
 	const FString Args = FString::Printf(TEXT("--compile-only \"%s\""), *StagingRsp);
 	const bool bRan = FPlatformProcess::ExecProcess(*Worker, *Args, &CompilerExitCode, nullptr, &Diagnostics, nullptr, true);
+	if (bForNativeArtifact && (Inputs.IsEmpty() || Inputs != NativePCHInputs(PCHSourcePath, RspPath, GetGlobalBuildDefinsPath())))
+	{
+		UE_LOG(LogCling, Error, TEXT("PCH [%s] inputs changed or became unavailable during compilation."), *ProfileName.ToString());
+		return false;
+	}
 	if (!bRan || CompilerExitCode != 0 || IFileManager::Get().FileSize(*StagingPCH) <= 0 ||
 		!::MoveFileExW(*StagingPCH, *PCHBinaryPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 	{
 		UE_LOG(LogCling, Error, TEXT("PCH [%s] isolated build or publication failed (exit=%d): %s"),
 			*ProfileName.ToString(), CompilerExitCode, *Diagnostics);
 		return false;
+	}
+	if (bForNativeArtifact && !FFileHelper::SaveStringToFile(NativePCHReceipt(Inputs, PCHBinaryPath),
+		*ReceiptPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		UE_LOG(LogCling, Warning, TEXT("PCH [%s] built but could not save its input record."), *ProfileName.ToString());
 	}
 #else
 	CompilerExitCode = CppImpl::CppInterpWrapper::CreatePCH(StringCast<ANSICHAR>(*(TEXT("@") + RspPath)).Get());

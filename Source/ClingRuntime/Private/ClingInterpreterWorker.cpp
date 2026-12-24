@@ -34,14 +34,18 @@ TArray<TSharedPtr<FJsonValue>> ToJsonStrings(const TArray<FString>& Strings)
 	return Values;
 }
 
+// The interactive session may reference any of these modules in a later cell,
+// even when the project's only file script is a minimal UObject.
+constexpr const TCHAR* EditorImports[] = {TEXT("Core"), TEXT("CoreUObject"), TEXT("Engine"), TEXT("SlateCore"),
+	TEXT("Slate"), TEXT("UMG"), TEXT("ApplicationCore"), TEXT("InputCore"), TEXT("RenderCore"), TEXT("RHI"),
+	TEXT("UnrealEd"), TEXT("Projects"), TEXT("DeveloperSettings"), TEXT("Json")};
+
 TArray<FString> FindEditorImportLibraries()
 {
 	const FString ImportDirectory = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir() /
 		TEXT("Build/Win64/x64/UnrealEditor/Development"));
 	TArray<FString> Result;
-	for (const TCHAR* Module : {TEXT("Core"), TEXT("CoreUObject"), TEXT("Engine"), TEXT("SlateCore"), TEXT("Slate"),
-		TEXT("UMG"), TEXT("ApplicationCore"), TEXT("InputCore"), TEXT("RenderCore"), TEXT("RHI"), TEXT("UnrealEd"),
-		TEXT("Projects"), TEXT("DeveloperSettings"), TEXT("Json")})
+	for (const TCHAR* Module : EditorImports)
 	{
 		const FString Import = ImportDirectory / Module / FString::Printf(TEXT("UnrealEditor-%s.lib"), Module);
 		if (FPaths::FileExists(Import))
@@ -51,6 +55,31 @@ TArray<FString> FindEditorImportLibraries()
 	}
 	return Result;
 }
+}
+
+const TCHAR* FClingInterpreterWorker::MissingEditorModule(const TArray<FString>& Arguments)
+{
+	TSet<FString> PublicModules;
+	for (int32 Index = 1; Index < Arguments.Num(); ++Index)
+	{
+		if (Arguments[Index - 1] != TEXT("-I")) continue;
+		FString Root = Arguments[Index];
+		FPaths::NormalizeDirectoryName(Root);
+		if (Root.EndsWith(TEXT("/Public")))
+		{
+			PublicModules.Add(FPaths::GetCleanFilename(FPaths::GetPath(Root)));
+		}
+	}
+	for (const TCHAR* Module : EditorImports)
+	{
+		const FString Macro = TEXT("-D") + FString(Module).ToUpper() + TEXT("_API=DLLIMPORT");
+		if (!PublicModules.Contains(Module) || !Arguments.ContainsByPredicate([&Macro](const FString& Arg)
+			{ return Arg.Equals(Macro, ESearchCase::CaseSensitive); }))
+		{
+			return Module;
+		}
+	}
+	return nullptr;
 }
 
 struct FClingInterpreterWorker::FProcess

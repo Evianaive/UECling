@@ -76,15 +76,7 @@ bool FClingCommandExecutor::Exec(const TCHAR* Input)
 	}
 	ExpandClingInput(Source);
 	UE_LOG(LogTemp, Log, TEXT("%s"), *Source);
-	const FClingInterpreterExecutionResult Result = Runtime.ProcessConsoleInput(Source);
-	if (!Result.bSuccess)
-	{
-		UE_LOG(LogTemp, Error, TEXT("%s"), *Result.Diagnostics);
-	}
-	if (!Result.Output.IsEmpty())
-	{
-		UE_LOG(LogTemp, Log, TEXT("%s"), *Result.Output);
-	}
+	Runtime.QueueConsoleInput(MoveTemp(Source));
 	return true;
 }
 

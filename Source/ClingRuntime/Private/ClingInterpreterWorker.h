@@ -26,6 +26,7 @@ public:
 	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
 	FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request);
 	static void InvalidateTemplates(FName Profile = NAME_None);
+	static const TCHAR* MissingEditorModule(const TArray<FString>& Arguments);
 
 private:
 	FString AllocationLibrary;

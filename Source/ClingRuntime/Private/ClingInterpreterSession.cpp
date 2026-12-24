@@ -3,6 +3,7 @@
 #include "Async/Future.h"
 #include "Async/TaskGraphInterfaces.h"
 #include "ClingCoroUtils.h"
+#include "ClingConsoleCall.h"
 #include "ClingRuntime.h"
 #include "ClingSetting.h"
 #include "Misc/ScopeLock.h"
@@ -79,7 +80,7 @@ auto InvokeArtifactOnGameThread(Work Operation)
 struct FClingInterpreterSession::FState
 {
 	virtual ~FState() = default;
-	virtual FClingInterpreterExecutionResult Process(const FString& Code) = 0;
+	virtual FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call = nullptr) = 0;
 	virtual bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) = 0;
 	virtual int32 GetScope(const FString& Name, FString& OutError) = 0;
 	virtual FString GetName(int32 Token, FString& OutError) = 0;
@@ -132,7 +133,7 @@ struct FClingInterpreterSession::FEmbedded final : FState
 		return Result;
 	}
 
-	FClingInterpreterExecutionResult Process(const FString& Code) override { return Execute(Code); }
+	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall*) override { return Execute(Code); }
 
 	bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) override
 	{
@@ -263,9 +264,9 @@ struct FClingInterpreterSession::FExternal final : FState
 			Environment.Identity, ObjectLinker != nullptr);
 	}
 
-	FClingInterpreterExecutionResult Process(const FString& Code) override
+	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call) override
 	{
-		return BuildAndInvoke(TEXT("process"), Code, nullptr);
+		return BuildAndInvoke(TEXT("process"), Code, nullptr, Call);
 	}
 
 	FClingInterpreterExecutionResult CheckSource(const FString& Code) override
@@ -333,7 +334,8 @@ struct FClingInterpreterSession::FExternal final : FState
 	}
 
 private:
-	FClingInterpreterExecutionResult BuildAndInvoke(const TCHAR* Operation, const FString& Code, int64* OutValue)
+	FClingInterpreterExecutionResult BuildAndInvoke(const TCHAR* Operation, const FString& Code, int64* OutValue,
+		FClingConsoleCall* Call = nullptr)
 	{
 		if (!ExecutionLock.TryLock())
 		{
@@ -379,6 +381,10 @@ private:
 			return {false, {}, TEXT("The Notebook compiler returned a mismatched artifact generation.")};
 		}
 		const double LinkStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
+		const auto OnGameThread = [Call](TFunctionRef<FString()> Work)
+		{
+			return Call ? Call->Invoke(Work) : InvokeArtifactOnGameThread(Work);
+		};
 		void* ObjectInit = nullptr;
 		void* ObjectValue = nullptr;
 		FReply Link;
@@ -390,7 +396,7 @@ private:
 				bArtifactFailed = true;
 				return {false, {}, TEXT("Missing COFF data. Verify the paired UECling Worker and linker.")};
 			}
-			Link.Error = InvokeArtifactOnGameThread([&]() -> FString
+			Link.Error = OnGameThread([&]() -> FString
 			{
 				char Message[4096]{};
 				if (!ObjectLinker->Link(&ObjectSession, Published, Reply.Object.GetData(), Reply.Object.Num(),
@@ -429,7 +435,7 @@ private:
 			FString::Printf(TEXT("%s-Cell%d.dll"), *Id.ToString(EGuidFormats::Digits), Published);
 		double LoadMs = 0.0;
 		double ExecuteMs = 0.0;
-		FString LoadError = InvokeArtifactOnGameThread([&]() -> FString
+		FString LoadError = OnGameThread([&]() -> FString
 		{
 			const double LoadStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
 			void* Handle = ObjectLinker ? nullptr : FPlatformProcess::GetDllHandle(*Dll);
@@ -559,8 +565,17 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 #if WITH_EDITOR && PLATFORM_WINDOWS
 		{
 			ClingFileScripts::FNotebookEnvironment Environment;
-			const bool bUseModules = (Profile.IsNone() || Profile == TEXT("Default")) &&
-				ClingFileScripts::GetNotebookEnvironment(Environment);
+			if ((Profile.IsNone() || Profile == TEXT("Default")) && ClingFileScripts::GetNotebookEnvironment(Environment))
+			{
+				// Do not append new macro definitions or change lookup order under a
+				// validated PCM. Select a complete context before executing any cell.
+				if (const TCHAR* Missing = FClingInterpreterWorker::MissingEditorModule(Environment.Arguments))
+				{
+					UE_LOG(LogTemp, Display, TEXT("Notebook using the default profile. File script environment lacks %s."), Missing);
+					Environment = {};
+				}
+			}
+			const bool bUseModules = !Environment.Identity.IsEmpty();
 			if (bUseModules || Runtime.PrepareCompilerProfile(Profile, true))
 			{
 				TArray<FString> Arguments;
@@ -613,6 +628,11 @@ FGuid FClingInterpreterSession::GetId() const
 FClingInterpreterExecutionResult FClingInterpreterSession::Process(const FString& Code) const
 {
 	return State ? State->Process(Code) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
+}
+
+FClingInterpreterExecutionResult FClingInterpreterSession::ProcessQueued(const FString& Code, FClingConsoleCall& Call) const
+{
+	return State ? State->Process(Code, &Call) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
 }
 
 FClingInterpreterExecutionResult FClingInterpreterSession::CheckSource(const FString& Code) const

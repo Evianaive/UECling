@@ -50,6 +50,7 @@ void FClingRuntimeModule::StartupModule()
 	UE_LOG(LogCling, Display, TEXT("startup_compiler mode=%s"),
 		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"));
 	StartupReadyHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FClingRuntimeModule::LogStartupReady);
+	FCoreDelegates::OnEnginePreExit.AddRaw(this, &FClingRuntimeModule::StopConsole);
 	if (!bDeferCompilerStartup)
 	{
 		const FName DefaultProfileName = Setting->DefaultPCHProfile.ProfileName;
@@ -68,8 +69,9 @@ void FClingRuntimeModule::StartupModule()
 
 void FClingRuntimeModule::ShutdownModule()
 {
+	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
+	StopConsole();
 	ClingFileScripts::StopWatching();
-	ConsoleInterpreter = {};
 #if WITH_EDITOR && PLATFORM_WINDOWS
 	FClingInterpreterWorker::InvalidateTemplates();
 #endif
@@ -86,7 +88,7 @@ void FClingRuntimeModule::ShutdownModule()
 
 bool FClingRuntimeModule::SupportsDynamicReloading()
 {
-	return !ClingScriptCache::HasInstalledTypes() && !ClingFileScripts::HasInstalledClass();
+	return !IsConsoleBusy() && !ClingScriptCache::HasInstalledTypes() && !ClingFileScripts::HasInstalledClass();
 }
 
 bool FClingRuntimeModule::IsConfiguredScriptCacheUnavailable() const
@@ -116,6 +118,7 @@ void FClingRuntimeModule::SubmitSavedScriptAsset(const FString& PackageName, con
 
 FClingInterpreterExecutionResult FClingRuntimeModule::ProcessConsoleInput(const FString& Source)
 {
+	if (IsConsoleBusy()) return {false, {}, TEXT("The Cling console is processing queued input.")};
 	if (!ConsoleInterpreter.IsValid())
 	{
 		FString Error;
@@ -126,11 +129,6 @@ FClingInterpreterExecutionResult FClingRuntimeModule::ProcessConsoleInput(const 
 		}
 	}
 	return ConsoleInterpreter.Process(Source);
-}
-
-void FClingRuntimeModule::RestartConsoleInterpreter()
-{
-	ConsoleInterpreter = {};
 }
 
 FString FClingRuntimeModule::DiagnoseCppSource(const FString& Source)
@@ -320,6 +318,7 @@ void FClingRuntimeModule::BuildInterpreterArguments(FName PCHProfile, TArray<FSt
 {
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
 	Setting->AppendCompileArgs(Args);
+	if (bForNativeArtifact) Args.Add(TEXT("-fpch-validate-input-files-content"));
 	Setting->IterThroughIncludePaths([&Args](const FString& Path)
 	{
 		Args.Add(TEXT("-I"));

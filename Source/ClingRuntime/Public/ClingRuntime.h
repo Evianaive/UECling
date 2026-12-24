@@ -34,6 +34,9 @@ public:
 		TFunctionRef<bool(const TMap<UClass*, UClass*>&)> ReinstanceClasses);
 	void SubmitSavedScriptAsset(const FString& PackageName, const FString& Source, const FString& SavedFilename);
 	FClingInterpreterExecutionResult ProcessConsoleInput(const FString& Source);
+	/** Output Log commands compile in submission order. Only the artifact runs on the game thread. */
+	void QueueConsoleInput(FString Source);
+	bool IsConsoleBusy() const;
 	void RestartConsoleInterpreter();
 	FString DiagnoseCppSource(const FString& Source);
 	int64 CompileCppNode(const FString& Source, const FString& LambdaName, FString& OutError);
@@ -65,6 +68,7 @@ private:
 	static void BuildInterpreterArguments(FName PCHProfile, TArray<FString>& Args, bool bForNativeArtifact = false);
 	bool PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact = false);
 	void LogStartupReady();
+	void StopConsole();
 
 	FCriticalSection CppInterOpLock;
 	FCriticalSection CompilerPreparationLock;
@@ -79,4 +83,5 @@ private:
 
 	FClingInterpreterPool InterpreterPool;
 	FClingInterpreterSession ConsoleInterpreter;
+	TSharedPtr<struct FClingConsoleQueue> ConsoleQueue;
 };

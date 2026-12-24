@@ -5,6 +5,12 @@
 /Source/UEClingIncludePaths/UEClingIncludePathsPlugin.ubtplugin.csproj.props
 /*.bat
 /GeneratedHeaderPaths.txt
+/Source/BuildGlobalDefines.h
+/ClingPCH_*.h
+/ClingPCH_*.h.pch
+/ClingPCH_*.h.pch.inputs
+/ClingPCH_*.h.pch.*.pch
+/ClingIncludePaths_*.rsp
 /UEClingTypeHeaders.tsv
 /UEClingUhtDependencies.tsv
 /Source/ClingScript/LambdaScript
