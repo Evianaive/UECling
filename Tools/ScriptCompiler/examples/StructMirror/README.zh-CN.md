@@ -173,7 +173,8 @@ Hit.Amount += Display.Count;
 
 - 定义继承自编辑器的 `UDataAsset`。现有蓝图结构体 `UUserDefinedStruct` 不会被转换。已有资产要继续使用原来的类型，除非有明确的迁移方案。
 - 字段支持 int32、int64、float、double、bool、FName、FString、FText、FVector、FRotator、FLinearColor、其他脚本结构体与一层数组。面板提供 int32 和 FString 自定义初值。循环依赖会在写出前报告。当前只处理项目 `/Game`。
-- 编译期间仍由现有 Worker 和 UHT 处理。编译失败时请看构建诊断。定义的保存、头文件写出与类型注册是不同步骤。新增或修改结构体可能进入 `migration_required`，此时旧资产仍使用原类型，临时包不应用作持久引用。
+- **新增独立数据结构体**。项目已通过自动文件脚本和 UHT 注册类型时，UECling 会检查现有声明、生成头、实现、编译选项和依赖。检查一致、只有受管数据镜像新增且名称空闲时，可以在同一编辑器中把新结构体注册到原来的 `/Script/<项目名>Scripts`。新类型可以相互嵌套。日志中可见 `adoption=struct_append`。旧类型及类默认对象保持原地址。工具从一开始就把配置的脚本根目录加入双引号 include 的搜索路径，避免第一份镜像改变查找顺序。
+- **已有布局改变**。新增结构体时一起修改其他声明、实现、引入方法库或改变外部编译环境，仍可能进入 `migration_required`。旧资产继续使用原类型。新定义如已注册到临时包，仅供当前会话检查，不应用作持久引用。定义的保存、头文件写出与类型注册是不同步骤。编译失败时请看构建诊断。
 - 不支持直接替换已加载蓝图的数据布局、自动迁移字段改名或删除、自动清理重定向头、打包和启动期资产加载保护。[Script Blueprint](../../ScriptBlueprint.zh-CN.md) 现在可解析已加载、具备 C++ 类型信息且允许用于蓝图的原生结构体。这里的文件脚本镜像另有头文件、注册和迁移流程，使用前还须确认类型在脚本 Worker 中可见。
 
 ## 复测
@@ -196,3 +197,5 @@ Hit.Amount += Display.Count;
 `-ClingStructHotPairs=3` 在同一个 Actor 上重复三轮修改与恢复。`ScriptStructEditToActor` 从修改资产文本计到执行完成，包括预览校验、生成、编译、链接和切换。`UECling.ScriptStruct.SignatureTypes` 配合 `-ClingStructSignatureSave` 和下一次进程的 `-ClingStructSignatureReload` 验证上例及第三种数据类型在数组和映射中使用的场景。
 
 原有镜像自动化入口为 `UECling.ScriptStruct.Mirror`。仅在专用空白工程中传入 `-ClingStructMirrorTest`，测试会创建上述资产及 `/Game/Proof/BP_StructHolder`。第二次加 `-ClingStructReload` 复验持久化。放入示例源码后再加 `-ClingStructConsumer` 检查跨文件调用和反射调用。使用 `-ClingStructEditor` 还会打开和关闭资产编辑器并检查编译按钮。涉及改名和保存新布局的实验使用独立工程快照。
+
+已有脚本的专用测试工程可运行 `UECling.ScriptStruct.Append` 并传入 `-ClingAppendStruct`。它会创建两份资产，验证新结构体的嵌套默认值和旧类型、类默认对象的身份。追加 `-ClingAppendGuard` 会再新增一个类型并改变上一轮创建的字段布局，验证正式类型仍然有效。请勿在业务工程中运行这些写入测试。

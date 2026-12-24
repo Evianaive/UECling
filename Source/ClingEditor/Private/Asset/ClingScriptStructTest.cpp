@@ -408,6 +408,126 @@ static bool TestRegistered(FAutomationTestBase& T, bool bConsumer, bool bReload)
 }
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructAppendTest, "UECling.ScriptStruct.Append",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructAppendTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingAppendStruct")))
+	{
+		AddInfo(TEXT("Requires -ClingAppendStruct in an isolated project with active file scripts. Creates two assets and headers."));
+		return true;
+	}
+	const double Deadline = FPlatformTime::Seconds() + 100.;
+	AddCommand(new FFunctionLatentCommand([this, Deadline, Before = ClingFileScripts::FReflection(),
+		Identities = TArray<TWeakObjectPtr<UObject>>(), ValuePath = FString(), BoxPath = FString(),
+		Definition = TWeakObjectPtr<UClingScriptStruct>(), OldType = TWeakObjectPtr<UScriptStruct>(),
+		Active = FString(), NewPath = FString()]() mutable
+	{
+		using namespace ClingStructTest;
+		const auto State = ClingFileScripts::GetStatus();
+		if (!Active.IsEmpty() && State.Phase == TEXT("migration_required"))
+		{
+			auto* Old = FindObject<UScriptStruct>(nullptr, *ValuePath);
+			auto* Candidate = ClingFileScripts::FindLatestStruct(ValuePath);
+			TestTrue(TEXT("Mixed edit preserves active generation and prior layout"),
+				State.ActiveGeneration == Active && Old && OldType.Get() == Old && !FindFProperty<FStrProperty>(Old, TEXT("Extra")));
+			TestTrue(TEXT("New layout and additional type remain in the session package"),
+				Candidate && Candidate != Old && FindFProperty<FStrProperty>(Candidate, TEXT("Extra"))
+				&& !FindObject<UObject>(nullptr, *NewPath) && ClingFileScripts::FindLatestStruct(NewPath));
+			AddInfo(TEXT("Rejected mixed layout edit and type addition. Previous generation retained."));
+			return true;
+		}
+		if (State.Phase.EndsWith(TEXT("_failed")) || State.Phase == TEXT("migration_required")
+			|| State.Phase == TEXT("registration_incomplete") || FPlatformTime::Seconds() >= Deadline)
+		{
+			AddError(State.Phase + TEXT(" ") + State.Message);
+			return true;
+		}
+		if (State.Phase != TEXT("active") || State.ActiveGeneration == Before.Generation) return false;
+		if (!Active.IsEmpty())
+		{
+			if (State.ActiveGeneration == Active) return false;
+			AddError(TEXT("A mixed layout edit must not be treated as a pure append."));
+			return true;
+		}
+		const auto& Now = ClingFileScripts::GetLatestReflection();
+		if (!TestTrue(TEXT("Canonical generation"), Now.Generation == State.ActiveGeneration && Now.SessionPackage.IsEmpty())) return true;
+		if (Before.Generation.IsEmpty())
+		{
+			Before = Now;
+			for (const auto& Item : Before.Classes)
+			{
+				UClass* Class = FindObject<UClass>(nullptr, *Item.ClassPath);
+				if (!TestNotNull(TEXT("Active class"), Class)) return true;
+				Identities.Add(Class);
+				Identities.Add(Class->GetDefaultObject());
+			}
+			for (const auto& Item : Before.Structs)
+			{
+				Identities.Add(FindObject<UScriptStruct>(nullptr, *Item.ClassPath));
+			}
+			if (!TestFalse(TEXT("Already have registered types"), Identities.IsEmpty())) return true;
+			FString Package, Name;
+			const auto& First = Before.Classes.IsEmpty() ? Before.Structs[0] : Before.Classes[0];
+			if (!TestTrue(TEXT("Fully qualified native path"), First.ClassPath.Split(TEXT("."), &Package, &Name))) return true;
+			const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8);
+			auto* Value = Make(*(TEXT("/Game/Combat/Extra") + Suffix));
+			auto* Box = Make(*(TEXT("/Game/Combat/Box") + Suffix));
+			if (!TestTrue(TEXT("Fresh assets"), Value && Box)) return true;
+			Add(*Value, TEXT("Amount"), EClingStructField::Int32).InitialInteger = 37;
+			Add(*Box, TEXT("Hit"), EClingStructField::ScriptStruct).Struct = Value;
+			Definition = Value;
+			Box->CompileScriptStruct();
+			if (!TestTrue(TEXT("Compiled two new declarations"), !Value->CppType.IsEmpty() && !Box->CppType.IsEmpty()
+				&& Save(Value) && Save(Box))) return true;
+			ValuePath = Package + TEXT(".") + Value->CppType.Mid(1);
+			BoxPath = Package + TEXT(".") + Box->CppType.Mid(1);
+			return false;
+		}
+		int32 Index = 0;
+		for (const auto& Item : Before.Classes)
+		{
+			UClass* Class = FindObject<UClass>(nullptr, *Item.ClassPath);
+			TestTrue(TEXT("Unchanged class"), Class && Class == Identities[Index].Get());
+			TestTrue(TEXT("Unchanged default object"), Class && Class->GetDefaultObject() == Identities[Index + 1].Get());
+			Index += 2;
+		}
+		for (const auto& Item : Before.Structs)
+		{
+			UScriptStruct* Struct = FindObject<UScriptStruct>(nullptr, *Item.ClassPath);
+			TestTrue(TEXT("Unchanged struct"), Struct && Struct == Identities[Index].Get());
+			++Index;
+		}
+		UScriptStruct* Value = FindObject<UScriptStruct>(nullptr, *ValuePath);
+		UScriptStruct* Box = FindObject<UScriptStruct>(nullptr, *BoxPath);
+		if (!TestTrue(TEXT("Added two canonical types"), Now.Structs.Num() == Before.Structs.Num() + 2 && Value && Box)) return true;
+		const auto* Hit = FindFProperty<FStructProperty>(Box, TEXT("Hit"));
+		const auto* Amount = FindFProperty<FIntProperty>(Value, TEXT("Amount"));
+		if (!TestTrue(TEXT("Nested type resolved to new canonical struct"), Hit && Hit->Struct == Value && Amount)) return true;
+		FStructOnScope Instance(Box);
+		TestEqual(TEXT("New struct ops initialized nested defaults"),
+			Amount->GetPropertyValue_InContainer(Hit->ContainerPtrToValuePtr<void>(Instance.GetStructMemory())), 37);
+		AddInfo(FString::Printf(TEXT("Existing classes=%d structs=%d unchanged. In-process registration %s -> %s.Amount=37"),
+			Before.Classes.Num(), Before.Structs.Num(), *BoxPath, *ValuePath));
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingAppendGuard")))
+		{
+			auto* Extra = Make(*(TEXT("/Game/Combat/Guard") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8)));
+			if (!TestTrue(TEXT("Dedicated mixed edit fixture"), Extra && Definition.IsValid())) return true;
+			OldType = Value;
+			Active = State.ActiveGeneration;
+			Add(*Definition.Get(), TEXT("Extra"), EClingStructField::String);
+			Add(*Extra, TEXT("Hit"), EClingStructField::ScriptStruct).Struct = Definition.Get();
+			Extra->CompileScriptStruct();
+			if (!TestTrue(TEXT("Export dedicated mixed edit"), !Extra->CppType.IsEmpty() && Save(Definition.Get()) && Save(Extra))) return true;
+			NewPath = Value->GetPackage()->GetName() + TEXT(".") + Extra->CppType.Mid(1);
+			return false;
+		}
+		return true;
+	}));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructMirrorTest, "UECling.ScriptStruct.Mirror",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

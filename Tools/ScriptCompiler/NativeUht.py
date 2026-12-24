@@ -192,6 +192,61 @@ class _RegistrationPart:
         return PropertyReload.package_part("\n".join([code, *self.accessors]), module)
 
 
+def _append_structs(module, package, tables):
+    """Reuse the active package. Never enqueue old types or touch old class bindings."""
+    visits = "\n".join(f"    for (const auto& R : {table}) if (!Inspect(R)) return false;" for table in tables)
+    return f'''
+#if WITH_RELOAD
+extern "C" __declspec(dllexport) bool UEClingAppendScriptStructs(const TCHAR* const* Names, int32 Count, bool bCommit)
+{{
+    if (!IsInGameThread() || IsGarbageCollecting() || !Names || Count <= 0 || {package}.OuterSingleton
+        || GetActiveReloadInterface()) return false;
+    UPackage* Package = FindPackage(nullptr, TEXT("/Script/{module}"));
+    if (!Package || Package->GetName() != TEXT("/Script/{module}")) return false;
+    TSet<FName> Pending;
+    for (int32 I = 0; I < Count; ++I) Pending.Add(FName(Names[I]));
+    if (Pending.Num() != Count) return false;
+    TArray<const FStructRegisterCompiledInInfo*> Added;
+    TMap<FStructRegistrationInfo*, UScriptStruct*> Existing;
+    auto Inspect = [&](const FStructRegisterCompiledInInfo& R)
+    {{
+        if (!R.Info || R.Info->InnerSingleton || R.Info->OuterSingleton || !R.Name) return false;
+        UObject* Found = FindObject<UObject>(Package, R.Name);
+        if (Pending.Remove(FName(R.Name)))
+        {{
+            if (Found || !R.OuterRegister || !R.CreateCppStructOps) return false;
+            Added.Add(&R);
+        }}
+        else
+        {{
+            UScriptStruct* Old = Cast<UScriptStruct>(Found);
+            if (!Old || SIZE_T(Old->GetStructureSize()) != R.VersionInfo.Size) return false;
+            Existing.Add(R.Info, Old);
+        }}
+        return true;
+    }};
+{visits}
+    if (!Pending.IsEmpty() || Added.Num() != Count) return false;
+    if (!bCommit) return true;
+    {package}.OuterSingleton = Package;
+    // A new field can itself be an old struct. Resolve that singleton before
+    // asking UE to create the new type, so nested properties keep its identity.
+    for (const auto& Pair : Existing) Pair.Key->InnerSingleton = Pair.Key->OuterSingleton = Pair.Value;
+    for (const auto* R : Added)
+        RegisterCompiledInInfo(TEXT("/Script/{module}"), nullptr, 0, R, 1, nullptr, 0, nullptr, 0);
+    ProcessNewlyLoadedUObjects(FName(TEXT("{module}")));
+    for (const auto* R : Added)
+    {{
+        UScriptStruct* Type = R->Info->OuterSingleton;
+        if (!Type || Type != FindObject<UScriptStruct>(Package, R->Name)
+            || SIZE_T(Type->GetStructureSize()) != R->VersionInfo.Size) return false;
+    }}
+    return true;
+}}
+#endif
+'''
+
+
 def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=None, version=None):
     if sources is None:
         sources = {h: h.read_text(encoding="utf-8-sig") for h, _, _ in units}
@@ -316,6 +371,8 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
             parts.append(deferred)
     if len(units) > 1:
         parts.append("static void UEClingRegisterFile()\n{\n" + "\n".join(calls) + "\n}")
+    if struct_tables:
+        parts.append(_append_structs(module, package, struct_tables))
     if not ordered:
         parts.append(f'''
 extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()

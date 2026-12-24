@@ -158,7 +158,9 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     arguments.extend(ue_layout_options(settings))
     # Content-backed Script Structs expose "Game/Folder/Name.h" from any TU.
     # Quoted includes only. Do not add every asset directory to the UE search path.
-    if (project / script_root / "Game").is_dir() or (project / script_root / "UEClingStructs").is_dir():
+    # A managed package may acquire its first mirror while the Editor is open.
+    # Keep the quoted lookup order stable across that transition.
+    if automatic or (project / script_root / "Game").is_dir() or (project / script_root / "UEClingStructs").is_dir():
         arguments.extend(["-iquote", (project / script_root).as_posix()])
     if fast:
         arguments.append("-gmodules")

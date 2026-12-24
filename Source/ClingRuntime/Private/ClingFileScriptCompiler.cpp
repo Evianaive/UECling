@@ -242,6 +242,12 @@ bool bDebugReload = false;
 bool bExplicitQueued = false;
 double CompileAfter = 0;
 FString ActiveCompatibility;
+struct FStructAppendProfile
+{
+	FString Base;
+	TMap<FString, FString> Mirrors;
+};
+FStructAppendProfile ActiveAppend;
 TMap<FName, int32> ActiveDefaults;
 TOptional<FStructuralProfile> ActiveStructure;
 TOptional<FStructuralProfile> ActivePropertyLayout;
@@ -763,6 +769,51 @@ bool ReadTypes(const FJsonObject& Result, const TCHAR* Key, TArray<FSourceClass>
 	return true;
 }
 
+FStructAppendProfile ReadStructAppend(const FJsonObject& Result, const FReflection& Types)
+{
+	const TSharedPtr<FJsonObject>* Object = nullptr;
+	const TSharedPtr<FJsonObject>* Mirrors = nullptr;
+	FStructAppendProfile Profile;
+	if (!Result.TryGetObjectField(TEXT("struct_append"), Object) || !Object->IsValid()
+		|| !(*Object)->TryGetStringField(TEXT("base"), Profile.Base) || Profile.Base.Len() != 64
+		|| !(*Object)->TryGetObjectField(TEXT("mirrors"), Mirrors) || !Mirrors->IsValid()) return {};
+	for (const auto& Entry : (*Mirrors)->Values)
+	{
+		const FString Path(Entry.Key);
+		FString Key;
+		if (!Entry.Value || !Entry.Value->TryGetString(Key) || Key.Len() != 64
+			|| !Types.Structs.ContainsByPredicate([&](const FSourceClass& S) { return S.ClassPath == Path; })) return {};
+		Profile.Mirrors.Add(Path, MoveTemp(Key));
+	}
+	return Profile;
+}
+
+TArray<FString> FindStructAdditions(const FStructAppendProfile& Next, const FReflection& Types)
+{
+	// Old declarations, generated headers, methods, inputs and class identities
+	// must all agree. Only extra, independently owned data mirrors are eligible.
+	if (Next.Base.IsEmpty() || Next.Base != ActiveAppend.Base || Types.Classes != ActiveDefinitions.Classes
+		|| Types.Structs.Num() <= ActiveDefinitions.Structs.Num()) return {};
+	for (const auto& Pair : ActiveAppend.Mirrors)
+	{
+		if (Next.Mirrors.FindRef(Pair.Key) != Pair.Value) return {};
+	}
+	for (const FSourceClass& Old : ActiveDefinitions.Structs)
+	{
+		if (!Types.Structs.Contains(Old)) return {};
+	}
+	TArray<FString> Names;
+	for (const FSourceClass& Item : Types.Structs)
+	{
+		if (ActiveDefinitions.Structs.Contains(Item)) continue;
+		FString Package, Name;
+		if (!Next.Mirrors.Contains(Item.ClassPath) || !Item.ClassPath.Split(TEXT("."), &Package, &Name)
+			|| Name.IsEmpty()) return {};
+		Names.Add(MoveTemp(Name));
+	}
+	return Names;
+}
+
 TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result, const TCHAR* Layout = nullptr)
 {
 	const bool bProperties = Layout != nullptr;
@@ -1189,6 +1240,10 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		return;
 	}
 	const FReflection Definitions{Generation, FString(), Classes, Structs};
+	FStructAppendProfile Append = ReadStructAppend(Result, Definitions);
+	const TArray<FString> NewStructs = !bFirstInstall && !bCanonicalBlocked && CanReinstanceTypedScript().IsBound()
+		? FindStructAdditions(Append, Definitions) : TArray<FString>();
+	const bool bAppending = !NewStructs.IsEmpty();
 	auto Separate = [&](FString Reason)
 	{
 		if (!CanApplyDefaults() || (CanReinstanceTypedScript().IsBound() && !CanReinstanceTypedScript().Execute()))
@@ -1203,7 +1258,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		UE_LOG(LogCling, Display, TEXT("file_script adoption=session generation=%s game_thread_ms=%.3f"),
 			*Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
 	};
-	if (bCanonicalBlocked || (!bFirstInstall && (!ActiveClass || Classes.IsEmpty())))
+	if (bCanonicalBlocked || (!bFirstInstall && !bAppending && (!ActiveClass || Classes.IsEmpty())))
 	{
 		Separate(bCanonicalBlocked ? TEXT("Canonical registration is incomplete. Only session types can be installed.")
 			: TEXT("Existing native types retain their previous layouts."));
@@ -1227,7 +1282,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	TOptional<FStructuralProfile> Structure = ReadStructure(Result);
 	TOptional<FStructuralProfile> PropertyLayout = ReadStructure(Result, TEXT("property_reload"));
 	TOptional<FStructuralProfile> SchemaLayout = ReadStructure(Result, TEXT("schema_reload"));
-	const bool bStructural = ActiveClass && Compatibility != ActiveCompatibility;
+	const bool bStructural = !bAppending && ActiveClass && Compatibility != ActiveCompatibility;
 	UClass* EditedClass = bStructural ? FindPropertyEdit(PropertyLayout, Classes) : nullptr;
 	const bool bPropertyEdit = EditedClass != nullptr;
 	UScriptStruct* Schema = bStructural && !bPropertyEdit ? FindSchemaExtension(SchemaLayout) : nullptr;
@@ -1264,17 +1319,18 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			}
 		}
 	}
-	if (Classes.Num() > 1 && !ChangedDefaults.IsEmpty())
+	if ((Classes.Num() > 1 || bAppending) && !ChangedDefaults.IsEmpty())
 	{
 		Separate(TEXT("These defaults belong to a multi-class module. The previous version is still active."));
 		return;
 	}
 	// OnImportScriptPackage is specifically allowed to install a module
 	// during load. Never run a migration or change existing defaults there.
-	if (((Classes.IsEmpty() && !(bFirstInstall && bWaitingOnImport)) || !ChangedDefaults.IsEmpty() || bStructural) &&
-		(!CanApplyDefaults() || (bStructural && !CanReinstanceTypedScript().Execute())))
+	const bool bNeedsSafePoint = bStructural || bAppending;
+	if (((Classes.IsEmpty() && !(bFirstInstall && bWaitingOnImport)) || !ChangedDefaults.IsEmpty() || bNeedsSafePoint) &&
+		(!CanApplyDefaults() || (bNeedsSafePoint && !CanReinstanceTypedScript().Execute())))
 	{
-		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, ResultText, bStructural});
+		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, ResultText, bNeedsSafePoint});
 		SetStatus(TEXT("waiting_for_safe_update"), TEXT("Waiting for a safe editor state before adopting the script generation."));
 		return;
 	}
@@ -1309,7 +1365,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		NativeDefaults = PlanNativeDefaults(Handle, EditedClass, PropertyLayout.GetValue());
 	}
 	const bool bReinstance = bStructural && !NativeDefaults;
-	const bool bInstallClass = !ActiveClass || (bReinstance && !Schema);
+	const bool bInstallClass = !bAppending && (!ActiveClass || (bReinstance && !Schema));
 	TMap<FString, const FClassRegistrationInfo*> NewOwners;
 	if (bInstallClass && PropertyLayout)
 	{
@@ -1331,7 +1387,28 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			NewOwners.Add(Path, Owner);
 		}
 	}
-	if (Schema)
+	if (bAppending)
+	{
+		using FAppend = bool (*)(const TCHAR* const*, int32, bool);
+		const FAppend Register = reinterpret_cast<FAppend>(
+			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingAppendScriptStructs")));
+		TArray<const TCHAR*> Names;
+		for (const FString& Name : NewStructs) Names.Add(*Name);
+		if (!Register || !Register(Names.GetData(), Names.Num(), false))
+		{
+			FPlatformProcess::FreeDllHandle(Handle);
+			Separate(TEXT("Cannot register the new script structs in the active package. Previous types remain active."));
+			return;
+		}
+		if (!Register(Names.GetData(), Names.Num(), true) || !Reflection::Validate(Definitions))
+		{
+			AdoptedLibraries.Add(Handle);
+			bCanonicalBlocked = true;
+			SetStatus(TEXT("registration_incomplete"), TEXT("UE could not confirm the new structs. Subsequent builds use session types."));
+			return;
+		}
+	}
+	else if (Schema)
 	{
 		using FCheck = bool (*)(UClass*, UScriptStruct*);
 		using FExtend = UScriptStruct* (*)(UClass*, UScriptStruct*);
@@ -1481,6 +1558,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		AdoptedLibraries.Add(Handle);
 	}
 	ActiveCompatibility = Compatibility;
+	ActiveAppend = MoveTemp(Append);
 	ActiveDefaults = MoveTemp(Defaults);
 	ActiveStructure = MoveTemp(Structure);
 	if (bInstallClass)
@@ -1521,7 +1599,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	}
 	// Includes the game-thread checks and synchronous callbacks. The Worker
 	// and any wait for a safe point finish before this invocation of Adopt.
-	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : (Schema ? TEXT("schema") :
+	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : bAppending ? TEXT("struct_append") : (Schema ? TEXT("schema") :
 		(bReinstance ? TEXT("properties") : (NativeDefaults || !ChangedDefaults.IsEmpty() ? TEXT("defaults") : TEXT("body"))));
 	UE_LOG(LogCling, Display, TEXT("file_script adoption=%s generation=%s game_thread_ms=%.3f"),
 		Mode, *Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
