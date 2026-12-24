@@ -33,6 +33,17 @@ class NativeGameTests(unittest.TestCase):
         dest.parent.mkdir(exist_ok=True, parents=True)
         dest.write_text(json.dumps(text) if isinstance(text, dict) else text, encoding="utf-8")
 
+    def test_custom_folder_keeps_module_identity_and_excludes_old_tree(self):
+        self.write("Config/DefaultCling.ini", '[/Script/ClingRuntime.ClingSetting]\n'
+                                              'ScriptSourceDirectory="Dev Scripts/Abilities"\n')
+        self.write("Dev Scripts/Abilities/Spell.h", '#include "Spell.generated.h"\nUCLASS() class USpell {};')
+        self.write("Dev Scripts/Abilities/Spell.cpp", '#include "Spell.h"')
+        result = export_project(self.project, self.out)
+        self.assertEqual(json.loads(result.read_bytes())["Modules"][-1]["Name"], "ArenaScripts")
+        files = self.out / "Source/ArenaScripts/Private/Scripts"
+        self.assertEqual({f.name for f in files.rglob("*")}, {"Spell.cpp", "Spell.h"})
+        self.assertTrue((self.root / "Scripts/Combat/Gun.cpp").exists())
+
     def test_same_paths_without_editor_dependencies(self):
         def snapshot():
             return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}

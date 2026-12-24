@@ -492,6 +492,7 @@ class Build:
         if plan["version"] != 1:
             raise ValueError("Expected build plan version 1")
         self.directory = (plan_path.parent / plan.get("directory", ".")).resolve(strict=True)
+        self.script_root = self.directory / plan.get("script_root", "Scripts")
         self.resolved = {}
         self.native_search = None
         self.script_header_root = None
@@ -807,9 +808,10 @@ class Build:
         # An earlier shadowing header there must invalidate discovery and OBJ
         # results even if the former dependency still exists unchanged.
         if self.script_header_root:
+            scripts = getattr(self, "script_root", self.directory / "Scripts")
             for i, arg in enumerate(arguments[:-1]):
-                if arg == "-iquote" and Path(arguments[i + 1]) == self.directory / "Scripts":
-                    return [self.directory / "Scripts"]
+                if arg == "-iquote" and Path(arguments[i + 1]) == scripts:
+                    return [scripts]
         return []
 
     def consumer_modules(self, module_map, key, arguments):

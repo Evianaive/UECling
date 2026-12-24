@@ -1,13 +1,14 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ClingFileScriptWorkspace.h"
 
 // Each asset owns its own functions. Replacing a section never publishes
 // unsaved edits from other assets or requires loading them into the Editor.
 struct FClingStructLibrary
 {
 	static constexpr const TCHAR* Stem = TEXT("ClingScriptStructLibrary");
-	static constexpr const TCHAR* Prefix = TEXT("Scripts/UEClingGenerated/ClingScriptStructLibrary");
+	static FString Prefix() { return ClingFileScripts::SourceDirectory() / TEXT("UEClingGenerated/ClingScriptStructLibrary"); }
 	static constexpr const TCHAR* Group = TEXT("\n    // UECling struct ");
 	static FGuid Owner() { return FGuid(0x75da6ec0, 0xba224636, 0x9c186342, 0x9a30714a); }
 

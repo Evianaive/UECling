@@ -6,12 +6,14 @@
 
 | 使用方式 | 编辑和保存的位置 | 编译后由谁管理类型 |
 | --- | --- | --- |
-| 文件脚本 | 工程的 `Scripts/` 目录，可用外部 IDE 或 UECling Typed Script 编辑 | 文件编译服务调用 UHT 和独立 Worker，向 UE 注册原生脚本类型 |
+| 文件脚本 | 工程的脚本目录，默认 `Scripts/`，可用外部 IDE 或 UECling Typed Script 编辑 | 文件编译服务调用 UHT 和独立 Worker，向 UE 注册原生脚本类型 |
 | [原生脚本与配置资产](Tools/ScriptCompiler/NativeGame.zh-CN.md) | 共享 C++ 放在 `Scripts/`，每份资产独立保存默认值 | 选择已注册的脚本父类，UE 生成资产子类。支持导出独立的 Win64 Development 游戏工程 |
 | [Script Struct](Tools/ScriptCompiler/examples/StructMirror/README.zh-CN.md) | Content 下的定义资产，点击 **Compile Script Struct** 生成供 C++ 使用的文件 | 与手写文件共用编译服务，注册 `UScriptStruct` |
 | [内嵌源码的 Script Blueprint](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md) | Content 下的蓝图资产，保存字段、签名、C++ 方法和草稿 | Kismet 生成蓝图类，Worker 编译 C++ 方法，限 Editor 和 PIE |
 
-**UECling Typed Script** 资产只记住一个头文件路径和一组实现文件路径。只要在 `Scripts/` 下已有可发现的反射头，自动模式会直接编译文件，无需创建这个资产。复制资产不会复制 C++ 源码。普通模板、辅助函数及非反射类可跟随脚本一起编译。
+**UECling Typed Script** 资产只记住一个头文件路径和一组实现文件路径。脚本目录中有可发现的反射头时，自动模式会直接编译文件，无需创建这个资产。复制资产不会复制 C++ 源码。普通模板、辅助函数及非反射类可跟随脚本一起编译。
+
+下文示例沿用默认的 `Scripts/`。在 **Project Settings → Plugins → Cling → Script Files → Script Source Directory** 可以指定项目内的其他目录。已有文件和资产路径需要单独迁移，详见[设置与迁移步骤](Tools/ScriptCompiler/Settings.zh-CN.md)。
 
 例如在 Content 的 `Combat/Damage` 里编辑 Script Struct，手写脚本可以直接 `#include "Game/Combat/Damage.h"`。Typed Script 可以打开这个生成头并从中推导 include。带有 Script Struct 生成标记的文件只读，请回到定义资产修改。手写类与生成的蓝图函数库共存时，自动发现优先选择手写类。
 
@@ -101,10 +103,13 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 
 ## 调整文件脚本的编译选项
 
-打开 **Project Settings → Plugins → Cling → Script Files**。改完设置后重启 Editor。以下选项面向插件自动管理的 Win64 Editor 文件脚本。Notebook、手写编译计划和导出的游戏目标各有自己的配置。
+打开 **Project Settings → Plugins → Cling → Script Files**。以下选项面向插件自动管理的 Win64 Editor 文件脚本。除延迟查询外，修改后重启 Editor。另见[脚本目录、设置默认值与异机工具链排查](Tools/ScriptCompiler/Settings.zh-CN.md)。
 
 | 设置 | 默认 | 使用条件 |
 | --- | --- | --- |
+| Script Source Directory | `Scripts` | 相对于 `.uproject` 的目录。自动发现、新文件、结构体镜像和原生导出使用该目录。已有手写编译计划仍优先。 |
+| Fast Script Debug Info | 开 | 使用模块调试信息。需要独立 PDB 中的更多 UE 类型细节时可以关闭。 |
+| Lazy Module Header Lookup | 开 | 允许 Clang 延迟查询部分头文件。切换后会更新相关缓存。 |
 | Reuse Verified UHT Session | 开 | 只在匹配的 UE 5.9 UHT 上保留原生类型。先用原版 UHT 对照生成文件，条件不符时使用原版流程。 |
 | Reuse Verified Script Dependencies | 开 | 修改简单的反射字段时，当前编译看到的包含关系、模块及输入均通过检查，才复用上次扫描结果。新增头或信息不足会重新扫描。 |
 | Reuse PCM Debug Types | 开 | 开启 Fast Script Debug Info 时，在兼容的编译环境里共享已核验的 CodeView 类型记录。 |

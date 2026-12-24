@@ -293,7 +293,7 @@ bool ReadProfile(FProfile& Result, FString& Error)
 	// another checkout. Never take executable paths or watch roots from it.
 	if (!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))
 	{
-		Result.Roots.Add(ProjectPath(TEXT("Scripts")));
+		Result.Roots.Add(ProjectPath(SourceDirectory()));
 		return true;
 	}
 	if (!FFileHelper::LoadFileToString(Result.Text, *ProfilePath()))
@@ -503,7 +503,7 @@ void WatchProfile(const FProfile& Profile)
 	}
 }
 
-// Do not create a Scripts directory or poll the file system for an unused plugin.
+// Do not create a source directory or poll the file system for an unused plugin.
 // Once the directory exists, subscribe before checking for files already written
 // in the same IDE save or copied in with the directory.
 bool WatchScriptFolder(const FString& Folder)
@@ -515,27 +515,48 @@ bool WatchScriptFolder(const FString& Folder)
 	return HasScriptHeader(Folder);
 }
 
-void WatchForFirstFolder(const FString& Folder)
+void WatchForFirstFolder(FString Folder)
 {
-	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	// Only subscribe to direct children of the nearest existing ancestor.
+	// Follow a multi-level folder created one component at a time by an IDE.
+	FString Child = Folder;
+	FString Parent = FPaths::GetPath(Child);
+	while (!Parent.IsEmpty() && !FPaths::DirectoryExists(Parent))
+	{
+		const FString Next = FPaths::GetPath(Parent);
+		if (Parent == Next) return;
+		Child = Parent;
+		Parent = Next;
+	}
+	if (Parent.IsEmpty()) return;
 	FDirectoryWatcherModule* Module = FModuleManager::LoadModulePtr<FDirectoryWatcherModule>(TEXT("DirectoryWatcher"));
 	IDirectoryWatcher* Watcher = Module ? Module->Get() : nullptr;
 	FDelegateHandle Handle;
-	const auto Changed = IDirectoryWatcher::FDirectoryChanged::CreateLambda([Folder](const TArray<FFileChangeData>& Changes)
+	const auto Changed = IDirectoryWatcher::FDirectoryChanged::CreateLambda([Folder, Child](const TArray<FFileChangeData>& Changes)
 	{
 		for (const FFileChangeData& Change : Changes)
 		{
-			if (FPaths::IsSamePath(Change.Filename, Folder))
+			if (FPaths::IsSamePath(Change.Filename, Child) && FPaths::DirectoryExists(Child))
 			{
-				if (WatchScriptFolder(Folder)) QueueBuild();
+				const FString Destination = Folder;
+				ClearWatches();
+				if (!FPaths::DirectoryExists(Destination)) WatchForFirstFolder(Destination);
+				if (WatchScriptFolder(Destination)) QueueBuild();
 				break;
 			}
 		}
 	});
-	if (Watcher && Watcher->RegisterDirectoryChangedCallback_Handle(Project, Changed, Handle,
+	if (Watcher && Watcher->RegisterDirectoryChangedCallback_Handle(Parent, Changed, Handle,
 		IDirectoryWatcher::WatchOptions::IncludeDirectoryChanges | IDirectoryWatcher::WatchOptions::IgnoreChangesInSubtree))
 	{
-		Watches.Add({Project, Handle});
+		Watches.Add({Parent, Handle});
+		// An intermediate directory may have appeared before we subscribed.
+		// The caller rechecks the final directory after this returns.
+		if (Child != Folder && FPaths::DirectoryExists(Child))
+		{
+			ClearWatches();
+			WatchForFirstFolder(Folder);
+		}
 	}
 	else
 	{
@@ -1728,11 +1749,11 @@ void RequestSavedBuild(TMap<FString, TArray<uint8>> Published)
 	{
 		// Build Scripts is also available before any draft has been saved.
 		// Keep the project-root subscription intact until the directory exists.
-		if (bAwaitingFirstHeader && Profile.Text.IsEmpty() && !HasScriptHeader(ProjectPath(TEXT("Scripts"))))
+		if (bAwaitingFirstHeader && Profile.Text.IsEmpty() && !HasScriptHeader(ProjectPath(SourceDirectory())))
 		{
 			if (StartupPackage.IsNone())
 			{
-				SetStatus(TEXT("waiting_for_sources"), TEXT("Save a UObject or Actor draft, or add a reflected header under Scripts to start building."));
+				SetStatus(TEXT("waiting_for_sources"), FString::Printf(TEXT("Save a UObject or Actor draft, or add a reflected header under %s to start building."), *SourceDirectory()));
 			}
 			return;
 		}
@@ -1836,7 +1857,7 @@ void StartWatching()
 		StartFileScripts();
 		return;
 	}
-	const FString Folder = ProjectPath(TEXT("Scripts"));
+	const FString Folder = ProjectPath(SourceDirectory());
 	bAwaitingFirstHeader = true;
 	if (!FPaths::DirectoryExists(Folder)) WatchForFirstFolder(Folder);
 	// Check again after subscribing to close the directory-creation race.

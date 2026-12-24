@@ -464,7 +464,7 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		if (!Step)
 		{
 			Editor->CreateStarter(bActor);
-			const FString Draft = TEXT("Scripts/ScriptStarterSample");
+			const FString Draft = ClingFileScripts::SourceDirectory() / TEXT("ScriptStarterSample");
 			if (!Test.TestTrue(TEXT("Both new source files stay in memory until save"),
 				Editor->HasSourceEdits() && Editor->Sources.Num() == 2 && Asset->HeaderPath.IsEmpty() &&
 				!FPaths::FileExists(FPaths::ProjectDir() / (Draft + TEXT(".h"))) &&
@@ -565,14 +565,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingFirstUseTest, "UECling.FileScripts.FirstU
 bool FClingFirstUseTest::RunTest(const FString&)
 {
 	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingFirstUse"))) return true;
-	const FString Folder = FPaths::ProjectDir() / TEXT("Scripts");
+	const FString Folder = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory();
 	TArray<ClingTypedScriptAssets::FSource> Pair;
 	FText Error;
 	if (FPaths::DirectoryExists(Folder) || !ClingFileScripts::GetStartupPackage().IsNone() ||
 		!ClingFileScripts::GetStatus().Phase.IsEmpty() ||
 		!ClingTypedScriptAssets::MakeStarter(TEXT("FirstUse"), Pair, Error, false))
 	{
-		AddError(TEXT("Requires a fresh disposable project with no Scripts directory, profile or previous installation."));
+		AddError(TEXT("Requires a disposable project with no active script directory, profile or previous installation."));
 		return false;
 	}
 	const auto State = MakeShared<FClingStarterProbe>();
@@ -593,7 +593,7 @@ bool FClingFirstUseTest::RunTest(const FString&)
 		return FFileHelper::SaveStringToFile(Text, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
 			&IFileManager::Get(), FILEWRITE_NoReplaceExisting);
 	};
-	if (!TestTrue(TEXT("External save without an explicit build request"), IFileManager::Get().MakeDirectory(*Folder) &&
+	if (!TestTrue(TEXT("External save without an explicit build request"), IFileManager::Get().MakeDirectory(*Folder, true) &&
 		WriteNew(State->Path, State->Original) && (bStagger || WriteNew(State->Header, State->OriginalHeader)))) return false;
 	if (bStagger && !TestTrue(TEXT("Add a helper header first"), WriteNew(Folder / TEXT("Helper.h"),
 		TEXT("// #include \"Helper.generated.h\"\nstruct FHelper {};\n")))) return false;

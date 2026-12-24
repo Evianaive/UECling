@@ -140,7 +140,7 @@ class CompileDiscovery:
             self.early.start(build, candidates, allow_defer=True)
 
     def propose(self, build, name, source, content, key):
-        scripts = build.directory / "Scripts"
+        scripts = getattr(build, "script_root", build.directory / "Scripts")
         generated = source.parent == getattr(build, "registration_directory", None)
         owner = source.stem.removesuffix(".generated")
         if (source.name != owner + (".generated.cpp" if generated else ".cpp")

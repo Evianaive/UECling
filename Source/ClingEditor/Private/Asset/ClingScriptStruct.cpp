@@ -222,8 +222,8 @@ struct FClingStructExport
 			const FString Name = FString(FClingStructLibrary::Stem) + TEXT(".h");
 			if (const auto* Native = TargetHeaders().Find(Name.ToLower()))
 				return Fail(Name + TEXT(" is already used by ") + *Native);
-			Headers.Add(Name.ToLower(), FClingStructLibrary::Prefix);
-			Types.Add((FString(TEXT("F")) + FClingStructLibrary::Stem).ToLower(), FClingStructLibrary::Prefix);
+			Headers.Add(Name.ToLower(), FClingStructLibrary::Prefix());
+			Types.Add((FString(TEXT("F")) + FClingStructLibrary::Stem).ToLower(), FClingStructLibrary::Prefix());
 		}
 		auto Conflict = [this](const FString& Name, const FString& First, const FString& Second)
 		{
@@ -274,7 +274,7 @@ struct FClingStructExport
 		}
 
 		// Read only matching filenames. Paths staged above already passed the ownership and content checks.
-		for (const FString& Path : ClingTypedScriptAssets::FindScriptSourceFiles(FPaths::ProjectDir() / TEXT("Scripts")))
+		for (const FString& Path : ClingTypedScriptAssets::FindScriptSourceFiles(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory()))
 		{
 			const FString Name = FPaths::GetCleanFilename(Path);
 			const auto* Owner = Headers.Find(Name.ToLower());
@@ -353,7 +353,7 @@ struct FClingStructExport
 	{
 		using namespace ClingScriptStructPrivate;
 		FClingStructLibrary Library;
-		const FString Path = FClingStructLibrary::Prefix;
+		const FString Path = FClingStructLibrary::Prefix();
 		const FGuid Owner = FClingStructLibrary::Owner();
 		ClingTypedScriptAssets::FSource Header;
 		if (!ClingTypedScriptAssets::LoadSource(Path + TEXT(".h"), Header, Error)) return false;
@@ -508,10 +508,10 @@ struct FClingStructExport
 		Native += TEXT("#include \"") + Asset.GetName() + TEXT(".generated.h\"\n\n") + Forward + TEXT("USTRUCT(BlueprintType)\nstruct ")
 			+ Type + (Parent.Type.IsEmpty() ? FString() : TEXT(" : public ") + Parent.Type)
 			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Methods.Declarations + TEXT("};\n");
-		if (!Stage(Asset.DefinitionId, TEXT("Scripts/") + Include, Native)) return false;
+		if (!Stage(Asset.DefinitionId, ClingFileScripts::SourceDirectory() / Include, Native)) return false;
 		// A fixed type-based path avoids duplicate source stems after moving
 		// an asset. Never leave definitions behind when the last method goes.
-		const FString Unit = TEXT("Scripts/UEClingGenerated/ClingMethods_") + Type + TEXT(".cpp");
+		const FString Unit = ClingFileScripts::SourceDirectory() / TEXT("UEClingGenerated/ClingMethods_") + Type + TEXT(".cpp");
 		if (!Methods.Definitions.IsEmpty())
 		{
 			if (!Stage(Asset.DefinitionId, Unit, Implementation + Methods.Definitions)) return false;
@@ -524,10 +524,10 @@ struct FClingStructExport
 			{
 				if (!Asset.IncludePath.StartsWith(TEXT("Game/")) || Asset.IncludePath.Contains(TEXT(".."))
 					|| !Asset.IncludePath.EndsWith(TEXT(".h"))) return Fail(TEXT("Invalid previous include for ") + Package);
-				if (!Stage(Asset.DefinitionId, TEXT("Scripts/") + Asset.IncludePath, Alias, true)) return false;
+				if (!Stage(Asset.DefinitionId, ClingFileScripts::SourceDirectory() / Asset.IncludePath, Alias, true)) return false;
 			}
 			// Pre-mirror prototypes put the definition here. Retire that UHT input only if it is still ours.
-			if (!Stage(Asset.DefinitionId, TEXT("Scripts/UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
+			if (!Stage(Asset.DefinitionId, ClingFileScripts::SourceDirectory() / TEXT("UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
 		}
 		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity),
 			MoveTemp(Methods.Wrappers), MoveTemp(SignatureIncludes)});

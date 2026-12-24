@@ -5,6 +5,7 @@
 #include "Asset/ClingCppEditorHost.h"
 #include "ClingSourceAccess.h"
 #include "ClingSetting.h"
+#include "ClingFileScriptWorkspace.h"
 #include "Dom/JsonObject.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
@@ -56,7 +57,7 @@ namespace
 		Args.Add(TEXT("--target=x86_64-pc-windows-msvc"));
 #endif
 		Settings->AppendCompileArgs(Args);
-		Args.Append({TEXT("-I"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts"))});
+		Args.Append({TEXT("-I"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory())});
 		// Search the SDK before the thousands of exported UE paths. Preserve
 		// their relative order. This is strictly an analysis command.
 		TSet<FString> Seen;

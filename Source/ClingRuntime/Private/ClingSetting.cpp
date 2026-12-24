@@ -24,6 +24,41 @@
 #include "Windows/WindowsHWrapper.h"
 #endif
 
+namespace
+{
+bool NormalizeScriptFolder(FString& Path)
+{
+	Path.TrimStartAndEndInline();
+	Path.ReplaceInline(TEXT("\\"), TEXT("/"));
+	Path.RemoveFromEnd(TEXT("/"));
+	if (Path.IsEmpty() || !FPaths::IsRelative(Path) || Path.Contains(TEXT(":")) ||
+		Path.Contains(TEXT("\"")) || !FPaths::ValidatePath(Path)) return false;
+	TArray<FString> Parts;
+	Path.ParseIntoArray(Parts, TEXT("/"), false);
+	for (const FString& Part : Parts)
+	{
+		if (Part.IsEmpty() || Part.EndsWith(TEXT(".")) || Part.EndsWith(TEXT(" "))) return false;
+	}
+	// Prevent collecting the plugin's own generated inputs and build cache.
+	return !Parts.IsEmpty() && Parts[0] != TEXT("Saved") && Parts[0] != TEXT("Intermediate") && Parts[0] != TEXT("Binaries");
+}
+}
+
+const FString& ClingFileScripts::SourceDirectory()
+{
+	static const FString Directory = []
+	{
+		FString Value = GetDefault<UClingSetting>()->ScriptSourceDirectory;
+		if (!NormalizeScriptFolder(Value))
+		{
+			UE_LOG(LogCling, Warning, TEXT("Invalid project-relative Script Source Directory '%s'. Using Scripts."), *Value);
+			return FString(TEXT("Scripts"));
+		}
+		return Value;
+	}();
+	return Directory;
+}
+
 FString GetPluginDir()
 {
 	static FString PluginDir = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(UE_PLUGIN_NAME)->GetBaseDir());
@@ -191,7 +226,15 @@ void UClingSetting::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 	}
 
 	const FName MemberName = PropertyChangedEvent.GetMemberPropertyName();
-	if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, bLazyModuleHeaderLookup))
+	if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, ScriptSourceDirectory))
+	{
+		if (!NormalizeScriptFolder(ScriptSourceDirectory))
+		{
+			UE_LOG(LogCling, Warning, TEXT("Choose a project-relative source folder outside build output directories."));
+			ScriptSourceDirectory = ClingFileScripts::SourceDirectory();
+		}
+	}
+	else if (MemberName == GET_MEMBER_NAME_CHECKED(UClingSetting, bLazyModuleHeaderLookup))
 	{
 		if (!ClingFileScripts::GetStatus().JobId.IsEmpty() &&
 			!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")))

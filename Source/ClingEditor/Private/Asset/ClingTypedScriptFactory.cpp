@@ -18,7 +18,7 @@ void UseProjectSources(UClingTypedScriptAsset& Asset)
 	{
 		// Saved may be stale or the first build may still be running. Work
 		// directly from the project, even on a fresh checkout.
-		const FString Folder = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Scripts"));
+		const FString Folder = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory());
 		TArray<FString> Files;
 		IFileManager::Get().FindFilesRecursive(Files, *Folder, TEXT("*.h"), true, false);
 		Files.Sort();

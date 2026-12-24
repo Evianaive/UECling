@@ -95,7 +95,7 @@ static bool TestMove(FAutomationTestBase& T)
 	if (!Copy->GenerateHeaders(Error)) { T.AddError(Error.ToString()); return false; }
 	T.TestEqual(TEXT("Native name survives an asset move"), Copy->CppType, Before);
 	T.TestEqual(TEXT("Public include follows the new path"), Copy->IncludePath, FString(TEXT("Game/Items/Hit.h")));
-	const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+	const FString Scripts = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory();
 	FString Old, New;
 	T.TestTrue(TEXT("The previous include only forwards to the new declaration"),
 		FFileHelper::LoadFileToString(Old, *(Scripts / TEXT("Game/Inventory/ItemDamage.h"))) &&
@@ -123,16 +123,16 @@ static void TestAutoInclude(FAutomationTestBase& T)
 {
 	using namespace ClingTypedScriptAssets;
 	FScriptHeaderIndex Index;
-	Index.Scan(FPaths::ProjectDir() / TEXT("Scripts"));
+	Index.Scan(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory());
 	TArray<FSource> Files;
-	Files.AddDefaulted_GetRef().RelativePath = TEXT("Scripts/Rules/Deep/Extra.cpp");
+	Files.AddDefaulted_GetRef().RelativePath = ClingFileScripts::SourceDirectory() / TEXT("Rules/Deep/Extra.cpp");
 	const FString Use = TEXT("FCombatDamage Value;");
 	const FString Expected = TEXT("#include \"Game/Combat/Damage.h\"\n");
 	T.TestEqual(TEXT("An unopened Script Struct suggests its mirrored include"), FindIncludes(Files, 0, TEXT(""), Use, &Index).Insert, Expected);
 	const FString Existing = TEXT("#include \"../../Game/Combat/Damage.h\"\n");
 	T.TestEqual(TEXT("An existing relative include is not duplicated"), FindIncludes(Files, 0, Existing, Existing + Use, &Index).Count, 0);
 	FText Error;
-	if (!T.TestTrue(TEXT("Open the generated header"), LoadSource(TEXT("Scripts/Game/Combat/Damage.h"), Files.AddDefaulted_GetRef(), Error))) return;
+	if (!T.TestTrue(TEXT("Open the generated header"), LoadSource(ClingFileScripts::SourceDirectory() / TEXT("Game/Combat/Damage.h"), Files.AddDefaulted_GetRef(), Error))) return;
 	T.TestEqual(TEXT("The open editor buffer suggests the same include"), FindIncludes(Files, 0, TEXT(""), Use).Insert, Expected);
 	T.TestEqual(TEXT("The canonical include is not duplicated"), FindIncludes(Files, 0, Expected, Expected + Use, &Index).Count, 0);
 	T.AddInfo(TEXT("Script editor auto-include uses Game/Combat/Damage.h for both disk and open buffers."));
@@ -140,7 +140,7 @@ static void TestAutoInclude(FAutomationTestBase& T)
 
 static bool TestBlocked(FAutomationTestBase& T)
 {
-	const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+	const FString Scripts = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory();
 	const FString Occupied = Scripts / TEXT("Game/Blocked/Clash.h");
 	FString Text;
 	if (!T.TestTrue(TEXT("Handwritten fixture exists"), FFileHelper::LoadFileToString(Text, *Occupied)
@@ -430,7 +430,7 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		auto* Old = LoadObject<UClingScriptStruct>(nullptr, TEXT("/Game/Items/Hit.Hit"));
 		if (!TestTrue(TEXT("Old two-layer definition"), Old && Old->CppType == TEXT("FInventoryDamage"))) return false;
 		if (!Old->GenerateHeaders(Error)) { AddError(Error.ToString()); return false; }
-		const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+		const FString Scripts = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory();
 		FString Alias, Native;
 		if (!TestTrue(TEXT("An owned legacy declaration now forwards to one mirrored UHT input"),
 			FFileHelper::LoadFileToString(Alias, *(Scripts / TEXT("UEClingStructs/Cling_FInventoryDamage.h"))) &&
@@ -499,7 +499,8 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		B->CppType = TEXT("FCombatDamage");
 		TestFalse(TEXT("Different paths cannot reuse the same native name"), C->GenerateHeaders(Error));
 		B->CppType.Reset();
-		TestFalse(TEXT("No partial header on validation failure"), FPaths::FileExists(FPaths::ProjectDir() / TEXT("Scripts/Game/Combat/Damage.h")));
+		TestFalse(TEXT("No partial header on validation failure"), FPaths::FileExists(FPaths::ProjectDir() /
+			ClingFileScripts::SourceDirectory() / TEXT("Game/Combat/Damage.h")));
 		UFunction* Button = C->FindFunction(TEXT("CompileScriptStruct"));
 		if (!TestTrue(TEXT("Editor command exists"), Button && Button->HasMetaData(TEXT("CallInEditor")))) return false;
 		C->ProcessEvent(Button, nullptr);
@@ -510,7 +511,7 @@ bool FClingStructMirrorTest::RunTest(const FString&)
 		}
 		TestEqual(TEXT("Combat header"), A->IncludePath, FString(TEXT("Game/Combat/Damage.h")));
 		TestEqual(TEXT("UI header"), B->IncludePath, FString(TEXT("Game/UI/DamageView.h")));
-		const FString Scripts = FPaths::ProjectDir() / TEXT("Scripts");
+		const FString Scripts = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory();
 		FString Packet, Damage;
 		TestTrue(TEXT("Mirrored headers contain the real declarations and use project-relative includes"),
 			FFileHelper::LoadFileToString(Packet, *(Scripts / C->IncludePath)) &&
@@ -1261,7 +1262,7 @@ bool FClingStructViewsTest::RunTest(const FString&)
 		Child = Asset->Fields[2].Struct.LoadSynchronous();
 		if (!TestNotNull(TEXT("Restored child asset"), Child)) return false;
 	}
-	const FString File = FPaths::ProjectDir() / TEXT("Scripts") / (Asset->GetPackage()->GetName().Mid(1) + TEXT(".h"));
+	const FString File = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory() / (Asset->GetPackage()->GetName().Mid(1) + TEXT(".h"));
 	const FDateTime OriginalStamp = IFileManager::Get().GetTimeStamp(*File);
 	const FString InitialType = Asset->CppType;
 	const auto* Registry = Asset->GetClass();

@@ -78,10 +78,10 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 	{
 		if (!Entry || ClingFileScripts::FindLatestClass(ParentPath) != ParentClass.Get() ||
 			!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Entry->SourceFile, FPaths::ProjectDir(), NativeHeader) ||
-			!NativeHeader.StartsWith(TEXT("Scripts/")) || !NativeHeader.EndsWith(TEXT(".h")) ||
+			!NativeHeader.StartsWith(ClingFileScripts::SourceDirectory() + TEXT("/")) || !NativeHeader.EndsWith(TEXT(".h")) ||
 			!FPaths::FileExists(FPaths::ProjectDir() / NativeHeader))
 		{
-			if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Build the canonical script parent and its Scripts header before creating a configuration child: %s"), *ParentPath);
+			if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Build the canonical script parent and its header under %s before creating a configuration child: %s"), *ClingFileScripts::SourceDirectory(), *ParentPath);
 			return nullptr;
 		}
 	}

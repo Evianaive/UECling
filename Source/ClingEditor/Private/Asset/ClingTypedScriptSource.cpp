@@ -238,7 +238,7 @@ bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& O
 		OutError = LOCTEXT("ManualSources", "Select the project's script files in Details.");
 		return false;
 	}
-	const FString Folder = FPaths::ProjectDir() / TEXT("Scripts");
+	const FString Folder = FPaths::ProjectDir() / ClingFileScripts::SourceDirectory();
 	TArray<FString> Existing;
 	IFileManager::Get().FindFilesRecursive(Existing, *Folder, TEXT("*.h"), true, false);
 	if (Existing.ContainsByPredicate([](const FString& File)
@@ -247,7 +247,8 @@ bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& O
 		return ClingFileScripts::ReadScriptHeader(File, Text);
 	}))
 	{
-		OutError = LOCTEXT("ExistingScript", "This project already has reflected headers in Scripts. Select the header and its implementation in Details.");
+		OutError = FText::Format(LOCTEXT("ExistingScript", "This project already has reflected headers in {0}. Select the header and its implementation in Details."),
+			FText::FromString(ClingFileScripts::SourceDirectory()));
 		return false;
 	}
 	FString Stem = TEXT("Script");
@@ -264,7 +265,7 @@ bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& O
 		Stem = FString::Printf(TEXT("Script_%08X"), FCrc::StrCrc32(*AssetName));
 	}
 	FSource Header, Body;
-	const FString Prefix = TEXT("Scripts/") + Stem;
+	const FString Prefix = ClingFileScripts::SourceDirectory() / Stem;
 	if (!LoadSource(Prefix + TEXT(".h"), Header, OutError) || !LoadSource(Prefix + TEXT(".cpp"), Body, OutError))
 	{
 		return false;

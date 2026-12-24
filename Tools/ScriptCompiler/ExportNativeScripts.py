@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 from CreateTypedProfile import discover_package
+from ScriptSourceRoot import source_folder
 
 
 def identifier(name):
@@ -160,6 +161,7 @@ def export_project(project, output, dependencies=(), *, script_blueprints=False)
         raise ValueError("Expected a C++ .uproject")
     if (root / "Config/UEClingTypedScripts.json").exists():
         raise ValueError("Custom script profiles require an explicit native build plan")
+    source = root / source_folder(root)
     descriptor = json.loads(project.read_text(encoding="utf-8-sig"))
     module = identifier(project.stem + "Scripts")
     if (root / "Source" / module).exists() or any(
@@ -184,7 +186,7 @@ def export_project(project, output, dependencies=(), *, script_blueprints=False)
             add_asset_runtime(stage, descriptor)
         native = stage / "Source" / module
         scripts = native / "Private/Scripts"
-        copy_inputs(root / "Scripts", scripts, scripts=True)
+        copy_inputs(source, scripts, scripts=True)
         discover_package(scripts)
         for name, content in generated.items():
             file = native / name

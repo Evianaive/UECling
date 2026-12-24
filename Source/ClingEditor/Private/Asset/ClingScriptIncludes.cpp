@@ -1,5 +1,6 @@
 #include "Asset/ClingScriptIncludes.h"
 #include "Asset/ClingScriptStruct.h"
+#include "ClingFileScriptWorkspace.h"
 
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
@@ -325,7 +326,7 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	const auto Absolute = [&Project](const FString& Path) { return FPaths::ConvertRelativePathToFull(Project, Path); };
 	const FString File = Current ? Absolute(Current->RelativePath) : FString();
 	const FString Folder = FPaths::GetPath(File) + TEXT("/");
-	const FString Scripts = (Project / TEXT("Scripts")) + TEXT("/");
+	const FString Scripts = (Project / ClingFileScripts::SourceDirectory()) + TEXT("/");
 	const FString Mirror = Scripts + TEXT("Game/");
 	TMap<FString, FScriptHeaderIndex::FHeader> Drafts;
 	for (const auto& Other : Files)

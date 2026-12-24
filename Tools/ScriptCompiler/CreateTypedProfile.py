@@ -11,6 +11,7 @@ import sys
 from BuildIncremental import digest, ue_layout_options, write_json
 from EditorTargetPaths import engine_move, read_manifest
 from ResolveUeModules import export_digest, load_index
+from ScriptSourceRoot import source_folder
 from Win64Toolchain import resolve_sdk_paths, sdk_paths
 
 
@@ -106,7 +107,7 @@ def editor_target(export):
 
 
 def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=(), automatic=False,
-           engine_dir=None):
+           engine_dir=None, script_root=Path("Scripts")):
     project_file = project_file.resolve(strict=True)
     project = project_file.parent
     plugin = project / "Plugins/UECling"
@@ -157,8 +158,8 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     arguments.extend(ue_layout_options(settings))
     # Content-backed Script Structs expose "Game/Folder/Name.h" from any TU.
     # Quoted includes only. Do not add every asset directory to the UE search path.
-    if (project / "Scripts/Game").is_dir() or (project / "Scripts/UEClingStructs").is_dir():
-        arguments.extend(["-iquote", (project / "Scripts").as_posix()])
+    if (project / script_root / "Game").is_dir() or (project / script_root / "UEClingStructs").is_dir():
+        arguments.extend(["-iquote", (project / script_root).as_posix()])
     if fast:
         arguments.append("-gmodules")
     module = module or project_file.stem + "Scripts"
@@ -191,6 +192,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
                              *(Path(n["source"]).parent for n in objects if project / n["source"] != anchor)])
     return dict(
         version=1, directory="..", python=sys.executable, worker=str(worker.resolve()),
+        **({"script_root": script_root.as_posix()} if script_root.as_posix() != "Scripts" else {}),
         cache=f"Saved/UECling/TypedActions-{module}", watch=True, source_roots=[v.as_posix() for v in watched],
         inputs=[str(definitions), str(response)], objects=objects,
         typed_headers=[registration],
@@ -212,7 +214,7 @@ def main():
     parser.add_argument("--engine-dir", type=Path, help="active Engine folder for a relocated installed build")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--header", type=Path, help="choose a project-relative UCLASS or USTRUCT header")
-    inputs.add_argument("--scripts", type=Path, default=Path("Scripts"), help="discover a script package in this folder")
+    inputs.add_argument("--scripts", type=Path, help="override the project's Script Source Directory")
     parser.add_argument("--source", type=Path, action="append", help="implementation first, then optional extra sources")
     parser.add_argument("--module", help="script package name, defaults to <Project>Scripts")
     debug = parser.add_mutually_exclusive_group()
@@ -229,12 +231,15 @@ def main():
         parser.error("--source requires --header")
     additional = []
     automatic = not args.header
+    root = args.project.resolve().parent
+    if args.scripts and args.scripts.is_absolute():
+        args.scripts = args.scripts.relative_to(root)
+    relative = source_folder(root, args.scripts)
     if automatic:
-        directory = (args.project.resolve().parent / args.scripts).resolve(strict=True)
-        directory.relative_to(args.project.resolve().parent)
+        directory = (root / relative).resolve(strict=True)
         args.header, args.source, additional = discover_package(directory)
     profile = create(args.project, args.worker, args.header, args.source, module=args.module, fast=args.fast_debug,
-                     additional_headers=additional, automatic=automatic, engine_dir=args.engine_dir)
+                     additional_headers=additional, automatic=automatic, engine_dir=args.engine_dir, script_root=relative)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, profile)
     print(path)

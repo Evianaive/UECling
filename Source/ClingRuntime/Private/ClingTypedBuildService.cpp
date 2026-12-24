@@ -2,6 +2,7 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingSetting.h"
+#include "ClingFileScriptWorkspace.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -44,6 +45,7 @@ static FString ScriptBuildOptions(bool bFast)
 {
 	const UClingSetting* Settings = GetDefault<UClingSetting>();
 	FString Args = bFast ? TEXT(" --fast-debug") : TEXT(" --full-debug");
+	Args += FString::Printf(TEXT(" --scripts=\"%s\""), *ClingFileScripts::SourceDirectory());
 	if (Settings->bReuseScriptUhtSession)
 	{
 		Args += TEXT(" --resident-uht");

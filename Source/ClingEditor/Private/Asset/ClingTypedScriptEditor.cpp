@@ -197,7 +197,8 @@ TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
 			[
 				SNew(SComboButton)
 				.Visibility_Lambda([this] { return bAutomaticSources ? EVisibility::Visible : EVisibility::Collapsed; })
-				.ToolTipText(LOCTEXT("OpenScriptFileHint", "Search Scripts for C++ files, headers and template implementations."))
+				.ToolTipText(FText::Format(LOCTEXT("OpenScriptFileHint", "Search {0} for C++ files, headers and template implementations."),
+					FText::FromString(ClingFileScripts::SourceDirectory())))
 				.OnGetMenuContent(this, &FClingScriptSourcePane::MakeFileMenu)
 				.ButtonContent()[ SNew(STextBlock).Text(LOCTEXT("ScriptFiles", "Files")) ]
 			]
@@ -287,7 +288,7 @@ TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 10)
 				[
 					SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("StarterInfo",
-						"Choose a UObject or an Actor. Both drafts have an editable value and a Blueprint-callable method. Review the files before saving to Scripts, or select existing files in Details."))
+						"Choose a UObject or an Actor. Both drafts have an editable value and a Blueprint-callable method. Review the files before saving to the script directory, or select existing files in Details."))
 				]
 				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left)
 				[
@@ -446,7 +447,7 @@ FReply FClingScriptSourcePane::CreateStarter(bool bActor)
 		ClingTypedScriptAssets::MakeStarter(Asset->GetName(), Sources, Notice, bActor))
 	{
 		bStarterDraft = true;
-		Notice = LOCTEXT("ReviewDraft", "Draft only. Save and Build writes both files to Scripts and compiles them.");
+		Notice = FText::Format(LOCTEXT("ReviewDraft", "Draft only. Save and Build writes both files to {0} and compiles them."), FText::FromString(ClingFileScripts::SourceDirectory()));
 		RefreshFileTabs();
 		SelectSource(0);
 	}
@@ -480,7 +481,7 @@ FReply FClingScriptSourcePane::ReloadCurrentSource()
 
 void FClingScriptSourcePane::ReloadSources()
 {
-	const FString Directory = AssetSourcePath(TEXT("Scripts"));
+	const FString Directory = AssetSourcePath(ClingFileScripts::SourceDirectory());
 	const TArray<FString> Paths = ScriptHeaders.Scan(Directory);
 	const FString Previous = Sources.IsValidIndex(SelectedSource) ? Sources[SelectedSource].RelativePath : FString();
 	if (SourceEditor && !Previous.IsEmpty())
@@ -550,7 +551,7 @@ void FClingScriptSourcePane::ReloadSources()
 	// A configuration opens its own parent's files. Other scripts stay in
 	// the header index and Files menu, and open on navigation or diagnostics.
 	// The project-wide file editor still discovers every reflected class.
-	bAutomaticSources = HeaderPath.StartsWith(TEXT("Scripts/")) &&
+	bAutomaticSources = HeaderPath.StartsWith(ClingFileScripts::SourceDirectory() + TEXT("/")) &&
 		!FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
 	if (bAutomaticSources && !NativeChild)
 	{
@@ -575,13 +576,13 @@ void FClingScriptSourcePane::ReloadSources()
 TSharedRef<SWidget> FClingScriptSourcePane::MakeFileMenu()
 {
 	FMenuBuilder Menu(true, nullptr);
-	const FString Directory = AssetSourcePath(TEXT("Scripts"));
+	const FString Directory = AssetSourcePath(ClingFileScripts::SourceDirectory());
 	for (const FString& Path : ClingTypedScriptAssets::FindScriptSourceFiles(Directory))
 	{
 		FString Relative;
 		if (!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Path, Directory, Relative)) continue;
 		FString Label = Relative;
-		Label.RemoveFromStart(TEXT("Scripts/"));
+		Label.RemoveFromStart(ClingFileScripts::SourceDirectory() + TEXT("/"));
 		Menu.AddMenuEntry(FText::FromString(Label), FText::FromString(Relative), FSlateIcon(),
 			FUIAction(FExecuteAction::CreateSP(this, &FClingScriptSourcePane::OpenScriptFile, Relative)));
 	}
@@ -600,7 +601,7 @@ int32 FClingScriptSourcePane::FindOrLoadSource(const FString& Path)
 	if (!bAutomaticSources || Path.IsEmpty() || Index != INDEX_NONE) return Index;
 	const FString Full = AssetSourcePath(Path);
 	FString Relative;
-	if (!FPaths::IsUnderDirectory(Full, AssetSourcePath(TEXT("Scripts"))) || !FPaths::FileExists(Full) ||
+	if (!FPaths::IsUnderDirectory(Full, AssetSourcePath(ClingFileScripts::SourceDirectory())) || !FPaths::FileExists(Full) ||
 		!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Full, FPaths::ProjectDir(), Relative))
 	{
 		return INDEX_NONE;

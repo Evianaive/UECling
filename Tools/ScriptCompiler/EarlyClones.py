@@ -112,7 +112,8 @@ class EarlyClones:
             return
         # Raw clang deps, before the OBJ driver adds transitive PCM inputs.
         # A later batch may evict this parent before the next edit.
-        roots = (build.directory / "Scripts", build.registration_directory, build.script_header_root)
+        roots = (getattr(build, "script_root", build.directory / "Scripts"),
+                 build.registration_directory, build.script_header_root)
         editable = tuple(p for p in deps if any(r and p.is_relative_to(r) for r in roots))
         fixed = set(deps).difference(editable)
         fixed.update(Path(a.split("=", 2)[2]) for a in flags if a.startswith("-fmodule-file=") and a.count("=") >= 2)
@@ -189,7 +190,7 @@ class EarlyClones:
             prev = self.pool.recipes.get(node["id"] + ".obj")
             if (not prev or prev.key[:2] != (build.cache, build.directory)
                     or prev.source.suffix.lower() not in (".cpp", ".cc", ".cxx")
-                    or not prev.source.is_relative_to(build.directory / "Scripts")
+                    or not prev.source.is_relative_to(getattr(build, "script_root", build.directory / "Scripts"))
                     or str(prev.source) != str(build.path(node["source"]))):
                 continue
             previous = self.pool.last_sources.get(prev.source)

@@ -11,6 +11,8 @@ class UScriptStruct;
 
 namespace ClingFileScripts
 {
+/** Normalized project-relative source root, fixed for the lifetime of this Editor. */
+CLINGRUNTIME_API const FString& SourceDirectory();
 CLINGRUNTIME_API FString GetProfilePath();
 /** Read a managed entry header with its own generated include. */
 CLINGRUNTIME_API bool ReadScriptHeader(const FString& File, FString& Text);

@@ -149,6 +149,9 @@ public:
 
 	UPROPERTY(EditAnywhere,Config,DisplayName="Verbose (Enable verbose output)")
 	bool bVerbose{false};
+	/** Project-relative folder for file scripts, new C++ drafts and Script Struct mirrors. Move existing sources separately with the Editor closed. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Script Source Directory"))
+	FString ScriptSourceDirectory = TEXT("Scripts");
 	/** Use module debug information for automatic Win64 script profiles. Turn off to emit more standalone type information in the PDB. */
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Fast Script Debug Info"))
 	bool bFastScriptDebugInfo = true;

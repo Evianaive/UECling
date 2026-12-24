@@ -1,4 +1,5 @@
 #include "ClingFileScriptStartup.h"
+#include "ClingFileScriptWorkspace.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingLog/ClingLog.h"
@@ -176,7 +177,9 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 	Cache = FPaths::ConvertRelativePathToFull(Project, Cache);
 	if (!FPaths::IsUnderDirectory(Dll, Cache)) return {};
 	const bool bManual = FPaths::FileExists(ManualProfile());
-	if (!bManual && (Package != DefaultPackage() ||
+	FString ProfileFolder = TEXT("Scripts");
+	if (Profile.HasField(TEXT("script_root")) && !Profile.TryGetStringField(TEXT("script_root"), ProfileFolder)) return {};
+	if (!bManual && (Package != DefaultPackage() || !FPaths::IsSamePath(ProfileFolder, SourceDirectory()) ||
 		!FPaths::IsSamePath(Cache, FPaths::ProjectSavedDir() /
 			FString::Printf(TEXT("UECling/TypedActions-%sScripts"), FApp::GetProjectName()))))
 	{
@@ -226,7 +229,7 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 	// session-only package. Let the new build own the canonical names instead.
 	TArray<FString> Roots;
 	Profile.TryGetStringArrayField(TEXT("source_roots"), Roots);
-	if (Roots.IsEmpty()) Roots.Add(TEXT("Scripts"));
+	if (Roots.IsEmpty()) Roots.Add(bManual ? FString(TEXT("Scripts")) : SourceDirectory());
 	TArray<FString> Headers;
 	for (const FString& Root : Roots)
 	{
