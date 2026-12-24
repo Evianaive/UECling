@@ -43,9 +43,10 @@ public:
 	int32 LegacyCount() const { return LegacyAssets.Num(); }
 	ClingTypedScriptAssets::FIncludeEdit Includes(const FString& Old, const FString& Updated) const;
 	TArray<TSharedPtr<FClingScriptSuggestion>> Suggest(const FString& BeforeCaret, const FString& Document,
-		const FClingScriptDocument& Local, bool bBrowse, const FString& Filter) const;
+		const FClingScriptDocument& Local, bool bBrowse, const FString& Filter);
 private:
 	TArray<FClingScriptSymbol> Symbols;
+	TMap<FString, TArray<FClingScriptSymbol>> PlainMembers;
 	TMultiMap<FString, FString> Headers;
 	TArray<FSoftObjectPath> LegacyAssets;
 	ClingTypedScriptAssets::FScriptHeaderIndex FileHeaders;

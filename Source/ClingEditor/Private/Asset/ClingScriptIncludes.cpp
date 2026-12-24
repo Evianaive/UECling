@@ -19,6 +19,7 @@ struct FClingTypeHeaderKeys : TDefaultMapHashableKeyFuncs<FString, FString, fals
 struct FPublicTypes
 {
 	TMap<FString, FString, FDefaultSetAllocator, FClingTypeHeaderKeys> Headers;
+	TMap<FString, FString> Owners;
 	TSet<FString> Conflicts;
 
 	FPublicTypes()
@@ -51,7 +52,6 @@ struct FPublicTypes
 		{
 			FFileHelper::LoadFileToStringArray(Rows, *(Plugin->GetBaseDir() / TEXT("UEClingTypeHeaders.tsv")));
 		}
-		TMap<FString, FString> Owners;
 		TSet<FString> Duplicates;
 		for (const FString& Row : Rows)
 		{
@@ -315,6 +315,15 @@ FString FindPublicTypeHeader(const FString& Type)
 {
 	const auto& Public = PublicTypes();
 	return Public.Conflicts.Contains(Type) ? FString() : Public.Headers.FindRef(Type);
+}
+
+FString FindPublicTypePath(const FString& Type)
+{
+	if (Type.Len() < 2 || (Type[0] != 'A' && Type[0] != 'U' && Type[0] != 'F')) return {};
+	const FString Header = FindPublicTypeHeader(Type);
+	const FString* Module = PublicTypes().Owners.Find(Header);
+	if (!Module || Module->IsEmpty()) return {};
+	return TEXT("/Script/") + *Module + TEXT(".") + Type.Mid(1);
 }
 
 void FindPublicTypes(const FString& Prefix, TArray<TPair<FString, FString>>& Names)

@@ -1,6 +1,5 @@
 #include "Asset/SClingScriptViews.h"
 
-#include "Asset/ClingCppEditorHost.h"
 #include "Asset/SClingMethodForm.h"
 #include "ClingScriptBlueprint.h"
 #include "Containers/Ticker.h"
@@ -63,6 +62,17 @@ void SClingScriptViews::DiscoverIncludes(const FString& Previous, const FString&
 	if (!Edit.Insert.IsEmpty())
 	{
 		AssistedIncludes += Edit.Insert;
+		if (View == EView::Members)
+		{
+			// The body widget cannot show or edit includes. Let the same document
+			// change carry the new prefix to clice before it handles completion.
+			if (const auto Editor = ActiveEditor(); Editor && Editor->GetHosted())
+			{
+				FString Before, After;
+				BuildContext(Before, After);
+				if (Before.Contains(Edit.Insert)) Editor->UpdateFragmentPrefix(MoveTemp(Before));
+			}
+		}
 		AssistNotice = (MethodForm ? TEXT("Pending until Apply: ") : TEXT("Added to draft: ")) + Edit.Insert.TrimEnd();
 	}
 	if (!Edit.Ambiguous.IsEmpty())
@@ -115,6 +125,36 @@ FReply SClingScriptViews::FixIncludes()
 	return FReply::Handled();
 }
 
+bool SClingScriptViews::HasCliceCompletion() const
+{
+	const auto Editor = ActiveEditor();
+	return Editor && Editor->HasCliceCompletion();
+}
+
+bool SClingScriptViews::ShowAssistPanel() const
+{
+	if (bBrowser) return true;
+	return !Suggestions.IsEmpty() && !HasCliceCompletion();
+}
+
+void SClingScriptViews::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
+{
+	SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
+	// The service can connect or fail while the caret is stationary. Watch the
+	// current fragment, never a process-wide "plugin installed" flag.
+	const auto Editor = ActiveEditor();
+	const bool bReady = Editor && Editor->HasCliceCompletion();
+	const bool bLost = bHadClice && !bReady;
+	bHadClice = bReady;
+	if (bBrowser)
+	{
+		if (Editor && Editor->GetTextWidget()->HasKeyboardFocus()) DismissSuggestions();
+		return;
+	}
+	if (bReady && (!Suggestions.IsEmpty() || bManualPick)) DismissSuggestions();
+	if (bLost && Editor && Editor->GetTextWidget()->HasKeyboardFocus()) QueueAssistance();
+}
+
 void SClingScriptViews::QueueAssistance()
 {
 	if (bAssistQueued) return;
@@ -124,7 +164,7 @@ void SClingScriptViews::QueueAssistance()
 		bAssistQueued = false;
 		SyncEditorIncludes();
 		const auto Editor = ActiveEditor();
-		if (bBrowser || (Editor && Editor->GetTextWidget()->HasKeyboardFocus())) RefreshSuggestions();
+		if (bBrowser || (Editor && Editor->GetTextWidget()->HasKeyboardFocus() && !Editor->HasCliceCompletion())) RefreshSuggestions();
 		else DismissSuggestions();
 		return false;
 	}));
@@ -141,6 +181,7 @@ void SClingScriptViews::DismissSuggestions()
 void SClingScriptViews::ResetAssistance()
 {
 	DismissSuggestions();
+	bHadClice = false;
 	AssistedIncludes.Reset();
 	PreviousFormBody.Reset();
 	AssistNotice.Reset();
@@ -166,6 +207,9 @@ void SClingScriptViews::RefreshSuggestions()
 {
 	if (!Asset.IsValid() || !SuggestionList) return;
 	const auto Editor = ActiveEditor();
+	// Manual project search can see persisted assets that a C++ document has
+	// never included. It owns the search field, not completion in the document.
+	if (!bBrowser && Editor && Editor->HasCliceCompletion()) { DismissSuggestions(); return; }
 	const bool bSource = Editor && (!MethodForm || MethodForm->IsEditingBody());
 	if (!bSource && !bBrowser) { DismissSuggestions(); return; }
 	Catalog.Refresh(*Asset);
@@ -209,6 +253,8 @@ void SClingScriptViews::RefreshSuggestions()
 
 void SClingScriptViews::UseSuggestion(FSuggestion Item)
 {
+	// A click can arrive after the language service connected but before Tick.
+	if (!bBrowser && HasCliceCompletion()) { DismissSuggestions(); return; }
 	const auto Editor = ActiveEditor();
 	if (!Item || !CanEdit() || !Editor || Item->Insert.IsEmpty() || Editor != SuggestedEditor.Pin() ||
 		(MethodForm && !MethodForm->IsEditingBody()) || !Suggestions.Contains(Item)) return;
@@ -241,13 +287,21 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 	const auto Key = Event.GetKey();
 	const auto Editor = ActiveEditor();
 	const bool bFocus = Editor && Editor->GetTextWidget()->HasKeyboardFocus();
-	if (Key == EKeys::SpaceBar && Event.IsControlDown())
+	const bool bComplete = Key == EKeys::SpaceBar && Event.IsControlDown() && !Event.IsAltDown();
+	if (bComplete && Event.IsShiftDown()) return ToggleBrowser();
+	if (bBrowser && bFocus) DismissSuggestions();
+	// Never submit a second request, even when clice has no candidates.
+	if (!bBrowser && Editor && Editor->HasCliceCompletion())
 	{
-		if (Event.IsShiftDown()) return ToggleBrowser();
+		if (!Suggestions.IsEmpty() || bManualPick) DismissSuggestions();
+		return FReply::Unhandled();
+	}
+	if (bComplete)
+	{
 		if (!bFocus) return FReply::Unhandled();
 		RefreshSuggestions();
 		if (Suggestions.IsEmpty() || Suggestions[0]->bInsideCall)
-			return Editor->GetHosted() ? FReply::Unhandled() : ToggleBrowser();
+			return ToggleBrowser();
 		bManualPick = true;
 		return FReply::Handled();
 	}
@@ -259,9 +313,6 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 		return FReply::Handled();
 	}
 	if (Suggestions.IsEmpty() || (!bBrowser && (!bFocus || Suggestions[0]->bInsideCall))) return FReply::Unhandled();
-	// A ready C++ language server owns its normal popup. Ctrl+Space lets the
-	// user explicitly select the script results without accepting both lists.
-	if (!bManualPick && !bBrowser && Editor->GetHosted() && Editor->GetHosted()->IsLanguageServerReady()) return FReply::Unhandled();
 	if (Event.IsControlDown() || Event.IsAltDown() || Event.IsShiftDown()) return FReply::Unhandled();
 	if (!bBrowser && Editor->GetCursorLocation() != AssistLocation) { DismissSuggestions(); return FReply::Unhandled(); }
 	const auto SelectedItems = SuggestionList->GetSelectedItems();
@@ -312,7 +363,7 @@ TSharedRef<ITableRow> SClingScriptViews::MakeSuggestionRow(FSuggestion Item, con
 TSharedRef<SWidget> SClingScriptViews::MakeAssistPanel()
 {
 	return SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(8, 4)
-		.Visibility_Lambda([this] { return bBrowser || !Suggestions.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })
+		.Visibility_Lambda([this] { return ShowAssistPanel() ? EVisibility::Visible : EVisibility::Collapsed; })
 		[
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight()

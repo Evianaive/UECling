@@ -17,7 +17,7 @@
 
 在内容浏览器选择 **Add → Miscellaneous → Cling Script Struct**。以前的 **Data Asset → Cling Script Struct** 仍然可用，两个入口创建同一种定义资产。
 
-在内嵌源码的 Script Blueprint 中，点 **Script API** 或按 **Ctrl+Shift+Space** 浏览项目脚本的类型和函数。输入 `Weapon->` 会根据参数或局部变量的显式类型提示成员。**Auto include** 默认打开，头文件写入可见草稿。内置编辑器也能用这些功能。详见[编辑时的提示与头文件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#脚本提示与头文件)。
+在内嵌源码的 Script Blueprint 中，输入 `Weapon->` 或按 **Ctrl+Space** 补全成员。当前编辑框的 clice 就绪后由它独立补全，启动中、断开或未安装时自动使用内置提示。两套结果不会混排。**Script API** 或 **Ctrl+Shift+Space** 可手动搜索未引入的项目脚本。**Auto include** 默认打开，头文件写入草稿。详见[编辑时的提示与头文件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#脚本提示与头文件)。
 
 例如在 Content 的 `Combat/Damage` 里编辑 Script Struct，手写脚本可以直接 `#include "Game/Combat/Damage.h"`。Typed Script 可以打开这个生成头并从中推导 include。带有 Script Struct 生成标记的文件只读，请回到定义资产修改。手写类与生成的蓝图函数库共存时，自动发现优先选择手写类。
 
@@ -25,7 +25,7 @@
 
 准备能正常构建的 C++ 工程。可在 UE 的插件窗口查看版本。
 
-- **2026.12.24.2-dev** 是本集成分支。上文的 Script API、自动补头、结构体直接入口和下面的编辑功能在此版本提供。使用已配套的开发包，或检出本分支，将[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。这版继续使用同一套 LLVM 工具。
+- **2026.12.24.3-dev** 是本集成分支。含 clice 与内置补全自动切换、Script API、自动补头及结构体直接入口。使用配套开发包，或检出本分支，将[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。这版继续使用同一套 LLVM 工具。
 - **2026.12.24.1** 的 `UECling-UE5.9-Win64.zip` 自带该版源码和工具。结构体从 **Data Asset** 创建，Script Blueprint 中还没有 **Script API** 按钮。
 
 自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。

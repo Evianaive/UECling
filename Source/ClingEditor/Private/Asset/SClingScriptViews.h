@@ -29,6 +29,8 @@ public:
 	virtual void PostUndo(bool bSuccess) override;
 	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }
 	virtual FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
+	virtual FReply OnKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
+	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
 
 private:
 	friend class FClingScriptViewsTest;
@@ -63,6 +65,8 @@ private:
 	FReply ToggleBrowser();
 	FReply FixIncludes();
 	FReply HandleAssistKey(const FKeyEvent& Event);
+	bool HasCliceCompletion() const;
+	bool ShowAssistPanel() const;
 	void UseSuggestion(FSuggestion Item);
 	void RefreshSuggestions();
 	void DismissSuggestions();
@@ -84,6 +88,7 @@ private:
 	bool bBrowser = false;
 	bool bManualPick = false;
 	bool bAssistQueued = false;
+	bool bHadClice = false;
 	bool bAutoInclude = true;
 	void UpdateSearch(const FText& Text);
 	void JumpTo(int32 LineIndex, int32 Column);

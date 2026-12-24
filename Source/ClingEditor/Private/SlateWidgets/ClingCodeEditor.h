@@ -39,6 +39,12 @@ public:
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
 	static bool OpenExternalSource(const FString& Path, int32 Line, int32 Column);
 	TSharedPtr<IHostedCppEditor> GetHosted() const { return Hosted; }
+	// A Slate host may be installed while its language service is still starting,
+	// disconnected or serving another fragment.
+	bool HasCliceCompletion() const;
+	// During OnTextChanged only. Supply a revised hidden header without moving
+	// focus, replacing the buffer or resetting the user's selection and undo.
+	void UpdateFragmentPrefix(FString Prefix);
 	FText GetProviderLabel() const;
 	FText GetProviderDetail() const;
 	TSharedPtr<SMultiLineEditableText> GetTextWidget() const;
@@ -51,6 +57,7 @@ public:
 
 private:
 	TSharedPtr<IHostedCppEditor> Hosted;
+	TWeakPtr<FCppEditorHost> FragmentHost;
 	FText ProviderDetail;
 	TSharedPtr<SCppMultiLineEditableTextBox> Basic;
 	TAttribute<FText> BoundText;

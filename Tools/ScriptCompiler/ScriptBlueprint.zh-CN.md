@@ -56,6 +56,16 @@ public:
 
 ## 脚本提示与头文件
 
+整类源码、函数体和签名表单的 **Body** 都按当前编辑框选择一套补全。悬停在底栏右侧的编辑器名称上，可以查看当前来源。
+
+| 底栏 | 输入时的候选和 Ctrl+Space |
+| --- | --- |
+| **UECppEditor + clice** | 仅请求 clice 的 C++ 语义补全。能看到哪些函数取决于当前文档的声明和头文件。即使没有候选，也不会弹出第二套列表。 |
+| **UECppEditor** | 编辑控件已加载，当前文档的 clice 还未就绪或已断开。此时使用 UECling 内置提示。 |
+| **Basic editor** | 没有可用的增强控件或已指定内置编辑器，使用 UECling 内置提示。 |
+
+clice 接管时，未完成的内置请求和旧列表失效。失去连接后，获得焦点的编辑框可恢复内置提示。**Script API** 是独立的手动搜索入口，适合查找尚未引入的脚本。返回代码就结束搜索。
+
 1. 先在武器脚本 `/Game/Combat/BP_Weapon` 发布 `int32 CalculateDamage(int32 Bonus)`。在玩家脚本点 **Script API** 或按 **Ctrl+Shift+Space**，可按类名、函数名、声明、文件名搜索，例如 `Weapon Damage`。列表区分 UFunction、普通 C++ 方法、字段和类型。未提供实例时，列表会说明需要的对象类型。
 2. 在玩家方法签名里加 `ABP_Weapon* Weapon`。写 `Weapon->` 后可以直接看到成员，继续写 `Calc` 会缩小范围。点候选行，或按 **Ctrl+Space**、方向键、**Tab**，补成 `Weapon->CalculateDamage()`。有参数时，光标会留在括号中，提示显示完整签名。填上 `Bonus` 即可。请先判断指针是否有效。
 3. **Auto include** 默认开启。整类源码、单个函数体和签名表单 **Body** 都会查找新增类型。上例会写入 `#include "ScriptBlueprint/Game/Combat/BP_Weapon.h"`。函数视图隐藏文件头，在 **C++ Source** 可直接编辑。表单中的修改等到 **Apply** 才进入草稿。**Cancel** 会连同表单新补的头一起放弃。
@@ -63,7 +73,9 @@ public:
 
 提示读取其他脚本最后一次编译通过的接口，包含允许跨脚本调用的普通 C++ 方法。编译并保存后，UE 的资产注册表能在资产未加载时提供声明。旧资产缺少索引时，点 **Read older assets** 可按需读取这些包。重新编译并保存后可以直接查索引。手动修改其他脚本里的未发布草稿不会改变调用方的提示。
 
-文件脚本的公开反射函数来自当前已注册的一代。Script Struct 请先点 **Compile Script Struct**，等文件编译服务注册完成。公开 UE 类型来自本机生成的 `UEClingTypeHeaders.tsv` 和常用基础类型表。提示使用简单的显式参数及局部变量声明来匹配对象。复杂表达式、模板推导和通用 C++ 导航可继续使用 UECppEditor 和 clice。能查到声明不保证外部 DLL 导出了所需的实现。
+内置提示能识别简单的显式参数和局部变量。文件脚本的公开反射成员来自当前已注册的一代。Script Struct 请先点 **Compile Script Struct**，等文件编译服务注册完成。普通文件脚本如 `FScoreLedger Ledger;`，在输入 `Ledger.` 时按需读取唯一匹配的项目头，提示简单 class 或 struct 中直接声明的公开方法和字段。输入 `FScoreLedger::` 只显示静态成员。此功能读取已保存的头文件，改动后可打开 **Script API** 刷新索引。
+
+公开 UE 类型来自本机生成的 `UEClingTypeHeaders.tsv` 和常用基础类型表。例如写出 `UUserWidget* Panel` 后，若 UMG 已加载，输入 `Panel->` 可查到公开的反射函数和属性，包括继承成员。补全时不会为此加载新模块。引擎内部未反射的方法、宏、条件编译、模板实例和复杂表达式请使用 clice。能查到声明不保证外部 DLL 导出了所需的实现。
 
 ## 两种函数如何配合
 
@@ -268,5 +280,6 @@ int32 Attack(ABP_ScriptWeapon* Weapon, int32 Bonus = 0)
 | `-ClingViewExample`、`-ClingViewSave`、`-ClingViewReload=<对象路径>` | 分别保存双视图示例、保存测试草稿、再打开。重开示例时同时使用 `-ClingViewExample` |
 | `-ClingMethodSave`、`-ClingMethodReload=<对象路径>`、`-ClingMethodUI` | 原有单方法资产的保存、复开和面板检查 |
 | `-ClingViewScreenshots=<绝对目录>` | 以 `-RenderOffscreen -d3d11` 替换 `-NullRHI`，采集真实 Slate 视图 |
+| `-ClingAPIRead=<武器资产路径>` | 在 `UECling.ScriptBlueprint.SlateCompletion` 使用 ScriptAPI 保存的测试资产。加 `-UEClingBasicEditor` 验证内置输入，或使用带 clice 的 Fragment.v1 和 `-ClingTestSemanticCompletion` 验证接管、一次插入和恢复。另加 `-ClingTestFragmentIncludes` 时需示例文件 `Scripts/ScoreLedger.h`。 |
 
 测试断言见 [方法和签名](../../Source/ClingEditor/Private/Asset/ClingScriptSignatureTest.cpp)、[双视图](../../Source/ClingEditor/Private/Asset/ClingScriptViewsTest.cpp) 和 [声明读取](../../Source/ClingEditor/Private/Asset/ClingScriptDocumentTest.cpp)。

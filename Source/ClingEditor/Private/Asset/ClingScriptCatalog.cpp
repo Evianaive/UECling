@@ -1,11 +1,13 @@
 #include "Asset/ClingScriptCatalog.h"
 
+#include "Asset/ClingCppMethodReader.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprint.h"
 #include "Dom/JsonObject.h"
+#include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Serialization/JsonSerializer.h"
@@ -148,22 +150,17 @@ void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, c
 	}
 }
 
-void FClingScriptCatalog::AddNativeType(UStruct* Type, const FString& Source)
+static void AppendReflectedMembers(UStruct* Type, const FString& Name, const FString& Header,
+	TArray<FClingScriptSymbol>& Symbols, EFieldIterationFlags Flags)
 {
 	using namespace ClingScriptCatalog;
-	if (!Type || Source.IsEmpty()) return;
-	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory()) + TEXT("/");
-	FString Header = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Source);
-	if (!Header.StartsWith(Root)) return;
-	Header.RightChopInline(Root.Len());
-	if (!SafeHeader(Header)) return;
-	const FString Name = FString(Type->GetPrefixCPP()) + Type->GetName();
-	if (!ClingScriptMethodEditor::IsMemberName(Name)) return;
-	AddType(Name, Header);
 	if (UClass* Class = Cast<UClass>(Type))
 	{
-		for (TFieldIterator<UFunction> It(Class, EFieldIterationFlags::None); It; ++It)
+		TSet<FName> Seen;
+		for (TFieldIterator<UFunction> It(Class, Flags); It; ++It)
 		{
+			if (Seen.Contains(It->GetFName())) continue;
+			Seen.Add(It->GetFName());
 			if (!It->HasAnyFunctionFlags(FUNC_Public) || It->HasAnyFunctionFlags(FUNC_Delegate | FUNC_MulticastDelegate) ||
 				!ClingScriptMethodEditor::IsMemberName(It->GetName())) continue;
 			auto& Entry = Symbols.AddDefaulted_GetRef();
@@ -175,7 +172,7 @@ void FClingScriptCatalog::AddNativeType(UStruct* Type, const FString& Source)
 			Entry.Declaration = FunctionDeclaration(**It, Entry.bArguments);
 		}
 	}
-	for (TFieldIterator<FProperty> It(Type, EFieldIterationFlags::None); It; ++It)
+	for (TFieldIterator<FProperty> It(Type, Flags); It; ++It)
 	{
 		if (!It->HasAnyPropertyFlags(CPF_NativeAccessSpecifierPublic)) continue;
 		auto& Entry = Symbols.AddDefaulted_GetRef();
@@ -187,6 +184,20 @@ void FClingScriptCatalog::AddNativeType(UStruct* Type, const FString& Source)
 	}
 }
 
+void FClingScriptCatalog::AddNativeType(UStruct* Type, const FString& Source)
+{
+	if (!Type || Source.IsEmpty()) return;
+	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory()) + TEXT("/");
+	FString Header = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Source);
+	if (!Header.StartsWith(Root)) return;
+	Header.RightChopInline(Root.Len());
+	if (!ClingScriptCatalog::SafeHeader(Header)) return;
+	const FString Name = FString(Type->GetPrefixCPP()) + Type->GetName();
+	if (!ClingScriptMethodEditor::IsMemberName(Name)) return;
+	AddType(Name, Header);
+	AppendReflectedMembers(Type, Name, Header, Symbols, EFieldIterationFlags::None);
+}
+
 void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForce)
 {
 	using namespace ClingScriptCatalog;
@@ -196,6 +207,7 @@ void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForc
 	Revision = Epoch;
 	Generation = Native.Generation;
 	Symbols.Reset();
+	PlainMembers.Reset();
 	Headers.Reset();
 	LegacyAssets.Reset();
 	LocalHeader = TEXT("ScriptBlueprint") + Asset.GetOutermost()->GetName() + TEXT(".h");
@@ -262,10 +274,91 @@ ClingTypedScriptAssets::FIncludeEdit FClingScriptCatalog::Includes(const FString
 	return ClingTypedScriptAssets::FindBlueprintIncludes(Headers, Old, Updated);
 }
 
+// Read a plain project header only on the first built-in completion for that
+// receiver. Never scan engine headers, expand macros, or guess access across
+// a conditional. Reuse the script reader to skip comments and inline bodies.
+static void ReadPlainMembers(const FString& Path, const FString& Owner, const FString& Header,
+	TArray<FClingScriptSymbol>& Out)
+{
+	FString Text, Error;
+	if (!FFileHelper::LoadFileToString(Text, *Path)) return;
+	const auto Block = ClingTypedScriptAssets::ReadIncludes(Text);
+	if (!Block.bSafe) return;
+	FClingCppMethodReader Reader(Text, Error);
+	Reader.At = FMath::Max(Block.End, Block.Insert);
+	bool bPublic = false;
+	for (;;)
+	{
+		bPublic = Reader.Accept(TEXT("struct"));
+		if (!bPublic && !Reader.Accept(TEXT("class"))) return;
+		FString Name = Reader.Identifier();
+		if (Name.EndsWith(TEXT("_API"))) Name = Reader.Identifier();
+		if (Reader.Accept(TEXT(";"))) continue;
+		Reader.Accept(TEXT("final"));
+		if (!Reader.Accept(TEXT("{"))) return;
+		if (Name.Equals(Owner, ESearchCase::CaseSensitive)) break;
+		if (!Reader.ScanUntil('}') || !Reader.Accept(TEXT("}")) || !Reader.Accept(TEXT(";"))) return;
+	}
+	while (!Reader.Accept(TEXT("}")))
+	{
+		if (Reader.Accept(TEXT(";"))) continue;
+		const bool bOpen = Reader.Accept(TEXT("public"));
+		if (bOpen || Reader.Accept(TEXT("private")) || Reader.Accept(TEXT("protected")))
+		{
+			if (!Reader.Accept(TEXT(":"))) return;
+			bPublic = bOpen;
+			continue;
+		}
+		const int32 Start = Reader.At;
+		const bool bStatic = Reader.Accept(TEXT("static"));
+		Reader.Accept(TEXT("inline"));
+		Reader.Accept(TEXT("virtual"));
+		Reader.Accept(TEXT("const"));
+		FString Type;
+		if (!Reader.Type(Type)) return;
+		const bool bCtor = Type == Owner && Reader.Peek() == '(';
+		Reader.Accept(TEXT("&"));
+		const FString Name = bCtor ? Owner : Reader.Identifier();
+		if (!ClingScriptMethodEditor::IsMemberName(Name)) return;
+		const bool bMethod = Reader.Accept(TEXT("("));
+		bool bArguments = false;
+		if (bMethod)
+		{
+			if (!Reader.Accept(TEXT(")")))
+			{
+				bArguments = true;
+				do { if (!Reader.SkipDefault()) return; } while (Reader.Accept(TEXT(",")));
+				if (!Reader.Accept(TEXT(")"))) return;
+			}
+			Reader.Accept(TEXT("const"));
+			Reader.Accept(TEXT("noexcept"));
+		}
+		const FString Declaration = Text.Mid(Start, Reader.At - Start).TrimEnd();
+		if (Reader.Accept(TEXT("{")))
+		{
+			if (!Reader.ScanUntil('}') || !Reader.Accept(TEXT("}"))) return;
+		}
+		else
+		{
+			if (!bMethod && Reader.Accept(TEXT("=")) && !Reader.ScanUntil(';')) return;
+			if (!Reader.Accept(TEXT(";"))) return;
+		}
+		if (!bPublic || bCtor || !Error.IsEmpty()) continue;
+		auto& Entry = Out.AddDefaulted_GetRef();
+		Entry.Owner = Owner;
+		Entry.Name = Name;
+		Entry.Declaration = Declaration;
+		Entry.Header = Header;
+		Entry.Kind = bMethod ? FClingScriptSymbol::EKind::Method : FClingScriptSymbol::EKind::Field;
+		Entry.bStatic = bStatic;
+		Entry.bArguments = bArguments;
+	}
+}
+
 // Match a simple, explicitly typed receiver. More complex C++ expressions
 // (auto, calls returning objects, casts, subscripts, templates) belong to clice.
 TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FString& BeforeCaret, const FString& Document,
-	const FClingScriptDocument& Local, bool bBrowse, const FString& Filter) const
+	const FClingScriptDocument& Local, bool bBrowse, const FString& Filter)
 {
 	using EKind = FClingScriptSymbol::EKind;
 	TArray<TSharedPtr<FClingScriptSuggestion>> Matches;
@@ -300,7 +393,8 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FS
 	TMap<FString, FString> Operators;
 	for (int32 I = Start; I + 1 < Words.Num(); ++I)
 	{
-		if (!Headers.Contains(Words[I])) continue;
+		if (!Headers.Contains(Words[I]) && (bBrowse || Access.IsEmpty() ||
+			ClingTypedScriptAssets::FindPublicTypeHeader(Words[I]).IsEmpty())) continue;
 		int32 J = I + 1;
 		const bool bPointer = Words[J] == TEXT("*");
 		if (bPointer || Words[J] == TEXT("&")) ++J;
@@ -384,6 +478,36 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FS
 		Consider(Entry, true);
 	}
 	for (const auto& Symbol : Symbols) Consider(Symbol, false);
+	if (!bBrowse && !Owner.IsEmpty() && Headers.Num(Owner) == 1)
+	{
+		if (!PlainMembers.Contains(Owner))
+		{
+			auto& Members = PlainMembers.Add(Owner);
+			const FString& Header = Headers.FindChecked(Owner);
+			const FString Path = FileHeaders.Root / Header;
+			const auto* Info = FileHeaders.ByFile.Find(Path);
+			if (Info && !Info->bScriptStruct && Info->Names.Contains(Owner) &&
+				!Symbols.ContainsByPredicate([&](const auto& S) { return S.Owner == Owner && S.Kind != EKind::Type; }))
+			{
+				ReadPlainMembers(Path, Owner, Header, Members);
+			}
+		}
+		for (const auto& Member : PlainMembers.FindChecked(Owner)) Consider(Member, false);
+	}
+	// Look up a single explicit native receiver, without enumerating or loading
+	// assets or keeping raw UField pointers across reloads.
+	if (!bBrowse && !Owner.IsEmpty() && !Headers.Contains(Owner) && !UE::IsSavingPackage() && !IsGarbageCollecting())
+	{
+		const FString Path = ClingTypedScriptAssets::FindPublicTypePath(Owner);
+		UStruct* Type = Path.IsEmpty() ? nullptr : FindObject<UStruct>(nullptr, *Path);
+		if (Type && (FString(Type->GetPrefixCPP()) + Type->GetName()).Equals(Owner, ESearchCase::CaseSensitive))
+		{
+			TArray<FClingScriptSymbol> Members;
+			AppendReflectedMembers(Type, Owner, ClingTypedScriptAssets::FindPublicTypeHeader(Owner),
+				Members, EFieldIterationFlags::IncludeSuper);
+			for (const auto& Member : Members) Consider(Member, false);
+		}
+	}
 	if (!bBrowse && !bMember && !bCall)
 	{
 		TArray<TPair<FString, FString>> Native;

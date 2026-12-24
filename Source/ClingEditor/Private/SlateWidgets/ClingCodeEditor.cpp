@@ -114,7 +114,14 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 		else if (auto* Provider = FindCodeProvider<IHostedCppFragmentProvider>())
 		{
 			auto Host = MakeShared<FCppEditorHost>();
-			Host->OnTextChanged = Args._OnTextChanged;
+			FragmentHost = Host;
+			Host->OnTextChanged.BindLambda([WeakHost = FragmentHost, Changed = Args._OnTextChanged](const FText& Text)
+			{
+				// Normally the fragment builds its context on focus. Only override
+				// the prefix when the owner changes a hidden include in this edit.
+				if (auto Pinned = WeakHost.Pin()) Pinned->HiddenPrefix.Unbind();
+				Changed.ExecuteIfBound(Text);
+			});
 			Host->OnKeyDown = Args._OnKeyDownHandler;
 			Host->OnNavigate.BindStatic(&SClingCodeEditor::OpenExternalSource);
 			auto Fragment = MakeShared<FCppEditorFragment>();
@@ -195,10 +202,27 @@ bool SClingCodeEditor::OpenExternalSource(const FString& Path, int32 Line, int32
 	return false;
 }
 
+bool SClingCodeEditor::HasCliceCompletion() const
+{
+	return Hosted && Hosted->IsLanguageServerReady();
+}
+
+void SClingCodeEditor::UpdateFragmentPrefix(FString Prefix)
+{
+	if (auto Host = FragmentHost.Pin())
+	{
+		// Match the fragment's newline convention for LSP line and column mapping.
+		Prefix.ReplaceInline(TEXT("\r\n"), TEXT("\n"));
+		Prefix.ReplaceInline(TEXT("\r"), TEXT("\n"));
+		if (!Prefix.IsEmpty() && !Prefix.EndsWith(TEXT("\n"))) Prefix.AppendChar('\n');
+		Host->HiddenPrefix.BindLambda([Text = MoveTemp(Prefix)] { return Text; });
+	}
+}
+
 FText SClingCodeEditor::GetProviderLabel() const
 {
 	if (!Hosted) return INVTEXT("Basic editor");
-	return Hosted->IsLanguageServerReady() ? INVTEXT("UECppEditor + clice") : INVTEXT("UECppEditor");
+	return HasCliceCompletion() ? INVTEXT("UECppEditor + clice") : INVTEXT("UECppEditor");
 }
 
 FText SClingCodeEditor::GetProviderDetail() const

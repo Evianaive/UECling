@@ -2,7 +2,10 @@
 
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptBlueprintEditor.h"
+#include "Asset/ClingCppEditorHost.h"
 #include "Asset/ClingViewTestUtils.h"
+#include "Layout/Children.h"
+#include "Widgets/Text/STextBlock.h"
 #include "Asset/SClingScriptViews.h"
 #include "Asset/SClingMethodForm.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -841,6 +844,19 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 		!View->Catalog.Includes(FString(), Directive + TEXT("\n") + Start).Count)) return false;
 	const FString Noise = TEXT("// UUserWidget* Preview;\nconst char* Value = R\"(UUserWidget* Preview;)\";\n#if 0\nUUserWidget* Stub;\n#endif\n");
 	TestEqual(TEXT("Ignore comments, raw literals and conditional sections"), View->Catalog.Includes(FString(), Noise).Count, 0);
+	const auto Widget = View->Catalog.Suggest(TEXT("UUserWidget* Panel; Panel->AddToV"), FString(), View->Doc, false, FString());
+	if (!TestTrue(TEXT("Built-in completion finds a loaded UE public UFunction"), Widget.ContainsByPredicate([](const auto& Item)
+	{
+		return Item->Symbol.Kind == FClingScriptSymbol::EKind::Function && Item->Symbol.Owner == TEXT("UUserWidget") &&
+			Item->Insert == TEXT("AddToViewport()") && Item->Symbol.Header == TEXT("Blueprint/UserWidget.h");
+	}))) return false;
+	const auto Inherited = View->Catalog.Suggest(TEXT("UUserWidget* Panel; Panel->SetVisi"), FString(), View->Doc, false, FString());
+	if (!TestTrue(TEXT("A public inherited member is offered once"), Inherited.FilterByPredicate([](const auto& Item)
+	{
+		return Item->Insert == TEXT("SetVisibility()");
+	}).Num() == 1)) return false;
+	if (!TestTrue(TEXT("An instance method cannot be inserted after a class qualifier"),
+		View->Catalog.Suggest(TEXT("UUserWidget::AddToV"), FString(), View->Doc, false, FString()).IsEmpty())) return false;
 	if (bLoad)
 	{
 		if (!TestNull(TEXT("Registry lookup and completion left the peer unloaded"), FindObject<UClingScriptBlueprint>(nullptr, *Path))) return false;
@@ -924,6 +940,15 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 		Player->MethodDraft.Contains(TEXT("GetProjectName")))) return false;
 	if (FParse::Param(FCommandLine::Get(), TEXT("ClingAPIWithNative")))
 	{
+		const auto Plain = View->Catalog.Suggest(TEXT("FScoreLedger Ledger; Ledger."), FString(), View->Doc, false, FString());
+		const auto Static = View->Catalog.Suggest(TEXT("FScoreLedger::"), FString(), View->Doc, false, FString());
+		if (!TestTrue(TEXT("Plain header exposes the public methods, not private History"), Plain.Num() == 2 &&
+			Plain.ContainsByPredicate([](const auto& Choice)
+			{
+				return Choice->Symbol.Name == TEXT("Credit") && Choice->Symbol.bArguments &&
+					Choice->Symbol.Declaration == TEXT("int32 Credit(int32 Points)") && Choice->Symbol.Header == TEXT("ScoreLedger.h");
+			}) && Static.Num() == 1 && Static[0]->Symbol.Name == TEXT("Preview") &&
+			!Plain.ContainsByPredicate([](const auto& Choice) { return Choice->Symbol.Name == TEXT("History"); }))) return false;
 		const FString Receiver = TEXT("AScriptScoreBoard* Board; Board->Pre");
 		const auto Native = View->Catalog.Suggest(Receiver, Receiver, View->Doc, false, FString());
 		if (!TestTrue(TEXT("Real file script UFunction in the project API"), Native.ContainsByPredicate([](const auto& Choice)
@@ -981,6 +1006,18 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptInputTest, "UECling.ScriptBlueprint.SlateCompletion",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
+// Look only inside the actual hosted editor, never the UECling suggestion list.
+static bool HasCompletionLabel(const TSharedRef<SWidget>& Node, const FString& Label)
+{
+	if (!Node->GetVisibility().IsVisible()) return false;
+	if (Node->GetType() == TEXT("STextBlock") &&
+		StaticCastSharedRef<STextBlock>(Node)->GetText().ToString() == Label) return true;
+	if (auto* Children = Node->GetChildren())
+		for (int32 I = 0; I < Children->Num(); ++I)
+			if (HasCompletionLabel(Children->GetChildAt(I), Label)) return true;
+	return false;
+}
+
 bool FClingScriptInputTest::RunTest(const FString&)
 {
 	FString Path;
@@ -1002,7 +1039,135 @@ bool FClingScriptInputTest::RunTest(const FString&)
 	View->Code->SetText(FText::FromString(Text));
 	View->Code->GoTo(FTextLocation(9, 14));
 	const auto Input = View->Code->GetTextWidget();
-	const double Deadline = FPlatformTime::Seconds() + 8.;
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingTestSemanticCompletion")))
+	{
+		View->SyncEditorIncludes();
+		Input->InsertTextAtCursor(FString(TEXT(">GetAm")));
+		View->RefreshSuggestions();
+		if (!TestTrue(TEXT("Before focus the built-in index owns the fragment"), View->Code->GetHosted().IsValid() &&
+			!View->HasCliceCompletion() && View->Suggestions.Num() == 1 && View->Suggestions[0]->Symbol.Name == TEXT("GetAmmo")))
+		{
+			Window->RequestDestroyWindow();
+			return false;
+		}
+		const auto Stale = View->Suggestions[0];
+		const double End = FPlatformTime::Seconds() + 75.;
+		AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Stale, End, Step = 0,
+			Other = TSharedPtr<SClingCodeEditor>()]() mutable
+		{
+			auto& Slate = FSlateApplication::Get();
+			const auto Finish = [&]() { Window->RequestDestroyWindow(); return true; };
+			const auto Key = [&](FKey K, bool Ctrl = false, bool Shift = false)
+			{
+				FKeyEvent Event(K, FModifierKeysState(Shift, false, Ctrl, false, false, false, false, false, false), 0, false, 0, 0);
+				Slate.ProcessKeyDownEvent(Event);
+				Slate.ProcessKeyUpEvent(Event);
+			};
+			if (FPlatformTime::Seconds() >= End)
+			{
+				AddError(FString::Printf(TEXT("Completion ownership timed out at %d, focus=%d, fallback=%d, %s"), Step,
+					View->Code->GetTextWidget()->HasKeyboardFocus(), View->Suggestions.Num(), *View->Code->GetProviderDetail().ToString()));
+				return Finish();
+			}
+			if (Step == 0)
+			{
+				Slate.SetKeyboardFocus(Input, EFocusCause::SetDirectly);
+				++Step;
+				return false;
+			}
+			const auto Host = View->Code->GetHosted();
+			if (Step == 3)
+			{
+				if (View->bAssistQueued || View->Suggestions.IsEmpty()) return false;
+				TestTrue(TEXT("Loss of the active service restores one built-in result without another keystroke"),
+					!View->HasCliceCompletion() && View->ShowAssistPanel() && View->Suggestions.Num() == 1 &&
+					View->Suggestions[0]->Symbol.Name == TEXT("GetAmmo"));
+				AddInfo(View->Code->GetProviderLabel().ToString() + TEXT(" - built-in fallback after the shared session changed"));
+				if (!FParse::Param(FCommandLine::Get(), TEXT("ClingTestFragmentIncludes"))) return Finish();
+				View->SwitchTo(SClingScriptViews::EView::Members);
+				if (!TestTrue(TEXT("Switched to the body alone"), View->Code && View->Code->GetHosted() &&
+					View->Selected == TEXT("Count") && View->Code->GetTextWidget() != Input)) return Finish();
+				Slate.SetKeyboardFocus(View->Code->GetTextWidget(), EFocusCause::SetDirectly);
+				++Step;
+				return false;
+			}
+			if (Step >= 4)
+			{
+				const auto Body = View->Code;
+				Host->TickLanguageServerForAutomation();
+				if (!Body->HasCliceCompletion() || !Body->GetTextWidget()->HasKeyboardFocus()) return false;
+				if (Step == 4)
+				{
+					// This type has no reflection, and was not visible on focus.
+					const FString Last = TEXT("return Ledger.Cr");
+					Body->SetText(FText::FromString(TEXT("FScoreLedger Ledger;\n") + Last));
+					Body->GoTo(FTextLocation(1, Last.Len()));
+					if (!TestTrue(TEXT("New include goes to the draft outside the body"), Asset->Get()->MethodDraft.Contains(
+						TEXT("#include \"ScoreLedger.h\"")) && !Body->GetText().ToString().Contains(TEXT("#include")))) return Finish();
+					AddInfo(TEXT("Typed FScoreLedger and added its header in the same active fragment."));
+					// Exercise automatic typing here. The full-source case above
+					// already checks explicit Ctrl+Space with a different receiver.
+					Slate.ProcessKeyCharEvent(FCharacterEvent('e', FModifierKeysState(), 0, false));
+					++Step;
+					return false;
+				}
+				if (!HasCompletionLabel(Host->GetWidget(), TEXT("Credit"))) return false;
+				TestFalse(TEXT("No second list in the body"), View->ShowAssistPanel());
+				FString Screens;
+				if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens))
+					TestTrue(TEXT("Method completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("CliceBody.png")));
+				Key(EKeys::Tab);
+				TestTrue(TEXT("Non-reflected method is available without refocusing"), Asset->Get()->MethodDraft.Contains(TEXT("return Ledger.Credit(")));
+				AddInfo(Body->GetProviderLabel().ToString() + TEXT(" - ") + Asset->Get()->MethodDraft);
+				return Finish();
+			}
+			Host->TickLanguageServerForAutomation();
+			if (!View->HasCliceCompletion()) return false;
+			if (Step == 1)
+			{
+				if (View->bAssistQueued || !View->Suggestions.IsEmpty()) return false;
+				const auto Prior = Input->GetText().ToString();
+				View->UseSuggestion(Stale);
+				View->RefreshSuggestions();
+				if (!TestTrue(TEXT("Readiness invalidates delayed fallback requests and clicks"),
+					!View->ShowAssistPanel() && Input->GetText().ToString() == Prior)) return Finish();
+				Key(EKeys::SpaceBar, true, true);
+				if (!TestTrue(TEXT("Explicit project search is still available"), View->bBrowser && View->ShowAssistPanel())) return Finish();
+				Key(EKeys::Escape);
+				if (!TestTrue(TEXT("Closing project search restores code input"), !View->bBrowser && Input->HasKeyboardFocus())) return Finish();
+				Key(EKeys::SpaceBar, true);
+				++Step;
+				return false;
+			}
+			if (!TestTrue(TEXT("Only clice owns completion after Ctrl+Space"), !View->ShowAssistPanel() &&
+				!View->bManualPick && View->Suggestions.IsEmpty())) return Finish();
+			if (!HasCompletionLabel(Host->GetWidget(), TEXT("GetAmmo"))) return false;
+			FString Screens;
+			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens))
+				TestTrue(TEXT("Hosted completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("CliceOnly.png")));
+			Key(EKeys::Tab);
+			const auto Result = Input->GetText().ToString();
+			TestTrue(TEXT("One Tab, one insertion"), Result.Contains(TEXT("return Weapon->GetAmmo")) &&
+				Result.Find(TEXT("GetAmmo")) == Result.Find(TEXT("GetAmmo"), ESearchCase::CaseSensitive, ESearchDir::FromEnd) &&
+				Asset->Get()->MethodDraft.Contains(TEXT("return Weapon->GetAmmo")));
+			AddInfo(View->Code->GetProviderLabel().ToString() + TEXT(" - ") + Result);
+			// A second fragment takes the shared client, releasing the first.
+			// No process termination or mocked language server is involved.
+			// The caret is past the closing parenthesis after accepting. Place it
+			// back after the same partial identifier before switching providers.
+			Input->GoTo(FTextLocation(10, FString(TEXT("return Weapon->GetAm")).Len()));
+			Other = SNew(SClingCodeEditor).Text(INVTEXT("int foo;"));
+			if (!TestTrue(TEXT("Second fragment is hosted"), Other->GetHosted().IsValid())) return Finish();
+			Other->GetHosted()->GoToDefinition();
+			if (!TestFalse(TEXT("Previous fragment released the service"), View->HasCliceCompletion())) return Finish();
+			++Step;
+			return false;
+		}));
+		return true;
+	}
+	// A hosted widget can prepare its workspace synchronously before noticing
+	// an unavailable clice executable. Allow time for that first focus.
+	const double Deadline = FPlatformTime::Seconds() + (View->Code->GetHosted() ? 45. : 8.);
 	AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Type, Deadline, Step = 0]() mutable
 	{
 		auto& Slate = FSlateApplication::Get();
@@ -1038,6 +1203,29 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			return false;
 		}
 		if (View->bAssistQueued || View->Suggestions.Num() != 1) return false;
+		if (Step == 3)
+		{
+			const auto Body = View->Code;
+			if (!TestTrue(TEXT("Plain method and signature via the built-in provider"), !Body->HasCliceCompletion() &&
+				View->ShowAssistPanel() && View->Suggestions[0]->Symbol.Declaration == TEXT("int32 Credit(int32 Points)"))) return Finish();
+			FString Folder;
+			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Folder))
+				TestTrue(TEXT("Built-in method screenshot"), ClingViewTest::Capture(View, Folder, TEXT("BuiltInBody.png")));
+			FKeyEvent Tab(EKeys::Tab, FModifierKeysState(), 0, false, 0, 0);
+			Slate.ProcessKeyDownEvent(Tab);
+			Slate.ProcessKeyUpEvent(Tab);
+			TestTrue(TEXT("Plain method and include in the draft"), Asset->Get()->MethodDraft.Contains(TEXT("#include \"ScoreLedger.h\"")) &&
+				Asset->Get()->MethodDraft.Contains(TEXT("return Ledger.Credit()")) &&
+				Body->GetCursorLocation() == FTextLocation(1, FString(TEXT("return Ledger.Credit(")).Len()));
+			AddInfo(Body->GetProviderLabel().ToString() + TEXT(" - ") + Asset->Get()->MethodDraft);
+			return Finish();
+		}
+		if (!TestTrue(TEXT("Only the built-in suggestion is visible"), !View->HasCliceCompletion() &&
+			View->ShowAssistPanel() && (!View->Code->GetHosted() ||
+				!HasCompletionLabel(View->Code->GetHosted()->GetWidget(), TEXT("GetAmmo"))))) return Finish();
+		FString Screens;
+		if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens))
+			TestTrue(TEXT("Built-in completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("BuiltInOnly.png")));
 		const FModifierKeysState Ctrl(false, false, true, false, false, false, false, false, false);
 		for (const auto& Key : {EKeys::SpaceBar, EKeys::Tab})
 		{
@@ -1049,6 +1237,19 @@ bool FClingScriptInputTest::RunTest(const FString&)
 		TestTrue(TEXT("Ctrl+Space, Tab updated actual widget and draft"), Input->GetText().ToString().Contains(Complete) &&
 			Asset->Get()->MethodDraft.Contains(Complete));
 		AddInfo(View->Code->GetProviderLabel().ToString() + TEXT(" - ") + Input->GetText().ToString());
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingTestFragmentIncludes")))
+		{
+			View->SwitchTo(SClingScriptViews::EView::Members);
+			if (!TestTrue(TEXT("Built-in method body is open"), View->Code && View->Selected == TEXT("Count") &&
+				View->Code->GetTextWidget() != Input)) return Finish();
+			Slate.SetKeyboardFocus(View->Code->GetTextWidget(), EFocusCause::SetDirectly);
+			const FString Last = TEXT("return Ledger.Cr");
+			View->Code->SetText(FText::FromString(TEXT("FScoreLedger Ledger;\n") + Last));
+			View->Code->GoTo(FTextLocation(1, Last.Len()));
+			Slate.ProcessKeyCharEvent(FCharacterEvent('e', FModifierKeysState(), 0, false));
+			++Step;
+			return false;
+		}
 		return Finish();
 	}));
 	return true;
