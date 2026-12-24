@@ -124,6 +124,8 @@ double Scale(double Base, float Multiplier = 1.5f) const
 
 文件脚本和资产内方法独立选择编译输入。新项目不必为了写一个资产先建立文件脚本。文件脚本编译并被 UE 成功接收后，下次编译资产时重新检查能否共享 PCM。Notebook 已打开的解释器保留原环境，重建会话后才选新环境。已经选中的只读 PCM 文件丢失时会报出缺失路径，请先重新构建文件脚本。
 
+例如工程只有 Script Struct 时，文件编译环境可能只含 Core 和 CoreUObject。Actor 方法需要 Engine，缺少 `Engine/Public` 和 `-DENGINE_API=DLLIMPORT` 时会选用默认 PCH。当前项目的结构体成功注册后，默认配置依然会带上这一代的 UHT 头文件目录和脚本模块宏，悬停可看到 `Using the active script generated headers`。只需引用结构体的普通头文件，不要自己添加 `.generated.h` 或缓存目录。
+
 ### 参数精度和元数据
 
 在 **Signature** 里增加输入、输出和返回值，设置引用与只读选项。切到 **Parameters & precision** 可以为每个实数引脚选 **float (32-bit)** 或 **double (64-bit)**。数组和集合可选元素精度，映射分别选择键和值。已有的 C++ 声明保留原精度。修改精度会改变公开签名，已有调用方时需要先迁移调用方。

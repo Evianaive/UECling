@@ -953,6 +953,14 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 	View->Compile();
 	if (View->bError) { AddError(View->Status.ToString()); return false; }
 	if (!TestEqual(TEXT("F7 leaves edited source unchanged"), Player->MethodDocument, Compiling)) return false;
+	FString ExpectedCompiler;
+	if (FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCompiler="), ExpectedCompiler))
+	{
+		if (!TestTrue(TEXT("Cross-script call uses the expected environment"), Player->GetCompilerLabel().StartsWith(ExpectedCompiler))) return false;
+		if (bMirror && ExpectedCompiler == TEXT("PCH") &&
+			!TestTrue(TEXT("PCH still uses the adopted Script Struct declarations"),
+				Player->GetCompilerDetail().Contains(TEXT("active script generated headers")))) return false;
+	}
 	AActor* Item = Spawn(*Weapon);
 	AActor* Owner = Spawn(*Player);
 	ON_SCOPE_EXIT

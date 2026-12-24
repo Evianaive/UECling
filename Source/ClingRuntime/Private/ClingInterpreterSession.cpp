@@ -569,10 +569,20 @@ static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEn
 		if (FClingInterpreterWorker::MissingEditorModule(Environment.Arguments, &Missing))
 		{
 			Reason = TEXT("File script PCM environment lacks ") + Missing + TEXT(". Its inputs are unchanged.");
-			Environment = {};
+			// Discard all PCM inputs. Only the independently published script
+			// declaration arguments belong to both compilation modes.
+			Environment.Identity.Reset();
+			Environment.Arguments.Reset();
+			Environment.Libraries.Reset();
+			Environment.Modules.Reset();
 		}
 	}
 	const bool bUseModules = !Environment.Identity.IsEmpty();
+	if (!bUseModules && !Environment.ScriptHeaderArguments.IsEmpty())
+	{
+		if (Phase == TEXT("active")) Reason += TEXT(" Using the active script generated headers.");
+		else Environment.ScriptHeaderArguments.Reset();
+	}
 	const auto& Settings = GetDefault<UClingSetting>()->GetProfile(Profile);
 	if (bUseModules) Reason = FString::Printf(TEXT("Using the file script environment (%d PCM files available)."), Environment.Modules.Num());
 	return bUseModules ? FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num()) :
@@ -649,6 +659,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 				else
 				{
 					Runtime.BuildInterpreterArguments(Profile, Arguments, true);
+					Arguments.Append(Environment.ScriptHeaderArguments);
 				}
 				// An interactive source has no physical directory to search for
 				// quoted includes. Share the project's script root with the editor.

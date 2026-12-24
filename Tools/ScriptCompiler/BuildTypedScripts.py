@@ -1025,6 +1025,11 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                 sources = {**resolved, declaration["id"]: resolved[implementation["id"]]}
             resolve_imports(build, module_index, sources, {**resolved_link, "objects": link["objects"]}, objects)
         result["notebook"] = notebook_context(build, authored_nodes, resolved_link)
+        # A struct-only TU may not import Engine. Publish the accepted UHT
+        # header directory independently of whether a reusable Editor PCM
+        # context could be produced. Never discover this directory by mtime.
+        if managed_profile and native_uht:
+            result["script_generated_include"] = str(build.generated_include)
         outputs = build.link({**link, "libraries": resolved_link["libraries"]}, objects)
         links = {link["id"]: {kind: str(path) for kind, path in outputs.items()}}
         build.stage = "verify"

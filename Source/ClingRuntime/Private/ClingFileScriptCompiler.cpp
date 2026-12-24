@@ -216,7 +216,7 @@ FNotebookEnvironment ActiveEnvironment;
 // Editor status is game-thread owned. Expose only its phase to background session creation.
 FString EnvironmentPhase;
 
-void PublishEnvironment(const FJsonObject& Result)
+void PublishEnvironment(const FJsonObject& Result, const FReflection& Definitions)
 {
 	FNotebookEnvironment Next;
 	const TSharedPtr<FJsonObject>* Env = nullptr;
@@ -226,6 +226,22 @@ void PublishEnvironment(const FJsonObject& Result)
 		(*Env)->TryGetStringArrayField(TEXT("pcm"), Next.Modules) && !Next.Modules.IsEmpty())
 	{
 		(*Env)->TryGetStringField(TEXT("identity"), Next.Identity);
+	}
+	// Even a Core/CoreUObject-only asset needs its generated declarations in
+	// an interactive Actor method. Accept only the active package's UHT output.
+	FString Generated;
+	if ((!Definitions.Classes.IsEmpty() || !Definitions.Structs.IsEmpty())
+		&& Result.TryGetStringField(TEXT("script_generated_include"), Generated) && !FPaths::IsRelative(Generated))
+	{
+		const auto& First = Definitions.Classes.IsEmpty() ? Definitions.Structs[0] : Definitions.Classes[0];
+		const FString Module = FPaths::GetBaseFilename(First.ClassPath);
+		const FString Root = FPaths::ProjectSavedDir() / TEXT("UECling") / (TEXT("TypedActions-") + Module) / TEXT("typed-current");
+		FPaths::NormalizeDirectoryName(Generated);
+		if (!Module.IsEmpty() && FPaths::IsSamePath(FPaths::GetPath(Generated), Root))
+		{
+			const FString Define = TEXT("-D") + Module.ToUpper();
+			Next.ScriptHeaderArguments = {TEXT("-iquote"), Generated, Define + TEXT("_API="), Define + TEXT("_NON_ATTRIBUTED_API=")};
+		}
 	}
 	FScopeLock Lock(&EnvironmentLock);
 	ActiveEnvironment = MoveTemp(Next);
@@ -1226,7 +1242,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	if (!bCanonicalBlocked && Generation == Status.ActiveGeneration)
 	{
 		Reflection::Publish(FReflection(ActiveDefinitions));
-		PublishEnvironment(Result);
+		PublishEnvironment(Result, ActiveDefinitions);
 		SetStatus(TEXT("active"), TEXT("The current generation already matches the sources."));
 		return;
 	}
@@ -1568,7 +1584,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	ActivePropertyLayout = MoveTemp(PropertyLayout);
 	ActiveSchemaLayout = MoveTemp(SchemaLayout);
 	Status.ActiveGeneration = Generation;
-	PublishEnvironment(Result);
+	PublishEnvironment(Result, Definitions);
 	const bool bEntryChanged = bStructural || Status.Classes != Classes;
 	Status.Classes = MoveTemp(Classes);
 	Status.ClassPath = Status.Classes.IsEmpty() ? FString() : Status.Classes[0].ClassPath;
@@ -1811,6 +1827,7 @@ bool GetNotebookEnvironment(FNotebookEnvironment& Out, FString* OutPhase)
 	if (ActiveEnvironment.Identity.IsEmpty())
 	{
 		Out = {};
+		Out.ScriptHeaderArguments = ActiveEnvironment.ScriptHeaderArguments;
 		return false;
 	}
 	Out = ActiveEnvironment;
