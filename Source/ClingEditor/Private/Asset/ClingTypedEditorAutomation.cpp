@@ -3,6 +3,7 @@
 #include "Asset/ClingTypedScriptAsset.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "Asset/ClingTypedScriptFactory.h"
+#include "Asset/ClingTypedScriptSource.h"
 #include "ClingFileScriptWorkspace.h"
 #include "Editor.h"
 #include "Engine/World.h"
@@ -389,6 +390,8 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 {
 	bool bSawModulePreparation = false;
 	const bool bActor = FParse::Param(FCommandLine::Get(), TEXT("UEClingTestStarterActor"));
+	const bool bEditDuringBuild = FParse::Param(FCommandLine::Get(), TEXT("UEClingTestSaveDuringPcm"));
+	FString ReplacedJob;
 
 	bool Finish(FAutomationTestBase& Test)
 	{
@@ -434,8 +437,19 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 			{
 				if (auto* Editor = static_cast<FClingTypedScriptEditor*>(Editors->FindEditorForAsset(Asset.Get(), false)))
 				{
-					Test.AddInfo(Editor->GetSourcePane().BuildStatusText().ToString());
+					auto& Pane = Editor->GetSourcePane();
+					Test.AddInfo(Pane.BuildStatusText().ToString());
 					bSawModulePreparation = true;
+					if (bEditDuringBuild && Step == 1)
+					{
+						ReplacedJob = Status.JobId;
+						Pane.SelectSource(1);
+						Pane.SourceEditor->SetText(FText::FromString(Pane.Sources[1].Text.Mid(Pane.HiddenPrefix.Len()).Replace(
+							TEXT("Value + Delta;"), TEXT("Value + Delta + 5;"))));
+						if (!Test.TestTrue(TEXT("Save while the first header modules are compiling"),
+							Pane.HasSourceEdits() && Pane.SaveSourceEdits())) return Finish(Test);
+						Test.AddInfo(FString::Printf(TEXT("Saved a newer body during module preparation of %s"), *ReplacedJob));
+					}
 				}
 			}
 			return false;
@@ -468,7 +482,14 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 		else if (Step == 1)
 		{
 			Test.AddInfo(Editor->BuildStatusText().ToString());
-			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestColdModules")))
+			Test.TestEqual(TEXT("The first editor save published the script package"), ClingFileScripts::GetStartupPackage(),
+				FName(*(TEXT("/Script/") + FString(FApp::GetProjectName()) + TEXT("Scripts"))));
+			if (bEditDuringBuild)
+			{
+				Test.TestTrue(TEXT("Only the newer request published a class"), !ReplacedJob.IsEmpty() && ReplacedJob != Status.JobId);
+				Test.TestTrue(TEXT("The newer request reused the first build's UE modules"), Status.NewPcms == 0 && Status.CachedPcms > 0);
+			}
+			else if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestColdModules")))
 			{
 				Test.TestTrue(TEXT("Show the initial UE module build"), bSawModulePreparation && Status.NewPcms > 0);
 				Test.TestEqual(TEXT("No prior PCMs in a new workspace"), Status.CachedPcms, 0);
@@ -495,13 +516,13 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 			{
 				Receiver.Reset(NewObject<UObject>(GetTransientPackage(), Class));
 			}
-			if (!Test.TestNotNull(TEXT("Starter instance"), Receiver.Get()) || !CheckInstance(Test, 12))
+			if (!Test.TestNotNull(TEXT("Starter instance"), Receiver.Get()) || !CheckInstance(Test, bEditDuringBuild ? 17 : 12))
 			{
 				return Finish(Test);
 			}
 			Editor->SelectSource(1);
 			Editor->SourceEditor->SetText(FText::FromString(Editor->Sources[1].Text.Mid(Editor->HiddenPrefix.Len()).Replace(
-				TEXT("Value + Delta;"), TEXT("Value + Delta + 30;"))));
+				bEditDuringBuild ? TEXT("Value + Delta + 5;") : TEXT("Value + Delta;"), TEXT("Value + Delta + 30;"))));
 			if (!Test.TestTrue(TEXT("Save the edited method"), Editor->HasSourceEdits() && Editor->SaveSourceEdits()))
 			{
 				return Finish(Test);
@@ -513,7 +534,8 @@ struct FClingStarterProbe : FClingTypedEditorProbe
 			Test.TestTrue(TEXT("Body edit reuses UE modules"), Status.NewPcms == 0 && Status.CachedPcms > 0);
 			if (CheckInstance(Test, 42))
 			{
-				Test.AddInfo(TEXT("New draft created the first reflected class. Same receiver returned 12 and 42."));
+				Test.AddInfo(bEditDuringBuild ? TEXT("First call used the save made during preparation. Same receiver returned 17 and 42.") :
+					TEXT("New draft created the first reflected class. Same receiver returned 12 and 42."));
 				Test.AddInfo(bActor ? TEXT("Starter base AActor") : TEXT("Starter base UObject"));
 			}
 			return Finish(Test);
@@ -534,6 +556,96 @@ bool FClingStarterTest::RunTest(const FString&)
 		auto Probe = MakeShared<FClingStarterProbe>();
 		AddCommand(new FFunctionLatentCommand([this, Probe]() { return Probe->PollStarter(*this); }));
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingFirstUseTest, "UECling.FileScripts.FirstUse",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingFirstUseTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingFirstUse"))) return true;
+	const FString Folder = FPaths::ProjectDir() / TEXT("Scripts");
+	TArray<ClingTypedScriptAssets::FSource> Pair;
+	FText Error;
+	if (FPaths::DirectoryExists(Folder) || !ClingFileScripts::GetStartupPackage().IsNone() ||
+		!ClingFileScripts::GetStatus().Phase.IsEmpty() ||
+		!ClingTypedScriptAssets::MakeStarter(TEXT("FirstUse"), Pair, Error, false))
+	{
+		AddError(TEXT("Requires a fresh disposable project with no Scripts directory, profile or previous installation."));
+		return false;
+	}
+	const auto State = MakeShared<FClingStarterProbe>();
+	const bool bStagger = FParse::Param(FCommandLine::Get(), TEXT("ClingLooseFilesFirst"));
+	if (bStagger)
+	{
+		ClingFileScripts::RequestBuild();
+		if (!TestTrue(TEXT("Build Scripts before the first file does not create a project or job"),
+			!FPaths::DirectoryExists(Folder) && ClingFileScripts::GetStatus().JobId.IsEmpty() &&
+			ClingFileScripts::GetStatus().Phase == TEXT("waiting_for_sources"))) return false;
+	}
+	State->Path = FPaths::ProjectDir() / Pair[1].RelativePath;
+	State->Header = FPaths::ProjectDir() / Pair[0].RelativePath;
+	State->Original = Pair[1].Text;
+	State->OriginalHeader = Pair[0].Text;
+	const auto WriteNew = [](const FString& File, const FString& Text)
+	{
+		return FFileHelper::SaveStringToFile(Text, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
+			&IFileManager::Get(), FILEWRITE_NoReplaceExisting);
+	};
+	if (!TestTrue(TEXT("External save without an explicit build request"), IFileManager::Get().MakeDirectory(*Folder) &&
+		WriteNew(State->Path, State->Original) && (bStagger || WriteNew(State->Header, State->OriginalHeader)))) return false;
+	if (bStagger && !TestTrue(TEXT("Add a helper header first"), WriteNew(Folder / TEXT("Helper.h"),
+		TEXT("// #include \"Helper.generated.h\"\nstruct FHelper {};\n")))) return false;
+	const double Start = FPlatformTime::Seconds();
+	State->Step = bStagger ? 0 : 1;
+	AddCommand(new FFunctionLatentCommand([this, State, Start, WriteNew, Ticks = 0]() mutable
+	{
+		const double Elapsed = FPlatformTime::Seconds() - Start;
+		const auto Status = ClingFileScripts::GetStatus();
+		if (!State->Step)
+		{
+			if (!TestTrue(TEXT("Loose source files do not start the compiler"), Status.JobId.IsEmpty() &&
+				Status.Phase == TEXT("waiting_for_sources"))) return true;
+			if (Elapsed < 1.0) return false;
+			TArray<ClingTypedScriptAssets::FSource> Draft;
+			FText Notice;
+			TestTrue(TEXT("A helper header still allows a draft"),
+				ClingTypedScriptAssets::MakeStarter(TEXT("Another"), Draft, Notice, false));
+			if (!TestTrue(TEXT("Write first reflected header"), WriteNew(State->Header, State->OriginalHeader))) return true;
+			++State->Step;
+			return false;
+		}
+		if ((Elapsed > 8 && Status.JobId.IsEmpty()) || FPlatformTime::Seconds() > State->Deadline ||
+			Status.Phase.EndsWith(TEXT("failed")) || Status.Phase == TEXT("configuration_required") ||
+			Status.Phase == TEXT("restart_required"))
+		{
+			AddError(FString::Printf(TEXT("First external save step %d %s %s"), State->Step, *Status.Message, *Status.LogPath));
+			return true;
+		}
+		if (Status.Phase == TEXT("building")) ++Ticks;
+		if (Status.Phase != TEXT("active") || Status.JobId == State->LastJob) return false;
+		if (State->Step == 1)
+		{
+			const FString Package = TEXT("/Script/") + FString(FApp::GetProjectName()) + TEXT("Scripts");
+			TestEqual(TEXT("Late script package"), ClingFileScripts::GetStartupPackage(), FName(*Package));
+			TestTrue(TEXT("Editor kept ticking during the first build"), Ticks > 1);
+			UClass* Class = FindObjectSafe<UClass>(nullptr, *(Package + TEXT(".ScriptFirstUse")));
+			if (!TestNotNull(TEXT("New type in the same Editor"), Class)) return true;
+			State->Receiver.Reset(NewObject<UObject>(GetTransientPackage(), Class));
+			if (!State->CheckInstance(*this, 12)) return true;
+			AddInfo(FString::Printf(TEXT("First external save returned 12, %.3f s, %d Editor polls during build"), Elapsed, Ticks));
+			FString Body;
+			if (!TestTrue(TEXT("External method edit"), FFileHelper::LoadFileToString(Body, *State->Path) &&
+				Body == State->Original && FFileHelper::SaveStringToFile(
+					Body.Replace(TEXT("Value + Delta;"), TEXT("Value + Delta + 30;")), *State->Path))) return true;
+			State->LastJob = Status.JobId;
+			++State->Step;
+			return false;
+		}
+		if (State->CheckInstance(*this, 42)) AddInfo(TEXT("The original object returned 42 after the external edit."));
+		return true;
+	}));
 	return true;
 }
 

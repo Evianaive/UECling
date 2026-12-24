@@ -1,6 +1,8 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptReflection.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 
 FString ClingFileScripts::GetProfilePath()
@@ -8,6 +10,30 @@ FString ClingFileScripts::GetProfilePath()
 	const FString Manual = FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
 	return FPaths::FileExists(Manual) ? Manual : FPaths::ConvertRelativePathToFull(
 		FPaths::ProjectSavedDir() / TEXT("UECling/FileScripts/UEClingTypedScripts.json"));
+}
+
+// Match the managed profile's entry point (CreateTypedProfile._reflected_headers).
+// A helper .cpp or a .h without its own generated include cannot start a package.
+bool ClingFileScripts::ReadScriptHeader(const FString& File, FString& Text)
+{
+	if (!File.EndsWith(TEXT(".h")) || File.EndsWith(TEXT(".generated.h"))) return false;
+	const FString Generated = FPaths::GetBaseFilename(File) + TEXT(".generated.h");
+	if (!FFileHelper::LoadFileToString(Text, *File) || !Text.Contains(Generated)) return false;
+	const TCHAR* Cursor = *Text;
+	FString Line;
+	while (FParse::Line(&Cursor, Line))
+	{
+		Line.TrimStartInline();
+		if (!Line.RemoveFromStart(TEXT("#"))) continue;
+		Line.TrimStartInline();
+		if (!Line.RemoveFromStart(TEXT("include"), ESearchCase::CaseSensitive)) continue;
+		Line.TrimStartInline();
+		if (Line.StartsWith(TEXT("\"") + Generated + TEXT("\""))) return true;
+		FString Name;
+		if (Line.RemoveFromStart(TEXT("<")) && Line.Split(TEXT(">"), &Name, nullptr) &&
+			Name.TrimStartAndEnd().Equals(Generated, ESearchCase::IgnoreCase)) return true;
+	}
+	return false;
 }
 
 ClingFileScripts::FSourceChanged& ClingFileScripts::OnSourceChanged()
@@ -71,10 +97,8 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "HAL/PlatformTime.h"
 #include "IDirectoryWatcher.h"
 #include "Interfaces/IPluginManager.h"
-#include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/CommandLine.h"
-#include "Misc/Parse.h"
 #include "Misc/ScopeLock.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Modules/ModuleManager.h"
@@ -205,6 +229,7 @@ void PublishEnvironment(const FJsonObject& Result)
 	ActiveEnvironment = MoveTemp(Next);
 }
 TArray<FWatch> Watches;
+bool bAwaitingFirstHeader = false;
 TOptional<FJob> Job;
 TOptional<FDeferredAdoption> DeferredAdoption;
 FTSTicker::FDelegateHandle Ticker;
@@ -345,6 +370,9 @@ bool Tick(float);
 
 void QueueBuild(bool bExplicit = false)
 {
+	// The first save can happen well after startup, from either the editor or an IDE.
+	if (StartupPackage.IsNone()) StartupPackage = Startup::PackageName();
+	bAwaitingFirstHeader = false;
 	DeferredAdoption.Reset();
 	++RequestedSerial;
 	const double Now = FPlatformTime::Seconds();
@@ -360,7 +388,8 @@ void QueueBuild(bool bExplicit = false)
 		NextBuildPoll = 0;
 		Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&Tick));
 	}
-	SetStatus(TEXT("queued"), TEXT("Script changes queued."));
+	SetStatus(TEXT("queued"), Job ? TEXT("New changes queued. The current build will finish without being applied.") :
+		TEXT("Script changes queued."));
 }
 
 bool MatchesPublishedSave(const FString& File)
@@ -372,6 +401,19 @@ bool MatchesPublishedSave(const FString& File)
 	const TArray<uint8>* Written = Job->Published.Find(FPaths::ConvertRelativePathToFull(File));
 	TArray<uint8> Current;
 	return Written && FFileHelper::LoadFileToArray(Current, *File) && Current == *Written;
+}
+
+bool IsScriptHeader(const FString& File)
+{
+	FString Text;
+	return ReadScriptHeader(File, Text);
+}
+
+bool HasScriptHeader(const FString& Directory)
+{
+	TArray<FString> Headers;
+	IFileManager::Get().FindFilesRecursive(Headers, *Directory, TEXT("*.h"), true, false);
+	return Headers.ContainsByPredicate(&IsScriptHeader);
 }
 
 void OnFilesChanged(const TArray<FFileChangeData>& Changes)
@@ -389,11 +431,14 @@ void OnFilesChanged(const TArray<FFileChangeData>& Changes)
 	if (Files.Num())
 	{
 		bool bAllPublished = true;
+		bool bCanBuild = !bAwaitingFirstHeader;
 		for (const FString& File : Files)
 		{
 			OnSourceChanged().Broadcast(File);
+			bCanBuild = bCanBuild || IsScriptHeader(File);
 			bAllPublished = bAllPublished && MatchesPublishedSave(File);
 		}
+		if (!bCanBuild) return;
 		if (!bAllPublished)
 		{
 			QueueBuild();
@@ -455,6 +500,46 @@ void WatchProfile(const FProfile& Profile)
 		{
 			UE_LOG(LogCling, Warning, TEXT("file_script cannot watch %s. Use Build Scripts to retry."), *Root);
 		}
+	}
+}
+
+// Do not create a Scripts directory or poll the file system for an unused plugin.
+// Once the directory exists, subscribe before checking for files already written
+// in the same IDE save or copied in with the directory.
+bool WatchScriptFolder(const FString& Folder)
+{
+	if (!FPaths::DirectoryExists(Folder)) return false;
+	FProfile Profile;
+	Profile.Roots.Add(Folder);
+	WatchProfile(Profile);
+	return HasScriptHeader(Folder);
+}
+
+void WatchForFirstFolder(const FString& Folder)
+{
+	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	FDirectoryWatcherModule* Module = FModuleManager::LoadModulePtr<FDirectoryWatcherModule>(TEXT("DirectoryWatcher"));
+	IDirectoryWatcher* Watcher = Module ? Module->Get() : nullptr;
+	FDelegateHandle Handle;
+	const auto Changed = IDirectoryWatcher::FDirectoryChanged::CreateLambda([Folder](const TArray<FFileChangeData>& Changes)
+	{
+		for (const FFileChangeData& Change : Changes)
+		{
+			if (FPaths::IsSamePath(Change.Filename, Folder))
+			{
+				if (WatchScriptFolder(Folder)) QueueBuild();
+				break;
+			}
+		}
+	});
+	if (Watcher && Watcher->RegisterDirectoryChangedCallback_Handle(Project, Changed, Handle,
+		IDirectoryWatcher::WatchOptions::IncludeDirectoryChanges | IDirectoryWatcher::WatchOptions::IgnoreChangesInSubtree))
+	{
+		Watches.Add({Project, Handle});
+	}
+	else
+	{
+		UE_LOG(LogCling, Warning, TEXT("file_script cannot watch for %s. Use Build Scripts after creating it."), *Folder);
 	}
 }
 
@@ -1419,6 +1504,7 @@ void FinishBuild(FJob& Finished, const FString& Text)
 {
 	if (Finished.Serial != RequestedSerial)
 	{
+		UE_LOG(LogCling, Log, TEXT("file_script superseded=%s"), *Finished.Id);
 		return;
 	}
 	const FString Directory = FPaths::GetPath(Finished.ResultPath);
@@ -1640,6 +1726,16 @@ void RequestSavedBuild(TMap<FString, TArray<uint8>> Published)
 	FString Error;
 	if (ReadProfile(Profile, Error))
 	{
+		// Build Scripts is also available before any draft has been saved.
+		// Keep the project-root subscription intact until the directory exists.
+		if (bAwaitingFirstHeader && Profile.Text.IsEmpty() && !HasScriptHeader(ProjectPath(TEXT("Scripts"))))
+		{
+			if (StartupPackage.IsNone())
+			{
+				SetStatus(TEXT("waiting_for_sources"), TEXT("Save a UObject or Actor draft, or add a reflected header under Scripts to start building."));
+			}
+			return;
+		}
 		WatchProfile(Profile);
 		const bool bSubmitNow = !Published.IsEmpty() && !Job && StartedSerial == RequestedSerial &&
 			!ClingSavedScriptCompiler::HasBuildWork() && Service.CanReuse(FindPython(Profile.Python), BuildDriver(), UseFastDebugInfo());
@@ -1741,17 +1837,14 @@ void StartWatching()
 		return;
 	}
 	const FString Folder = ProjectPath(TEXT("Scripts"));
-	const bool bHasFolder = FPaths::DirectoryExists(Folder);
-	TArray<FString> Headers;
-	if (bHasFolder) IFileManager::Get().FindFilesRecursive(Headers, *Folder, TEXT("*.h"), true, false);
-	for (const FString& File : Headers)
+	bAwaitingFirstHeader = true;
+	if (!FPaths::DirectoryExists(Folder)) WatchForFirstFolder(Folder);
+	// Check again after subscribing to close the directory-creation race.
+	if (WatchScriptFolder(Folder))
 	{
-		FString Text;
-		if (FFileHelper::LoadFileToString(Text, *File) && Text.Contains(FPaths::GetBaseFilename(File) + TEXT(".generated.h\"")))
-		{
-			StartFileScripts();
-			return;
-		}
+		bAwaitingFirstHeader = false;
+		StartFileScripts();
+		return;
 	}
 	// Do not resurrect removed scripts. A previously built project can
 	// still have serialized imports if a source checkout is incomplete.
@@ -1760,15 +1853,11 @@ void StartWatching()
 		StartupPackage = Startup::PackageName();
 		SetStatus(TEXT("configuration_required"), TEXT("No reflected script headers were found. Restore the script sources before opening dependent assets."));
 	}
-	// An empty Scripts folder is valid before the first asset is saved.
-	if (!bHasFolder) return;
-	FProfile Profile;
-	Profile.Roots.Add(Folder);
-	WatchProfile(Profile);
 }
 
 void StopWatching()
 {
+	bAwaitingFirstHeader = false;
 	StartupPackage = NAME_None;
 	ClearWatches();
 	DeferredAdoption.Reset();

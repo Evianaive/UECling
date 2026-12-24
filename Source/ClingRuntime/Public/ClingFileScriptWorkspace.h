@@ -12,6 +12,8 @@ class UScriptStruct;
 namespace ClingFileScripts
 {
 CLINGRUNTIME_API FString GetProfilePath();
+/** Read a managed entry header with its own generated include. */
+CLINGRUNTIME_API bool ReadScriptHeader(const FString& File, FString& Text);
 struct FSourceClass
 {
 	FString ClassPath;

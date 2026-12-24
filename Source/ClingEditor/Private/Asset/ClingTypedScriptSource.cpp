@@ -241,9 +241,13 @@ bool MakeStarter(const FString& AssetName, TArray<FSource>& OutSources, FText& O
 	const FString Folder = FPaths::ProjectDir() / TEXT("Scripts");
 	TArray<FString> Existing;
 	IFileManager::Get().FindFilesRecursive(Existing, *Folder, TEXT("*.h"), true, false);
-	if (!Existing.IsEmpty())
+	if (Existing.ContainsByPredicate([](const FString& File)
 	{
-		OutError = LOCTEXT("ExistingScript", "This project already has headers in Scripts. Select the reflected header and its implementation in Details.");
+		FString Text;
+		return ClingFileScripts::ReadScriptHeader(File, Text);
+	}))
+	{
+		OutError = LOCTEXT("ExistingScript", "This project already has reflected headers in Scripts. Select the header and its implementation in Details.");
 		return false;
 	}
 	FString Stem = TEXT("Script");

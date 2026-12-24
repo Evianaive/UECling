@@ -29,7 +29,7 @@ void UseProjectSources(UClingTypedScriptAsset& Asset)
 			FString Text;
 			FString Relative;
 			if (ClingTypedScriptAssets::MakeProjectRelativeSourcePath(File, Folder, Relative) &&
-				FFileHelper::LoadFileToString(Text, *File) && Text.Contains(FPaths::GetBaseFilename(File) + TEXT(".generated.h\"")))
+				ClingFileScripts::ReadScriptHeader(File, Text))
 			{
 				// Match the automatic compiler's preference. A wholly inline
 				// script or a struct definition has no implementation tab.

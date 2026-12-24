@@ -341,7 +341,7 @@ TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
 					const auto Status = ClingFileScripts::GetStatus();
 					if (Status.Phase == TEXT("building") && Status.BuildStage == TEXT("pcm"))
 					{
-						return LOCTEXT("PrepareModulesHint", "The first build for these UE headers and settings can take a while. Later edits can reuse the compiled modules, even after restarting the editor.");
+						return LOCTEXT("PrepareModulesHint", "You can keep editing and saving while UE header modules compile in the background. Only the latest build will be applied. Later edits can reuse these modules, even after restarting the editor.");
 					}
 					return FText::FromString(Status.Message + TEXT("\n") + Status.Affected + TEXT("\n") + Status.LogPath);
 				})
@@ -559,8 +559,7 @@ void FClingScriptSourcePane::ReloadSources()
 			if (!Header.EndsWith(TEXT(".h"))) continue;
 			FString Relative, Text;
 			if (!ClingTypedScriptAssets::MakeProjectRelativeSourcePath(Header, Directory, Relative)
-				|| FindSource(Relative) != INDEX_NONE || !FFileHelper::LoadFileToString(Text, *Header)
-				|| !Text.Contains(FPaths::GetBaseFilename(Header) + TEXT(".generated.h\""))) continue;
+				|| FindSource(Relative) != INDEX_NONE || !ClingFileScripts::ReadScriptHeader(Header, Text)) continue;
 			AddSource(Relative, TEXT("h"));
 			if (FPaths::FileExists(FPaths::ChangeExtension(Header, TEXT("cpp"))))
 			{
@@ -1089,7 +1088,7 @@ FText FClingScriptSourcePane::BuildStatusText() const
 	{
 		if (Status.BuildStage == TEXT("pcm"))
 		{
-			return FText::Format(LOCTEXT("BuildPreparingModules", "Preparing UE header modules   ·   {0} ms"),
+			return FText::Format(LOCTEXT("BuildPreparingModules", "Preparing UE header modules in background   ·   {0} ms"),
 				FMath::RoundToInt(Status.ElapsedMs));
 		}
 		return FText::Format(LOCTEXT("BuildRunning", "Building   ·   {0}   ·   {1} ms"),
