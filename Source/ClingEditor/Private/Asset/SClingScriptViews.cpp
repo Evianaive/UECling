@@ -172,7 +172,7 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 			})]
 		]
 		+ SVerticalBox::Slot().FillHeight(1).Padding(0, 2)
-		[SAssignNew(Content, SBox)]
+		[MakeEditorArea()]
 		+ SVerticalBox::Slot().AutoHeight()
 		[MakeAssistPanel()]
 		+ SVerticalBox::Slot().AutoHeight()

@@ -25,7 +25,7 @@
 
 准备能正常构建的 C++ 工程。可在 UE 的插件窗口查看版本。
 
-- **2026.12.24.3-dev** 是本集成分支。含 clice 与内置补全自动切换、Script API、自动补头及结构体直接入口。使用配套开发包，或检出本分支，将[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。这版继续使用同一套 LLVM 工具。
+- **2026.12.25-dev** 是本集成分支。输入时在光标旁显示候选，按 **Tab** 插入。直接按 **Enter** 仍然换行，主动选择候选后可用 **Enter** 接受。使用配套开发包，或检出本分支，将[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。这版继续使用同一套 LLVM 工具。
 - **2026.12.24.1** 的 `UECling-UE5.9-Win64.zip` 自带该版源码和工具。结构体从 **Data Asset** 创建，Script Blueprint 中还没有 **Script API** 按钮。
 
 自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
@@ -98,7 +98,9 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | --- | --- | --- |
 | 仅 UECling 或加 `-UEClingBasicEditor` | 内置编辑器 | 内置编辑器 |
 | UECppEditor 0.2.0，仅提供 `Hosted.v1` | SCppEditor | 内置编辑器 |
-| UECppEditor 0.3.0-dev，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
+| [UECppEditor 0.3.1-dev](https://github.com/Evianaive/UECppEditor/tree/experiment/uecling-code-view)，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
+
+增强编辑器里的补全交互由 UECppEditor 提供。已经装了 0.3.0-dev 的工程也要更新该插件才能获得新版参数提示和按键行为。只装 UECling 也可以使用内置的光标旁提示。
 
 嵌入编辑时只将可见文本写回资产。`Ctrl+S` 仍由资产工具包处理。函数前后的内容只供语言服务分析。跨出可见范围的补全修改会整次拒绝。Notebook 中已锁定的 Cell 保持只读，独立执行的 Cell 不继承前序代码。UE 的 Output Log 命令栏使用引擎提供的单行输入控件。
 
@@ -108,7 +110,9 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 & .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
 ```
 
-安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。装好 clice 后，按 `Ctrl+Space` 请求补全、`F12` 跳转定义。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。[独立插件](https://github.com/Evianaive/UECppEditor) 和[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。此说明仅涵盖该接口及独立插件。
+安装并启用兼容版本后，重启即可切换，无需为此重编本版 UECling。没有 clice 时仍可使用行号和增强高亮。装好 clice 后，按 `Ctrl+Space` 请求补全、`F12` 跳转定义。显式禁用插件或使用 `-UEClingBasicEditor` 可回到内置编辑器。
+
+[独立插件](https://github.com/Evianaive/UECppEditor)、[共享接口](Source/ClingEditor/Private/Asset/ClingCppEditorHost.h) 和[补全浮窗组件](Source/ClingEditor/Private/Asset/ClingCompletionPopup.h) 采用 [Apache-2.0](Licenses/UECppEditor/LICENSE)，[版权声明](Licenses/UECppEditor/NOTICE) 随附。浮窗头文件与 UECppEditor 的 `CppCompletionPopup.h` 保持一致，两边都可以单独构建。
 
 文件脚本继续使用 `Saved/UECling/FileScripts/compile_commands.json` 和自己的多文件草稿。文件编译后会更新这份数据库。资产代码在首次获得焦点或查询时使用项目的 UECling 模块导出、全局宏和头文件目录，不必先编译文件脚本。生成的分析配置在 `Saved/UECling/EditorDocuments`，其中的 `UEClingEnvironment.h` 仅包含公共编译环境。虚拟文档的正文通过 LSP 发送，不生成供编译的脚本文件。更换 UE 或更新原生模块导出后重启编辑器，便可重建分析配置。
 

@@ -355,20 +355,79 @@ static void ReadPlainMembers(const FString& Path, const FString& Owner, const FS
 	}
 }
 
+// The lexer already removed comments and literals. Count only commas in
+// the innermost unclosed call, not commas in a completed nested expression.
+static int32 FindOpenCall(const TArray<FString>& Words, int32& Argument)
+{
+	int32 Depth = 0;
+	for (int32 I = Words.Num() - 1; I > 0; --I)
+	{
+		const FString& Token = Words[I];
+		if (Token == TEXT(")") || Token == TEXT("]") || Token == TEXT("}")) ++Depth;
+		else if (Token == TEXT("(") || Token == TEXT("[") || Token == TEXT("{"))
+		{
+			if (Depth) --Depth;
+			else return Token == TEXT("(") && ClingScriptMethodEditor::IsMemberName(Words[I-1]) ? I : INDEX_NONE;
+		}
+		else if (!Depth && Token == TEXT(";")) break;
+		else if (!Depth && Token == TEXT(",")) ++Argument;
+	}
+	return INDEX_NONE;
+}
+
+static void MarkArgument(FClingScriptSuggestion& Item, int32 Argument)
+{
+	const auto& Text = Item.Symbol.Declaration;
+	int32 Begin = Text.Find(TEXT("("));
+	if (Begin == INDEX_NONE) return;
+	int32 Depth = 0;
+	for (int32 I = ++Begin; I < Text.Len(); ++I)
+	{
+		const TCHAR C = Text[I];
+		if (!Depth && (C == ',' || C == ')'))
+		{
+			if (Argument == 0)
+			{
+				while (Begin < I && FChar::IsWhitespace(Text[Begin])) ++Begin;
+				Item.ArgStart = Begin;
+				Item.ArgEnd = I;
+				return;
+			}
+			if (C == ')') return;
+			--Argument;
+			Begin = I + 1;
+		}
+		else if (C == '<' || C == '(' || C == '[' || C == '{') ++Depth;
+		else if (Depth && (C == '>' || C == ')' || C == ']' || C == '}')) --Depth;
+	}
+}
+
 // Match a simple, explicitly typed receiver. More complex C++ expressions
 // (auto, calls returning objects, casts, subscripts, templates) belong to clice.
 TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FString& BeforeCaret, const FString& Document,
 	const FClingScriptDocument& Local, bool bBrowse, const FString& Filter)
 {
-	using EKind = FClingScriptSymbol::EKind;
-	TArray<TSharedPtr<FClingScriptSuggestion>> Matches;
 	TArray<FString> Words;
 	const bool bCode = ClingTypedScriptAssets::TokensBeforeCaret(BeforeCaret, Words);
-	if (!bCode && !bBrowse) return Matches;
+	if (!bCode && !bBrowse) return {};
+	int32 Argument = 0;
+	const int32 Call = bBrowse ? INDEX_NONE : FindOpenCall(Words, Argument);
+	// Always prefer a specific inner completion over an outer argument hint.
+	auto Results = MatchTokens(Words, BeforeCaret, Document, Local, bBrowse, Filter, bCode, INDEX_NONE);
+	if (!Results.IsEmpty() || Call == INDEX_NONE || Call > Words.Num()) return Results;
+	Words.SetNum(Call);
+	return MatchTokens(Words, BeforeCaret, Document, Local, false, Filter, true, Argument);
+}
+
+TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArray<FString>& Words,
+	const FString& BeforeCaret, const FString& Document, const FClingScriptDocument& Local, bool bBrowse,
+	const FString& Filter, bool bCode, int32 Argument)
+{
+	using EKind = FClingScriptSymbol::EKind;
+	TArray<TSharedPtr<FClingScriptSuggestion>> Matches;
 	const auto Included = ClingTypedScriptAssets::ReadIncludes(Document).Paths;
 	const auto IsName = [](const FString& Word) { return !Word.IsEmpty() && (FChar::IsAlpha(Word[0]) || Word[0] == '_'); };
-	const bool bCall = !bBrowse && Words.Num() >= 2 && Words.Last() == TEXT("(") && IsName(Words.Last(1));
-	if (bCall) Words.Pop();
+	const bool bCall = Argument != INDEX_NONE;
 	FString Prefix;
 	if (bCode && Words.Num() && IsName(Words.Last()) && (bCall || BeforeCaret.EndsWith(Words.Last(), ESearchCase::CaseSensitive)))
 		Prefix = Words.Pop();
@@ -378,7 +437,7 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FS
 		Access = Words.Pop();
 		Target = Words.Pop();
 	}
-	if (!bBrowse && Access.IsEmpty() && Prefix.Len() < 2) return Matches;
+	if (!bBrowse && !bCall && Access.IsEmpty() && Prefix.Len() < 2) return Matches;
 
 	// Drop tokens belonging to previous functions. A member declaration and the
 	// function form both build their own context, including pending parameters.
@@ -463,7 +522,11 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FS
 		if (!Insert.IsEmpty() && Entry.IsCall()) Insert += TEXT("()");
 		Result->Replace = Prefix;
 		Result->bInsideCall = bCall;
-		if (bCall) Insert.Reset();
+		if (bCall)
+		{
+			Insert.Reset();
+			MarkArgument(*Result, Argument);
+		}
 		if (Result->Hint.IsEmpty()) Result->Hint = Entry.Header;
 		Matches.Add(MoveTemp(Result));
 	};

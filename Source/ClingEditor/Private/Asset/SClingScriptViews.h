@@ -61,6 +61,9 @@ private:
 	void OnFormBodyChanged(const FText& Text);
 	using FSuggestion = TSharedPtr<FClingScriptSuggestion>;
 	TSharedRef<SWidget> MakeAssistPanel();
+	TSharedRef<SWidget> MakeEditorArea();
+	FMargin GetSuggestionPlacement() const;
+	TSharedRef<ITableRow> MakeCompletionRow(FSuggestion Item, const TSharedRef<STableViewBase>& Owner);
 	TSharedRef<ITableRow> MakeSuggestionRow(FSuggestion Item, const TSharedRef<STableViewBase>& Owner);
 	FReply ToggleBrowser();
 	FReply FixIncludes();
@@ -78,6 +81,10 @@ private:
 	FClingScriptCatalog Catalog;
 	TArray<FSuggestion> Suggestions;
 	TSharedPtr<SListView<FSuggestion>> SuggestionList;
+	TSharedPtr<SListView<FSuggestion>> BrowserList;
+	TSharedPtr<class SOverlay> EditorOverlay;
+	TSharedPtr<SBox> CallHint;
+	TSharedPtr<SBox> CandidatePopup;
 	TSharedPtr<SSearchBox> SymbolSearch;
 	FString AssistedIncludes;
 	FString PreviousFormBody;
@@ -88,6 +95,7 @@ private:
 	bool bBrowser = false;
 	bool bManualPick = false;
 	bool bAssistQueued = false;
+	bool bDismissQueuedPopup = false;
 	bool bHadClice = false;
 	bool bAutoInclude = true;
 	void UpdateSearch(const FText& Text);

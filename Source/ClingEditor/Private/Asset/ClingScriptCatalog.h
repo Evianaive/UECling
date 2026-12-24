@@ -30,6 +30,8 @@ struct FClingScriptSuggestion
 	FString Replace;
 	FString Hint;
 	bool bInsideCall = false;
+	int32 ArgStart = INDEX_NONE;
+	int32 ArgEnd = INDEX_NONE;
 };
 
 class FClingScriptCatalog
@@ -45,6 +47,8 @@ public:
 	TArray<TSharedPtr<FClingScriptSuggestion>> Suggest(const FString& BeforeCaret, const FString& Document,
 		const FClingScriptDocument& Local, bool bBrowse, const FString& Filter);
 private:
+	TArray<TSharedPtr<FClingScriptSuggestion>> MatchTokens(TArray<FString>& Words, const FString& BeforeCaret,
+		const FString& Document, const FClingScriptDocument& Local, bool bBrowse, const FString& Filter, bool bCode, int32 Argument);
 	TArray<FClingScriptSymbol> Symbols;
 	TMap<FString, TArray<FClingScriptSymbol>> PlainMembers;
 	TMultiMap<FString, FString> Headers;

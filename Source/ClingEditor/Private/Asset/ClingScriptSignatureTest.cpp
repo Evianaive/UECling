@@ -10,6 +10,7 @@
 #include "Asset/SClingMethodForm.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "SlateWidgets/ClingCodeEditor.h"
+#include "Input/HittestGrid.h"
 #include "Widgets/Input/SSearchBox.h"
 #include "SGraphActionMenu.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -914,6 +915,13 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 	if (!TestEqual(TEXT("Completion replaces only the prefix"), Body->GetText().ToString(), Line + TEXT("CalculateDamage()"))) return false;
 	View->RefreshSuggestions();
 	if (!TestTrue(TEXT("Argument hint stays visible"), View->Suggestions.Num() == 1 && View->Suggestions[0]->bInsideCall)) return false;
+	const auto& Hint = *View->Suggestions[0];
+	if (!TestTrue(TEXT("Argument hint marks the parameter, not the method or return type"),
+		Hint.ArgStart > 0 && Hint.Symbol.Declaration.Mid(Hint.ArgStart, Hint.ArgEnd - Hint.ArgStart) == TEXT("int32 Bonus"))) return false;
+	const auto Nested = View->Catalog.Suggest(TEXT("this->Attack(FindWeapon(1, 2), "), View->Doc.Text, View->Doc, false, FString());
+	if (!TestTrue(TEXT("A comma inside a nested call does not advance the outer argument"),
+		Nested.Num() == 1 && Nested[0]->bInsideCall && Nested[0]->ArgStart > 0 &&
+		Nested[0]->Symbol.Declaration.Mid(Nested[0]->ArgStart, Nested[0]->ArgEnd - Nested[0]->ArgStart) == TEXT("int32 Bonus"))) return false;
 	Body->GetTextWidget()->InsertTextAtCursor(FString(TEXT("Bonus")));
 	Body->GoTo(FTextLocation(0, Body->GetText().ToString().Len()));
 	Body->GetTextWidget()->InsertTextAtCursor(FString(TEXT(";")));
@@ -1006,15 +1014,20 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptInputTest, "UECling.ScriptBlueprint.SlateCompletion",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// Look only inside the actual hosted editor, never the UECling suggestion list.
-static bool HasCompletionLabel(const TSharedRef<SWidget>& Node, const FString& Label)
+// Scope to the hosted editor when asserting ownership, or to the entire view
+// when exercising the same key sequence with both providers.
+static bool HasCompletionLabel(const TSharedRef<SWidget>& Node, const FString& Label, TSharedPtr<SWidget>* Found = nullptr)
 {
 	if (!Node->GetVisibility().IsVisible()) return false;
 	if (Node->GetType() == TEXT("STextBlock") &&
-		StaticCastSharedRef<STextBlock>(Node)->GetText().ToString() == Label) return true;
+		StaticCastSharedRef<STextBlock>(Node)->GetText().ToString() == Label)
+	{
+		if (Found) *Found = Node;
+		return true;
+	}
 	if (auto* Children = Node->GetChildren())
 		for (int32 I = 0; I < Children->Num(); ++I)
-			if (HasCompletionLabel(Children->GetChildAt(I), Label)) return true;
+			if (HasCompletionLabel(Children->GetChildAt(I), Label, Found)) return true;
 	return false;
 }
 
@@ -1039,6 +1052,126 @@ bool FClingScriptInputTest::RunTest(const FString&)
 	View->Code->SetText(FText::FromString(Text));
 	View->Code->GoTo(FTextLocation(9, 14));
 	const auto Input = View->Code->GetTextWidget();
+	const auto CheckEditing = [this, View, Window](int32& Step, bool bClice)
+	{
+		auto& Slate = FSlateApplication::Get();
+		const auto Body = View->Code;
+		const auto Key = [&](FKey K, bool Ctrl = false)
+		{
+			FKeyEvent Event(K, FModifierKeysState(false, false, Ctrl, false, false, false, false, false, false), 0, false, 0, 0);
+			Slate.ProcessKeyDownEvent(Event);
+			Slate.ProcessKeyUpEvent(Event);
+		};
+		const auto At = [](const FString& Line) { return FTextLocation(1, Line.Len()); };
+		const auto ReadBody = [&] { return Body->GetText().ToString().Replace(TEXT("\r\n"), TEXT("\n")); };
+		const FString Decl = TEXT("FScoreLedger Ledger;\n");
+		const FString Prefix = TEXT("return Ledger.Cr");
+		const FString Existing = Decl + TEXT("return Ledger.Credit(7);");
+		if (Step == 6)
+		{
+			if (!TestTrue(FString::Printf(TEXT("Accepting a method places the caret inside its argument list (row %d, col %d)"),
+				Body->GetCursorLocation().GetLineIndex(), Body->GetCursorLocation().GetOffset()),
+				Body->GetCursorLocation() == At(TEXT("return Ledger.Credit(")))) return true;
+			if (!HasCompletionLabel(View, TEXT("int32 Points")) && !HasCompletionLabel(View, TEXT("int Points"))) return false;
+			FString Folder;
+			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Folder))
+				TestTrue(TEXT("Active argument screenshot"), ClingViewTest::Capture(View, Folder,
+					bClice ? TEXT("CliceArgs.png") : TEXT("BuiltInArgs.png")));
+			Key(EKeys::Escape);
+			Step = 61;
+			return false;
+		}
+		if (Step == 61)
+		{
+			// Slate resolves visibility attributes during the next prepass.
+			TestTrue(TEXT("Escape only closes the hint"), !HasCompletionLabel(View, TEXT("int32 Points")) &&
+				!HasCompletionLabel(View, TEXT("int Points")) && Body->GetCursorLocation() == At(TEXT("return Ledger.Credit(")));
+			Body->SetText(FText::FromString(Existing));
+			Body->GoTo(At(Prefix));
+			Key(EKeys::SpaceBar, true);
+			Step = 7;
+			return false;
+		}
+		else if (Step == 7)
+		{
+			if (!HasCompletionLabel(View, TEXT("Credit"))) return false;
+			Key(EKeys::Enter);
+			if (!TestTrue(TEXT("Manual Enter preserves the rest of the call and its existing arguments"),
+				ReadBody() == Existing && Body->GetCursorLocation() == At(TEXT("return Ledger.Credit")))) return true;
+			Body->SetText(FText::FromString(Decl + Prefix));
+			Body->GoTo(At(Prefix));
+			Slate.ProcessKeyCharEvent(FCharacterEvent('e', FModifierKeysState(), 0, false));
+		}
+		else if (Step == 8)
+		{
+			if (!HasCompletionLabel(View, TEXT("Credit"))) return false;
+			Key(EKeys::Enter);
+			if (!TestTrue(TEXT("Automatic completion does not steal a newline in ") + ReadBody().Replace(TEXT("\n"), TEXT("\\n")),
+				ReadBody().StartsWith(Decl + Prefix + TEXT("e\n")) && !ReadBody().Contains(TEXT("Credit")))) return true;
+			Body->SetText(FText::FromString(Decl + Prefix));
+			Body->GoTo(At(Prefix));
+			Slate.ProcessKeyCharEvent(FCharacterEvent('e', FModifierKeysState(), 0, false));
+		}
+		else if (Step == 9)
+		{
+			if (!HasCompletionLabel(View, TEXT("Credit"))) return false;
+			Key(EKeys::Down);
+			Key(EKeys::Enter);
+			TestTrue(TEXT("A deliberate selection enables Enter"), ReadBody() == Decl + TEXT("return Ledger.Credit()"));
+			Key(EKeys::Escape);
+			Body->SetText(FText::FromString(Decl + Prefix));
+			Body->GoTo(At(Prefix));
+			Key(EKeys::SpaceBar, true);
+		}
+		else if (Step == 10)
+		{
+			TSharedPtr<SWidget> Label;
+			if (!HasCompletionLabel(View, TEXT("Credit"), &Label)) return false;
+			const auto& Rect = Label->GetCachedGeometry();
+			if (Rect.GetLocalSize().X <= 0) return false;
+			// Route the events entirely within this test window. Never move the OS pointer.
+			const FVector2D Center = Rect.LocalToAbsolute(Rect.GetLocalSize() * .5f);
+			// Pointer routing needs an entry for every virtual cursor. A plain
+			// widget path generated for keyboard navigation has no such entries.
+			auto Hit = Window->GetHittestGrid().GetBubblePath(Center, 0.f, false, 0);
+			if (!TestTrue(TEXT("Hit testing at the label reaches the candidate button"), !Hit.IsEmpty() &&
+				Hit[0].Widget == Window && Hit.ContainsByPredicate([](const FWidgetAndPointer& W)
+				{ return W.Widget->GetType() == TEXT("SButton"); }))) return true;
+			const FWidgetPath Widgets(Hit);
+			const TSet<FKey> None, Held{ EKeys::LeftMouseButton };
+			Slate.RoutePointerMoveEvent(Widgets, FPointerEvent(0, Center, Center, None, EKeys::Invalid, 0, FModifierKeysState()), true);
+			Slate.RoutePointerDownEvent(Widgets, FPointerEvent(0, Center, Center, Held, EKeys::LeftMouseButton, 0, FModifierKeysState()));
+			Slate.RoutePointerUpEvent(Widgets, FPointerEvent(0, Center, Center, None, EKeys::LeftMouseButton, 0, FModifierKeysState()));
+			if (!TestTrue(FString::Printf(TEXT("Click inserts once and retains focus (focused %d, caret %d, text %s)"),
+				Body->GetTextWidget()->HasKeyboardFocus(), Body->GetCursorLocation().GetOffset(), *ReadBody().Replace(TEXT("\n"), TEXT("\\n"))),
+				Body->GetTextWidget()->HasKeyboardFocus() && ReadBody() == Decl + TEXT("return Ledger.Credit()") &&
+				Body->GetCursorLocation() == At(TEXT("return Ledger.Credit(")))) return true;
+			for (const TCHAR C : FString(TEXT("(7))"))) Slate.ProcessKeyCharEvent(FCharacterEvent(C, FModifierKeysState(), 0, false));
+			if (!TestTrue(TEXT("A typed inner parenthesis is inserted, the generated closing parenthesis is skipped"),
+				ReadBody() == Decl + TEXT("return Ledger.Credit((7))") && Body->GetCursorLocation() == At(TEXT("return Ledger.Credit((7))")))) return true;
+			AddInfo(TEXT("Checked caret, active parameter, Escape, existing arguments, automatic newline, deliberate Enter and mouse click. Nested closing parenthesis OK."));
+			const FString Access = TEXT("return Weapon-");
+			Body->SetText(FText::FromString(Access));
+			Body->GoTo(FTextLocation(0, Access.Len()));
+			Slate.ProcessKeyCharEvent(FCharacterEvent('>', FModifierKeysState(), 0, false));
+		}
+		else if (Step == 11)
+		{
+			if (!HasCompletionLabel(View, TEXT("FUNC")) && !HasCompletionLabel(View, TEXT("VAR"))) return false;
+			FString Folder;
+			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Folder))
+				TestTrue(TEXT("Multiple choices screenshot"), ClingViewTest::Capture(View, Folder,
+					bClice ? TEXT("CliceMembers.png") : TEXT("BuiltInMembers.png")));
+			Key(EKeys::PageDown);
+			Key(EKeys::PageUp);
+			Key(EKeys::Escape);
+			TestTrue(TEXT("Paging and closing never edit the expression"), ReadBody() == TEXT("return Weapon->") &&
+				Body->GetTextWidget()->HasKeyboardFocus());
+			return true;
+		}
+		++Step;
+		return false;
+	};
 	if (FParse::Param(FCommandLine::Get(), TEXT("ClingTestSemanticCompletion")))
 	{
 		View->SyncEditorIncludes();
@@ -1052,7 +1185,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 		}
 		const auto Stale = View->Suggestions[0];
 		const double End = FPlatformTime::Seconds() + 75.;
-		AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Stale, End, Step = 0,
+		AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Stale, End, CheckEditing, Step = 0,
 			Other = TSharedPtr<SClingCodeEditor>()]() mutable
 		{
 			auto& Slate = FSlateApplication::Get();
@@ -1096,6 +1229,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				const auto Body = View->Code;
 				Host->TickLanguageServerForAutomation();
 				if (!Body->HasCliceCompletion() || !Body->GetTextWidget()->HasKeyboardFocus()) return false;
+				if (Step >= 6) return CheckEditing(Step, true) ? Finish() : false;
 				if (Step == 4)
 				{
 					// This type has no reflection, and was not visible on focus.
@@ -1119,7 +1253,8 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				Key(EKeys::Tab);
 				TestTrue(TEXT("Non-reflected method is available without refocusing"), Asset->Get()->MethodDraft.Contains(TEXT("return Ledger.Credit(")));
 				AddInfo(Body->GetProviderLabel().ToString() + TEXT(" - ") + Asset->Get()->MethodDraft);
-				return Finish();
+				++Step;
+				return false;
 			}
 			Host->TickLanguageServerForAutomation();
 			if (!View->HasCliceCompletion()) return false;
@@ -1168,7 +1303,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 	// A hosted widget can prepare its workspace synchronously before noticing
 	// an unavailable clice executable. Allow time for that first focus.
 	const double Deadline = FPlatformTime::Seconds() + (View->Code->GetHosted() ? 45. : 8.);
-	AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Type, Deadline, Step = 0]() mutable
+	AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Type, Deadline, CheckEditing, Step = 0]() mutable
 	{
 		auto& Slate = FSlateApplication::Get();
 		const auto Finish = [&]()
@@ -1202,6 +1337,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			++Step;
 			return false;
 		}
+		if (Step >= 6) return CheckEditing(Step, false) ? Finish() : false;
 		if (View->bAssistQueued || View->Suggestions.Num() != 1) return false;
 		if (Step == 3)
 		{
@@ -1218,7 +1354,8 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				Asset->Get()->MethodDraft.Contains(TEXT("return Ledger.Credit()")) &&
 				Body->GetCursorLocation() == FTextLocation(1, FString(TEXT("return Ledger.Credit(")).Len()));
 			AddInfo(Body->GetProviderLabel().ToString() + TEXT(" - ") + Asset->Get()->MethodDraft);
-			return Finish();
+			Step = 6;
+			return false;
 		}
 		if (!TestTrue(TEXT("Only the built-in suggestion is visible"), !View->HasCliceCompletion() &&
 			View->ShowAssistPanel() && (!View->Code->GetHosted() ||

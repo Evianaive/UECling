@@ -2,6 +2,7 @@
 
 
 #include "CppMultiLineEditableTextBox.h"
+#include "Asset/ClingCompletionPopup.h"
 
 #include "ClingSemanticInfoProvider.h"
 #include "SlateOptMacros.h"
@@ -242,10 +243,17 @@ void SCppMultiLineEditableTextBox::Construct(const FArguments& InArgs)
 	if (!OverrideDefaultArgs._AllowMultiLine.IsSet())
 		OverrideDefaultArgs.AllowMultiLine(true);
 	// .Style(&FClingCodeEditorStyle::Get().GetWidgetStyle<FEditableTextBoxStyle>("TextEditor.EditableTextBox"))
+	const auto Info = MakeShared<FCppCompletionLayoutV1>();
 	if (!InArgs._CreateSlateTextLayout.IsBound())
 	{
-	    OverrideDefaultArgs._CreateSlateTextLayout = 
-	        FCreateSlateTextLayout::CreateStatic(FLineNumberTextLayout::Create);
+		OverrideDefaultArgs._CreateSlateTextLayout = FCreateSlateTextLayout::CreateLambda(
+			[Info](SWidget* Owner, const FTextBlockStyle& TextBlockStyle)
+			{
+				auto Result = FLineNumberTextLayout::Create(Owner, TextBlockStyle);
+				// The editable layout is created before the hint text.
+				if (!Info->Layout.IsValid()) Info->Layout = Result;
+				return Result;
+			});
 	    OverrideDefaultArgs.Margin(FMargin(30,0,0,0));
 	}
     if (!InArgs._AutoWrapText.IsSet())
@@ -260,7 +268,16 @@ void SCppMultiLineEditableTextBox::Construct(const FArguments& InArgs)
     // {
     //     OverrideDefaultArgs._WrapTextAt = 80;
     // }
-	SMultiLineEditableTextBox::Construct(OverrideDefaultArgs); 
+	SMultiLineEditableTextBox::Construct(OverrideDefaultArgs);
+	if (Info->Layout.IsValid()) EditableText->AddMetadata(Info);
+	if (!OverrideDefaultArgs._OnKeyCharHandler.IsBound())
+	{
+		EditableText->SetOnKeyCharHandler(FOnKeyChar::CreateSPLambda(this,
+			[this](const FGeometry&, const FCharacterEvent& Event)
+			{
+				return CppCompletionPopup::AdvanceClosing(*EditableText, Event) ? FReply::Handled() : FReply::Unhandled();
+			}));
+	}
 }
 
 END_SLATE_FUNCTION_BUILD_OPTIMIZATION

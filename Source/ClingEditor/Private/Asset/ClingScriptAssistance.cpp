@@ -1,4 +1,5 @@
 #include "Asset/SClingScriptViews.h"
+#include "Asset/ClingCompletionPopup.h"
 
 #include "Asset/SClingMethodForm.h"
 #include "ClingScriptBlueprint.h"
@@ -11,6 +12,8 @@
 #include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SConstraintCanvas.h"
+#include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "ClingScriptAssistance"
@@ -151,12 +154,22 @@ void SClingScriptViews::Tick(const FGeometry& Geometry, double CurrentTime, floa
 		if (Editor && Editor->GetTextWidget()->HasKeyboardFocus()) DismissSuggestions();
 		return;
 	}
-	if (bReady && (!Suggestions.IsEmpty() || bManualPick)) DismissSuggestions();
+	if (!Suggestions.IsEmpty() || bManualPick)
+	{
+		const auto Field = Editor ? Editor->GetTextWidget() : nullptr;
+		if (bReady || !Field || Editor != SuggestedEditor.Pin() || !Field->HasKeyboardFocus() ||
+			(!bAssistQueued && (Editor->GetCursorLocation() != AssistLocation || !Field->GetSelectedText().IsEmpty())))
+			DismissSuggestions();
+	}
 	if (bLost && Editor && Editor->GetTextWidget()->HasKeyboardFocus()) QueueAssistance();
 }
 
 void SClingScriptViews::QueueAssistance()
 {
+	// A new edit invalidates a previous arrow-key selection. Still sync the
+	// draft's includes if the user dismisses before the next tick.
+	bManualPick = false;
+	bDismissQueuedPopup = false;
 	if (bAssistQueued) return;
 	bAssistQueued = true;
 	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSPLambda(this, [this](float)
@@ -164,7 +177,8 @@ void SClingScriptViews::QueueAssistance()
 		bAssistQueued = false;
 		SyncEditorIncludes();
 		const auto Editor = ActiveEditor();
-		if (bBrowser || (Editor && Editor->GetTextWidget()->HasKeyboardFocus() && !Editor->HasCliceCompletion())) RefreshSuggestions();
+		if (bBrowser || (!bDismissQueuedPopup && Editor && Editor->GetTextWidget()->HasKeyboardFocus() &&
+			Editor->GetTextWidget()->GetSelectedText().IsEmpty() && !Editor->HasCliceCompletion())) RefreshSuggestions();
 		else DismissSuggestions();
 		return false;
 	}));
@@ -176,6 +190,7 @@ void SClingScriptViews::DismissSuggestions()
 	SuggestedEditor.Reset();
 	Suggestions.Reset();
 	if (SuggestionList) SuggestionList->RequestListRefresh();
+	if (BrowserList) BrowserList->RequestListRefresh();
 }
 
 void SClingScriptViews::ResetAssistance()
@@ -241,12 +256,19 @@ void SClingScriptViews::RefreshSuggestions()
 			Item->Hint = TEXT("Open a method body or C++ Source to insert code.");
 		}
 	}
-	SuggestionList->ClearSelection();
-	SuggestionList->RequestListRefresh();
+	const auto& List = bBrowser ? BrowserList : SuggestionList;
+	List->ClearSelection();
+	List->RequestListRefresh();
 	if (!Suggestions.IsEmpty())
 	{
-		SuggestionList->SetSelection(Suggestions[0], ESelectInfo::Direct);
-		SuggestionList->RequestScrollIntoView(Suggestions[0]);
+		List->SetSelection(Suggestions[0], ESelectInfo::Direct);
+		List->RequestScrollIntoView(Suggestions[0]);
+		if (Suggestions[0]->bInsideCall)
+		{
+			const auto& First = *Suggestions[0];
+			CallHint->SetContent(CppCompletionPopup::Signature(First.Symbol.Declaration, First.ArgStart, First.ArgEnd));
+			bManualPick = false;
+		}
 	}
 	else bManualPick = false;
 }
@@ -278,7 +300,10 @@ void SClingScriptViews::UseSuggestion(FSuggestion Item)
 	Text->InsertTextAtCursor(Value);
 	ChosenHeaders.Reset();
 	if (bParens && !bExisting && Item->Symbol.bArguments)
+	{
 		Text->GoTo(FTextLocation(At.GetLineIndex(), First + Value.Len() - 1));
+		CppCompletionPopup::RememberCall(*Text);
+	}
 	FSlateApplication::Get().SetKeyboardFocus(Text, EFocusCause::SetDirectly);
 }
 
@@ -299,10 +324,15 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 	if (bComplete)
 	{
 		if (!bFocus) return FReply::Unhandled();
+		bDismissQueuedPopup = false;
 		RefreshSuggestions();
-		if (Suggestions.IsEmpty() || Suggestions[0]->bInsideCall)
-			return ToggleBrowser();
-		bManualPick = true;
+		bManualPick = !Suggestions.IsEmpty() && !Suggestions[0]->bInsideCall;
+		return FReply::Handled();
+	}
+	if (Key == EKeys::Escape && bFocus && bAssistQueued && !bBrowser)
+	{
+		bDismissQueuedPopup = true;
+		DismissSuggestions();
 		return FReply::Handled();
 	}
 	if (!bBrowser && Suggestions.IsEmpty()) return FReply::Unhandled();
@@ -314,14 +344,20 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 	}
 	if (Suggestions.IsEmpty() || (!bBrowser && (!bFocus || Suggestions[0]->bInsideCall))) return FReply::Unhandled();
 	if (Event.IsControlDown() || Event.IsAltDown() || Event.IsShiftDown()) return FReply::Unhandled();
-	if (!bBrowser && Editor->GetCursorLocation() != AssistLocation) { DismissSuggestions(); return FReply::Unhandled(); }
-	const auto SelectedItems = SuggestionList->GetSelectedItems();
-	const int32 Index = SelectedItems.IsEmpty() ? 0 : Suggestions.IndexOfByKey(SelectedItems[0]);
-	if (Key == EKeys::Up || Key == EKeys::Down)
+	if (!bBrowser && (Editor->GetCursorLocation() != AssistLocation || !Editor->GetTextWidget()->GetSelectedText().IsEmpty()))
 	{
-		const int32 Next = FMath::Clamp(Index + (Key == EKeys::Down ? 1 : -1), 0, Suggestions.Num() - 1);
-		SuggestionList->SetSelection(Suggestions[Next], ESelectInfo::Direct);
-		SuggestionList->RequestScrollIntoView(Suggestions[Next]);
+		DismissSuggestions();
+		return FReply::Unhandled();
+	}
+	const auto& List = bBrowser ? BrowserList : SuggestionList;
+	const auto SelectedItems = List->GetSelectedItems();
+	const int32 Index = SelectedItems.IsEmpty() ? 0 : Suggestions.IndexOfByKey(SelectedItems[0]);
+	if (Key == EKeys::Up || Key == EKeys::Down || Key == EKeys::PageUp || Key == EKeys::PageDown)
+	{
+		const int32 Step = Key == EKeys::PageUp || Key == EKeys::PageDown ? CppCompletionPopup::VisibleRows : 1;
+		const int32 Next = FMath::Clamp(Index + (Key == EKeys::Up || Key == EKeys::PageUp ? -Step : Step), 0, Suggestions.Num() - 1);
+		List->SetSelection(Suggestions[Next], ESelectInfo::Direct);
+		List->RequestScrollIntoView(Suggestions[Next]);
 		bManualPick = true;
 		return FReply::Handled();
 	}
@@ -332,6 +368,95 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 		return FReply::Handled();
 	}
 	return FReply::Unhandled();
+}
+
+FMargin SClingScriptViews::GetSuggestionPlacement() const
+{
+	const auto Editor = SuggestedEditor.Pin();
+	if (!Editor || bBrowser || Suggestions.IsEmpty() || Editor->HasCliceCompletion() || !EditorOverlay) return {};
+	const auto Text = Editor->GetTextWidget();
+	if (!Text || !Text->HasKeyboardFocus() || AssistLocation != Text->GetCursorLocation()) return {};
+	const bool bHint = Suggestions[0]->bInsideCall;
+	return CppCompletionPopup::Place(EditorOverlay->GetCachedGeometry(), *Text, AssistLocation,
+		bHint ? 0 : Suggestions[0]->Replace.Len(), bHint ? 0 : Suggestions.Num(), bHint ? CallHint->GetDesiredSize().X : 0.);
+}
+
+TSharedRef<SWidget> SClingScriptViews::MakeEditorArea()
+{
+	auto Items = SAssignNew(SuggestionList, SListView<FSuggestion>)
+		.SelectionMode(ESelectionMode::Single)
+		.ListItemsSource(&Suggestions)
+		.IsFocusable(false)
+		.OnGenerateRow(this, &SClingScriptViews::MakeCompletionRow);
+	auto Popup = CppCompletionPopup::List(Items, TAttribute<FText>::CreateLambda([this]
+	{
+		const auto Selection = SuggestionList->GetSelectedItems();
+		if (Selection.IsEmpty()) return FText::GetEmpty();
+		const auto& Item = Selection[0];
+		const int32 Index = Suggestions.IndexOfByKey(Item);
+		if (Index == INDEX_NONE) return FText::GetEmpty();
+		return FText::FromString(FString::Printf(TEXT("%d / %d     %s"), Index + 1, Suggestions.Num(), *Item->Symbol.Owner));
+	}), TAttribute<FText>::CreateLambda([this]
+	{
+		return bManualPick ? LOCTEXT("AcceptPicked", "Enter or Tab   Insert       Esc   Close")
+			: LOCTEXT("AcceptAuto", "Tab   Insert       Esc   Close");
+	}));
+	return SAssignNew(EditorOverlay, SOverlay)
+		+ SOverlay::Slot()[SAssignNew(Content, SBox)]
+		+ SOverlay::Slot()
+		[
+			SNew(SConstraintCanvas).Visibility(EVisibility::SelfHitTestInvisible)
+			+ SConstraintCanvas::Slot()
+			.Alignment(FVector2D::ZeroVector)
+			.Offset(TAttribute<FMargin>::CreateSP(this, &SClingScriptViews::GetSuggestionPlacement))
+			[
+				SNew(SOverlay).Visibility(EVisibility::SelfHitTestInvisible)
+				+ SOverlay::Slot()
+				[
+					SAssignNew(CandidatePopup, SBox)
+					.Visibility_Lambda([this] { return !Suggestions.IsEmpty() && !Suggestions[0]->bInsideCall &&
+						GetSuggestionPlacement().Bottom > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
+					[Popup]
+				]
+				+ SOverlay::Slot()
+				[
+					SAssignNew(CallHint, SBox)
+					.Visibility_Lambda([this] { return !Suggestions.IsEmpty() && Suggestions[0]->bInsideCall &&
+						GetSuggestionPlacement().Bottom > 0 ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+				]
+			]
+		];
+}
+
+TSharedRef<ITableRow> SClingScriptViews::MakeCompletionRow(FSuggestion Item, const TSharedRef<STableViewBase>& Owner)
+{
+	const auto& Symbol = Item->Symbol;
+	const bool bType = Symbol.Kind == FClingScriptSymbol::EKind::Type;
+	const bool bCall = Symbol.IsCall();
+	const int32 Start = Symbol.Declaration.Find(bCall ? Symbol.Name + TEXT("(") : Symbol.Name,
+		ESearchCase::CaseSensitive, bCall ? ESearchDir::FromStart : ESearchDir::FromEnd);
+	const FString Args = bCall && Start != INDEX_NONE ? Symbol.Declaration.Mid(Start + Symbol.Name.Len()) : FString();
+	const FString Detail = bType ? FPaths::GetCleanFilename(Symbol.Header) :
+		(Start > 0 ? Symbol.Declaration.Left(Start).TrimEnd() : Symbol.Owner);
+	const FString Kind = bCall ? TEXT("FUNC") : bType ? TEXT("TYPE") : TEXT("VAR");
+	const FLinearColor Color = bCall ? FLinearColor(.42f,.77f,1.f) :
+		bType ? FLinearColor(.86f,.66f,1.f) : FLinearColor(.43f,.87f,.66f);
+	return SNew(STableRow<FSuggestion>, Owner).Style(CppCompletionPopup::RowStyle()).Padding(0)
+	[
+		SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(0)
+		.ClickMethod(EButtonClickMethod::MouseDown)
+		.HAlign(HAlign_Fill).IsFocusable(false)
+		.ToolTipText(FText::FromString(Symbol.Declaration + TEXT("\n") + Symbol.Header))
+		.OnClicked_Lambda([this, Item]
+		{
+			// Accept on press so a focus change cannot close the list between
+			// mouse down and up. Keep the next keystroke in the source field.
+			const auto Editor = SuggestedEditor.Pin();
+			UseSuggestion(Item);
+			return Editor ? FReply::Handled().SetUserFocus(Editor->GetTextWidget().ToSharedRef()) : FReply::Handled();
+		})
+		[CppCompletionPopup::Row(Symbol.Name, Args, Detail, Kind, Color)]
+	];
 }
 
 TSharedRef<ITableRow> SClingScriptViews::MakeSuggestionRow(FSuggestion Item, const TSharedRef<STableViewBase>& Owner)
@@ -363,7 +488,7 @@ TSharedRef<ITableRow> SClingScriptViews::MakeSuggestionRow(FSuggestion Item, con
 TSharedRef<SWidget> SClingScriptViews::MakeAssistPanel()
 {
 	return SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(8, 4)
-		.Visibility_Lambda([this] { return ShowAssistPanel() ? EVisibility::Visible : EVisibility::Collapsed; })
+		.Visibility_Lambda([this] { return bBrowser ? EVisibility::Visible : EVisibility::Collapsed; })
 		[
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight()
@@ -380,14 +505,6 @@ TSharedRef<SWidget> SClingScriptViews::MakeAssistPanel()
 						.OnTextChanged_Lambda([this](const FText&) { if (bBrowser) RefreshSuggestions(); })
 				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0)
-				[SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
-					.Visibility_Lambda([this] { return bBrowser ? EVisibility::Collapsed : EVisibility::Visible; })
-					.Text_Lambda([this]
-					{
-						return !Suggestions.IsEmpty() && Suggestions[0]->bInsideCall ? LOCTEXT("Arguments", "Signature")
-							: LOCTEXT("Keys", "Ctrl+Space to select   /   Tab to insert   /   Esc to close");
-					})]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0)
 				[SNew(SButton).Text(LOCTEXT("Legacy", "Read older assets"))
 					.Visibility_Lambda([this] { return bBrowser && Catalog.LegacyCount() ? EVisibility::Visible : EVisibility::Collapsed; })
 					.ToolTipText(LOCTEXT("LegacyInfo", "Load older Script Blueprint packages without an API tag. Compile and save each one to make its index permanent."))
@@ -407,12 +524,9 @@ TSharedRef<SWidget> SClingScriptViews::MakeAssistPanel()
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
 			[
-				SNew(SBox).HeightOverride_Lambda([this]
-				{
-					return FOptionalSize(bBrowser ? 184.f : FMath::Min(4, Suggestions.Num()) * 25.f + 3.f);
-				})
+				SNew(SBox).HeightOverride(184.f)
 				[
-					SAssignNew(SuggestionList, SListView<FSuggestion>)
+					SAssignNew(BrowserList, SListView<FSuggestion>)
 					.SelectionMode(ESelectionMode::Single)
 					.ListItemsSource(&Suggestions)
 					.OnGenerateRow(this, &SClingScriptViews::MakeSuggestionRow)
@@ -425,7 +539,7 @@ TSharedRef<SWidget> SClingScriptViews::MakeAssistPanel()
 				.Text_Lambda([this]
 				{
 					if (Suggestions.IsEmpty()) return LOCTEXT("NoMatches", "No matching script symbols. Compile the other asset to publish its interface.");
-					const auto Items = SuggestionList->GetSelectedItems();
+					const auto Items = BrowserList->GetSelectedItems();
 					if (Items.IsEmpty() || !Items[0]) return FText::GetEmpty();
 					const auto& Entry = *Items[0];
 					return FText::FromString(Entry.Hint.IsEmpty() ? Entry.Symbol.Declaration : Entry.Hint);
