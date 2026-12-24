@@ -3,6 +3,7 @@
 #include "Asset/SClingMethodForm.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "AssetRegistry/IAssetRegistry.h"
 #include "ClingScriptBlueprint.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingInterpreterSession.h"
@@ -26,6 +27,7 @@
 #include "UObject/StructOnScope.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
 #include "EdGraph/EdGraph.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/SSearchBox.h"
@@ -46,6 +48,18 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 	if (InAsset && CanEdit()) FClingScriptDocument::RestoreAccepted(*InAsset, RestoreError);
 	RefreshCompilerHint();
 	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &SClingScriptViews::RefreshCompilerHint);
+	if (auto* Registry = IAssetRegistry::Get())
+	{
+		auto Dirty = [this](const FAssetData& Data)
+		{
+			if (Data.AssetClassPath == UClingScriptBlueprint::StaticClass()->GetClassPathName()) Catalog.InvalidateAssets();
+		};
+		Registry->OnAssetAdded().AddSPLambda(this, Dirty);
+		Registry->OnAssetRemoved().AddSPLambda(this, Dirty);
+		Registry->OnAssetUpdated().AddSPLambda(this, Dirty);
+		Registry->OnAssetRenamed().AddSPLambda(this, [Dirty](const FAssetData& Data, const FString&) { Dirty(Data); });
+		Registry->OnFilesLoaded().AddSPLambda(this, [this] { Catalog.InvalidateAssets(); });
+	}
 	FieldType = MakeShared<FClingMethodParameter>();
 	FieldType->Type = TEXT("int32");
 	if (GEditor) GEditor->RegisterForUndo(this);
@@ -104,6 +118,20 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0)
 				[
+					SNew(SCheckBox)
+					.IsChecked_Lambda([this] { return bAutoInclude ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bAutoInclude = State == ECheckBoxState::Checked; })
+					.ToolTipText(LOCTEXT("AutoIncludeHint", "Add unambiguous headers to the draft as you edit. Compilation never rewrites the source."))
+					[SNew(STextBlock).Text(LOCTEXT("AutoInclude", "Auto include"))]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0)
+				[
+					SNew(SButton).Text(LOCTEXT("ScriptAPI", "Script API"))
+					.ToolTipText(LOCTEXT("APITip", "Browse script types, fields and methods. Ctrl+Shift+Space"))
+					.OnClicked(this, &SClingScriptViews::ToggleBrowser)
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0)
+				[
 					SNew(SButton).Text(LOCTEXT("Revert", "Discard draft"))
 					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
 					.Visibility_Lambda([this] { return Asset.IsValid() && Asset->bHasMethodDraft ? EVisibility::Visible : EVisibility::Collapsed; })
@@ -145,6 +173,8 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 		]
 		+ SVerticalBox::Slot().FillHeight(1).Padding(0, 2)
 		[SAssignNew(Content, SBox)]
+		+ SVerticalBox::Slot().AutoHeight()
+		[MakeAssistPanel()]
 		+ SVerticalBox::Slot().AutoHeight()
 		[
 			SNew(SBorder).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder")).Padding(10, 6)
@@ -272,6 +302,9 @@ bool SClingScriptViews::ReadDraft()
 		SetStatus(FText::FromString(Error), true);
 		return false;
 	}
+	// A signature form owns a separate pending body until Apply. Re-reading the
+	// underlying draft must not discard the headers queued by that body.
+	if (View == EView::Members && !MethodForm) AssistedIncludes.Reset();
 	if (!Doc.Find(Selected))
 	{
 		const auto* Method = Doc.Members.FindByPredicate([](const auto& Member) { return Member.bMethod; });
@@ -283,6 +316,7 @@ bool SClingScriptViews::ReadDraft()
 void SClingScriptViews::OpenDocument()
 {
 	if (!Asset.IsValid()) return;
+	ResetAssistance();
 	SetStatus(Asset->bHasMethodDraft ? LOCTEXT("Restored", "Draft restored. Compile to apply changes.")
 		: Asset->HasCompiledMethod() ? LOCTEXT("Live", "Compiled in this Editor session.")
 		: LOCTEXT("Session", "Compile once in this Editor session to run the methods."));
@@ -292,7 +326,11 @@ void SClingScriptViews::OpenDocument()
 
 void SClingScriptViews::PostUndo(bool bSuccess)
 {
-	if (bSuccess && Asset.IsValid()) OpenDocument();
+	if (bSuccess && Asset.IsValid())
+	{
+		FClingScriptCatalog::Invalidate();
+		OpenDocument();
+	}
 }
 
 bool SClingScriptViews::MatchesContext(const FTransactionContext&, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const
@@ -307,6 +345,8 @@ void SClingScriptViews::UpdateSearch(const FText& Text)
 
 FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Event)
 {
+	const FReply Assistance = HandleAssistKey(Event);
+	if (Assistance.IsEventHandled()) return Assistance;
 	if (MethodForm && Event.GetKey() == EKeys::Escape) return CancelSignature();
 	if (Event.GetKey() == EKeys::F7 && CanEdit()) return Compile();
 	if (Event.GetKey() == EKeys::Delete && !Event.IsRepeat() && Tree && Tree->HasFocusedDescendants() &&
@@ -418,7 +458,7 @@ void SClingScriptViews::BuildContext(FString& Before, FString& After) const
 			FClingScriptDocument Preview;
 			FString Error;
 			if (!MethodForm->TryRead(Signature, Error) || !ClingScriptMethodEditor::IsMemberName(Signature.Name)) return;
-			const FString Proposed = Doc.WriteMethod(bNewMethod ? nullptr : Doc.Find(Selected), Signature);
+			const FString Proposed = WithAssistedIncludes(Doc.WriteMethod(bNewMethod ? nullptr : Doc.Find(Selected), Signature));
 			if (!FClingScriptDocument::Parse(*Asset, Proposed, Preview, Error)) return;
 			if (const auto* Method = Preview.Find(Signature.Name); Method && Method->bMethod)
 			{
@@ -429,7 +469,7 @@ void SClingScriptViews::BuildContext(FString& Before, FString& After) const
 		}
 		const auto* M = Doc.Find(Selected);
 		if (!M || !M->bMethod) return;
-		Before += Doc.Text.Left(M->Begin);
+		Before += WithAssistedIncludes(Doc.Text.Left(M->Begin));
 		After = Doc.Text.Mid(M->End);
 	}
 }
@@ -446,13 +486,13 @@ bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
 	const bool bSplitStart = M->Begin && Doc.Text[M->Begin - 1] != '\n';
 	const bool bSplitEnd = M->End < Doc.Text.Len() && Doc.Text[M->End] != '\n' && Doc.Text[M->End] != '\r';
 	const SMultiLineEditableText& VisibleText = *Code->GetTextWidget();
-	const int32 EndLine = M->Line - 1 + VisibleText.GetTextLineCount() - 1;
+	const int32 EndLine = M->Line - 1 + SourceRows(AssistedIncludes) + VisibleText.GetTextLineCount() - 1;
 	if (Line > EndLine + int32(bSplitStart))
 	{
 		Line -= int32(bSplitStart) + int32(bSplitEnd);
 		if (bSplitEnd && Line == EndLine)
 		{
-			const FString Text = FClingScriptDocument::Read(*Asset).Left(M->Begin + Code->GetText().ToString().Len());
+			const FString Text = FClingScriptDocument::Read(*Asset).Left(M->Begin + AssistedIncludes.Len() + Code->GetText().ToString().Len());
 			int32 LastBreak = INDEX_NONE;
 			Text.FindLastChar('\n', LastBreak);
 			Column += Text.Len() - LastBreak - 1;
@@ -476,6 +516,7 @@ bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
 void SClingScriptViews::ShowText()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
+	ResetAssistance();
 	MethodForm.Reset();
 	View = EView::Text;
 	bEditing = bFinding = false;
@@ -678,6 +719,7 @@ FReply SClingScriptViews::DeleteMethod(bool bConfirm)
 void SClingScriptViews::ShowSelection()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
+	ResetAssistance();
 	const auto* M = Doc.Find(Selected);
 	bEditing = bFinding = false;
 	Code.Reset();
@@ -816,18 +858,29 @@ void SClingScriptViews::OnCodeChanged(const FText& Text)
 	// so the user can still undo it after switching to a different widget.
 	FScopedTransaction Edit(LOCTEXT("Change", "Edit Script Blueprint source"), !bEditing);
 	bEditing = true;
-	if (View == EView::Text) FClingScriptDocument::SetDraft(*Asset, Text.ToString());
+	if (View == EView::Text)
+	{
+		DiscoverIncludes(FClingScriptDocument::Read(*Asset), Text.ToString());
+		FClingScriptDocument::SetDraft(*Asset, WithAssistedIncludes(Text.ToString()));
+	}
 	else if (const auto* M = Doc.Find(Selected))
 	{
 		if (!M->bMethod) DefaultLiteral = Text.ToString();
-		FClingScriptDocument::SetDraft(*Asset, Doc.Replace(*M, Text.ToString()));
+		const FString Updated = Doc.Replace(*M, Text.ToString());
+		if (M->bMethod) DiscoverIncludes(FClingScriptDocument::Read(*Asset), Updated);
+		FClingScriptDocument::SetDraft(*Asset, WithAssistedIncludes(Updated));
 	}
-	SetStatus(LOCTEXT("Changed", "Source changed. Compile to apply the draft."));
+	SetStatus(AssistNotice.IsEmpty() ? LOCTEXT("Changed", "Source changed. Compile to apply the draft.") : FText::FromString(AssistNotice));
+	if (Code) QueueAssistance();
 }
 
-void SClingScriptViews::OnFormBodyChanged(const FText&)
+void SClingScriptViews::OnFormBodyChanged(const FText& Text)
 {
-	if (MethodForm && bError) SetStatus(LOCTEXT("FormChanged", "Body edited. Apply to update the draft."));
+	if (!MethodForm || bUpdating || !Asset.IsValid()) return;
+	DiscoverIncludes(Doc.Text + TEXT("\n") + PreviousFormBody, Doc.Text + TEXT("\n") + Text.ToString());
+	PreviousFormBody = Text.ToString();
+	SetStatus(AssistNotice.IsEmpty() ? LOCTEXT("FormChanged", "Body edited. Apply to update the draft.") : FText::FromString(AssistNotice));
+	QueueAssistance();
 }
 
 FReply SClingScriptViews::EditSignature(bool bNew)
@@ -853,6 +906,8 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 		}
 	}
 	bNewMethod = bNew;
+	ResetAssistance();
+	PreviousFormBody = Member ? Doc.Content(*Member) : FString();
 	bEditing = bFinding = false;
 	Adding = Functions;
 	AddForm->SetContent(SNullWidget::NullWidget);
@@ -955,6 +1010,7 @@ FReply SClingScriptViews::AddMember()
 		Updated = Doc.Text.Left(Doc.InsertAt) + TEXT("\n\tvoid ") + Name + TEXT("()\n\t{\n\t\t\n\t}\n") + Doc.Text.Mid(Doc.InsertAt);
 	}
 	else Updated = Doc.AppendField(FieldType->Type.TrimStartAndEnd(), Name);
+	Updated = WithAssistedIncludes(MoveTemp(Updated));
 	FClingScriptDocument Candidate;
 	if (!FClingScriptDocument::Parse(*Asset, Updated, Candidate, Error))
 	{
@@ -1004,6 +1060,7 @@ FReply SClingScriptViews::AddMember()
 
 FReply SClingScriptViews::Compile()
 {
+	DismissSuggestions();
 	if (MethodForm)
 	{
 		SetStatus(LOCTEXT("ApplyFirst", "Apply or cancel the function signature before compiling."), true);

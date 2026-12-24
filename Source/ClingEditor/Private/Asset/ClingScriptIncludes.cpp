@@ -94,7 +94,7 @@ struct FReferences
 
 // Only consider unqualified type uses in ordinary C++ text. Leave macro
 // bodies, conditional code, declarations, comments and strings to the author.
-FReferences References(const FString& Text)
+FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr)
 {
 	FReferences Result;
 	const int32 End = Text.Len();
@@ -154,12 +154,14 @@ FReferences References(const FString& Text)
 			const bool bPair = I + 1 < End && ((C == TEXT('-') && Text[I+1] == TEXT('>')) ||
 				(C == TEXT(':') && Text[I+1] == TEXT(':')));
 			Last = bPair ? Text.Mid(I, 2) : FString::Chr(C);
+			if (Tokens) Tokens->Add(Last);
 			I += bPair ? 2 : 1;
 			continue;
 		}
 		const int32 Begin = I++;
 		while (I < End && IsIdent(Text[I])) ++I;
 		const FString Word = Text.Mid(Begin, I-Begin);
+		if (Tokens) Tokens->Add(Word);
 		if (Word == TEXT("class") || Word == TEXT("struct") || Word == TEXT("enum") || Word == TEXT("union"))
 		{
 			bDeclaration = true;
@@ -194,6 +196,14 @@ FReferences References(const FString& Text)
 	}
 	return Result;
 }
+}
+
+bool TokensBeforeCaret(const FString& BeforeCaret, TArray<FString>& Tokens)
+{
+	Tokens.Reset();
+	const FString Marker = TEXT("__UEClingCompletionPoint");
+	References(BeforeCaret + TEXT(" ") + Marker, &Tokens);
+	return !Tokens.IsEmpty() && Tokens.Pop() == Marker;
 }
 
 FIncludeBlock ReadIncludes(const FString& Text)
@@ -307,8 +317,18 @@ FString FindPublicTypeHeader(const FString& Type)
 	return Public.Conflicts.Contains(Type) ? FString() : Public.Headers.FindRef(Type);
 }
 
+void FindPublicTypes(const FString& Prefix, TArray<TPair<FString, FString>>& Names)
+{
+	if (Prefix.Len() < 3 || !FChar::IsUpper(Prefix[0])) return;
+	const auto& Public = PublicTypes();
+	for (const auto& Pair : Public.Headers)
+	{
+		if (Pair.Key.StartsWith(Prefix) && !Public.Conflicts.Contains(Pair.Key)) Names.Emplace(Pair.Key, Pair.Value);
+	}
+}
+
 static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource* Current, const FString& Before, const FString& Now,
-	const FScriptHeaderIndex* Index)
+	const FScriptHeaderIndex* Index, const TMultiMap<FString, FString>* Interfaces = nullptr)
 {
 	FIncludeEdit Edit;
 	if (Before.Equals(Now, ESearchCase::CaseSensitive)) return Edit;
@@ -340,6 +360,11 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	{
 		TSet<FString> Options;
 		if (const FString* Path = Public.Headers.Find(Name)) Options.Add(*Path);
+		if (Interfaces)
+		{
+			for (auto It = Interfaces->CreateConstKeyIterator(Name); It; ++It)
+				if (It.Key().Equals(Name, ESearchCase::CaseSensitive)) Options.Add(It.Value());
+		}
 		const auto Consider = [&](const auto& Pair)
 		{
 			if (!Pair.Value.Names.Contains(Name) || FPaths::IsSamePath(Pair.Key, File)) return;
@@ -356,6 +381,7 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 			for (const auto& Pair : Index->ByFile)
 				if (!Drafts.Contains(Pair.Key)) Consider(Pair);
 		}
+		if (Interfaces && !Options.Intersect(Block.Paths).IsEmpty()) continue;
 		if (Public.Conflicts.Contains(Name) || Options.Num() > 1)
 		{
 			Edit.Ambiguous = Name;
@@ -382,6 +408,11 @@ FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FSt
 {
 	if (!Files.IsValidIndex(Current)) return {};
 	return FindIncludesImpl(Files, &Files[Current], Before, Now, Index);
+}
+
+FIncludeEdit FindBlueprintIncludes(const TMultiMap<FString, FString>& Interfaces, const FString& Before, const FString& Now)
+{
+	return FindIncludesImpl({}, nullptr, Before, Now, nullptr, &Interfaces);
 }
 
 FIncludeEdit FindConsoleIncludes(const FString& Input)

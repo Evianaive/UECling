@@ -2,6 +2,17 @@
 #include "ClingScriptBlueprintGeneratedClass.h"
 
 #if WITH_EDITOR
+#include "UObject/AssetRegistryTagsContext.h"
+
+void UClingScriptBlueprint::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
+{
+	Super::GetAssetRegistryTags(Context);
+	// A missing tag identifies older assets. An empty interface is a known,
+	// unpublished asset or a configuration child with its own native header.
+	Context.AddTag(FAssetRegistryTag(GET_MEMBER_NAME_CHECKED(UClingScriptBlueprint, PublishedScriptAPI),
+		PublishedScriptAPI.IsEmpty() ? FString(TEXT("-")) : PublishedScriptAPI, FAssetRegistryTag::TT_Hidden));
+}
+
 // The inline HasCompiledMethod() query also ships in the editor used for Cook.
 // Only the full authoring plugin populates the session bindings.
 const FClingMethodBinding* UClingScriptBlueprint::ActiveBinding() const

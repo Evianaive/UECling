@@ -28,6 +28,7 @@ public:
 	bool TryRead(FClingMethodSignature& Method, FString& Error) const;
 	TOptional<FString> EditedBody() const;
 	TSharedPtr<SClingCodeEditor> GetBodyEditor() const { return BodyEditor; }
+	bool IsEditingBody() const { return Page == 2 && BodyEditor.IsValid(); }
 	static TSharedRef<SWidget> FrameBody(TAttribute<FText> Signature, TSharedRef<SWidget> Editor,
 		TSharedPtr<SWidget> Action = nullptr);
 	TSharedPtr<SEditableTextBox> NameBox;
@@ -43,6 +44,7 @@ public:
 
 private:
 	friend class FClingMethodKindsViewTest;
+	friend class FClingScriptAssistTest;
 	friend class FClingScriptSignatureViewTest;
 	TSharedPtr<SBox> BodySlot;
 	TSharedPtr<SClingCodeEditor> BodyEditor;

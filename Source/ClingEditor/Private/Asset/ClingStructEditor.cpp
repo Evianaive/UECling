@@ -1,4 +1,5 @@
 #include "Asset/ClingStructEditor.h"
+#include "Asset/ClingScriptStructFactory.h"
 
 #include "Asset/ClingStructDocument.h"
 #include "DetailWidgetRow.h"
@@ -76,6 +77,20 @@ public:
 		}
 	}
 };
+
+UClingScriptStructFactory::UClingScriptStructFactory()
+{
+	SupportedClass = UClingScriptStruct::StaticClass();
+	bCreateNew = true;
+	bEditAfterNew = true;
+}
+
+UObject* UClingScriptStructFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags,
+	UObject*, FFeedbackContext*)
+{
+	if (Class != UClingScriptStruct::StaticClass()) return nullptr;
+	return NewObject<UClingScriptStruct>(Parent, Name, Flags | RF_Transactional);
+}
 
 UClass* FClingStructActions::GetSupportedClass() const
 {

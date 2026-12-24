@@ -11,6 +11,7 @@
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
 #include "ClingFileScriptCompiler.h"
+#include "ClingFileScriptWorkspace.h"
 #include "Dom/JsonObject.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
@@ -648,6 +649,14 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 				else
 				{
 					Runtime.BuildInterpreterArguments(Profile, Arguments, true);
+				}
+				// An interactive source has no physical directory to search for
+				// quoted includes. Share the project's script root with the editor.
+				const FString ScriptRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory());
+				if (!Arguments.Contains(ScriptRoot))
+				{
+					Arguments.Add(TEXT("-I"));
+					Arguments.Add(ScriptRoot);
 				}
 				const auto Worker = MakeShared<FExternal, ESPMode::ThreadSafe>();
 				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer))

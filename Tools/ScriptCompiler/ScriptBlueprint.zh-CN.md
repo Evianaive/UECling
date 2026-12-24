@@ -52,7 +52,18 @@ public:
 - **C++ Source** 编辑整个文档。切换视图会映射光标和成员。声明未写完时保留全文，先修复提示位置。原生方法体由 Clang 编译，可以使用模板、局部类型和普通控制流。
 - **Ctrl+F** 搜索，**F3** 找下一个。**Go to error** 定位到带行号的脚本诊断。**Ctrl+S** 可以保存未完成的草稿。**Discard draft** 恢复上次编译通过的源码。
 - 两个视图共用 `SClingCodeEditor`。安装并启用带 `UECppEditor.Fragment.v1` 的 UECppEditor 后，重启 UE 即可使用其编辑控件和 clice。缺少该接口时自动使用内置编辑器，也可用 `-UEClingBasicEditor` 主动选择内置控件。两套控件共用同一个文档和编译流程。
-- 在表单中选脚本类型会写入镜像头的 include。能从 UE 反射元数据确定公开头文件的原生类型会在应用表单时补齐 include。手写源码时请显式声明依赖，包括只在方法体中使用的类型。编译不会修改 include。
+- 在表单里选择脚本类型会写入镜像头的 include。能从 UE 反射元数据确定公开头文件的原生类型会在应用表单时补齐 include。
+
+## 脚本提示与头文件
+
+1. 先在武器脚本 `/Game/Combat/BP_Weapon` 发布 `int32 CalculateDamage(int32 Bonus)`。在玩家脚本点 **Script API** 或按 **Ctrl+Shift+Space**，可按类名、函数名、声明、文件名搜索，例如 `Weapon Damage`。列表区分 UFunction、普通 C++ 方法、字段和类型。未提供实例时，列表会说明需要的对象类型。
+2. 在玩家方法签名里加 `ABP_Weapon* Weapon`。写 `Weapon->` 后可以直接看到成员，继续写 `Calc` 会缩小范围。点候选行，或按 **Ctrl+Space**、方向键、**Tab**，补成 `Weapon->CalculateDamage()`。有参数时，光标会留在括号中，提示显示完整签名。填上 `Bonus` 即可。请先判断指针是否有效。
+3. **Auto include** 默认开启。整类源码、单个函数体和签名表单 **Body** 都会查找新增类型。上例会写入 `#include "ScriptBlueprint/Game/Combat/BP_Weapon.h"`。函数视图隐藏文件头，在 **C++ Source** 可直接编辑。表单中的修改等到 **Apply** 才进入草稿。**Cancel** 会连同表单新补的头一起放弃。
+4. 手动删除一条 include 后，后续普通编辑会保留你的决定。旧文档可用 **Script API → Add missing includes** 手动检查。自动补齐只处理可唯一确定的头。多处同名、宏、注释、字符串或条件编译中的文本不会触发擅自选头。**F7** 只编译当前草稿。
+
+提示读取其他脚本最后一次编译通过的接口，包含允许跨脚本调用的普通 C++ 方法。编译并保存后，UE 的资产注册表能在资产未加载时提供声明。旧资产缺少索引时，点 **Read older assets** 可按需读取这些包。重新编译并保存后可以直接查索引。手动修改其他脚本里的未发布草稿不会改变调用方的提示。
+
+文件脚本的公开反射函数来自当前已注册的一代。Script Struct 请先点 **Compile Script Struct**，等文件编译服务注册完成。公开 UE 类型来自本机生成的 `UEClingTypeHeaders.tsv` 和常用基础类型表。提示使用简单的显式参数及局部变量声明来匹配对象。复杂表达式、模板推导和通用 C++ 导航可继续使用 UECppEditor 和 clice。能查到声明不保证外部 DLL 导出了所需的实现。
 
 ## 两种函数如何配合
 

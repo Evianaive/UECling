@@ -4,6 +4,10 @@
 #include "Asset/ClingScriptBlueprintEditor.h"
 #include "Asset/ClingViewTestUtils.h"
 #include "Asset/SClingScriptViews.h"
+#include "Asset/SClingMethodForm.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "SlateWidgets/ClingCodeEditor.h"
+#include "Widgets/Input/SSearchBox.h"
 #include "SGraphActionMenu.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Asset/ClingScriptDocument.h"
@@ -748,6 +752,297 @@ bool FClingScriptSignatureTest::RunTest(const FString&)
 	TestTrue(TEXT("Previous generation still bound"), Actor->FindFunction(TEXT("Scale")) == Scale && BP->HasCompiledMethod());
 	FClingScriptDocument::DiscardDraft(*BP);
 	UE_LOG(LogTemp, Display, TEXT("ClingSignatures reload=%d graphs=%d v2=%.1f iterations=128"), bReload, BP->FunctionGraphs.Num(), ScaleCall.Ref<double>());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptAssistTest, "UECling.ScriptBlueprint.ScriptAPI",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptAssistTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) &&
+		!FParse::Param(FCommandLine::Get(), TEXT("ClingWorkflowWithFiles")))
+	{
+		AddInfo(TEXT("Run with -ClingScriptMethodTest in an isolated Editor."));
+		return true;
+	}
+	FString Screens, Path;
+	FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens);
+	const bool bLoad = FParse::Value(FCommandLine::Get(), TEXT("ClingAPIRead="), Path);
+	auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+	TStrongObjectPtr<UClingScriptBlueprint> Player(Create());
+	if (!Player) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Weapon;
+	const FString WeaponSource = TEXT(
+		"#include \"CoreMinimal.h\"\nUCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n"
+		"\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Power = 20;\n"
+		"\tUFUNCTION(BlueprintCallable)\n\tint32 CalculateDamage(int32 Bonus) { return Power + Bonus; }\n"
+		"\tUFUNCTION(BlueprintCallable)\n\tint32 GetAmmo() { return 8; }\n"
+		"\tint32 NativeHit(int32 Damage) { return Damage; }\n};\n");
+	FString Error;
+	if (!bLoad)
+	{
+		const FString Name = TEXT("BP_Weapon_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(7);
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Weapon.Reset(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			CreatePackage(*(TEXT("/Game/Combat/") + Name)), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn)));
+		if (!Weapon) return false;
+		Path = Weapon->GetPathName();
+		FAssetRegistryModule::AssetCreated(Weapon.Get());
+		FClingScriptDocument::SetDraft(*Weapon, WeaponSource);
+		if (!FClingScriptDocument::Compile(*Weapon, Error)) { AddError(Error); return false; }
+		FClingScriptDocument::SetDraft(*Weapon, WeaponSource.Replace(TEXT("GetAmmo"), TEXT("DraftOnly")));
+		if (!TestFalse(TEXT("Index has no function bodies"), Weapon->PublishedScriptAPI.Contains(TEXT("return Power")))) return false;
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingAPISave")))
+		{
+			FSavePackageArgs Args;
+			Args.TopLevelFlags = RF_Public | RF_Standalone;
+			const auto File = FPackageName::LongPackageNameToFilename(Weapon->GetPackage()->GetName(), FPackageName::GetAssetPackageExtension());
+			if (!TestTrue(TEXT("Save API fixture"), !FPaths::FileExists(File) &&
+				UPackage::SavePackage(Weapon->GetOutermost(), Weapon.Get(), *File, Args))) return false;
+			AddInfo(TEXT("ClingAPIRead=") + Path);
+		}
+	}
+	const FString Name = FPackageName::ObjectPathToObjectName(Path);
+	const FString Type = TEXT("A") + Name;
+	const FString Header = TEXT("ScriptBlueprint") + FPackageName::ObjectPathToPackageName(Path) + TEXT(".h");
+	const FString Directive = TEXT("#include \"") + Header + TEXT("\"");
+	auto View = SNew(SClingScriptViews, Player.Get());
+	if (bLoad)
+	{
+		Registry.WaitForCompletion();
+		if (!TestNull(TEXT("Peer initially unloaded"), FindObject<UClingScriptBlueprint>(nullptr, *Path))) return false;
+	}
+	View->Catalog.Refresh(*Player, true);
+	const FString Start = TEXT("#include \"CoreMinimal.h\"\n#include \"GameFramework/Actor.h\"\n\nUCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n")
+		TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 Attack(") + Type + TEXT("* Weapon, int32 Bonus)\n\t{\n\t\treturn Weapon->");
+	const FString End = TEXT(";\n\t}\n};\n");
+	auto Members = View->Catalog.Suggest(Start, Start + End, View->Doc, false, FString());
+	const auto InBrowser = View->Catalog.Suggest(FString(), Start + End, View->Doc, true, Type);
+	AddInfo(FString::Printf(TEXT("API %s: %d browser rows, %d receiver matches, %d legacy assets, %d header edits"),
+		*Type, InBrowser.Num(), Members.Num(), View->Catalog.LegacyCount(), View->Catalog.Includes(FString(), Start).Count));
+	for (const auto& Member : Members) AddInfo(Member->Symbol.Owner + TEXT(" / ") + Member->Symbol.Declaration);
+	auto Has = [&](const TCHAR* Member)
+	{
+		return Members.ContainsByPredicate([&](const auto& Item) { return Item->Symbol.Owner == Type && Item->Symbol.Name == Member; });
+	};
+	if (!TestTrue(TEXT("Only the accepted UFunctions, C++ method and field on this receiver"),
+		Has(TEXT("CalculateDamage")) && Has(TEXT("GetAmmo")) && Has(TEXT("NativeHit")) && Has(TEXT("Power")) && !Has(TEXT("DraftOnly"))))
+	{
+		if (Weapon) AddInfo(Weapon->PublishedScriptAPI);
+		return false;
+	}
+	if (!TestTrue(TEXT("No completions in comments or literal strings"),
+		View->Catalog.Suggest(Start + TEXT(" /* Weapon->"), Start, View->Doc, false, FString()).IsEmpty() &&
+		View->Catalog.Suggest(Start + TEXT(" TEXT(\"Weapon->"), Start, View->Doc, false, FString()).IsEmpty())) return false;
+	if (!TestTrue(TEXT("No unknown receivers or duplicate imports"),
+		View->Catalog.Suggest(Start + TEXT("Unknown->"), Start, View->Doc, false, FString()).IsEmpty() &&
+		!View->Catalog.Includes(FString(), Directive + TEXT("\n") + Start).Count)) return false;
+	const FString Noise = TEXT("// UUserWidget* Preview;\nconst char* Value = R\"(UUserWidget* Preview;)\";\n#if 0\nUUserWidget* Stub;\n#endif\n");
+	TestEqual(TEXT("Ignore comments, raw literals and conditional sections"), View->Catalog.Includes(FString(), Noise).Count, 0);
+	if (bLoad)
+	{
+		if (!TestNull(TEXT("Registry lookup and completion left the peer unloaded"), FindObject<UClingScriptBlueprint>(nullptr, *Path))) return false;
+		AddInfo(TEXT("Found an accepted interface without loading ") + Path);
+	}
+	View->SwitchTo(SClingScriptViews::EView::Text);
+	auto Main = View->Code;
+	const FString Raw = Start + TEXT("CalculateDamage(Bonus)") + End;
+	Main->SetText(FText::FromString(Raw));
+	Main->GoTo(FTextLocation(11, 7));
+	View->SyncEditorIncludes();
+	const FString Expected = Raw.Replace(TEXT("#include \"GameFramework/Actor.h\"\n"), *(TEXT("#include \"GameFramework/Actor.h\"\n") + Directive + TEXT("\n")));
+	if (!TestEqual(TEXT("Paste writes one real script include"), Player->MethodDraft, Expected) ||
+		!TestEqual(TEXT("The Slate text matches the draft after platform newline conversion"),
+			Main->GetText().ToString().Replace(TEXT("\r\n"), TEXT("\n")), Expected) ||
+		!TestEqual(TEXT("Caret line follows inserted header"), Main->GetCursorLocation().GetLineIndex(), 12) ||
+		!TestEqual(TEXT("Caret column preserved"), Main->GetCursorLocation().GetOffset(), 7)) return false;
+	Main->SetText(FText::FromString(Raw));
+	View->SyncEditorIncludes();
+	if (!TestEqual(TEXT("Manual removal stays removed"), Player->MethodDraft, Raw)) return false;
+	View->FixIncludes();
+	if (!TestEqual(TEXT("Add missing includes repairs existing source"), Player->MethodDraft, Expected)) return false;
+	View->SwitchTo(SClingScriptViews::EView::Members);
+	if (!View->Code || !TestEqual(TEXT("Open method"), View->Selected, FString(TEXT("Attack")))) return false;
+	if (bLoad)
+	{
+		Weapon.Reset(FindObject<UClingScriptBlueprint>(nullptr, *Path));
+		if (!TestNotNull(TEXT("Using the imported type resolves the selected asset"), Weapon.Get())) return false;
+		if (!FClingScriptDocument::RestoreAccepted(*Weapon, Error)) { AddError(Error); return false; }
+	}
+	auto Body = View->Code;
+	const FString Line = TEXT("return Weapon->");
+	Body->SetText(FText::FromString(Line));
+	Body->GoTo(FTextLocation(0, Line.Len()));
+	View->RefreshSuggestions();
+	if (!TestTrue(TEXT("Receiver matches saved declarations"), View->Suggestions.Num() >= 4)) return false;
+	if (!Screens.IsEmpty())
+	{
+		auto Window = SNew(SWindow).ClientSize(FVector2D(1340, 850))[View];
+		FSlateApplication::Get().AddWindow(Window);
+		TestTrue(TEXT("Completion strip"), ClingViewTest::Capture(View, Screens, TEXT("ScriptCompletions.png")));
+		View->ToggleBrowser();
+		View->SymbolSearch->SetText(INVTEXT("CalculateDamage"));
+		TestTrue(TEXT("Script API browser"), ClingViewTest::Capture(View, Screens, TEXT("ScriptAPI.png")));
+		View->ToggleBrowser();
+		Window->SetContent(SNullWidget::NullWidget);
+		Window->RequestDestroyWindow();
+	}
+	Body->SetText(FText::FromString(Line + TEXT("Calc")));
+	Body->GoTo(FTextLocation(0, Line.Len() + 4));
+	View->RefreshSuggestions();
+	if (!TestTrue(TEXT("Filtered signature"), View->Suggestions.Num() == 1 &&
+		View->Suggestions[0]->Symbol.Declaration.Contains(TEXT("int32 CalculateDamage(int32 Bonus)")))) return false;
+	View->UseSuggestion(View->Suggestions[0]);
+	if (!TestEqual(TEXT("Completion replaces only the prefix"), Body->GetText().ToString(), Line + TEXT("CalculateDamage()"))) return false;
+	View->RefreshSuggestions();
+	if (!TestTrue(TEXT("Argument hint stays visible"), View->Suggestions.Num() == 1 && View->Suggestions[0]->bInsideCall)) return false;
+	Body->GetTextWidget()->InsertTextAtCursor(FString(TEXT("Bonus")));
+	Body->GoTo(FTextLocation(0, Body->GetText().ToString().Len()));
+	Body->GetTextWidget()->InsertTextAtCursor(FString(TEXT(";")));
+	const FString Both = TEXT("const auto File = FPaths::GetCleanFilename(TEXT(\"Demo.txt\"));\n") + Body->GetText().ToString();
+	Body->SetText(FText::FromString(Both));
+	if (!TestTrue(TEXT("Body auto-import leaves its text and signature intact"),
+		Player->MethodDraft.Contains(TEXT("#include \"Misc/Paths.h\"")) &&
+		Player->MethodDraft.Contains(TEXT("Weapon->CalculateDamage(Bonus);")) && !Body->GetText().ToString().Contains(TEXT("#include")))) return false;
+	const FString Prior = Player->MethodDraft;
+	View->EditSignature(false);
+	if (!View->MethodForm) return false;
+	View->MethodForm->SelectPage(2);
+	const FString Proposed = TEXT("const auto AppName = FApp::GetProjectName();\n") + Both;
+	View->MethodForm->BodyEditor->SetText(FText::FromString(Proposed));
+	if (!TestTrue(TEXT("Form stages an include without editing the asset"), Player->MethodDraft == Prior && View->AssistedIncludes.Contains(TEXT("Misc/App.h")))) return false;
+	View->CancelSignature();
+	if (!TestEqual(TEXT("Cancel leaves the draft intact"), Player->MethodDraft, Prior)) return false;
+	View->EditSignature(false);
+	View->MethodForm->SelectPage(2);
+	View->MethodForm->BodyEditor->SetText(FText::FromString(Proposed));
+	View->AddMember();
+	if (View->bError) { AddError(View->Status.ToString()); return false; }
+	if (!TestTrue(TEXT("Apply commits both header and edited body"), !View->MethodForm && Player->MethodDraft.Contains(TEXT("Misc/App.h")) &&
+		Player->MethodDraft.Contains(TEXT("GetProjectName")))) return false;
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingAPIWithNative")))
+	{
+		const FString Receiver = TEXT("AScriptScoreBoard* Board; Board->Pre");
+		const auto Native = View->Catalog.Suggest(Receiver, Receiver, View->Doc, false, FString());
+		if (!TestTrue(TEXT("Real file script UFunction in the project API"), Native.ContainsByPredicate([](const auto& Choice)
+		{
+			return Choice->Symbol.Name == TEXT("Preview") && Choice->Symbol.Kind == FClingScriptSymbol::EKind::Function &&
+				Choice->Symbol.Header == TEXT("ScoreBoard.h") && Choice->Insert == TEXT("Preview()");
+		}))) return false;
+		const FString StructUse = TEXT("FScriptScoreSummary Score;\nScore.Total = Bonus;\n");
+		View->Code->SetText(FText::FromString(StructUse + Proposed.Replace(TEXT("CalculateDamage(Bonus)"), TEXT("CalculateDamage(Score.Total)"))));
+		if (!TestTrue(TEXT("File USTRUCT use adds its project header"), Player->MethodDraft.Contains(TEXT("#include \"ScoreBoard.h\"")))) return false;
+	}
+	const bool bMirror = FParse::Param(FCommandLine::Get(), TEXT("ClingAPIWithStruct"));
+	if (bMirror)
+	{
+		const FString Setup = TEXT("FCombatDamage Hit;\n");
+		const auto Fields = View->Catalog.Suggest(Setup + TEXT("Hit.Am"), Setup, View->Doc, false, FString());
+		if (!TestTrue(TEXT("Registered Script Struct suggests reflected fields"), Fields.ContainsByPredicate([](const auto& Choice)
+		{
+			return Choice->Symbol.Name == TEXT("Amount") && Choice->Symbol.Header == TEXT("Game/Combat/Damage.h");
+		}))) return false;
+		View->Code->SetText(FText::FromString(Setup + Proposed.Replace(TEXT("CalculateDamage(Bonus)"),
+			TEXT("CalculateDamage(Bonus + Hit.Amount)"))));
+		if (!TestTrue(TEXT("Script Struct adds the stable mirrored include"),
+			Player->MethodDraft.Contains(TEXT("#include \"Game/Combat/Damage.h\"")))) return false;
+	}
+	const FString Compiling = Player->MethodDraft;
+	View->Compile();
+	if (View->bError) { AddError(View->Status.ToString()); return false; }
+	if (!TestEqual(TEXT("F7 leaves edited source unchanged"), Player->MethodDocument, Compiling)) return false;
+	AActor* Item = Spawn(*Weapon);
+	AActor* Owner = Spawn(*Player);
+	ON_SCOPE_EXIT
+	{
+		if (IsValid(Item)) Item->Destroy();
+		if (IsValid(Owner)) Owner->Destroy();
+	};
+	if (!Item || !Owner || !TestNotNull(TEXT("Attack was published"), Owner->FindFunction(TEXT("Attack")))) return false;
+	FCall Attack(Owner, TEXT("Attack"));
+	Attack.Ref<TObjectPtr<AActor>>(TEXT("Weapon")) = Item;
+	Attack.Ref<int32>(TEXT("Bonus")) = 3;
+	Attack.Run();
+	AddInfo(FString::Printf(TEXT("Attack => %d | %s | %s | %s"), Attack.Ref<int32>(), *Type,
+		*View->ActiveEditor()->GetProviderLabel().ToString(), *Player->GetCompilerLabel()));
+	return TestEqual(TEXT("The suggested cross-script invocation runs in UE"), Attack.Ref<int32>(), bMirror ? 60 : 23);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptInputTest, "UECling.ScriptBlueprint.SlateCompletion",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptInputTest::RunTest(const FString&)
+{
+	FString Path;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) ||
+		!FParse::Value(FCommandLine::Get(), TEXT("ClingAPIRead="), Path))
+	{
+		AddInfo(TEXT("Use the path from ScriptAPI -ClingAPISave with -ClingScriptMethodTest -ClingAPIRead=..."));
+		return true;
+	}
+	auto Asset = MakeShared<TStrongObjectPtr<UClingScriptBlueprint>>(ClingSignatureTest::Create());
+	if (!Asset->Get()) return false;
+	auto View = SNew(SClingScriptViews, Asset->Get());
+	auto Window = SNew(SWindow).ClientSize(FVector2D(1120, 720))[View];
+	FSlateApplication::Get().AddWindow(Window);
+	View->ShowText();
+	const FString Type = TEXT("A") + FPackageName::ObjectPathToObjectName(Path);
+	const FString Text = TEXT("#include \"CoreMinimal.h\"\nUCLASS()\nclass AScript : public AActor\n{\nGENERATED_BODY()\npublic:\n")
+		TEXT("UFUNCTION(BlueprintCallable)\nint32 Count(") + Type + TEXT("* Weapon)\n{\nreturn Weapon-\n}\n};");
+	View->Code->SetText(FText::FromString(Text));
+	View->Code->GoTo(FTextLocation(9, 14));
+	const auto Input = View->Code->GetTextWidget();
+	const double Deadline = FPlatformTime::Seconds() + 8.;
+	AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Type, Deadline, Step = 0]() mutable
+	{
+		auto& Slate = FSlateApplication::Get();
+		const auto Finish = [&]()
+		{
+			Window->RequestDestroyWindow();
+			return true;
+		};
+		if (FPlatformTime::Seconds() >= Deadline)
+		{
+			AddError(FString::Printf(TEXT("Slate completion timed out at %d, focus=%d, suggestions=%d: %s"), Step,
+				Input->HasKeyboardFocus(), View->Suggestions.Num(), *Input->GetText().ToString()));
+			return Finish();
+		}
+		if (!Step)
+		{
+			Slate.SetKeyboardFocus(Input, EFocusCause::SetDirectly);
+			if (View->bAssistQueued || !Input->HasKeyboardFocus()) return false;
+			if (!TestTrue(TEXT("The real tick inserts the header and preserves the active line"),
+				Input->GetCursorLocation() == FTextLocation(10, 14) && Input->GetText().ToString().Contains(TEXT("ScriptBlueprint/Game/Combat/"))))
+				return Finish();
+			Slate.ProcessKeyCharEvent(FCharacterEvent('>', FModifierKeysState(), 0, false));
+			++Step;
+			return false;
+		}
+		if (Step == 1)
+		{
+			if (View->bAssistQueued || View->Suggestions.IsEmpty()) return false;
+			if (!TestTrue(TEXT("Automatic suggestions appear for the typed receiver"),
+				View->Suggestions[0]->Symbol.Owner == Type && View->Suggestions.Num() >= 4)) return Finish();
+			for (const TCHAR C : FString(TEXT("GetAm"))) Slate.ProcessKeyCharEvent(FCharacterEvent(C, FModifierKeysState(), 0, false));
+			++Step;
+			return false;
+		}
+		if (View->bAssistQueued || View->Suggestions.Num() != 1) return false;
+		const FModifierKeysState Ctrl(false, false, true, false, false, false, false, false, false);
+		for (const auto& Key : {EKeys::SpaceBar, EKeys::Tab})
+		{
+			FKeyEvent Event(Key, Key == EKeys::SpaceBar ? Ctrl : FModifierKeysState(), 0, false, 0, 0);
+			Slate.ProcessKeyDownEvent(Event);
+			Slate.ProcessKeyUpEvent(Event);
+		}
+		const FString Complete = TEXT("return Weapon->GetAmmo()");
+		TestTrue(TEXT("Ctrl+Space, Tab updated actual widget and draft"), Input->GetText().ToString().Contains(Complete) &&
+			Asset->Get()->MethodDraft.Contains(Complete));
+		AddInfo(View->Code->GetProviderLabel().ToString() + TEXT(" - ") + Input->GetText().ToString());
+		return Finish();
+	}));
 	return true;
 }
 

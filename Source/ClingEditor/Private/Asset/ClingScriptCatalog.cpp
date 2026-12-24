@@ -1,0 +1,408 @@
+#include "Asset/ClingScriptCatalog.h"
+
+#include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptMethodEditor.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "ClingFileScriptWorkspace.h"
+#include "ClingScriptBlueprint.h"
+#include "Dom/JsonObject.h"
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonSerializer.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "UObject/UnrealType.h"
+
+namespace ClingScriptCatalog
+{
+using EKind = FClingScriptSymbol::EKind;
+static uint64 Epoch = 1;
+
+static bool SafeHeader(const FString& Header)
+{
+	return (Header.EndsWith(TEXT(".h")) || Header.EndsWith(TEXT(".hpp"))) && FPaths::IsRelative(Header) &&
+		!Header.Contains(TEXT("..")) && !Header.Contains(TEXT("\"")) && !Header.Contains(TEXT(":")) &&
+		!Header.Contains(TEXT("\r")) && !Header.Contains(TEXT("\n")) && !Header.Contains(TEXT("\\"));
+}
+
+static FString PropertyType(const FProperty& Property)
+{
+	FString Extra;
+	const FString Type = Property.GetCPPType(&Extra, CPPF_ArgumentOrReturnValue);
+	return Type + Extra;
+}
+
+static FString FunctionDeclaration(const UFunction& Function, bool& bHasArgs)
+{
+	const FProperty* Result = Function.GetReturnProperty();
+	FString Decl = (Result ? PropertyType(*Result) : FString(TEXT("void"))) + TEXT(" ") + Function.GetName() + TEXT("(");
+	bHasArgs = false;
+	for (TFieldIterator<FProperty> It(&Function); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+	{
+		if (It->HasAnyPropertyFlags(CPF_ReturnParm)) continue;
+		if (bHasArgs) Decl += TEXT(", ");
+		bHasArgs = true;
+		if (It->HasAnyPropertyFlags(CPF_ConstParm)) Decl += TEXT("const ");
+		Decl += PropertyType(**It);
+		if (It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReferenceParm)) Decl += TEXT("&");
+		Decl += TEXT(" ") + It->GetName();
+	}
+	return Decl + (Function.HasAnyFunctionFlags(FUNC_Const) ? TEXT(") const") : TEXT(")"));
+}
+}
+
+FString FClingScriptSymbol::KindLabel() const
+{
+	switch (Kind)
+	{
+	case EKind::Function: return TEXT("UFunction");
+	case EKind::Method: return TEXT("C++");
+	case EKind::Field: return TEXT("Field");
+	default: return TEXT("Type");
+	}
+}
+
+FString FClingScriptCatalog::Describe(const FClingMethodInterface& API)
+{
+	// The package name is taken from the registry at lookup time, so a rename
+	// doesn't turn the old type name or old include into a new suggestion.
+	if (API.Type.IsEmpty()) return {};
+	FString Result;
+	const auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Result);
+	Writer->WriteObjectStart();
+	Writer->WriteValue(TEXT("prefix"), API.Type.Left(1));
+	Writer->WriteArrayStart(TEXT("members"));
+	for (const auto& Field : API.Fields)
+	{
+		Writer->WriteObjectStart();
+		Writer->WriteValue(TEXT("name"), Field.Key);
+		Writer->WriteValue(TEXT("decl"), Field.Value + TEXT(" ") + Field.Key);
+		Writer->WriteObjectEnd();
+	}
+	for (const auto& Method : API.Methods)
+	{
+		Writer->WriteObjectStart();
+		Writer->WriteValue(TEXT("name"), Method.Name);
+		Writer->WriteValue(TEXT("decl"), Method.Declaration(true, false));
+		Writer->WriteValue(TEXT("reflected"), !Method.IsCppOnly());
+		Writer->WriteValue(TEXT("args"), !Method.Parameters.IsEmpty());
+		Writer->WriteArrayStart(TEXT("imports"));
+		for (const auto& P : Method.Parameters)
+			if (!P.ScriptPath.IsEmpty()) Writer->WriteValue(FPackageName::ObjectPathToPackageName(P.ScriptPath));
+		Writer->WriteArrayEnd();
+		Writer->WriteObjectEnd();
+	}
+	Writer->WriteArrayEnd();
+	Writer->WriteObjectEnd();
+	Writer->Close();
+	return Result;
+}
+
+void FClingScriptCatalog::Invalidate()
+{
+	++ClingScriptCatalog::Epoch;
+}
+
+void FClingScriptCatalog::AddType(const FString& Type, const FString& Header)
+{
+	if (!ClingScriptCatalog::SafeHeader(Header) || !ClingScriptMethodEditor::IsMemberName(Type) || Headers.FindPair(Type, Header)) return;
+	Headers.Add(Type, Header);
+	auto& Entry = Symbols.AddDefaulted_GetRef();
+	Entry.Owner = Entry.Name = Entry.Declaration = Type;
+	Entry.Header = Header;
+}
+
+void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, const FString& Metadata)
+{
+	using EKind = FClingScriptSymbol::EKind;
+	if (Metadata.IsEmpty() || Metadata == TEXT("-") || !ClingScriptCatalog::SafeHeader(Header)) return;
+	TSharedPtr<FJsonObject> Root;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Metadata), Root) || !Root) return;
+	FString Prefix;
+	const TArray<TSharedPtr<FJsonValue>>* Members = nullptr;
+	if (!Root->TryGetStringField(TEXT("prefix"), Prefix) || (Prefix != TEXT("A") && Prefix != TEXT("U")) ||
+		!Root->TryGetArrayField(TEXT("members"), Members)) return;
+	const FString Type = Prefix + Name;
+	AddType(Type, Header);
+	for (const auto& Value : *Members)
+	{
+		const TSharedPtr<FJsonObject>* Object = nullptr;
+		FClingScriptSymbol Symbol;
+		if (!Value->TryGetObject(Object) || !(*Object)->TryGetStringField(TEXT("name"), Symbol.Name) ||
+			!(*Object)->TryGetStringField(TEXT("decl"), Symbol.Declaration) || !ClingScriptMethodEditor::IsMemberName(Symbol.Name)) continue;
+		Symbol.Owner = Type;
+		Symbol.Header = Header;
+		bool bReflected = false;
+		Symbol.Kind = (*Object)->TryGetBoolField(TEXT("reflected"), bReflected) ? (bReflected ? EKind::Function : EKind::Method) : EKind::Field;
+		(*Object)->TryGetBoolField(TEXT("args"), Symbol.bArguments);
+		TArray<FString> Imports;
+		if ((*Object)->TryGetStringArrayField(TEXT("imports"), Imports))
+		{
+			for (const FString& Package : Imports)
+			{
+				const FString Import = TEXT("ScriptBlueprint") + Package + TEXT(".h");
+				if (Import != LocalHeader && Import != Header && FPackageName::IsValidLongPackageName(Package) &&
+					ClingScriptCatalog::SafeHeader(Import)) Symbol.Dependencies.AddUnique(Import);
+			}
+		}
+		Symbols.Add(MoveTemp(Symbol));
+	}
+}
+
+void FClingScriptCatalog::AddNativeType(UStruct* Type, const FString& Source)
+{
+	using namespace ClingScriptCatalog;
+	if (!Type || Source.IsEmpty()) return;
+	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory()) + TEXT("/");
+	FString Header = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Source);
+	if (!Header.StartsWith(Root)) return;
+	Header.RightChopInline(Root.Len());
+	if (!SafeHeader(Header)) return;
+	const FString Name = FString(Type->GetPrefixCPP()) + Type->GetName();
+	if (!ClingScriptMethodEditor::IsMemberName(Name)) return;
+	AddType(Name, Header);
+	if (UClass* Class = Cast<UClass>(Type))
+	{
+		for (TFieldIterator<UFunction> It(Class, EFieldIterationFlags::None); It; ++It)
+		{
+			if (!It->HasAnyFunctionFlags(FUNC_Public) || It->HasAnyFunctionFlags(FUNC_Delegate | FUNC_MulticastDelegate) ||
+				!ClingScriptMethodEditor::IsMemberName(It->GetName())) continue;
+			auto& Entry = Symbols.AddDefaulted_GetRef();
+			Entry.Kind = EKind::Function;
+			Entry.Header = Header;
+			Entry.Name = It->GetName();
+			Entry.Owner = Name;
+			Entry.bStatic = It->HasAnyFunctionFlags(FUNC_Static);
+			Entry.Declaration = FunctionDeclaration(**It, Entry.bArguments);
+		}
+	}
+	for (TFieldIterator<FProperty> It(Type, EFieldIterationFlags::None); It; ++It)
+	{
+		if (!It->HasAnyPropertyFlags(CPF_NativeAccessSpecifierPublic)) continue;
+		auto& Entry = Symbols.AddDefaulted_GetRef();
+		Entry.Kind = EKind::Field;
+		Entry.Header = Header;
+		Entry.Name = It->GetName();
+		Entry.Owner = Name;
+		Entry.Declaration = PropertyType(**It) + TEXT(" ") + Entry.Name;
+	}
+}
+
+void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForce)
+{
+	using namespace ClingScriptCatalog;
+	const auto& Native = ClingFileScripts::GetLatestReflection();
+	if (!bForce && Revision == Epoch && Generation == Native.Generation) return;
+	const bool bScanFiles = bForce || FileHeaders.Root.IsEmpty() || Generation != Native.Generation;
+	Revision = Epoch;
+	Generation = Native.Generation;
+	Symbols.Reset();
+	Headers.Reset();
+	LegacyAssets.Reset();
+	LocalHeader = TEXT("ScriptBlueprint") + Asset.GetOutermost()->GetName() + TEXT(".h");
+
+	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+	TArray<FAssetData> Assets;
+	Registry.GetAssetsByClass(UClingScriptBlueprint::StaticClass()->GetClassPathName(), Assets);
+	for (const auto& Data : Assets)
+	{
+		const FString Package = Data.PackageName.ToString();
+		const FString Name = Data.AssetName.ToString();
+		if (Data.PackageName == Asset.GetOutermost()->GetFName() || !Package.StartsWith(TEXT("/Game/")) ||
+			!ClingScriptMethodEditor::IsMemberName(Name) || FPackageName::GetShortName(Package) != Name) continue;
+		FString Metadata;
+		if (const auto* Peer = Cast<UClingScriptBlueprint>(Data.FastGetAsset(false)))
+		{
+			if (!Peer->bNativeMethod || Peer->MethodDocument.IsEmpty()) continue;
+			Metadata = Peer->PublishedScriptAPI;
+			if (Metadata.IsEmpty())
+			{
+				LegacyAssets.Add(Data.GetSoftObjectPath());
+				continue;
+			}
+		}
+		else if (!Data.GetTagValue(GET_MEMBER_NAME_CHECKED(UClingScriptBlueprint, PublishedScriptAPI), Metadata))
+		{
+			LegacyAssets.Add(Data.GetSoftObjectPath());
+			continue;
+		}
+		AddAsset(Name, TEXT("ScriptBlueprint") + Package + TEXT(".h"), Metadata);
+	}
+
+	// The file service owns type registration. Header discovery also covers plain
+	// C++ headers and generated Script Struct files while registration is pending.
+	for (const auto& Info : Native.Classes) AddNativeType(ClingFileScripts::FindLatestClass(Info.ClassPath), Info.SourceFile);
+	for (const auto& Info : Native.Structs) AddNativeType(ClingFileScripts::FindLatestStruct(Info.ClassPath), Info.SourceFile);
+	// A class rename or body edit does not require rereading the project's files.
+	if (bScanFiles) FileHeaders.Scan(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory());
+	for (const auto& Pair : FileHeaders.ByFile)
+	{
+		FString Path = Pair.Key;
+		if (!FPaths::MakePathRelativeTo(Path, *(FileHeaders.Root + TEXT("/")))) continue;
+		for (const FString& Name : Pair.Value.Names)
+			AddType(Name, Path);
+	}
+}
+
+void FClingScriptCatalog::ReadLegacyAssets(const UClingScriptBlueprint& Asset)
+{
+	// Loading an older package is an explicit browser action, never done on a keystroke.
+	Refresh(Asset, true);
+	const auto Paths = MoveTemp(LegacyAssets);
+	for (const auto& Path : Paths)
+	{
+		auto* Peer = Cast<UClingScriptBlueprint>(Path.TryLoad());
+		if (!Peer || Peer == &Asset || Peer->IsTemplate() || Peer->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad)) continue;
+		AddAsset(Peer->GetName(), TEXT("ScriptBlueprint") + Peer->GetOutermost()->GetName() + TEXT(".h"),
+			FClingScriptDocument::DescribeAccepted(*Peer));
+	}
+}
+
+ClingTypedScriptAssets::FIncludeEdit FClingScriptCatalog::Includes(const FString& Old, const FString& Updated) const
+{
+	return ClingTypedScriptAssets::FindBlueprintIncludes(Headers, Old, Updated);
+}
+
+// Match a simple, explicitly typed receiver. More complex C++ expressions
+// (auto, calls returning objects, casts, subscripts, templates) belong to clice.
+TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FString& BeforeCaret, const FString& Document,
+	const FClingScriptDocument& Local, bool bBrowse, const FString& Filter) const
+{
+	using EKind = FClingScriptSymbol::EKind;
+	TArray<TSharedPtr<FClingScriptSuggestion>> Matches;
+	TArray<FString> Words;
+	const bool bCode = ClingTypedScriptAssets::TokensBeforeCaret(BeforeCaret, Words);
+	if (!bCode && !bBrowse) return Matches;
+	const auto Included = ClingTypedScriptAssets::ReadIncludes(Document).Paths;
+	const auto IsName = [](const FString& Word) { return !Word.IsEmpty() && (FChar::IsAlpha(Word[0]) || Word[0] == '_'); };
+	const bool bCall = !bBrowse && Words.Num() >= 2 && Words.Last() == TEXT("(") && IsName(Words.Last(1));
+	if (bCall) Words.Pop();
+	FString Prefix;
+	if (bCode && Words.Num() && IsName(Words.Last()) && (bCall || BeforeCaret.EndsWith(Words.Last(), ESearchCase::CaseSensitive)))
+		Prefix = Words.Pop();
+	FString Access, Target;
+	if (bCode && Words.Num() >= 2 && (Words.Last() == TEXT("->") || Words.Last() == TEXT(".") || Words.Last() == TEXT("::")))
+	{
+		Access = Words.Pop();
+		Target = Words.Pop();
+	}
+	if (!bBrowse && Access.IsEmpty() && Prefix.Len() < 2) return Matches;
+
+	// Drop tokens belonging to previous functions. A member declaration and the
+	// function form both build their own context, including pending parameters.
+	int32 Start = 0;
+	int32 Depth = 0;
+	for (int32 I = 0; I < Words.Num(); ++I)
+	{
+		if (Words[I] == TEXT("{")) ++Depth;
+		else if (Words[I] == TEXT("}") && --Depth == 1) Start = I + 1;
+	}
+	TMap<FString, FString> Receivers;
+	TMap<FString, FString> Operators;
+	for (int32 I = Start; I + 1 < Words.Num(); ++I)
+	{
+		if (!Headers.Contains(Words[I])) continue;
+		int32 J = I + 1;
+		const bool bPointer = Words[J] == TEXT("*");
+		if (bPointer || Words[J] == TEXT("&")) ++J;
+		if (Words.IsValidIndex(J) && Words[J] == TEXT("const")) ++J;
+		if (!Words.IsValidIndex(J) || !IsName(Words[J])) continue;
+		if (const auto* Known = Receivers.Find(Words[J]); Known && *Known != Words[I])
+		{
+			Receivers[Words[J]].Reset();
+			continue;
+		}
+		Receivers.Add(Words[J], Words[I]);
+		Operators.Add(Words[J], bPointer ? TEXT("->") : TEXT("."));
+	}
+	const bool bThis = Target == TEXT("this") && Access == TEXT("->");
+	const FString Owner = Access == TEXT("::") ? Target : Receivers.FindRef(Target);
+	const bool bMember = !Access.IsEmpty();
+	TArray<FString> Terms;
+	Filter.ParseIntoArrayWS(Terms);
+	auto Consider = [&](const FClingScriptSymbol& Entry, bool bLocal)
+	{
+		if (!bBrowse && !Prefix.IsEmpty() && !Entry.Name.StartsWith(Prefix)) return;
+		if (bCall && (!Entry.IsCall() || Entry.Name != Prefix)) return;
+		const bool bWrongReceiver = bMember && (Entry.Kind == EKind::Type || (bLocal ? !bThis :
+			(Owner != Entry.Owner || (Access == TEXT("::") ? !Entry.bStatic : Operators.FindRef(Target) != Access))));
+		if (!bBrowse && bWrongReceiver) return;
+		if (Terms.Num())
+		{
+			const FString Search = Entry.Owner + TEXT(" ") + Entry.Declaration + TEXT(" ") + Entry.Header + TEXT(" ") + Entry.KindLabel();
+			for (const auto& Term : Terms) if (!Search.Contains(Term)) return;
+		}
+		const bool bAmbiguous = !bLocal && Headers.Num(Entry.Owner) > 1;
+		if (!bBrowse && bAmbiguous && !Included.Contains(Entry.Header)) return;
+		auto Result = MakeShared<FClingScriptSuggestion>();
+		Result->Symbol = Entry;
+		auto& Insert = Result->Insert;
+		if (!bCode || bWrongReceiver)
+			Result->Hint = TEXT("Move the cursor to a matching C++ expression.");
+		else if (bAmbiguous && !Included.Contains(Entry.Header))
+			Result->Hint = TEXT("Ambiguous type. Include the matching header explicitly.");
+		else if (bLocal || Entry.Kind == EKind::Type || bMember)
+			Insert = Entry.Name;
+		else if (Entry.bStatic)
+			Insert = Entry.Owner + TEXT("::") + Entry.Name;
+		else
+		{
+			int32 Count = 0;
+			for (const auto& Receiver : Receivers)
+			{
+				if (Receiver.Value != Entry.Owner) continue;
+				++Count;
+				Insert = Receiver.Key + Operators[Receiver.Key] + Entry.Name;
+			}
+			if (Count != 1)
+			{
+				Insert.Reset();
+				Result->Hint = Count > 1 ? TEXT("Choose the instance in code, then type -> or .")
+					: TEXT("Requires an instance of ") + Entry.Owner + TEXT(". Add a parameter or declare a local first.");
+			}
+		}
+		if (!bBrowse && Insert.IsEmpty()) return;
+		if (bBrowse && !Prefix.IsEmpty() && !Entry.Name.StartsWith(Prefix))
+		{
+			Insert.Reset();
+			Result->Hint = TEXT("Place the cursor after a matching prefix or at an empty insertion point.");
+		}
+		if (!Insert.IsEmpty() && Entry.IsCall()) Insert += TEXT("()");
+		Result->Replace = Prefix;
+		Result->bInsideCall = bCall;
+		if (bCall) Insert.Reset();
+		if (Result->Hint.IsEmpty()) Result->Hint = Entry.Header;
+		Matches.Add(MoveTemp(Result));
+	};
+	for (const auto& Field : Local.Members)
+	{
+		FClingScriptSymbol Entry;
+		Entry.Owner = TEXT("this");
+		Entry.Name = Field.Name;
+		Entry.Declaration = Field.bMethod ? Field.Signature() : Field.Type + TEXT(" ") + Field.Name;
+		Entry.Kind = !Field.bMethod ? EKind::Field : (Field.IsCppOnly() ? EKind::Method : EKind::Function);
+		Entry.bArguments = !Field.Parameters.IsEmpty() || (Field.IsCppOnly() && !Field.CppSignature.Contains(TEXT("()")));
+		Consider(Entry, true);
+	}
+	for (const auto& Symbol : Symbols) Consider(Symbol, false);
+	if (!bBrowse && !bMember && !bCall)
+	{
+		TArray<TPair<FString, FString>> Native;
+		ClingTypedScriptAssets::FindPublicTypes(Prefix, Native);
+		for (const auto& Pair : Native)
+		{
+			if (Headers.Contains(Pair.Key)) continue;
+			FClingScriptSymbol Entry;
+			Entry.Name = Entry.Declaration = Entry.Owner = Pair.Key;
+			Entry.Header = Pair.Value;
+			Consider(Entry, false);
+		}
+	}
+	Matches.Sort([](const auto& A, const auto& B)
+	{
+		if (A->Insert.IsEmpty() != B->Insert.IsEmpty()) return B->Insert.IsEmpty();
+		if (A->Symbol.Name != B->Symbol.Name) return A->Symbol.Name < B->Symbol.Name;
+		if (A->Symbol.Owner != B->Symbol.Owner) return A->Symbol.Owner < B->Symbol.Owner;
+		return A->Symbol.Header < B->Symbol.Header;
+	});
+	return Matches;
+}

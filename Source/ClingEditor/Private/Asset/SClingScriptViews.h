@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptCatalog.h"
 #include "EditorUndoClient.h"
 #include "Widgets/SCompoundWidget.h"
+#include "Widgets/Views/SListView.h"
 
 class SBox;
 class SEditableTextBox;
@@ -36,6 +38,8 @@ private:
 	friend class FClingScriptSignatureViewTest;
 	friend class FClingScriptPairTest;
 	friend class FClingScriptWorkflowTest;
+	friend class FClingScriptAssistTest;
+	friend class FClingScriptInputTest;
 	enum class EView { Members, Text };
 	enum { Variables = 1, Functions = 2, CppFunctions = 3 };
 
@@ -53,6 +57,34 @@ private:
 	TSharedRef<SWidget> MakeDefaultValue(const FClingScriptDocument::FMember& Field);
 	void OnCodeChanged(const FText& Text);
 	void OnFormBodyChanged(const FText& Text);
+	using FSuggestion = TSharedPtr<FClingScriptSuggestion>;
+	TSharedRef<SWidget> MakeAssistPanel();
+	TSharedRef<ITableRow> MakeSuggestionRow(FSuggestion Item, const TSharedRef<STableViewBase>& Owner);
+	FReply ToggleBrowser();
+	FReply FixIncludes();
+	FReply HandleAssistKey(const FKeyEvent& Event);
+	void UseSuggestion(FSuggestion Item);
+	void RefreshSuggestions();
+	void DismissSuggestions();
+	void QueueAssistance();
+	void ResetAssistance();
+	void DiscoverIncludes(const FString& Previous, const FString& Input);
+	FString WithAssistedIncludes(FString Text) const;
+	void SyncEditorIncludes();
+	FClingScriptCatalog Catalog;
+	TArray<FSuggestion> Suggestions;
+	TSharedPtr<SListView<FSuggestion>> SuggestionList;
+	TSharedPtr<SSearchBox> SymbolSearch;
+	FString AssistedIncludes;
+	FString PreviousFormBody;
+	FString AssistNotice;
+	TArray<FString> ChosenHeaders;
+	TWeakPtr<SClingCodeEditor> SuggestedEditor;
+	FTextLocation AssistLocation;
+	bool bBrowser = false;
+	bool bManualPick = false;
+	bool bAssistQueued = false;
+	bool bAutoInclude = true;
 	void UpdateSearch(const FText& Text);
 	void JumpTo(int32 LineIndex, int32 Column);
 	void Collect(FGraphActionListBuilderBase& Actions);

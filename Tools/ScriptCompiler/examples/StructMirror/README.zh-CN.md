@@ -4,7 +4,7 @@
 
 ## 在内容浏览器中编辑
 
-1. 选择 **Miscellaneous → Data Asset → Cling Script Struct**，在 Content 下新建下表中的三个定义。类型名留空时按文件夹和资产名生成，首次生成会把采用的名字记在资产中。也可以先填写项目中唯一的原生名，例如 `FCombatDamage`。
+1. 在内容浏览器选择 **Add → Miscellaneous → Cling Script Struct**。旧版本可用 **Miscellaneous → Data Asset → Cling Script Struct**，在 Content 下新建下表中的三个定义。类型名留空时按文件夹和资产名生成，首次生成会把采用的名字记在资产中。也可以先填写项目中唯一的原生名，例如 `FCombatDamage`。
 2. 在 **Fields** 里添加字段。引用另一份定义时选 **Script Struct** 并指定源资产。数组勾选 **Array**。
 3. 打开 Packet，点击 **Compile Script Struct**，生成自身及依赖的头文件。保存所有变化过的定义资产。实际编译、链接和反射注册结果以 **Script Build Status** 为准。
 4. 将本目录的 `Probe/` 和 `Rules/` 复制到项目 `Scripts/` 下。编译成功后可在 C++ 中调用 `UStructMirrorProbe::Evaluate()`。按下表的初始值，结果为 `(37 + 5) * 2 = 84`。示例类只用于验证两种调用方式。

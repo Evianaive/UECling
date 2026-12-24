@@ -58,6 +58,7 @@ struct FClingScriptDocument
 	static void DiscardDraft(UClingScriptBlueprint& Asset);
 	static bool Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error);
 	static bool Compile(UClingScriptBlueprint& Asset, FString& Error);
+	static FString DescribeAccepted(const UClingScriptBlueprint& Asset);
 	static bool Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error);
 	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error);
 	static void BeforePlay(bool bSimulate);

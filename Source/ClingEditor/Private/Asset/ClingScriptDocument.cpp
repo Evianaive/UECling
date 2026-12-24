@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptCatalog.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
@@ -58,6 +59,7 @@ public:
 		UClingScriptBlueprint* BP = Pending.Get();
 		Pending.Reset();
 		if (!bSuccess || !BP || !BP->ParentClass || BP->bBeingCompiled) return;
+		FClingScriptCatalog::Invalidate();
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 		FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave |
 			EBlueprintCompileOptions::UseDeltaSerializationDuringReinstancing |
@@ -342,6 +344,17 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 	return true;
 }
 
+FString FClingScriptDocument::DescribeAccepted(const UClingScriptBlueprint& Asset)
+{
+	if (!Asset.bNativeMethod || !Asset.ParentClass || Asset.MethodDocument.IsEmpty()) return {};
+	if (!Asset.PublishedScriptAPI.IsEmpty()) return Asset.PublishedScriptAPI;
+	// Compatibility for loaded assets saved before the registry tag was introduced.
+	FClingScriptDocument Accepted;
+	FString Error;
+	return Parse(Asset, Asset.MethodDocument, Accepted, Error)
+		? FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Accepted, Asset)) : FString();
+}
+
 bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 {
 	if (!Asset.CanCompileMethods(Error)) return false;
@@ -411,18 +424,21 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
 	GraphEdits.CommitRemovals(Asset);
 	bPublished = true;
-	if (Asset.bHasMethodDraft || !bSameDocument)
+	const FString Published = FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Doc, Asset));
+	if (Asset.bHasMethodDraft || !bSameDocument || !Asset.PublishedScriptAPI.Equals(Published, ESearchCase::CaseSensitive))
 	{
 		Asset.Modify();
 		Asset.MethodRevision = Revision;
 		const auto* Legacy = Doc.Find(TEXT("Evaluate"));
 		Asset.SourceCode = Legacy && Legacy->bMethod && Legacy->IsLegacy() ? Doc.Content(*Legacy) : FString();
 		Asset.MethodDocument = MoveTemp(Doc.Text);
+		Asset.PublishedScriptAPI = Published;
 		Asset.bHasMethodDraft = false;
 		Asset.MethodDraft.Reset();
 		Asset.MarkPackageDirty();
 	}
 	ClingScriptDocument::ExportInterface(Doc, Asset);
 	ClingScriptDocument::Remember(Asset);
+	FClingScriptCatalog::Invalidate();
 	return true;
 }

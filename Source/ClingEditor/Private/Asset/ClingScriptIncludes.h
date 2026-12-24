@@ -48,4 +48,11 @@ FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FSt
 
 // The Output Log has no script directory. Only use unambiguous public headers.
 FIncludeEdit FindConsoleIncludes(const FString& Input);
+
+/** Script Blueprint sources see native public types and an editor-only set of declared script interfaces. */
+FIncludeEdit FindBlueprintIncludes(const TMultiMap<FString, FString>& Interfaces, const FString& Before, const FString& Now);
+
+// Reuse the include lexer's comment, literal, macro and conditional handling for completion.
+bool TokensBeforeCaret(const FString& BeforeCaret, TArray<FString>& Tokens);
+void FindPublicTypes(const FString& Prefix, TArray<TPair<FString, FString>>& Names);
 }

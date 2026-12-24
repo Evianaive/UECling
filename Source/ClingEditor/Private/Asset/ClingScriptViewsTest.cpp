@@ -434,13 +434,16 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	V->Code->SetText(FText::FromString(Source));
 	V->SwitchTo(EView::Members);
 	if (!Good() || !TestTrue(TEXT("Two method kinds in one document"), V->Doc.Members.Num() == 2 && V->Doc.Members[0].IsCppOnly())) return false;
+	const FString WithHeaders = Source.Replace(TEXT("#include \"CoreMinimal.h\"\n"),
+		TEXT("#include \"CoreMinimal.h\"\n#include \"Containers/Array.h\"\n"));
+	if (!TestEqual(TEXT("Pasting the signature adds only the TArray header"), V->Doc.Text, WithHeaders)) return false;
 	V->Selected = TEXT("Adjust");
 	V->SelectInTree();
 	V->ShowSelection();
 	if (!Shot(TEXT("NativeBody.png"))) return false;
 	V->Code->SetText(INVTEXT("        return Value.Get(0) * 3;"));
 	V->EditSignature(false);
-	const FString BodyEdit = Source.Replace(TEXT(" * 2;"), TEXT(" * 3;"));
+	const FString BodyEdit = WithHeaders.Replace(TEXT(" * 2;"), TEXT(" * 3;"));
 	if (!TestTrue(TEXT("Native body patch touches only the chosen range"), V->View == EView::Text && !V->MethodForm &&
 		V->Code->GetText().ToString().Equals(BodyEdit, ESearchCase::CaseSensitive))) return false;
 	V->SwitchTo(EView::Members);

@@ -71,6 +71,10 @@ public:
 	UPROPERTY()
 	FString MethodDocument;
 
+	/** Compact declarations for unloaded editor assets. Never includes method bodies or drafts. */
+	UPROPERTY()
+	FString PublishedScriptAPI;
+
 	/** Participates in UE undo/redo. A revision never contains a native address. */
 	UPROPERTY()
 	FGuid MethodRevision;
@@ -84,6 +88,7 @@ public:
 #endif
 
 #if WITH_EDITOR
+	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
 	// A Worker result must not replace code or property storage still borrowed by an active native call.
 	static bool CanCompileMethods(FString& Error);
 	bool CompileMethod(FString& Error);

@@ -15,6 +15,10 @@
 
 下文示例沿用默认的 `Scripts/`。在 **Project Settings → Plugins → Cling → Script Files → Script Source Directory** 可以指定项目内的其他目录。已有文件和资产路径需要单独迁移，详见[设置与迁移步骤](Tools/ScriptCompiler/Settings.zh-CN.md)。
 
+在内容浏览器选择 **Add → Miscellaneous → Cling Script Struct**。以前的 **Data Asset → Cling Script Struct** 仍然可用，两个入口创建同一种定义资产。
+
+在内嵌源码的 Script Blueprint 中，点 **Script API** 或按 **Ctrl+Shift+Space** 浏览项目脚本的类型和函数。输入 `Weapon->` 会根据参数或局部变量的显式类型提示成员。**Auto include** 默认打开，头文件写入可见草稿。内置编辑器也能用这些功能。详见[编辑时的提示与头文件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#脚本提示与头文件)。
+
 例如在 Content 的 `Combat/Damage` 里编辑 Script Struct，手写脚本可以直接 `#include "Game/Combat/Damage.h"`。Typed Script 可以打开这个生成头并从中推导 include。带有 Script Struct 生成标记的文件只读，请回到定义资产修改。手写类与生成的蓝图函数库共存时，自动发现优先选择手写类。
 
 ## 先运行一个脚本

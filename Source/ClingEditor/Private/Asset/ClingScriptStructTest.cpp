@@ -1,6 +1,8 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptStruct.h"
+#include "Asset/ClingScriptStructFactory.h"
+#include "AssetToolsModule.h"
 #include "Asset/ClingStructDocument.h"
 #include "Asset/ClingStructLibrary.h"
 #include "Asset/ClingStructEditor.h"
@@ -1242,7 +1244,21 @@ bool FClingStructViewsTest::RunTest(const FString&)
 	const bool bScreenshot = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), ScreenshotDir);
 	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(10);
 	const FString Package = TEXT("/Game/Combat/Damage_") + Id;
-	UClingScriptStruct* Asset = bReload ? LoadObject<UClingScriptStruct>(nullptr, *Reload) : Make(*Package);
+	UClingScriptStruct* Asset = nullptr;
+	if (bReload) Asset = LoadObject<UClingScriptStruct>(nullptr, *Reload);
+	else
+	{
+		const auto Factories = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get().GetNewAssetFactories();
+		const auto* Found = Factories.FindByPredicate([](const UFactory* Factory)
+		{
+			return Factory && Factory->IsA<UClingScriptStructFactory>() && Factory->ShouldShowInNewMenu()
+				&& (Factory->GetMenuCategories() & EAssetTypeCategories::Misc);
+		});
+		if (!TestNotNull(TEXT("Content Browser lists Cling Script Struct"), Found)) return false;
+		auto* Factory = NewObject<UClingScriptStructFactory>();
+		Asset = Cast<UClingScriptStruct>(Factory->FactoryCreateNew(UClingScriptStruct::StaticClass(), CreatePackage(*Package),
+			FName(*FPackageName::GetLongPackageAssetName(Package)), RF_Public | RF_Standalone, nullptr, GWarn));
+	}
 	if (!TestNotNull(TEXT("Script Struct asset"), Asset)) return false;
 	UClingScriptStruct* Child = nullptr;
 	if (!bReload)
