@@ -10,7 +10,7 @@ public class ClingEditor : ModuleRules
         PublicDependencyModuleNames.AddRange(
             new string[]
             {
-                "Core", "CodeEditor",
+                "Core",
                 // Public settings and syntax styles expose these UE types.
                 "CoreUObject",
                 "DeveloperSettings",

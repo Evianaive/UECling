@@ -21,15 +21,25 @@
 
 例如在 Content 的 `Combat/Damage` 里编辑 Script Struct，手写脚本可以直接 `#include "Game/Combat/Damage.h"`。Typed Script 可以打开这个生成头并从中推导 include。带有 Script Struct 生成标记的文件只读，请回到定义资产修改。手写类与生成的蓝图函数库共存时，自动发现优先选择手写类。
 
+## 下载和安装
+
+[UE 5.9 Win64 预览版 2026.12.25](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261225) 提供两种完整安装包，任选一种即可。两者都需要在本机编译项目的 Editor 目标。
+
+| 文件 | 解压位置 | 用途 |
+| --- | --- | --- |
+| `UECling-UE5.9-Win64.zip` | 项目的 `Plugins` 目录 | 内置编辑器和脚本工具 |
+| `UECling-UECppEditor-clice-UE5.9-Win64.zip` | 项目根目录 | 同一版 UECling，加上 UECppEditor 和 clice |
+| `clangCppInterOp.zip` | 已检出本标签的 `UECling` 插件根目录 | 仅为源码用户补齐 SDK。上面两个包已包含它 |
+
+升级前关闭项目并备份自己的修改，把旧插件移出插件扫描目录。保留项目的 `Scripts` 和内容资产。解压后确认存在 `Plugins/UECling/UECling.uplugin`。在本机用 Visual Studio 2022 C++ 工具链、Windows SDK 和 UE 5.9 构建 Win64 Development Editor 后启动项目。脚本工具需要 Python 3.12 或更新版本，可使用引擎自带的 Python。请只运行信任的脚本。
+
 ## 先运行一个脚本
 
-准备能正常构建的 C++ 工程。可在 UE 的插件窗口查看版本。
+- 新建 **Cling Script Blueprint** 并选择 **Actor**，可在同一个资产窗口使用 **Components**、**Viewport** 和 **C++ Script**。类设置支持 `UCLASS(Abstract, Blueprintable)`。
+- 函数编辑时可在光标旁选择候选。按 **Tab** 插入，直接按 **Enter** 换行，主动选择候选后也可按 **Enter** 接受。
+- 文件脚本只改一个 CPP 时可以复用已校验的提前编译结果。新版 Worker 支持传回超过 8 MiB 的 OBJ 或超过 1 MiB 的依赖清单。仅替换 Worker 无法升级编辑器功能。
 
-- **2026.12.25.1-dev** 是本集成分支。文件脚本只改一个 CPP 时，可以直接复用已校验的提前编译结果。更新后的 `UEClingFileCompileCloneWorker.exe` 还能传回超过 8 MiB 的 OBJ 或超过 1 MiB 的依赖清单，并在证据完整时直接报告源文件错误。请使用配套开发包或从源码构建该 Worker。[上一个预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261224.1)的工具仍可复用正常编译结果，但缺少这两项 Worker 能力。LLVM 和 CppInterOp DLL 保持不变。
-- 本分支的脚本编辑器在光标旁显示候选，按 **Tab** 插入。直接按 **Enter** 仍然换行，主动选择候选后可用 **Enter** 接受。
-- **2026.12.24.1** 的 `UECling-UE5.9-Win64.zip` 自带该版源码和工具。结构体从 **Data Asset** 创建，Script Blueprint 中还没有 **Script API** 按钮。
-
-自行构建工具请参阅[构建说明](#从源码准备编译工具)。升级时请保留自己的修改，使用干净的插件目录，避免混用不同版本的 Worker。
+自行构建工具请参阅[构建说明](#从源码准备编译工具)。
 
 1. 将插件放在工程的 `Plugins/UECling`。增强编辑器可随时另装，见[可选的 UECppEditor](#可选的-uecppeditor)。
 2. 启用插件并构建工程的 Editor 目标。UBT 和 UHT 扩展会导出当前工程的编译环境。请让每个项目使用自己的插件目录和缓存。
@@ -107,7 +117,7 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 
 嵌入编辑时只将可见文本写回资产。`Ctrl+S` 仍由资产工具包处理。函数前后的内容只供语言服务分析。跨出可见范围的补全修改会整次拒绝。Notebook 中已锁定的 Cell 保持只读，独立执行的 Cell 不继承前序代码。UE 的 Output Log 命令栏使用引擎提供的单行输入控件。
 
-[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor** 可取得文件编辑功能。要体验所有嵌入编辑区，需要构建支持 `UECppEditor.Fragment.v1` 的配套源码。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
+[下载 UECppEditor 0.2.0](https://github.com/Evianaive/UECppEditor/releases/tag/v0.2.0-ue59) 或从资产编辑器点击 **Get UECppEditor** 可取得文件编辑功能。要体验所有嵌入编辑区，可直接使用本版[组合包](#下载和安装)，也可以单独构建支持 `UECppEditor.Fragment.v1` 的配套源码。将源码包解压到工程的 `Plugins`，关闭 Editor，在工程根目录执行一次本地构建。按实际安装位置修改引擎路径。
 
 ```powershell
 & .\Plugins\UECppEditor\Install-UECppEditor.ps1 -EngineRoot 'D:\Path\To\UE_5.9' -WithClice
@@ -182,3 +192,11 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 - 自动配置默认开启快速调试信息。如需更完整的 UE 类型，启动时指定 `-UEClingFullDebug`。Notebook 内存链接由 `-UEClingExperimentalMemoryLink` 单独开启，默认用普通 DLL。
 
 更多细节见[编辑器和调试](Tools/ScriptCompiler/TypedProfile.md)、[编译器与缓存](Tools/ScriptCompiler/README.md)及[驱动测试](Tools/ScriptCompiler/tests)。
+
+## 授权范围
+
+本版 UECling 的原创部分按 [MIT-0](LICENSE) 授权，可商用、修改、闭源集成及再分发。MIT-0 本身没有强制署名条款。使用整套插件时请同时查看 [NOTICE](NOTICE)，保留随包分发的第三方声明。
+
+- LLVM、Clang、LLD、CppInterOp 及对应的上游补丁保留 [Apache-2.0 WITH LLVM-exception](Licenses/Toolchain/LLVM.txt) 和各自附带的声明，详见 [Licenses/Toolchain](Licenses/Toolchain)。分发完整编译器或 SDK 时请保留它们的授权文件。
+- 独立的 UECppEditor、clice 和标有 `Apache-2.0` 的共享编辑器代码沿用 [Apache-2.0](Licenses/UECppEditor/LICENSE)。组合包包含各自的许可文件。
+- Unreal Engine 由使用者另行取得。MIT-0 不授予 Epic 的引擎、代码、资源或商标权利。使用引擎相关内容时遵循[适用版本的 Unreal Engine 协议](https://www.unrealengine.com/eula/unrealengine)。

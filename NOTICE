@@ -1,0 +1,56 @@
+UECling
+Copyright 2026 Evianaive and UECling contributors
+
+UECling's original contributions in this release are available under
+MIT No Attribution (MIT-0). See LICENSE. That grant covers only the rights
+the contributors can grant. It does not replace other notices in the tree
+or license anyone else's software, artwork or trademarks.
+
+Unreal Engine
+-------------
+Unreal Engine is obtained separately from Epic Games. Use of Unreal Engine
+and any material licensed by Epic is governed by the applicable Epic terms.
+Existing Epic notices remain in effect. The MIT-0 grant does not cover
+Epic material or grant a license to Unreal Engine. This independent plugin
+is not an Epic product. Unreal and Unreal Engine are trademarks or registered
+trademarks of Epic Games, Inc. in the United States and elsewhere.
+https://www.unrealengine.com/eula/unrealengine
+
+Toolchain
+---------
+The optional binary kit is built from multiple components. Its own
+binary-manifest.json identifies the actual SDK inputs and tool revisions.
+When redistributing the kit, include its licenses directory and this notice.
+
+* LLVM, Clang and LLD are licensed under Apache-2.0 WITH LLVM-exception.
+  Earlier notices and additional terms are included in Licenses/Toolchain/
+  LLVM.txt, Clang.txt, LLD.txt and Support.txt. Resource headers retain their
+  individual terms. Clang changes under Tools/ScriptCompiler/patches retain
+  the LLVM terms. Binary builds include local Clang changes, including
+  FileManager fixes and UECling CodeGen integration. They are not stock
+  LLVM binaries.
+  https://github.com/llvm/llvm-project/tree/llvmorg-22.1.1
+* CppInterOp and its headers retain their upstream terms under
+  Apache-2.0 WITH LLVM-exception. See Licenses/Toolchain/CppInterOp.txt
+  and Source/ThirdParty/ClingLibrary/CppInterOp.lock.json. The plugin uses
+  a fork with UECling-specific changes.
+  https://github.com/Evianaive/CppInterOp/tree/c8ed73f16e4d14f0aa01ebab1fba1e0bdde908de
+
+Editor integration
+------------------
+These files under Source/ClingEditor/Private retain Apache-2.0.
+See Licenses/UECppEditor/LICENSE and Licenses/UECppEditor/NOTICE.
+
+  Asset/ClingCppEditorHost.h
+  Asset/ClingCompletionPopup.h
+  SlateWidgets/ClingCodeEditor.h
+  SlateWidgets/ClingCodeEditor.cpp
+
+The optional combined distribution includes the independent UECppEditor
+plugin and its separate clice language server. Each retains its own
+Apache-2.0 license. Keep the LICENSE and NOTICE in UECppEditor and the
+LICENSE under UECppEditor/Binaries/ThirdParty/clice. Clang resources
+supplied with clice retain their own notices and LLVM license terms.
+
+https://github.com/Evianaive/UECppEditor/tree/897d73cd1674220429d8f23ca8b2ab95cb72dc82
+https://github.com/clice-io/clice/releases/tag/v1.0.0

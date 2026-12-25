@@ -9,7 +9,7 @@
 class FTextLayout;
 
 /**
- * Get/set the raw text to/from a text layout, and also inject syntax highlighting for our rich-text markup
+ * Shared C++ highlighting for script documents, Notebook cells and the console.
  */
 class CLINGEDITOR_API FCppRichTextSyntaxHighlightMarshaller : public FSyntaxHighlighterTextLayoutMarshaller
 {

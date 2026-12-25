@@ -377,6 +377,10 @@ bool FClingActorScriptEditorTest::RunTest(const FString&)
 	if (!FApp::IsUnattended() || !Path.StartsWith(TEXT("/Game/ClingViewport_")) ||
 		!FPackageName::IsValidLongPackageName(Path)) return false;
 	const bool bCreate = FParse::Param(FCommandLine::Get(), TEXT("ClingActorCreate"));
+	// Unlike the inline Actor test, this fixture needs a file script parent.
+	// A fresh project may still be compiling its first generation in the background.
+	if (!TestTrue(TEXT("File script types ready for the Actor fixture"), ClingFileScripts::EnsureStartupTypes()))
+		return false;
 	const FString Package = ClingFileScripts::GetStartupPackage().ToString();
 	auto Native = [&](const TCHAR* Type) { return ClingFileScripts::FindLatestClass(Package + TEXT(".") + Type); };
 	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();

@@ -21,6 +21,6 @@ public:
 	static FTextBlockStyle NormalText;
 	static FTextBlockStyle BoldText;
 private:
-	/** Singleton instances of this style. */
+	// Only the registered UECling style set owns its brushes.
 	static TSharedPtr< class FSlateStyleSet > StyleSet;
 };

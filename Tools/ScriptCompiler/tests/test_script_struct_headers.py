@@ -15,7 +15,9 @@ from NativeUht import _adapt, make_manifest, use_uht
 
 class ScriptStructHeaderTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Build.path resolves the declared header before validating metadata.
+        # On Windows the temporary directory may use an 8.3 alias.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.primary = self.root / "Game/Combat/Damage.h"
         self.primary.parent.mkdir(parents=True)
         self.primary.write_text('#pragma once\n#include "Damage.generated.h"\nUSTRUCT() struct FCombatDamage {};')
@@ -105,6 +107,8 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_Test{
                     compatibility_header_sha256="e"*64, glue_abi_sha256="f"*64)
         path.write_text(json.dumps(data))
         self.assertEqual(read_generated_metadata(path, self.primary, "SampleScripts"), data)
+        with self.assertRaisesRegex(ValueError, "Invalid typed reflection metadata"):
+            read_generated_metadata(path, self.other, "SampleScripts")
         for change in (dict(classes=[entry]), dict(structs=[]),
                        dict(structs=[dict(entry, path="/Script/SomeModule.CombatDamage")])):
             path.write_text(json.dumps(dict(data, **change)))
