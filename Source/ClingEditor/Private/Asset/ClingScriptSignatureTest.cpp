@@ -1,7 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptBlueprintFactory.h"
-#include "Asset/ClingScriptBlueprintEditor.h"
+#include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingCppEditorHost.h"
 #include "Asset/ClingViewTestUtils.h"
 #include "Layout/Children.h"
@@ -2009,8 +2009,8 @@ bool FClingScriptPairTest::RunTest(const FString&)
 			if (!Editors->OpenEditorForAsset(Asset)) return false;
 			ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Asset); };
 			auto* Instance = Editors->FindEditorForAsset(Asset, false);
-			if (!Instance || Instance->GetEditorName() != TEXT("ClingScriptBlueprintEditor")) return false;
-			auto Views = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
+			if (!Instance || Instance->GetEditorName() != TEXT("ClingActorScriptEditor")) return false;
+			auto Views = static_cast<FClingActorScriptEditor*>(Instance)->OpenInlineSource();
 			if (!Views || !Views->Tree || !Views->Tree->SelectItemByName(FName(Method), ESelectInfo::OnMouseClick) ||
 				Views->Selected != Method || !Views->Code || !ClingViewTest::Capture(Views.ToSharedRef(), Screens, File))
 				return false;

@@ -1,7 +1,9 @@
 #include "Asset/ClingActorScriptEditor.h"
 
 #include "Asset/ClingComponentPicker.h"
+#include "Asset/ClingScriptBlueprintEditor.h"
 #include "Asset/ClingTypedScriptEditor.h"
+#include "Asset/SClingScriptViews.h"
 #include "BlueprintEditorModes.h"
 #include "BlueprintEditorTabs.h"
 #include "ClingFileScriptWorkspace.h"
@@ -35,23 +37,25 @@ public:
 	bool HideBlueprintButtons(TArrayView<UObject*>) const override { return true; }
 };
 
-class FSharedSourceTab final : public FWorkflowTabFactory
+class FActorSourceTab final : public FWorkflowTabFactory
 {
 public:
-	explicit FSharedSourceTab(const TSharedRef<FClingActorScriptEditor>& Editor)
-		: FWorkflowTabFactory(SourceTab, Editor)
+	explicit FActorSourceTab(const TSharedRef<FClingActorScriptEditor>& Editor)
+		: FWorkflowTabFactory(Editor->IsInlineScript() ? ClingScriptBlueprintSourceTabId : SourceTab, Editor)
 	{
 		bIsSingleton = true;
 		TabRole = ETabRole::DocumentTab;
-		TabLabel = LOCTEXT("SharedCpp", "Shared C++");
+		TabLabel = Editor->IsInlineScript() ? LOCTEXT("InlineCpp", "C++ Script") : LOCTEXT("SharedCpp", "Shared C++");
 		TabIcon = FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.Class");
 		ViewMenuDescription = TabLabel;
-		ViewMenuTooltip = LOCTEXT("SharedCppHint", "Edit the C++ parent used by all its configuration assets.");
+		ViewMenuTooltip = Editor->IsInlineScript()
+			? LOCTEXT("InlineCppHint", "Edit this Actor's fields, functions and C++ source.")
+			: LOCTEXT("SharedCppHint", "Edit the C++ parent used by all its configuration assets.");
 	}
 
 	TSharedRef<SWidget> CreateTabBody(const FWorkflowTabSpawnInfo&) const override
 	{
-		return StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin())->GetSourcePane().CreateSourceView();
+		return StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin())->CreateSourceView();
 	}
 };
 
@@ -106,19 +110,24 @@ public:
 		BlueprintComponentsTabFactories.UnregisterFactory(FBlueprintEditorTabs::FindResultsID);
 		BlueprintComponentsTabFactories.UnregisterFactory(FBlueprintEditorTabs::DefaultEditorID);
 		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FAssetDefaultsTab>(Editor));
-		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FSharedSourceTab>(Editor));
-		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FParentPropertiesTab>(Editor));
-		TabLayout = FTabManager::NewLayout(TEXT("ClingActorScript_Components_v3"))
+		BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FActorSourceTab>(Editor));
+		const bool bInline = Editor->IsInlineScript();
+		auto Components = FTabManager::NewStack()->SetSizeCoefficient(bInline ? 0.18f : 0.23f)
+			->AddTab(FBlueprintEditorTabs::ConstructionScriptEditorID, ETabState::OpenedTab);
+		if (!bInline)
+		{
+			BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FParentPropertiesTab>(Editor));
+			Components->AddTab(PropertiesTab, ETabState::OpenedTab);
+		}
+		// Keep saved layouts independent. An inline document has no parent header tab.
+		TabLayout = FTabManager::NewLayout(bInline ? TEXT("ClingActorInline_Components_v1") : TEXT("ClingActorScript_Components_v3"))
 			->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.23f)
-					->AddTab(FBlueprintEditorTabs::ConstructionScriptEditorID, ETabState::OpenedTab)
-					->AddTab(PropertiesTab, ETabState::OpenedTab)
-					->SetForegroundTab(FBlueprintEditorTabs::ConstructionScriptEditorID))
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.52f)
+				->Split(Components->SetForegroundTab(FBlueprintEditorTabs::ConstructionScriptEditorID))
+				->Split(FTabManager::NewStack()->SetSizeCoefficient(bInline ? 0.60f : 0.52f)
 					->AddTab(FBlueprintEditorTabs::SCSViewportID, ETabState::OpenedTab)
-					->AddTab(SourceTab, ETabState::OpenedTab)
+					->AddTab(bInline ? ClingScriptBlueprintSourceTabId : SourceTab, ETabState::OpenedTab)
 					->SetForegroundTab(FBlueprintEditorTabs::SCSViewportID))
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.25f)
+				->Split(FTabManager::NewStack()->SetSizeCoefficient(bInline ? 0.22f : 0.25f)
 					->AddTab(FBlueprintEditorTabs::DetailsID, ETabState::OpenedTab)
 					->AddTab(FBlueprintEditorTabs::DefaultEditorID, ETabState::OpenedTab)
 					->SetForegroundTab(FBlueprintEditorTabs::DetailsID)));
@@ -138,7 +147,9 @@ void HideEventButtons(const TSharedRef<SKismetInspector>& Inspector)
 
 bool FClingActorScriptEditor::Supports(const UClingScriptBlueprint& Asset)
 {
-	return !Asset.NativeScriptHeader.IsEmpty() && Asset.ParentClass && Asset.ParentClass->IsChildOf<AActor>() &&
+	// Legacy full-source assets still need their submit-on-save editor.
+	return (Asset.bNativeMethod || !Asset.NativeScriptHeader.IsEmpty()) &&
+		Asset.ParentClass && Asset.ParentClass->IsChildOf<AActor>() &&
 		Asset.GeneratedClass && Asset.GeneratedClass->ClassGeneratedBy == &Asset &&
 		Asset.GeneratedClass->GetSuperClass() == Asset.ParentClass && FBlueprintEditorUtils::DoesSupportComponents(&Asset);
 }
@@ -170,8 +181,11 @@ void FClingActorScriptEditor::UnregisterComponentMenu()
 void FClingActorScriptEditor::Init(EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host, UClingScriptBlueprint* Asset)
 {
 	check(Asset && Supports(*Asset));
-	Pane = MakeShared<FClingScriptSourcePane>();
-	Pane->Init(nullptr, Asset, FSimpleDelegate::CreateSPLambda(this, [this] { FBlueprintEditor::SaveAsset_Execute(); }));
+	if (!Asset->NativeScriptHeader.IsEmpty())
+	{
+		Pane = MakeShared<FClingScriptSourcePane>();
+		Pane->Init(nullptr, Asset, FSimpleDelegate::CreateSPLambda(this, [this] { FBlueprintEditor::SaveAsset_Execute(); }));
+	}
 	// Keep the standard asset menu. FBlueprintEditor's full menu contains
 	// graph commands and is shared between all editors with the same name.
 	if (!UToolMenus::Get()->IsMenuRegistered(GetToolMenuName()))
@@ -179,7 +193,7 @@ void FClingActorScriptEditor::Init(EToolkitMode::Type Mode, const TSharedPtr<ITo
 		UToolMenus::Get()->RegisterMenu(GetToolMenuName(), TEXT("MainFrame.MainMenu"));
 	}
 	InitBlueprintEditor(Mode, Host, {Asset}, true, MakeShared<ClingActorEditor::FComponentUI>());
-	Pane->OnParentChanged.BindSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
+	if (Pane) Pane->OnParentChanged.BindSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
 	// The stock editor binds keyboard actions independently of tab visibility.
 	// Use the public binding registry, leave normal Blueprint editors untouched.
 	for (FName Name : {FName("AddNewVariable"), FName("AddNewLocalVariable"), FName("AddNewFunction"),
@@ -190,7 +204,37 @@ void FClingActorScriptEditor::Init(EToolkitMode::Type Mode, const TSharedPtr<ITo
 			ToolkitCommands->UnmapAction(Command);
 	}
 	StartEditingDefaults(false, true);
-	ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
+	if (Pane) ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
+}
+
+TSharedRef<SWidget> FClingActorScriptEditor::CreateSourceView()
+{
+	if (Pane) return Pane->CreateSourceView();
+	if (!MethodViews)
+		MethodViews = SNew(SClingScriptViews, CastChecked<UClingScriptBlueprint>(GetBlueprintObj()));
+	return MethodViews.ToSharedRef();
+}
+
+TSharedPtr<SClingScriptViews> FClingActorScriptEditor::OpenInlineSource()
+{
+	if (IsInlineScript() && GetTabManager()->TryInvokeTab(ClingScriptBlueprintSourceTabId))
+		return MethodViews;
+	return nullptr;
+}
+
+void FClingActorScriptEditor::Compile()
+{
+	// The stock toolbar must not report a successful compile of the previous
+	// graphs while an inline C++ draft is pending. Surface errors in that tab.
+	const auto* BP = Cast<UClingScriptBlueprint>(GetBlueprintObj());
+	if (IsInlineScript() && BP && (BP->bHasMethodDraft || !BP->HasCompiledMethod() ||
+		(MethodViews && MethodViews->HasOpenMemberForm())))
+	{
+		if (!MethodViews) OpenInlineSource();
+		if (MethodViews && !MethodViews->CompileDocument()) OpenInlineSource();
+		return;
+	}
+	FBlueprintEditor::Compile();
 }
 
 void FClingActorScriptEditor::RefreshScriptDefaults()
@@ -219,13 +263,13 @@ void FClingActorScriptEditor::RegisterApplicationModes(const TArray<UBlueprint*>
 {
 	ClingActorEditor::HideEventButtons(GetInspector());
 	ClingActorEditor::HideEventButtons(GetDefaultEditor());
-	if (const UBlueprint* BP = GetBlueprintObj())
+	if (const UBlueprint* BP = GetBlueprintObj(); Pane && BP)
 	{
 		PickerParent = BP->ParentClass;
 		SClingComponentPicker::Install(GetDefaultEditor()->GetPropertyView().ToSharedRef(), BP->ParentClass);
 	}
 	const FName Mode = FBlueprintEditorApplicationModes::BlueprintComponentsMode;
-	// Shared C++ handles reparenting together with the recorded header.
+	// The source tab handles reparenting together with the document or recorded header.
 	// Do not expose the stock Class Settings command that changes only the UClass.
 	if (auto* ModeToolbar = RegisterModeToolbarIfUnregistered(Mode))
 		GetToolbarBuilder()->AddCompileToolbar(ModeToolbar);
@@ -285,12 +329,13 @@ FText FClingActorScriptEditor::GetBaseToolkitName() const
 
 void FClingActorScriptEditor::SaveAsset_Execute()
 {
-	Pane->SaveEditedAsset();
+	if (Pane) Pane->SaveEditedAsset();
+	else FBlueprintEditor::SaveAsset_Execute();
 }
 
 bool FClingActorScriptEditor::OnRequestClose(EAssetEditorCloseReason Reason)
 {
-	return Pane->ConfirmClose() && FBlueprintEditor::OnRequestClose(Reason);
+	return (!Pane || Pane->ConfirmClose()) && FBlueprintEditor::OnRequestClose(Reason);
 }
 
 #undef LOCTEXT_NAMESPACE

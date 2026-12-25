@@ -8,6 +8,8 @@ class SClingCodeEditor;
 class SDockTab;
 class FSpawnTabArgs;
 
+extern const FName ClingScriptBlueprintSourceTabId;
+
 class FClingScriptBlueprintEditor : public FAssetEditorToolkit
 {
 public:

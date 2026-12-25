@@ -5,6 +5,7 @@
 #include "ClingScriptBlueprint.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraphSchema_K2.h"
+#include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/Kismet2NameValidators.h"
 #include "Misc/PackageName.h"
@@ -49,6 +50,47 @@ static FString FieldText(const FString& Type, const FString& Name, const FString
 struct FReader : FClingMethodDeclarationReader
 {
 	using FClingMethodDeclarationReader::FClingMethodDeclarationReader;
+
+	bool ReadClassOptions(const UClingScriptBlueprint& Asset, FClingScriptDocument& Doc)
+	{
+		if (!Expect(TEXT("("))) return false;
+		if (Accept(TEXT(")"))) return true;
+		TSet<FString> Seen;
+		do
+		{
+			const FString Key = Identifier();
+			if (Key.IsEmpty() || Seen.Contains(Key)) return Fail(TEXT("Missing or duplicate UCLASS specifier: ") + Key);
+			Seen.Add(Key);
+			if (Key == TEXT("Abstract")) Doc.bAbstract = true;
+			else if (Key == TEXT("Blueprintable")) Doc.bBlueprintable = true;
+			else if (Key == TEXT("BlueprintType")) continue; // Kismet normal Blueprints already supply this.
+			else if (Key == TEXT("Placeable") || Key == TEXT("NotPlaceable"))
+			{
+				if (!Asset.ParentClass || !Asset.ParentClass->IsChildOf<AActor>())
+					return Fail(TEXT("Only Actor scripts support Placeable and NotPlaceable."));
+				if (!Doc.Placement.IsNone()) return Fail(TEXT("Placeable and NotPlaceable are mutually exclusive."));
+				Doc.Placement = FName(*Key);
+			}
+			else if (Key == TEXT("meta"))
+			{
+				TArray<FClingFunctionMeta> Items;
+				if (!ReadMetadata(Items)) return false;
+				TSet<FString> MetadataKeys;
+				for (const auto& Item : Items)
+				{
+					if (Item.bFlag || MetadataKeys.Contains(Item.Key))
+						return Fail(TEXT("Expected a unique UCLASS metadata key and value: ") + Item.Key);
+					MetadataKeys.Add(Item.Key);
+					if (Item.Key == TEXT("DisplayName")) Doc.DisplayName = Item.Value;
+					else if (Item.Key == TEXT("ToolTip")) Doc.ToolTip = Item.Value;
+					else return Fail(TEXT("Unsupported UCLASS metadata: ") + Item.Key + TEXT(". Use DisplayName or ToolTip."));
+				}
+			}
+			else return Fail(TEXT("Unsupported UCLASS specifier: ") + Key +
+				TEXT(". Use Abstract, Blueprintable, BlueprintType, Placeable, NotPlaceable or meta."));
+		} while (Accept(TEXT(",")));
+		return Expect(TEXT(")"));
+	}
 
 	bool ReadMethod(FClingScriptDocument::FMember& Member, bool bBlueprint)
 	{
@@ -137,7 +179,7 @@ struct FReader : FClingMethodDeclarationReader
 		}
 		Doc.Imports = Imports;
 		Doc.Includes += Source.Mid(Start, At - Start);
-		if (!Expect(TEXT("UCLASS")) || !Expect(TEXT("(")) || !Expect(TEXT(")")) ||
+		if (!Expect(TEXT("UCLASS")) || !ReadClassOptions(Asset, Doc) ||
 			!Expect(TEXT("class")) || !Expect(*ClassName(Asset)) || !Expect(TEXT(":")) ||
 			!Expect(TEXT("public"))) return false;
 		Skip();

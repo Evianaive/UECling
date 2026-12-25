@@ -48,6 +48,20 @@ void FClingScriptBlueprintCompiler::FinishCompilingClass(UClass* Class)
 
 	Super::FinishCompilingClass(Class);
 
+	if (ScriptBP->bNativeMethod && ScriptBP->NativeScriptHeader.IsEmpty())
+	{
+		// Kismet already implements bGenerateAbstractClass and BlueprintType.
+		// Apply explicit overrides after it has propagated inheritable flags.
+		if (ScriptBP->bScriptBlueprintable)
+			Class->SetMetaData(FBlueprintMetadata::MD_IsBlueprintBase, TEXT("true"));
+		else
+			Class->RemoveMetaData(FBlueprintMetadata::MD_IsBlueprintBase);
+		if (ScriptBP->ScriptPlacement == TEXT("NotPlaceable"))
+			Class->ClassFlags |= CLASS_NotPlaceable;
+		else if (ScriptBP->ScriptPlacement == TEXT("Placeable"))
+			Class->ClassFlags &= ~CLASS_NotPlaceable;
+	}
+
 	// Both normal compilation and FastGenerateSkeletonClass finish here, after
 	// Kismet has created the real parameter properties. Never write a parent.
 	for (const UEdGraph* Graph : ScriptBP->FunctionGraphs)

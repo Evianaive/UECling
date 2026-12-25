@@ -31,6 +31,8 @@ public:
 	virtual FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 	virtual FReply OnKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
+	bool CompileDocument();
+	bool HasOpenMemberForm() const { return MethodForm.IsValid() || Adding != 0; }
 
 private:
 	friend class FClingScriptViewsTest;

@@ -7,7 +7,7 @@
 ## 从空类开始
 
 1. 在内容浏览器新建 **Cling Script Blueprint**。从 UE 父类选择器选择可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
-2. 在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
+2. 如果选了 `Actor`，先打开视口旁的 **C++ Script**。在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
 3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**。
 4. 进入第四页 **C++ body**。顶部显示当前签名和左花括号，底部显示右花括号。只把中间的默认实现换成 `return (Base - Score) * Multiplier;`，点 **Apply**。再点 **Compile C++** 或按 **F7**，成功后保存资产。
 5. 在普通蓝图中引用这个实例，调用 `Scale`。只接 `Base = 12` 时应得到 `6`。也可从这个脚本创建普通蓝图子类，覆盖子类默认值或修改实例属性。
@@ -44,6 +44,31 @@ public:
 ```
 
 `AScript` 或 `UScript` 是资产内部的逻辑类名。保留新建时生成的类头和父类。该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。需要完整 UHT、原生继承、非反射数据或虚函数覆盖时，使用工程 `Scripts/` 下的文件脚本。
+
+## 类设置
+
+内嵌脚本直接在 **C++ Source** 修改类头的 `UCLASS(...)`，保留生成的类名。更换兼容父类请使用 **Parent**。只改标记也要编译。编译失败时，已有实例和普通蓝图子类继续使用上次发布的声明，错误的文本仍可作为草稿保存。
+
+```cpp
+UCLASS(Abstract, Blueprintable, BlueprintType, meta=(DisplayName="Weapon Base", ToolTip="Shared weapon behavior"))
+class AScript : public AActor
+{
+    GENERATED_BODY()
+public:
+};
+```
+
+| 写法 | 在 UE 中的效果 |
+|---|---|
+| `Abstract` | 生成抽象类。可派生具体的普通蓝图子类供实例化。 |
+| `Blueprintable` | 显式标记可作为蓝图基类。普通蓝图本来就允许派生，删掉该标记不会禁止派生。 |
+| `BlueprintType` | 允许该类型作为蓝图变量。普通 Kismet 蓝图默认已有这个能力。 |
+| `NotPlaceable` 或 `Placeable` | 仅 Actor 可选其一，控制编辑器放置标志。省略时继承父类的设置。抽象类仍不可直接放置。 |
+| `meta=(DisplayName="...", ToolTip="...")` | 设置类的显示名和说明，保留资产名称、路径和逻辑类名。 |
+
+空的 `UCLASS()` 仍然可用。重复、冲突和未支持的标记会给出源码位置。例如 `NotBlueprintable` 不能可靠地禁止普通蓝图派生，当前会报错。
+
+当 UE 允许编辑组件时，内嵌 Actor 脚本和文件脚本的 Actor 配置资产都使用原生组件树与预览视口。内嵌 Actor 的 **C++ Script** 只编辑该资产，文件父类的 **Shared C++** 会影响共用它的配置资产。**Asset Defaults** 编辑当前资产的类默认值。两种 Actor 编辑器都不提供事件图。`ActorComponent` 和普通 `Object` 保留源码编辑界面。需要 UMG Designer 时，用 `UUserWidget` 文件脚本作为标准 Widget Blueprint 的父类。
 
 ## 两种视图
 

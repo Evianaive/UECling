@@ -373,7 +373,27 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	FClingMethodBinding Candidate;
 	if (!Asset.PrepareMethods(Program, Candidate, Error)) return false;
 
-	FScopedTransaction Edit(ClingScriptDocument::EditContext(bChangesGraphs || ExistingCount != Program.Fields.Num()),
+	const bool bWasAbstract = Asset.bGenerateAbstractClass;
+	const bool bWasBlueprintable = Asset.bScriptBlueprintable;
+	const FName OldPlacement = Asset.ScriptPlacement;
+	const FString OldDisplayName = Asset.BlueprintDisplayName;
+	const FString OldToolTip = Asset.BlueprintDescription;
+	// Older assets may have settings supplied by UE or by another editor.
+	// Removing an option clears it only if the accepted source owned it.
+	if ((bWasAbstract && !Doc.bAbstract) || (!OldDisplayName.IsEmpty() && Doc.DisplayName.IsEmpty()) ||
+		(!OldToolTip.IsEmpty() && Doc.ToolTip.IsEmpty()))
+	{
+		FClingScriptDocument Accepted;
+		FString Ignored;
+		if (!Asset.MethodDocument.IsEmpty()) Parse(Asset, Asset.MethodDocument, Accepted, Ignored);
+		if (!Accepted.bAbstract && bWasAbstract) Doc.bAbstract = true;
+		if (Accepted.DisplayName.IsEmpty() && Doc.DisplayName.IsEmpty()) Doc.DisplayName = OldDisplayName;
+		if (Accepted.ToolTip.IsEmpty() && Doc.ToolTip.IsEmpty()) Doc.ToolTip = OldToolTip;
+	}
+	const bool bChangesClass = bWasAbstract != Doc.bAbstract || bWasBlueprintable != Doc.bBlueprintable ||
+		OldPlacement != Doc.Placement || !OldDisplayName.Equals(Doc.DisplayName, ESearchCase::CaseSensitive) ||
+		!OldToolTip.Equals(Doc.ToolTip, ESearchCase::CaseSensitive);
+	FScopedTransaction Edit(ClingScriptDocument::EditContext(bChangesClass || bChangesGraphs || ExistingCount != Program.Fields.Num()),
 		INVTEXT("Compile Script Blueprint"), &Asset, Asset.bHasMethodDraft);
 	TArray<FName> Added;
 	ClingScriptMethodEditor::FGraphEdits GraphEdits;
@@ -383,15 +403,35 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	{
 		if (!bPublished)
 		{
+			if (bChangesClass)
+			{
+				Asset.bGenerateAbstractClass = bWasAbstract;
+				Asset.bScriptBlueprintable = bWasBlueprintable;
+				Asset.ScriptPlacement = OldPlacement;
+				Asset.BlueprintDisplayName = OldDisplayName;
+				Asset.BlueprintDescription = OldToolTip;
+			}
 			GraphEdits.Restore(Asset);
 			if (!Added.IsEmpty()) FBlueprintEditorUtils::BulkRemoveMemberVariables(&Asset, Added);
-			if (GraphEdits.Changed() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
+			if (bChangesClass || GraphEdits.Changed() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
 			for (const auto& Pair : Previous)
 				Pair.Value.Write(Asset, Pair.Key, Doc.Find(Pair.Key.ToString())->Type);
 			Edit.Cancel();
 		}
 	};
 
+	// PrepareMethods has succeeded. Apply class options in the same transaction
+	// as the graphs, including a class-only edit with no signature changes.
+	if (bChangesClass)
+	{
+		Asset.Modify();
+		Asset.bGenerateAbstractClass = Doc.bAbstract;
+		Asset.bScriptBlueprintable = Doc.bBlueprintable;
+		Asset.ScriptPlacement = Doc.Placement;
+		Asset.BlueprintDisplayName = Doc.DisplayName;
+		Asset.BlueprintDescription = Doc.ToolTip;
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+	}
 	for (int32 Index = ExistingCount; Index < Program.Fields.Num(); ++Index)
 	{
 		const auto& Field = Program.Fields[Index];

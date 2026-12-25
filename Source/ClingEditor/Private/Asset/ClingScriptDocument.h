@@ -32,6 +32,11 @@ struct FClingScriptDocument
 
 	FString Text;
 	FString Includes;
+	bool bAbstract = false;
+	bool bBlueprintable = false;
+	FName Placement;
+	FString DisplayName;
+	FString ToolTip;
 	TMap<FString, FString> Imports;
 	TArray<FMember> Members;
 	int32 InsertAt = 0;

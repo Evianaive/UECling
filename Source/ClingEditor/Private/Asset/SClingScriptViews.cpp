@@ -1071,13 +1071,19 @@ FReply SClingScriptViews::AddMember()
 
 FReply SClingScriptViews::Compile()
 {
+	CompileDocument();
+	return FReply::Handled();
+}
+
+bool SClingScriptViews::CompileDocument()
+{
 	DismissSuggestions();
-	if (MethodForm)
+	if (HasOpenMemberForm())
 	{
-		SetStatus(LOCTEXT("ApplyFirst", "Apply or cancel the function signature before compiling."), true);
-		return FReply::Handled();
+		SetStatus(LOCTEXT("ApplyMemberFirst", "Apply or cancel the member edit before compiling."), true);
+		return false;
 	}
-	if (!CanEdit() || !ReadDraft()) return FReply::Handled();
+	if (!CanEdit() || !ReadDraft()) return false;
 	FString Error;
 	bEditing = false;
 	const bool bCompiled = FClingScriptDocument::Compile(*Asset, Error);
@@ -1085,7 +1091,7 @@ FReply SClingScriptViews::Compile()
 	if (bCompiled)
 		SetStatus(LOCTEXT("Success", "Compiled. Blueprint variables and C++ methods are up to date."));
 	else SetStatus(FText::FromString(Error), true);
-	return FReply::Handled();
+	return bCompiled;
 }
 
 FReply SClingScriptViews::Revert()

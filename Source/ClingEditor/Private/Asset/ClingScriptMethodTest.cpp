@@ -106,7 +106,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 		TestTrue(TEXT("Open asset editor"), Editors->OpenEditorForAsset(BP));
 		IAssetEditorInstance* Instance = Editors->FindEditorForAsset(BP, false);
 		if (!TestNotNull(TEXT("Editor instance"), Instance)) return false;
-		TestEqual(TEXT("Script toolkit"), Instance->GetEditorName(), FName(TEXT("ClingScriptBlueprintEditor")));
+		TestEqual(TEXT("Script toolkit"), Instance->GetEditorName(), FName(TEXT("ClingActorScriptEditor")));
 		UE_LOG(LogTemp, Display, TEXT("ClingMethod toolkit=%s"), *Instance->GetEditorName().ToString());
 		Editors->CloseAllEditorsForAsset(BP);
 	}

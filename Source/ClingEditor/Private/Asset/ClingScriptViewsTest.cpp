@@ -1,6 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
-#include "Asset/ClingScriptBlueprintEditor.h"
+#include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/SClingScriptViews.h"
@@ -71,8 +71,8 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Open Script Blueprint"), Editors->OpenEditorForAsset(BP))) return false;
 	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
 	auto* Instance = Editors->FindEditorForAsset(BP, false);
-	if (!TestTrue(TEXT("Script toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingScriptBlueprintEditor"))) return false;
-	auto Views = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
+	if (!TestTrue(TEXT("Script toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingActorScriptEditor"))) return false;
+	auto Views = static_cast<FClingActorScriptEditor*>(Instance)->OpenInlineSource();
 	if (!TestTrue(TEXT("Slate two-view panel"), Views.IsValid())) return false;
 	FString ExpectedView;
 	if (FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCodeView="), ExpectedView) && Views->Code)
@@ -405,8 +405,8 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	if (!Editors->OpenEditorForAsset(BP)) return false;
 	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
 	auto* Instance = Editors->FindEditorForAsset(BP, false);
-	if (!Instance || Instance->GetEditorName() != TEXT("ClingScriptBlueprintEditor")) return false;
-	auto V = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
+	if (!Instance || Instance->GetEditorName() != TEXT("ClingActorScriptEditor")) return false;
+	auto V = static_cast<FClingActorScriptEditor*>(Instance)->OpenInlineSource();
 	if (!V) return false;
 	auto Shot = [&](const TCHAR* File)
 	{
@@ -591,8 +591,8 @@ bool FClingScriptSignatureViewTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Open Script Blueprint"), Editors->OpenEditorForAsset(BP))) return false;
 	ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(BP); };
 	auto* Instance = Editors->FindEditorForAsset(BP, false);
-	if (!TestTrue(TEXT("Script toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingScriptBlueprintEditor"))) return false;
-	auto Views = static_cast<FClingScriptBlueprintEditor*>(Instance)->MethodViews;
+	if (!TestTrue(TEXT("Script toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingActorScriptEditor"))) return false;
+	auto Views = static_cast<FClingActorScriptEditor*>(Instance)->OpenInlineSource();
 	if (!TestTrue(TEXT("Usable empty class"), Views && Views->Tree && !Views->Code && Views->Selected.IsEmpty())) return false;
 	Views->BeginAdd(SClingScriptViews::Functions);
 	if (!TestTrue(TEXT("New function form"), Views->MethodForm.IsValid())) return false;

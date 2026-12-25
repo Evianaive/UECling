@@ -71,6 +71,15 @@ public:
 	UPROPERTY()
 	FString MethodDocument;
 
+	/** Accepted inline UCLASS options which have no corresponding UBlueprint field.
+	 * Kismet also runs on load and undo, when the source editor need not exist. */
+	UPROPERTY()
+	bool bScriptBlueprintable = false;
+
+	/** None inherits the parent setting. Only Actor scripts may override it. */
+	UPROPERTY()
+	FName ScriptPlacement;
+
 	/** Compact declarations for unloaded editor assets. Never includes method bodies or drafts. */
 	UPROPERTY()
 	FString PublishedScriptAPI;

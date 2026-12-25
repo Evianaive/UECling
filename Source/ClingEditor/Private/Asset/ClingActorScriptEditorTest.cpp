@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingViewTestUtils.h"
 #include "BlueprintEditorModes.h"
 #include "BlueprintEditorTabs.h"
@@ -156,6 +157,209 @@ bool CheckStockMenu(const FString& Path)
 	return Section && !Section->Blocks.IsEmpty() && (!Section->Visibility.IsSet() || Section->Visibility.Get().IsVisible()) &&
 		AddGraph && Editor->GetToolkitCommands()->IsActionMapped(AddGraph);
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptClassOptionsTest, "UECling.ScriptBlueprint.ClassOptions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptClassOptionsTest::RunTest(const FString&)
+{
+	using Doc = FClingScriptDocument;
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto NewScript = [Factory](UClass* Parent)
+	{
+		Factory->ParentClass = Parent;
+		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(), GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_ClassOptions")),
+			RF_Transient | RF_Transactional, nullptr, GWarn));
+	};
+	TStrongObjectPtr<UClingScriptBlueprint> BP(NewScript(AActor::StaticClass()));
+	TStrongObjectPtr<UClingScriptBlueprint> Object(NewScript(UObject::StaticClass()));
+	if (!TestTrue(TEXT("Create Actor and UObject fixtures"), BP.IsValid() && Object.IsValid())) return false;
+	const FString Empty = BP->MethodDocument;
+	const FString Options = TEXT("UCLASS(Abstract, /* UI */ Blueprintable, BlueprintType, NotPlaceable, meta=(DisplayName=\"Ability Base\", ToolTip=\"Shared ability\"))");
+	const FString Decorated = Empty.Replace(TEXT("UCLASS()"), *Options);
+	FString Error;
+	Doc Parsed;
+	TestTrue(TEXT("Empty declaration remains valid"), Doc::Parse(*BP, Empty, Parsed, Error));
+	TestTrue(TEXT("Read class options and comments"), Doc::Parse(*BP, Decorated, Parsed, Error) && Parsed.bAbstract &&
+		Parsed.bBlueprintable && Parsed.Placement == TEXT("NotPlaceable") && Parsed.DisplayName == TEXT("Ability Base"));
+	for (const TCHAR* Bad : {TEXT("Abstract, Abstract"), TEXT("Placeable, NotPlaceable"), TEXT("Blueprintable, NotBlueprintable"),
+		TEXT("MissingSpecifier"), TEXT("meta=(NoSuchKey=Foo)"), TEXT("meta=(DisplayName=X,DisplayName=Y)"), TEXT("BlueprintType,")})
+	{
+		const FString Source = Empty.Replace(TEXT("UCLASS()"), *FString::Printf(TEXT("UCLASS(%s)"), Bad));
+		TestTrue(FString::Printf(TEXT("Reject %s"), Bad), !Doc::Parse(*BP, Source, Parsed, Error) && Error.StartsWith(TEXT("Line ")));
+	}
+	TestFalse(TEXT("Non-Actor placement"), Doc::Parse(*Object,
+		Object->MethodDocument.Replace(TEXT("UCLASS()"), TEXT("UCLASS(Placeable)")), Parsed, Error));
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) &&
+		!FParse::Param(FCommandLine::Get(), TEXT("ClingWorkflowWithFiles"))) return true;
+	auto Apply = [&](const FString& Code)
+	{
+		Doc::SetDraft(*BP, Code);
+		if (!Doc::Compile(*BP, Error)) { AddError(Error); return false; }
+		return true;
+	};
+	auto HasOptions = [&]
+	{
+		if (!BP->bGenerateAbstractClass || !BP->GeneratedClass || !BP->SkeletonGeneratedClass) return false;
+		for (UClass* Type : {BP->GeneratedClass.Get(), BP->SkeletonGeneratedClass.Get()})
+		{
+			if (!Type->HasAllClassFlags(CLASS_Abstract | CLASS_NotPlaceable) ||
+				!Type->GetBoolMetaData(TEXT("IsBlueprintBase")) || !Type->GetBoolMetaData(TEXT("BlueprintType")) ||
+				Type->GetMetaData(TEXT("DisplayName")) != TEXT("Ability Base") || Type->GetMetaData(TEXT("ToolTip")) != TEXT("Shared ability")) return false;
+		}
+		return true;
+	};
+	if (!Apply(Decorated) || !TestTrue(TEXT("Generated class and skeleton receive class options"), HasOptions())) return false;
+	FKismetEditorUtilities::CompileBlueprint(BP.Get(), EBlueprintCompileOptions::SkipSave);
+	TestTrue(TEXT("Plain Kismet recompile keeps accepted flags"), HasOptions());
+	TestTrue(TEXT("Can derive a standard Blueprint"), FKismetEditorUtilities::CanCreateBlueprintOfClass(BP->GeneratedClass));
+	auto* Child = FKismetEditorUtilities::CreateBlueprint(BP->GeneratedClass, GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("BP_ConcreteAbility")), BPTYPE_Normal,
+		UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+	TestTrue(TEXT("Concrete child of abstract script Actor"), Child && Child->GeneratedClass &&
+		Child->GeneratedClass->GetSuperClass() == BP->GeneratedClass && !Child->GeneratedClass->HasAnyClassFlags(CLASS_Abstract));
+	const FGuid Published = BP->MethodRevision;
+	Doc::SetDraft(*BP, Empty.Replace(TEXT("public:"), TEXT("public:\n int32 Broken() { return ClingMissingValueForClassTest; }")));
+	TestTrue(TEXT("Failed C++ keeps published flags and source"), !Doc::Compile(*BP, Error) && !Error.IsEmpty() &&
+		HasOptions() && BP->MethodRevision == Published && BP->MethodDocument == Decorated && BP->bHasMethodDraft);
+	if (!Apply(Empty)) return false;
+	TestTrue(TEXT("Removing specifiers clears class overrides"), !BP->bGenerateAbstractClass &&
+		!BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract | CLASS_NotPlaceable) &&
+		!BP->GeneratedClass->HasMetaData(TEXT("IsBlueprintBase")) && BP->GeneratedClass->GetMetaData(TEXT("DisplayName")).IsEmpty());
+	if (GEditor->Trans && FApp::IsUnattended() && FParse::Param(FCommandLine::Get(), TEXT("ClingWorkflowUndo")))
+	{
+		TestTrue(TEXT("Undo class-only edit"), GEditor->UndoTransaction() && HasOptions());
+		TestTrue(TEXT("Redo class-only edit"), GEditor->RedoTransaction() && !BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract | CLASS_NotPlaceable));
+	}
+	TestTrue(TEXT("Non-Actor asset still uses the script editor"), !FClingActorScriptEditor::Supports(*Object));
+	Object->BlueprintDisplayName = TEXT("User display name");
+	Object->BlueprintDescription = TEXT("Handwritten description");
+	Doc::SetDraft(*Object, Object->MethodDocument + TEXT("\n"));
+	TestTrue(TEXT("An existing Blueprint keeps unowned settings"), Doc::Compile(*Object, Error) &&
+		Object->BlueprintDisplayName == TEXT("User display name") && Object->BlueprintDescription == TEXT("Handwritten description"));
+	AddInfo(TEXT("CLASS_OPTIONS class_only=1 kismet=1 rollback=1"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingInlineActorTest, "UECling.ScriptBlueprint.InlineActor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingInlineActorTest::RunTest(const FString&)
+{
+	using namespace ClingActorTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) &&
+		!FParse::Param(FCommandLine::Get(), TEXT("ClingWorkflowWithFiles"))) return true;
+	FString Path, Screens;
+	const bool bDisk = FParse::Value(FCommandLine::Get(), TEXT("ClingInlineActorAsset="), Path);
+	if (bDisk && (!FApp::IsUnattended() || !Path.StartsWith(TEXT("/Game/ClingInline_")) ||
+		!FPackageName::IsValidLongPackageName(Path))) return false;
+	if (!bDisk) Path = TEXT("/Game/ClingInline_") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT("/BP_Inline");
+	const bool bReload = bDisk && FPackageName::DoesPackageExist(Path);
+	auto* BP = bReload ? LoadObject<UClingScriptBlueprint>(nullptr, *(Path + TEXT(".") + FPackageName::GetShortName(Path)))
+		: Create(AActor::StaticClass(), Path);
+	if (!TestTrue(TEXT("New Actor assets are eligible without a file parent"), BP && BP->bNativeMethod &&
+		BP->NativeScriptHeader.IsEmpty() && BP->SimpleConstructionScript && FClingActorScriptEditor::Supports(*BP))) return false;
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	if (!Editors->OpenEditorForAsset(BP, EToolkitMode::Standalone, nullptr, false)) return false;
+	bool bClose = true;
+	ON_SCOPE_EXIT { if (bClose) Editors->CloseAllEditorsForAsset(BP); };
+	auto* Instance = Editors->FindEditorForAsset(BP, false);
+	if (!TestTrue(TEXT("Inline Actor toolkit"), Instance && Instance->GetEditorName() == TEXT("ClingActorScriptEditor"))) return false;
+	auto* Ed = static_cast<FClingActorScriptEditor*>(Instance);
+	auto Tree = Ed->GetSubobjectEditor();
+	auto Tabs = Ed->GetTabManager();
+	if (!TestTrue(TEXT("Native tree, viewport, details, defaults and inline source without graph or shared files"),
+		Tree && Tree->IsEditingAllowed() && Ed->GetSubobjectViewport().IsValid() && Tabs &&
+		Tabs->FindExistingLiveTab(FBlueprintEditorTabs::ConstructionScriptEditorID) &&
+		Tabs->FindExistingLiveTab(FBlueprintEditorTabs::SCSViewportID) && Tabs->HasTabSpawner(FBlueprintEditorTabs::DetailsID) &&
+		Tabs->HasTabSpawner(FBlueprintEditorTabs::DefaultEditorID) && !Tabs->HasTabSpawner(TEXT("ClingActorSharedSource")) &&
+		!Tabs->HasTabSpawner(TEXT("ClingScriptParentProperties")) && !Tabs->HasTabSpawner(FBlueprintEditorTabs::GraphEditorID) &&
+		!Tabs->HasTabSpawner(FBlueprintEditorTabs::MyBlueprintID) && Ed->OpenInlineSource().IsValid())) return false;
+	const FString Source = TEXT("#include \"CoreMinimal.h\"\n\nUCLASS(Blueprintable, BlueprintType, NotPlaceable, meta=(DisplayName=\"Signal Beacon\"))\n")
+		TEXT("class AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n")
+		TEXT("\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Power = 12;\n\n")
+		TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 Amplify(int32 Input)\n\t{\n\t\treturn Input * Power;\n\t}\n};\n");
+	if (!bReload)
+	{
+		FString Error;
+		if (!AddComponents(*BP, *Tree, Error)) { AddError(TEXT("SCS components: ") + Error); return false; }
+		const auto Compile = FInputBindingManager::Get().FindCommandInContext(TEXT("FullBlueprintEditor"), TEXT("Compile"));
+		auto CompileFromToolbar = [&]
+		{
+			return Compile && Ed->GetToolkitCommands()->TryExecuteAction(Compile.ToSharedRef());
+		};
+		FClingScriptDocument::SetDraft(*BP, Source.Replace(TEXT("UCLASS("), TEXT("UCLASS(Abstract, ")));
+		if (!TestTrue(TEXT("Compile an abstract Actor in the open components editor"), CompileFromToolbar() &&
+			BP->GeneratedClass && BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract) && !BP->bHasMethodDraft)) return false;
+		const FGuid Accepted = BP->MethodRevision;
+		FClingScriptDocument::SetDraft(*BP, Source.Replace(TEXT("Blueprintable,"), TEXT("Misspelled,")));
+		if (!TestTrue(TEXT("Bad class draft leaves the last usable class in place"), CompileFromToolbar() &&
+			BP->bHasMethodDraft && BP->MethodRevision == Accepted && BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract))) return false;
+		FClingScriptDocument::SetDraft(*BP, Source);
+		if (!TestTrue(TEXT("Toolbar published the repaired draft"), CompileFromToolbar() && !BP->bHasMethodDraft &&
+			BP->MethodDocument == Source && !BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract))) return false;
+		if (!TestTrue(TEXT("The next toolbar compile runs Kismet"), CompileFromToolbar() && BP->Status != BS_Error)) return false;
+	}
+	if (!TestTrue(TEXT("Class settings after native compile or reload"), BP->GeneratedClass &&
+		BP->GeneratedClass->HasAnyClassFlags(CLASS_NotPlaceable) && BP->GeneratedClass->GetBoolMetaData(TEXT("IsBlueprintBase")) &&
+		BP->GeneratedClass->GetMetaData(TEXT("DisplayName")) == TEXT("Signal Beacon") && BP->MethodDocument == Source)) return false;
+	FString ExpectedCompiler;
+	if (FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCompiler="), ExpectedCompiler))
+		TestTrue(TEXT("Inline actor selected the expected compiler"), BP->GetCompilerLabel().StartsWith(ExpectedCompiler));
+	AddInfo(BP->GetCompilerLabel() + TEXT(" ") + BP->GetCompilerDetail());
+	auto* Sphere = NodeOf<USphereComponent>(*BP);
+	auto* Mesh = NodeOf<UStaticMeshComponent>(*BP);
+	Tree->UpdateTree();
+	if (!TestTrue(TEXT("SCS hierarchy survives script compile"), Mesh && Sphere && Mesh->GetChildNodes().Contains(Sphere) &&
+		Tree->FindSlateNodeForObject(Sphere->ComponentTemplate))) return false;
+	Tabs->TryInvokeTab(FBlueprintEditorTabs::SCSViewportID);
+	Ed->UpdateSubobjectPreview(true);
+	auto* World = GEditor->GetEditorWorldContext().World();
+	FActorSpawnParameters Spawn;
+	Spawn.ObjectFlags |= RF_Transient;
+	auto* Actor = World ? World->SpawnActor<AActor>(BP->GeneratedClass, Spawn) : nullptr;
+	if (!TestNotNull(TEXT("Spawn Actor from compiled script"), Actor)) return false;
+	int32 Result = 0;
+	const bool bExecuted = BP->InvokeNamedMethod(Actor, TEXT("Amplify"), 3, Result);
+	const auto* Part = Actor->FindComponentByClass<USphereComponent>();
+	TestTrue(TEXT("Actor runs script with its default and components"), bExecuted && Result == 36 && Part &&
+		Part->GetAttachParent() == Actor->FindComponentByClass<UStaticMeshComponent>());
+	Actor->Destroy();
+	if (bDisk && !bReload)
+	{
+		const auto Save = FInputBindingManager::Get().FindCommandInContext(TEXT("AssetEditor"), TEXT("SaveAsset"));
+		TGuardValue<bool> ScriptedSave(GIsRunningUnattendedScript, true);
+		if (!TestTrue(TEXT("Save inline Actor from its actual editor"), Save &&
+			Ed->GetToolkitCommands()->TryExecuteAction(Save.ToSharedRef()) && FPackageName::DoesPackageExist(Path) &&
+			!BP->GetOutermost()->IsDirty())) return false;
+	}
+	FParse::Value(FCommandLine::Get(), TEXT("ClingInlineCapture="), Screens);
+	bClose = false;
+	AddCommand(new FFunctionLatentCommand([this, BP = TWeakObjectPtr<UClingScriptBlueprint>(BP), Editors, Instance, Screens, bReload, bDisk, Frames=0]() mutable
+	{
+		if (++Frames < 8) return false;
+		if (!BP.IsValid() || Editors->FindEditorForAsset(BP.Get(), false) != Instance)
+		{
+			AddError(TEXT("Lost inline editor")); return true;
+		}
+		ON_SCOPE_EXIT { if (!bDisk) BP->GetOutermost()->SetDirtyFlag(false); Editors->CloseAllEditorsForAsset(BP.Get()); };
+		auto* Ed = static_cast<FClingActorScriptEditor*>(Instance);
+		auto* Preview = Ed->GetPreviewActor();
+		TestTrue(TEXT("Live preview has both components"), Preview && Preview->FindComponentByClass<UStaticMeshComponent>() &&
+			Preview->FindComponentByClass<USphereComponent>());
+		if (!Screens.IsEmpty())
+		{
+			auto Window = FSlateApplication::Get().FindWidgetWindow(Ed->GetSubobjectEditor().ToSharedRef());
+			TestTrue(TEXT("Preview capture"), Window && ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("viewport.png")));
+			TestTrue(TEXT("Inline capture"), Ed->OpenInlineSource() && Window &&
+				ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("source.png")));
+		}
+		AddInfo(FString::Printf(TEXT("INLINE_ACTOR reload=%d preview=%d path=%s"), bReload, Preview != nullptr, *BP->GetPathName()));
+		return true;
+	}));
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingActorScriptEditorTest, "UECling.FileScripts.ActorComponents",
