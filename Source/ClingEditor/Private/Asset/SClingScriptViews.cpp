@@ -320,6 +320,7 @@ bool SClingScriptViews::ReadDraft()
 void SClingScriptViews::OpenDocument()
 {
 	if (!Asset.IsValid()) return;
+	ParentPrelude = FClingScriptDocument::EditorParent(Asset->ParentClass);
 	ResetAssistance();
 	SetStatus(Asset->bHasMethodDraft ? LOCTEXT("Restored", "Draft restored. Compile to apply changes.")
 		: Asset->HasCompiledMethod() ? LOCTEXT("Live", "Compiled in this Editor session.")
@@ -432,13 +433,16 @@ namespace
 {
 	// The asset has no generated.h. These lines are private to the language
 	// server. Self has the same type as in the method compiler.
-	FString ScriptAnalysisPrelude(const UClingScriptBlueprint& Asset)
+	FString ScriptAnalysisPrelude(const UClingScriptBlueprint& Asset, const FString& ParentPrelude)
 	{
 		FString Include;
 		if (const UClass* Parent = Asset.ParentClass) Include = Parent->GetMetaData(TEXT("IncludePath"));
 		if (Include.IsEmpty()) Include = TEXT("GameFramework/Actor.h");
-		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n#undef UCLASS\n#define UCLASS(...)\n")
-			TEXT("#undef GENERATED_BODY\n#define GENERATED_BODY(...) UObject* Self;\n"), *Include);
+		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n"), *Include) + ParentPrelude;
+		Prelude += TEXT("#undef UCLASS\n#define UCLASS(...)\n#undef GENERATED_BODY\n#define GENERATED_BODY(...) ");
+		if (ParentPrelude.IsEmpty()) Prelude += TEXT("UObject* Self;");
+		else Prelude += TEXT("using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
+		Prelude += TEXT("\n");
 		// Match the forward-declared receiver type in other scripts' headers.
 		if (Asset.ParentClass && ClingScriptMethodEditor::IsMemberName(Asset.GetName()))
 		{
@@ -459,7 +463,7 @@ namespace
 void SClingScriptViews::BuildContext(FString& Before, FString& After) const
 {
 	if (!Asset.IsValid()) return;
-	Before = ScriptAnalysisPrelude(*Asset);
+	Before = ScriptAnalysisPrelude(*Asset, ParentPrelude);
 	if (View == EView::Members)
 	{
 		if (MethodForm)
@@ -490,7 +494,7 @@ bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
 	if (!Asset.IsValid() || !Code || View != EView::Members) return false;
 	const auto* M = Doc.Find(Selected);
 	if (!M || !M->bMethod) return false;
-	Line -= SourceRows(ScriptAnalysisPrelude(*Asset));
+	Line -= SourceRows(ScriptAnalysisPrelude(*Asset, ParentPrelude));
 	if (Line < 0) return false;
 	// A one-line declaration may have acquired virtual line breaks on either
 	// side. Translate the suffix position back to the original document.

@@ -1,6 +1,7 @@
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingMethodDeclarationReader.h"
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "ClingScriptBlueprint.h"
 #include "EdGraph/EdGraph.h"
@@ -10,12 +11,21 @@
 #include "Kismet2/Kismet2NameValidators.h"
 #include "Misc/PackageName.h"
 
+FString FClingScriptDocument::BaseName(const UClass* Parent)
+{
+	if (!Parent) return TEXT("UObject");
+	// The script spelling follows its public API, never the transient skeleton
+	// or the Blueprint asset's generated _C suffix.
+	const auto* BP = UClingScriptBlueprintFactory::InlineParent(Parent);
+	const FString Type = FString(Parent->GetPrefixCPP()) + (BP ? BP->GetName() : Parent->GetName());
+	return BP && !ClingScriptMethodEditor::IsMemberName(Type) ? FString(Parent->GetPrefixCPP()) + TEXT("ScriptBase") : Type;
+}
+
 namespace ClingScriptDeclaration
 {
 static FString ParentName(const UClingScriptBlueprint& Asset)
 {
-	const UClass* Parent = Asset.ParentClass;
-	return Parent ? FString(Parent->GetPrefixCPP()) + Parent->GetName() : TEXT("UObject");
+	return FClingScriptDocument::BaseName(Asset.ParentClass);
 }
 
 // A logical class name independent of the package path. Renaming the asset

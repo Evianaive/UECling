@@ -6,7 +6,7 @@
 
 ## 从空类开始
 
-1. 在内容浏览器新建 **Cling Script Blueprint**。从 UE 父类选择器选择可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
+1. 在内容浏览器新建 **Cling Script Blueprint**。选择另一个内嵌脚本蓝图，或可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
 2. 如果选了 `Actor`，先打开视口旁的 **C++ Script**。在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
 3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**。
 4. 进入第四页 **C++ body**。顶部显示当前签名和左花括号，底部显示右花括号。只把中间的默认实现换成 `return (Base - Score) * Multiplier;`，点 **Apply**。再点 **Compile C++** 或按 **F7**，成功后保存资产。
@@ -44,6 +44,43 @@ public:
 ```
 
 `AScript` 或 `UScript` 是资产内部的逻辑类名。保留新建时生成的类头和父类。该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。需要完整 UHT、原生继承、非反射数据或虚函数覆盖时，使用工程 `Scripts/` 下的文件脚本。
+
+## 继承另一个 Script Blueprint
+
+以名为 `BP_ClingBase` 的 Actor 脚本为例。在它的 `public:` 下添加以下成员，按 **F7** 编译并保存。
+
+```cpp
+UPROPERTY(EditAnywhere, BlueprintReadWrite)
+int32 Armor = 10;
+
+UFUNCTION(BlueprintCallable)
+int32 AddArmor(int32 Amount) { Armor += Amount; return Armor; }
+
+UFUNCTION(BlueprintPure)
+int32 ReadArmor() const { return Armor; }
+```
+
+右键该资产，选 **Create Child Script Blueprint**。也可以在新建脚本的父类选择器中搜索 `BP_ClingBase`。子类会生成 `class AScript : public ABP_ClingBase`。保留类头，在子类的 `public:` 下添加以下成员。
+
+```cpp
+UPROPERTY(EditAnywhere, BlueprintReadWrite)
+int32 Boost = 2;
+
+UFUNCTION(BlueprintCallable)
+int32 Strike(int32 Amount)
+{
+    Armor += Boost;
+    int32 Total = Super::AddArmor(Amount);
+    return Total + ReadArmor();
+}
+```
+
+在新实例上调用 `Strike(3)` 后，`Armor` 从 10 增至 15，返回值为 30。父子方法操作同一个实例。子类无需再声明 `Armor` 或手工 include 父类。继承可以继续向下扩展。以 `const` 声明的方法只能读取继承的字段、调用只读的父类方法。
+
+- 父类只改函数体时，编译父类即可让旧实例调用新实现。父类接口不兼容时，运行时会拒绝旧的调用，需要调整并重新编译子类。
+- 改初始值或新增字段时，已加载子类中仍与上一级旧默认值相同的字段跟随更新。遇到不同的默认值，更新就停在这一支。现有实例的运行状态不会被这一步重置。
+- 子类目前不能用同名声明遮蔽或覆盖父成员。父类新增成员时也会检查已加载子类及资产注册表中的子类声明。`Super::` 访问父脚本公开的方法，支持范围与跨资产调用相同。完整 C++ 虚函数覆盖请用文件脚本。
+- 在新机器上首次使用这些资产时，先检查并编译父类，再编译子类。当前工程只自动恢复本机已编译过的版本。重命名父资产后请核对派生脚本的基类名和其他脚本中的显式 include。
 
 ## 类设置
 
@@ -160,7 +197,7 @@ double Scale(double Base, float Multiplier = 1.5f) const
 
 按 **F7** 后，仍引用已删方法的 C++ 代码会得到编译错误。蓝图调用者、其他引用包、未完成的资产扫描或被手动修改的函数图也可能阻止删除。检查提示列出的引用，先迁移调用者。包级引用检查较保守，引用资产不一定意味着调用了该函数。编译失败会保留草稿和上次发布版本。
 
-点顶部 **Parent**，选择兼容的原生类并确认。例如从 **Actor** 改为 **Pawn**。UE 立即重编译蓝图，已发布源码和草稿各自更新基类名，未发布的函数体仍需点 **Compile C++**。声明无法解析、名称与新父类冲突或正在运行 PIE 时不能切换。离开原继承链时，原父类独有的默认值、组件或依赖可能丢失，请先保存并检查派生资产。
+点顶部 **Parent**，选择兼容的原生类或内嵌脚本蓝图，例如从 **Actor** 改为 **Pawn** 或 `BP_ClingBase`。UE 立即重编译蓝图，已发布源码和草稿各自更新基类名，未发布的函数体仍需点 **Compile C++**。不能选择自己或自己的子孙类。声明无法解析、名称冲突、已发布方法依赖旧父类独有的成员或正在运行 PIE 时不能切换。若提示先在本机编译，检查源码并按 **F7**。离开原继承链时，原父类独有的默认值、组件或依赖可能丢失，请先保存并检查派生资产。
 
 这个操作沿用建资产时的类别限制。Actor 仍选 Actor 派生类，组件仍选组件派生类。普通蓝图生成类、Widget 等专用蓝图父类不在列表里。绑定项目脚本的配置资产请看[共享源码](NativeGame.zh-CN.md)。
 

@@ -58,6 +58,9 @@ struct FClingScriptDocument
 	FString WithTypeIncludes(const FMember& Member) const;
 
 	static FString EmptyClass(const UClingScriptBlueprint& Asset);
+	static FString BaseName(const UClass* Parent);
+	static bool ParentInterface(const UClass* Parent, FClingMethodInterface& Out, FString& Error);
+	static FString EditorParent(const UClass* Parent);
 	static FString Read(const UClingScriptBlueprint& Asset);
 	static void SetDraft(UClingScriptBlueprint& Asset, const FString& Text);
 	static void DiscardDraft(UClingScriptBlueprint& Asset);

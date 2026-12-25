@@ -22,6 +22,7 @@ struct FClingMethodProgram
 	FString Includes;
 	TArray<TPair<FString, FString>> Fields;
 	TArray<FMethod> Methods;
+	FClingMethodInterface Parent;
 	TMap<FString, FClingMethodInterface> Interfaces;
 };
 
@@ -44,6 +45,7 @@ struct FClingMethodBinding
 	// The native peer path has no FProperty. Compare the compiler's resolved
 	// type identity as well as size and alignment on the two sides.
 	TMap<FString, FString> NativeTypes;
+	FClingMethodInterface Parent;
 	TMap<FString, FClingMethodInterface> Interfaces;
 	TArray<TPair<FName, FString>> Fields;
 };
@@ -120,8 +122,13 @@ public:
 
 private:
 	friend class UClingBlueprintFunctionLibrary;
+	struct FResolvedMethod
+	{
+		const UClingScriptBlueprint* Owner;
+		const FClingMethodBinding::FEntry* Entry;
+	};
 	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
-		TArray<void*>& Fields, TArray<const FClingMethodBinding::FEntry*>& Functions, FString& Error) const;
+		TArray<void*>& Fields, TArray<FResolvedMethod>& Functions, FString& Error) const;
 	static bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
 		void** Fields, void** Inputs, void* Result, FString& Error);
 	bool InvokeMethodFrame(UObject* Instance, UFunction* Function, TConstArrayView<FProperty*> Properties,

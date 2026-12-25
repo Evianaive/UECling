@@ -7,6 +7,9 @@
 void UClingScriptBlueprint::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
 {
 	Super::GetAssetRegistryTags(Context);
+	Context.AddTag(FAssetRegistryTag(TEXT("ClingInlineParent"),
+		bNativeMethod && NativeScriptHeader.IsEmpty() && !MethodDocument.IsEmpty() ? TEXT("True") : TEXT("False"),
+		FAssetRegistryTag::TT_Hidden));
 	// A missing tag identifies older assets. An empty interface is a known,
 	// unpublished asset or a configuration child with its own native header.
 	Context.AddTag(FAssetRegistryTag(GET_MEMBER_NAME_CHECKED(UClingScriptBlueprint, PublishedScriptAPI),

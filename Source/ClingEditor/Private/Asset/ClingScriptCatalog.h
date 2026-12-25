@@ -38,6 +38,7 @@ class FClingScriptCatalog
 {
 public:
 	static FString Describe(const FClingMethodInterface& API);
+	static TSet<FName> DeclaredNames(const FString& Metadata);
 	static void Invalidate();
 	void InvalidateAssets() { Revision = 0; }
 	void Refresh(const UClingScriptBlueprint& Asset, bool bForce = false);
@@ -50,6 +51,7 @@ private:
 	TArray<TSharedPtr<FClingScriptSuggestion>> MatchTokens(TArray<FString>& Words, const FString& BeforeCaret,
 		const FString& Document, const FClingScriptDocument& Local, bool bBrowse, const FString& Filter, bool bCode, int32 Argument);
 	TArray<FClingScriptSymbol> Symbols;
+	TArray<FClingScriptSymbol> Inherited;
 	TMap<FString, TArray<FClingScriptSymbol>> PlainMembers;
 	TMultiMap<FString, FString> Headers;
 	TArray<FSoftObjectPath> LegacyAssets;
@@ -59,6 +61,6 @@ private:
 	uint64 Revision = 0;
 
 	void AddType(const FString& Type, const FString& Header);
-	void AddAsset(const FString& Name, const FString& Header, const FString& Metadata);
+	void AddAsset(const FString& Name, const FString& Header, const FString& Metadata, bool bBase = false);
 	void AddNativeType(UStruct* Type, const FString& Source);
 };

@@ -76,7 +76,11 @@ struct CLINGRUNTIME_API FClingMethodInterface
 	FString Includes;
 	TArray<TPair<FString, FString>> Fields;
 	TArray<FClingMethodSignature> Methods;
-	FString Header(bool bForEditor) const;
+	// Project a complete inherited API without moving property storage or
+	// function implementations into a child. Own members use AssetPath.
+	TMap<FName, FString> InheritedOwners;
+	enum class EView : uint8 { Peer, ReadBase, WriteBase, EditorBase };
+	FString Header(bool bForEditor, EView View = EView::Peer) const;
 };
 
 #endif

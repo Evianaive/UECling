@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptCatalog.h"
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingCppEditorHost.h"
 #include "Asset/ClingViewTestUtils.h"
@@ -9,6 +10,11 @@
 #include "Asset/SClingScriptViews.h"
 #include "Asset/SClingMethodForm.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Blueprint/BlueprintSupport.h"
+#include "ContentBrowserMenuContexts.h"
+#include "ToolMenu.h"
+#include "ToolMenuSection.h"
+#include "ToolMenus.h"
 #include "SlateWidgets/ClingCodeEditor.h"
 #include "Input/HittestGrid.h"
 #include "Widgets/Input/SSearchBox.h"
@@ -1703,9 +1709,290 @@ bool FClingScriptParentTest::RunTest(const FString&)
 		Add.Run();
 		TestEqual(TEXT("Instance property and out pin"), Add.Ref<int32>(TEXT("Sum")), 7);
 		TestTrue(TEXT("Returns its own UObject"), Add.Ref<TObjectPtr<UObject>>() == Object.Get());
-		TestFalse(TEXT("Plain Blueprints inherit script classes, not vice versa"), Factory->IsSupportedParent(Script->GeneratedClass));
+		TestTrue(TEXT("Inline Script Blueprints can derive from the published class"), Factory->IsSupportedParent(Script->GeneratedClass));
+		TestFalse(TEXT("A skeleton is never a parent"), Factory->IsSupportedParent(Script->SkeletonGeneratedClass));
 		UE_LOG(LogTemp, Display, TEXT("ClingParent %s result=%d"), *Class->GetName(), Add.Ref<int32>(TEXT("Sum")));
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptDerivedTest, "UECling.ScriptBlueprint.ScriptParent",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptDerivedTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	FString Error;
+	auto Build = [&](UClingScriptBlueprint& BP, const FString& Source)
+	{
+		FClingScriptDocument::SetDraft(BP, Source);
+		if (FClingScriptDocument::Compile(BP, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	auto Derive = [](UClass* Parent, const TCHAR* Name)
+	{
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Factory->ParentClass = Parent;
+		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
+			RF_Transient | RF_Transactional, nullptr, GWarn));
+	};
+	TStrongObjectPtr<UClingScriptBlueprint> Base(Derive(AActor::StaticClass(), TEXT("BP_ClingBase")));
+	if (!Base) return false;
+	const FString ParentText = Base->MethodDocument.Replace(TEXT("UCLASS()"), TEXT("UCLASS(Abstract, Blueprintable)"))
+		.Replace(TEXT("};"), TEXT(
+			"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Armor = 10;\n"
+			"UFUNCTION(BlueprintCallable)\nint32 AddArmor(int32 Amount) { Armor += Amount; return Armor; }\n"
+			"UFUNCTION(BlueprintPure)\nint32 ReadArmor() const { return Armor; }\n};"));
+	if (!Build(*Base, ParentText)) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Child(Derive(Base->GeneratedClass, TEXT("BP_ClingChild")));
+	if (!TestTrue(TEXT("Use the asset name as the C++ base"), Child &&
+		Child->MethodDocument.Contains(TEXT("class AScript : public A") + Base->GetName() + TEXT("\n")))) return false;
+	const FString ChildText = Child->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Boost = 2;\n"
+		"UFUNCTION(BlueprintCallable)\nint32 Strike(int32 Amount) { Armor += Boost; int32 Total = Super::AddArmor(Amount); return Total + ReadArmor(); }\n"
+		"UFUNCTION(BlueprintPure)\nint32 ReportArmor() const { return Super::ReadArmor() + Armor; }\n};"));
+	if (!Build(*Child, ChildText)) return false;
+	auto* Armor = FindFProperty<FIntProperty>(Child->GeneratedClass, TEXT("Armor"));
+	if (!TestTrue(TEXT("Single inherited property, no duplicate or baked offset"),
+		Armor && Armor->GetOwnerClass() == Base->GeneratedClass && Child->NewVariables.Num() == 1 &&
+		Child->GeneratedClass->GetSuperClass() == Base->GeneratedClass &&
+		!Child->GeneratedClass->HasAnyClassFlags(CLASS_Abstract) && FClingActorScriptEditor::Supports(*Child))) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Empty(Derive(Child->GeneratedClass, TEXT("BP_ClingEmpty")));
+	if (!TestTrue(TEXT("Intermediate has no code of its own"), Empty && !Empty->HasCompiledMethod())) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Leaf(Derive(Empty->GeneratedClass, TEXT("BP_ClingLeaf")));
+	if (!Leaf || !Build(*Leaf, Leaf->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UFUNCTION(BlueprintCallable)\nint32 Nested(int32 Amount) { int32 Total = Strike(Amount); return Total + Armor; }\n};")))) return false;
+	FClingScriptDocument Doc;
+	if (!FClingScriptDocument::Parse(*Leaf, Leaf->MethodDocument, Doc, Error)) { AddError(Error); return false; }
+	FClingScriptCatalog Catalog;
+	Catalog.Refresh(*Leaf);
+	auto Suggests = [&](const TCHAR* At, const TCHAR* Expected)
+	{
+		const auto List = Catalog.Suggest(At, Doc.Text, Doc, false, TEXT(""));
+		return List.FilterByPredicate([&](const auto& Item)
+		{
+			return Item->Insert == Expected && Item->Symbol.Header.IsEmpty();
+		}).Num() == 1;
+	};
+	TestTrue(TEXT("Complete inherited field once without an include"), Suggests(TEXT("this->Arm"), TEXT("Armor")));
+	TestTrue(TEXT("Complete a grandparent call"), Suggests(TEXT("Super::AddAr"), TEXT("AddArmor()")));
+	TestTrue(TEXT("Complete unqualified parent method"), Suggests(TEXT("Stri"), TEXT("Strike()")));
+	TestFalse(TEXT("Super excludes child methods"), Suggests(TEXT("Super::Nes"), TEXT("Nested()")));
+	if (!TestFalse(TEXT("Reject self parenting"), FClingScriptDocument::Reparent(*Base, Base->GeneratedClass, Error)) ||
+		!TestFalse(TEXT("Reject descendant parenting"), FClingScriptDocument::Reparent(*Base, Leaf->GeneratedClass, Error))) return false;
+	AActor* Receiver = Spawn(*Leaf);
+	if (!TestNotNull(TEXT("Concrete script leaf"), Receiver)) return false;
+	ON_SCOPE_EXIT { if (IsValid(Receiver)) Receiver->Destroy(); };
+	auto Call = [&](const TCHAR* Name, int32 Expected, int32 Amount = -1)
+	{
+		FCall Entry(Receiver, Name);
+		if (!TestNotNull(Name, Entry.Function)) return false;
+		if (Amount >= 0) Entry.Ref<int32>(TEXT("Amount")) = Amount;
+		Entry.Run();
+		return TestEqual(Name, Entry.Ref<int32>(), Expected);
+	};
+	if (!Call(TEXT("ReadArmor"), 10) || !Call(TEXT("Nested"), 45, 3) || !Call(TEXT("ReportArmor"), 30)) return false;
+	const FGuid ChildRevision = Child->MethodRevision, LeafRevision = Leaf->MethodRevision;
+	// Parent body edits must reach both existing call sites through live bindings.
+	if (!Build(*Base, ParentText.Replace(TEXT("Armor += Amount;"), TEXT("Armor += 2 * Amount;"))) ||
+		!Call(TEXT("Nested"), 63, 2) || !Call(TEXT("AddArmor"), 23, 1) ||
+		!TestTrue(TEXT("Same leaf, no child recompile"), Receiver->GetClass() == Leaf->GeneratedClass &&
+			ChildRevision == Child->MethodRevision && LeafRevision == Leaf->MethodRevision)) return false;
+	FClingScriptDocument::SetDraft(*Child, ChildText.Replace(TEXT("return Super::ReadArmor() + Armor;"), TEXT("return ++Armor;")));
+	if (!TestTrue(TEXT("Const child cannot write the inherited field"),
+		!FClingScriptDocument::Compile(*Child, Error) && !Error.IsEmpty() && Call(TEXT("ReportArmor"), 46))) return false;
+	FClingScriptDocument::DiscardDraft(*Child);
+	if (!TestTrue(TEXT("Cannot reparent away from required members"),
+		!FClingScriptDocument::Reparent(*Child, AActor::StaticClass(), Error) && Child->ParentClass == Base->GeneratedClass &&
+		Child->MethodDocument == ChildText && Call(TEXT("ReportArmor"), 46))) return false;
+	FClingScriptDocument::SetDraft(*Base, Base->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Boost = 100;\n};")));
+	if (!TestTrue(TEXT("Conflicting parent addition leaves the child intact"),
+		!FClingScriptDocument::Compile(*Base, Error) && Error.Contains(Child->GetName()) && Error.Contains(TEXT("Boost")) &&
+		Child->NewVariables.Num() == 1 && Child->NewVariables[0].VarName == TEXT("Boost") &&
+		Child->MethodDocument == ChildText && Call(TEXT("ReportArmor"), 46))) return false;
+	FClingScriptDocument::DiscardDraft(*Base);
+	// Update only inherited defaults. Never rewrite the state of a running
+	// instance, or propagate through a branch with a child-specific default.
+	auto Default = [&](const UClingScriptBlueprint& BP)
+	{
+		return Armor->GetPropertyValue_InContainer(BP.GeneratedClass->GetDefaultObject());
+	};
+	if (!Build(*Base, Base->MethodDocument.Replace(TEXT("Armor = 10;"), TEXT("Armor = 12;"))) ||
+		!TestTrue(TEXT("Descendant defaults follow the base"), Default(*Child) == 12 && Default(*Leaf) == 12) ||
+		!Call(TEXT("ReportArmor"), 46)) return false;
+	Armor->SetPropertyValue_InContainer(Child->GeneratedClass->GetDefaultObject(), 41);
+	if (!Build(*Base, Base->MethodDocument.Replace(TEXT("Armor = 12;"), TEXT("Armor = 18;"))) ||
+		!TestTrue(TEXT("An overridden branch keeps both defaults"), Default(*Base) == 18 && Default(*Child) == 41 && Default(*Leaf) == 12) ||
+		!Call(TEXT("ReportArmor"), 46)) return false;
+	UE_LOG(LogTemp, Display, TEXT("ClingScriptParent leaf=%s nested=45 updated=63 armor=23"), *Leaf->GetName());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptParentLoadTest, "UECling.ScriptBlueprint.ScriptParentLoad",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptParentLoadTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	FString Root, Error;
+	const bool bReload = FParse::Value(FCommandLine::Get(), TEXT("ClingDerivedReload="), Root);
+	if (!bReload && !FParse::Value(FCommandLine::Get(), TEXT("ClingDerivedSave="), Root))
+	{
+		AddInfo(TEXT("Use -ClingDerivedSave=/Game/ClingDerived_<id> and -ClingDerivedReload=<same root> in separate Editors."));
+		return true;
+	}
+	if (!Root.StartsWith(TEXT("/Game/ClingDerived_")) || !FPackageName::IsValidLongPackageName(Root)) return false;
+	auto Get = [&](const FString& Name) -> UClingScriptBlueprint*
+	{
+		const FString Package = Root / Name;
+		if (bReload) return LoadObject<UClingScriptBlueprint>(nullptr, *(Package + TEXT(".") + Name));
+		if (FPackageName::DoesPackageExist(Package) || FindPackage(nullptr, *Package)) return nullptr;
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Factory->ParentClass = UObject::StaticClass();
+		auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
+		if (BP) FAssetRegistryModule::AssetCreated(BP);
+		return BP;
+	};
+	auto Build = [&](UClingScriptBlueprint& BP, const FString& Text)
+	{
+		FClingScriptDocument::SetDraft(BP, Text);
+		if (FClingScriptDocument::Compile(BP, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	if (bReload)
+	{
+		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+		Registry.WaitForCompletion();
+		const FAssetData Data = Registry.GetAssetByObjectPath(FSoftObjectPath(Root / TEXT("BP_Base.BP_Base")), true);
+		FString Generated;
+		if (!TestTrue(TEXT("Saved parent is available to Class Viewer before load"),
+			Data.IsValid() && UClingScriptBlueprintFactory::IsScriptParentAsset(Data) &&
+			Data.GetTagValue(FBlueprintTags::GeneratedClassPath, Generated) &&
+			FPackageName::ExportTextPathToObjectPath(Generated) == (Root / TEXT("BP_Base.BP_Base_C")))) return false;
+		UE_LOG(LogTemp, Display, TEXT("ClingParentRegistry class=%s loaded=%d"), *Generated, Data.IsAssetLoaded());
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingDerivedConflict")))
+		{
+			const FAssetData Other = Registry.GetAssetByObjectPath(FSoftObjectPath(Root / TEXT("BP_Derived.BP_Derived")), true);
+			TStrongObjectPtr<UClingScriptBlueprint> Owner(Get(TEXT("BP_Base")));
+			if (!TestTrue(TEXT("Start without a loaded child"), Owner && Other.IsValid() && !Other.IsAssetLoaded())) return false;
+			const FString Draft = Owner->MethodDraft;
+			FClingScriptDocument::SetDraft(*Owner, Owner->MethodDocument.Replace(TEXT("};"), TEXT(
+				"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 RunDerived = 42;\n};")));
+			const bool bRejected = !FClingScriptDocument::Compile(*Owner, Error) && Error.Contains(TEXT("BP_Derived")) &&
+				Error.Contains(TEXT("RunDerived")) && !Other.IsAssetLoaded();
+			FClingScriptDocument::SetDraft(*Owner, Draft);
+			if (!TestTrue(TEXT("Block name collision without loading the child. ") + Error, bRejected)) return false;
+			UE_LOG(LogTemp, Display, TEXT("ClingParentConflict childLoaded=0 %s"), *Error);
+		}
+	}
+	TStrongObjectPtr<UClingScriptBlueprint> Child(Get(TEXT("BP_Derived")));
+	if (!TestNotNull(TEXT("Open child first"), Child.Get())) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Base(bReload ?
+		UClingScriptBlueprintFactory::InlineParent(Child->ParentClass) : Get(TEXT("BP_Base")));
+	if (!TestNotNull(TEXT("Base resolved through actual child class"), Base.Get())) return false;
+	auto Check = [&](int32 Expected)
+	{
+		TStrongObjectPtr<UObject> Object(NewObject<UObject>(GetTransientPackage(), Child->GeneratedClass, NAME_None, RF_Transient));
+		if (Expected == 20)
+		{
+			const auto* Extra = FindFProperty<FIntProperty>(Base->GeneratedClass, TEXT("Extra"));
+			if (!TestNotNull(TEXT("Parent has added Extra"), Extra)) return false;
+			const int32 BaseDefault = Extra->GetPropertyValue_InContainer(Base->GeneratedClass->GetDefaultObject());
+			const int32 ChildDefault = Extra->GetPropertyValue_InContainer(Child->GeneratedClass->GetDefaultObject());
+			const int32 Instance = Extra->GetPropertyValue_InContainer(Object.Get());
+			TStrongObjectPtr<UObject> Plain(NewObject<UObject>(GetTransientPackage(), Base->GeneratedClass, NAME_None, RF_Transient));
+			FCall Gain(Plain.Get(), TEXT("Gain"));
+			if (!TestNotNull(TEXT("Base gain"), Gain.Function)) return false;
+			Gain.Ref<int32>(TEXT("Amount")) = 3;
+			Gain.Run();
+			UE_LOG(LogTemp, Display, TEXT("ClingDerivedDefaults base=%d derived=%d instance=%d baseGain=%d"),
+				BaseDefault, ChildDefault, Instance, Gain.Ref<int32>());
+			TestEqual(TEXT("Parent default"), BaseDefault, 9);
+			TestEqual(TEXT("Inherited default"), ChildDefault, 9);
+			TestEqual(TEXT("New instance default"), Instance, 9);
+			TestEqual(TEXT("Published parent implementation"), Gain.Ref<int32>(), 16);
+		}
+		FCall Entry(Object.Get(), TEXT("RunDerived"));
+		if (!TestNotNull(TEXT("Callable derived method"), Entry.Function)) return false;
+		Entry.Run();
+		return TestEqual(TEXT("UObject uses current parent"), Entry.Ref<int32>(), Expected);
+	};
+	if (!bReload)
+	{
+		const FString Parent = Base->MethodDocument.Replace(TEXT("};"), TEXT(
+			"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Stamina = 4;\n"
+			"UFUNCTION(BlueprintCallable)\nint32 Gain(int32 Amount) { return Stamina + Amount; }\n};"));
+		if (!Build(*Base, Parent) || !Build(*Child, Child->MethodDocument.Replace(TEXT("};"), TEXT(
+			"UFUNCTION(BlueprintCallable)\nint32 RunDerived() { return 7; }\n};")))) return false;
+		if (!FClingScriptDocument::Reparent(*Child, Base->GeneratedClass, Error)) { AddError(Error); return false; }
+		if (!TestTrue(TEXT("Rewrite base token and preserve method"), Child->MethodDocument.Contains(TEXT("public UBP_Base\n")) &&
+			Child->GeneratedClass->GetSuperClass() == Base->GeneratedClass && Check(7))) return false;
+		if (!Build(*Child, Child->MethodDocument.Replace(TEXT("return 7;"), TEXT("return Super::Gain(3) + Stamina;"))) ||
+			!Check(11)) return false;
+		// A new field changes the parent's call frame even though the child's
+		// compiled view of the inherited API is still the previous one.
+		if (!Build(*Base, Parent.Replace(TEXT("UFUNCTION("), TEXT("UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Extra = 9;\nUFUNCTION("))
+			.Replace(TEXT("Stamina + Amount"), TEXT("Stamina + Amount + Extra")))) return false;
+		if (!Check(20)) return false;
+		// A non-relative importing only the child must bind both local and
+		// inherited methods to their actual owners on that same instance.
+		TStrongObjectPtr<UClingScriptBlueprint> Client(Get(TEXT("BP_Client")));
+		if (!Client || !Build(*Client, TEXT("#include \"ScriptBlueprint") + Root + TEXT("/BP_Derived.h\"\n") +
+			Client->MethodDocument.Replace(TEXT("};"), TEXT(
+			"UFUNCTION(BlueprintCallable)\nint32 UseDerived(UBP_Derived* Target) { "
+			"return Target->RunDerived() + Target->Gain(3) + Target->Extra; }\n};")))) return false;
+		TStrongObjectPtr<UObject> Reader(NewObject<UObject>(GetTransientPackage(), Client->GeneratedClass, NAME_None, RF_Transient));
+		TStrongObjectPtr<UObject> Target(NewObject<UObject>(GetTransientPackage(), Child->GeneratedClass, NAME_None, RF_Transient));
+		FCall Use(Reader.Get(), TEXT("UseDerived"));
+		if (!TestNotNull(TEXT("Cross-script entry"), Use.Function)) return false;
+		Use.Ref<TObjectPtr<UObject>>(TEXT("Target")) = Target.Get();
+		Use.Run();
+		if (!TestEqual(TEXT("Cross-script child, parent and field"), Use.Ref<int32>(), 45)) return false;
+		UE_LOG(LogTemp, Display, TEXT("ClingDerivedClient value=%d"), Use.Ref<int32>());
+		FClingScriptDocument::SetDraft(*Base, Base->MethodDocument.Replace(TEXT("return Stamina"), TEXT("return UnfinishedDraft")));
+		auto Save = [](UClingScriptBlueprint& BP)
+		{
+			FSavePackageArgs Args;
+			Args.TopLevelFlags = RF_Public | RF_Standalone;
+			const FString File = FPackageName::LongPackageNameToFilename(BP.GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
+			return !FPaths::FileExists(File) && UPackage::SavePackage(BP.GetOutermost(), &BP, *File, Args);
+		};
+		if (!TestTrue(TEXT("Save derived fixtures"), Save(*Base) && Save(*Child))) return false;
+	}
+	else
+	{
+		if (!FClingScriptDocument::RestoreAccepted(*Child, Error)) { AddError(TEXT("Restore child. ") + Error); return false; }
+		if (!TestTrue(TEXT("Only accepted parent code is loaded"), Base->HasCompiledMethod() && Base->bHasMethodDraft &&
+			Base->MethodDraft.Contains(TEXT("UnfinishedDraft")) && Child->GeneratedClass->GetSuperClass() == Base->GeneratedClass) ||
+			!Check(20)) return false;
+	}
+	auto* Context = NewObject<UContentBrowserAssetContextMenuContext>();
+	Context->SelectedAssets.Add(FAssetData(Base.Get()));
+	Context->CommonClass = UClingScriptBlueprint::StaticClass();
+	Context->bCanBeModified = true;
+	Context->bCanView = true;
+	FToolMenuContext Selection;
+	Selection.AddObject(Context);
+	UToolMenu* Menu = UToolMenus::Get()->GenerateMenu(TEXT("ContentBrowser.AssetContextMenu.ClingScriptBlueprint"), Selection);
+	const auto* Actions = Menu ? Menu->FindSection(TEXT("GetAssetActions")) : nullptr;
+	TestTrue(TEXT("Content Browser offers a script child for a single script parent"),
+		Actions && Actions->FindEntry(TEXT("UEClingCreateChildScriptBlueprint")));
+	auto View = SNew(SClingScriptViews, Child.Get());
+	FString Before, After;
+	View->BuildContext(Before, After);
+	const FString Include = TEXT("ScriptBlueprint") + Root + TEXT("/BP_Base.h");
+	FString Header;
+	TestTrue(TEXT("Hosted editor sees the updated base and Super outside the user's document"),
+		Before.Contains(Include) && Before.Contains(TEXT("using Super = UBP_Base;")) && !Child->MethodDocument.Contains(Include) &&
+		FFileHelper::LoadFileToString(Header, *(FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include)) &&
+		Header.Contains(TEXT("struct UBP_Base {")) && Header.Contains(TEXT("int32& Extra;")) && Header.Contains(TEXT("int32 Gain(")));
+	UE_LOG(LogTemp, Display, TEXT("ClingScriptParentPersistence reload=%d root=%s result=20"), bReload, *Root);
 	return true;
 }
 

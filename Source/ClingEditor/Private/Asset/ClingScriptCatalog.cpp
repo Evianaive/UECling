@@ -1,6 +1,7 @@
 #include "Asset/ClingScriptCatalog.h"
 
 #include "Asset/ClingCppMethodReader.h"
+#include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -77,6 +78,7 @@ FString FClingScriptCatalog::Describe(const FClingMethodInterface& API)
 	{
 		Writer->WriteObjectStart();
 		Writer->WriteValue(TEXT("name"), Field.Key);
+		if (API.InheritedOwners.Contains(FName(*Field.Key))) Writer->WriteValue(TEXT("inherited"), true);
 		Writer->WriteValue(TEXT("decl"), Field.Value + TEXT(" ") + Field.Key);
 		Writer->WriteObjectEnd();
 	}
@@ -84,6 +86,7 @@ FString FClingScriptCatalog::Describe(const FClingMethodInterface& API)
 	{
 		Writer->WriteObjectStart();
 		Writer->WriteValue(TEXT("name"), Method.Name);
+		if (API.InheritedOwners.Contains(FName(*Method.Name))) Writer->WriteValue(TEXT("inherited"), true);
 		Writer->WriteValue(TEXT("decl"), Method.Declaration(true, false));
 		Writer->WriteValue(TEXT("reflected"), !Method.IsCppOnly());
 		Writer->WriteValue(TEXT("args"), !Method.Parameters.IsEmpty());
@@ -97,6 +100,25 @@ FString FClingScriptCatalog::Describe(const FClingMethodInterface& API)
 	Writer->WriteObjectEnd();
 	Writer->Close();
 	return Result;
+}
+
+TSet<FName> FClingScriptCatalog::DeclaredNames(const FString& Metadata)
+{
+	TSet<FName> Names;
+	if (Metadata.IsEmpty() || Metadata == TEXT("-")) return Names;
+	TSharedPtr<FJsonObject> Root;
+	const TArray<TSharedPtr<FJsonValue>>* Members = nullptr;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Metadata), Root) || !Root ||
+		!Root->TryGetArrayField(TEXT("members"), Members)) return Names;
+	for (const auto& Value : *Members)
+	{
+		const TSharedPtr<FJsonObject>* Object = nullptr;
+		FString Name;
+		bool bInherited = false;
+		if (Value->TryGetObject(Object) && (*Object)->TryGetStringField(TEXT("name"), Name) &&
+			!((*Object)->TryGetBoolField(TEXT("inherited"), bInherited) && bInherited)) Names.Add(FName(*Name));
+	}
+	return Names;
 }
 
 void FClingScriptCatalog::Invalidate()
@@ -113,10 +135,10 @@ void FClingScriptCatalog::AddType(const FString& Type, const FString& Header)
 	Entry.Header = Header;
 }
 
-void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, const FString& Metadata)
+void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, const FString& Metadata, bool bBase)
 {
 	using EKind = FClingScriptSymbol::EKind;
-	if (Metadata.IsEmpty() || Metadata == TEXT("-") || !ClingScriptCatalog::SafeHeader(Header)) return;
+	if (Metadata.IsEmpty() || Metadata == TEXT("-") || (!bBase && !ClingScriptCatalog::SafeHeader(Header))) return;
 	TSharedPtr<FJsonObject> Root;
 	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Metadata), Root) || !Root) return;
 	FString Prefix;
@@ -124,15 +146,17 @@ void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, c
 	if (!Root->TryGetStringField(TEXT("prefix"), Prefix) || (Prefix != TEXT("A") && Prefix != TEXT("U")) ||
 		!Root->TryGetArrayField(TEXT("members"), Members)) return;
 	const FString Type = Prefix + Name;
-	AddType(Type, Header);
+	if (!bBase) AddType(Type, Header);
 	for (const auto& Value : *Members)
 	{
 		const TSharedPtr<FJsonObject>* Object = nullptr;
 		FClingScriptSymbol Symbol;
 		if (!Value->TryGetObject(Object) || !(*Object)->TryGetStringField(TEXT("name"), Symbol.Name) ||
 			!(*Object)->TryGetStringField(TEXT("decl"), Symbol.Declaration) || !ClingScriptMethodEditor::IsMemberName(Symbol.Name)) continue;
-		Symbol.Owner = Type;
-		Symbol.Header = Header;
+		bool bInherited = false;
+		if (bBase && (*Object)->TryGetBoolField(TEXT("inherited"), bInherited) && bInherited) continue;
+		Symbol.Owner = bBase ? TEXT("Super") : Type;
+		if (!bBase) Symbol.Header = Header;
 		bool bReflected = false;
 		Symbol.Kind = (*Object)->TryGetBoolField(TEXT("reflected"), bReflected) ? (bReflected ? EKind::Function : EKind::Method) : EKind::Field;
 		(*Object)->TryGetBoolField(TEXT("args"), Symbol.bArguments);
@@ -146,7 +170,7 @@ void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, c
 					ClingScriptCatalog::SafeHeader(Import)) Symbol.Dependencies.AddUnique(Import);
 			}
 		}
-		Symbols.Add(MoveTemp(Symbol));
+		(bBase ? Inherited : Symbols).Add(MoveTemp(Symbol));
 	}
 }
 
@@ -207,10 +231,19 @@ void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForc
 	Revision = Epoch;
 	Generation = Native.Generation;
 	Symbols.Reset();
+	Inherited.Reset();
 	PlainMembers.Reset();
 	Headers.Reset();
 	LegacyAssets.Reset();
 	LocalHeader = TEXT("ScriptBlueprint") + Asset.GetOutermost()->GetName() + TEXT(".h");
+	// The parent class chain is already loaded. Read each declaration from its
+	// owner so a parent edit also refreshes grandchildren without opening peers.
+	for (auto* BP = UClingScriptBlueprintFactory::InlineParent(Asset.ParentClass); BP;
+		BP = UClingScriptBlueprintFactory::InlineParent(BP->ParentClass))
+	{
+		AddAsset(BP->GetName(), TEXT("ScriptBlueprint") + BP->GetOutermost()->GetName() + TEXT(".h"),
+			BP->PublishedScriptAPI, true);
+	}
 
 	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 	TArray<FAssetData> Assets;
@@ -468,6 +501,7 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 		Operators.Add(Words[J], bPointer ? TEXT("->") : TEXT("."));
 	}
 	const bool bThis = Target == TEXT("this") && Access == TEXT("->");
+	const bool bSuper = Target == TEXT("Super") && Access == TEXT("::");
 	const FString Owner = Access == TEXT("::") ? Target : Receivers.FindRef(Target);
 	const bool bMember = !Access.IsEmpty();
 	TArray<FString> Terms;
@@ -476,7 +510,7 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 	{
 		if (!bBrowse && !Prefix.IsEmpty() && !Entry.Name.StartsWith(Prefix)) return;
 		if (bCall && (!Entry.IsCall() || Entry.Name != Prefix)) return;
-		const bool bWrongReceiver = bMember && (Entry.Kind == EKind::Type || (bLocal ? !bThis :
+		const bool bWrongReceiver = bMember && (Entry.Kind == EKind::Type || (bLocal ? !(bThis || (bSuper && Entry.Owner == TEXT("Super"))) :
 			(Owner != Entry.Owner || (Access == TEXT("::") ? !Entry.bStatic : Operators.FindRef(Target) != Access))));
 		if (!bBrowse && bWrongReceiver) return;
 		if (Terms.Num())
@@ -540,6 +574,7 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 		Entry.bArguments = !Field.Parameters.IsEmpty() || (Field.IsCppOnly() && !Field.CppSignature.Contains(TEXT("()")));
 		Consider(Entry, true);
 	}
+	for (const auto& Symbol : Inherited) Consider(Symbol, true);
 	for (const auto& Symbol : Symbols) Consider(Symbol, false);
 	if (!bBrowse && !Owner.IsEmpty() && Headers.Num(Owner) == 1)
 	{

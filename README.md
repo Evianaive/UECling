@@ -95,9 +95,11 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 直接选 `Actor` 也能使用 UE 的 **Components**、**Viewport**、**Details** 和 **Asset Defaults**。点视口旁的 **C++ Script** 编辑当前资产的代码。可在 **C++ Source** 中用 `UCLASS(Abstract, Blueprintable)` 声明抽象基类，再派生普通蓝图。可用的[类标记与编辑操作](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类设置)见使用指南。
 
-在内容浏览器中新建 **Cling Script Blueprint**，从原生父类创建资产。脚本的字段和函数会出现在蓝图里。可用 **Members** 编辑变量、函数签名和 C++ 函数体，也可直接在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。普通蓝图能继承脚本，脚本之间也可以通过显式 include 互相读写字段、调用方法。
+在内容浏览器中新建 **Cling Script Blueprint**，选择原生类或另一个内嵌脚本蓝图作为父类。也可以右键已编译的脚本资产，选择 **Create Child Script Blueprint**。子类直接使用继承的属性和方法，例如 `Armor += Boost;` 或 `Super::AddArmor(3)`。普通蓝图仍可继承脚本。无继承关系的脚本之间可以通过显式 include 互相读写字段、调用方法。
 
-在 **Members** 中选中函数，点签名右侧的 **Delete**，也可以右键该函数或在成员树聚焦时按 Delete。删除先进入草稿，按 **F7** 才生效。点顶部 **Parent** 可换兼容的原生父类。文件脚本配置资产从 **Shared C++** 页的 **Parent** 换另一个已编译的脚本父类。
+用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
+
+在 **Members** 中选中函数，点签名右侧的 **Delete**，也可以右键该函数或在成员树聚焦时按 Delete。删除先进入草稿，按 **F7** 才生效。点顶部 **Parent** 可换兼容的原生类或内嵌脚本父类。文件脚本配置资产从 **Shared C++** 页的 **Parent** 换另一个已编译的脚本父类。
 
 底栏显示当前代码编辑器和最近一次成功编译的环境。悬停可查看基础编辑器的选择原因、clice 状态、可用的 PCM 数量，或 PCH 的选择与复用情况。没有文件脚本时也可以直接编译资产内的方法。
 

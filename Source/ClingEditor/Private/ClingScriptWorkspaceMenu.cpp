@@ -1,11 +1,19 @@
 #include "ClingScriptWorkspaceMenu.h"
 
+#include "Asset/ClingScriptBlueprintFactory.h"
+#include "AssetToolsModule.h"
 #include "ClingFileScriptWorkspace.h"
+#include "ClingScriptBlueprint.h"
 #include "ClingScriptBlueprintDependencies.h"
 #include "ClingSourceAccess.h"
+#include "ContentBrowserMenuContexts.h"
+#include "ContentBrowserModule.h"
 #include "Framework/Commands/UIAction.h"
 #include "HAL/PlatformProcess.h"
+#include "IAssetTools.h"
+#include "IContentBrowserSingleton.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "ToolMenu.h"
 #include "ToolMenuSection.h"
@@ -134,9 +142,42 @@ void OpenFirstDiagnostic()
 	FClingSourceAccessModule::EnsureFileOpenInIDE(Status.DiagnosticFile, FMath::Max(1, Status.DiagnosticLine));
 }
 
+void CreateScriptChild(FAssetData Data)
+{
+	auto* BP = Cast<UClingScriptBlueprint>(Data.GetAsset());
+	if (!BP || !BP->bNativeMethod || !UClingScriptBlueprintFactory::IsSupportedParent(BP->GeneratedClass))
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("ScriptParentNotReady",
+			"Choose an inline Script Blueprint with a valid compiled class."));
+		return;
+	}
+	FString PackageName, Name;
+	FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get()
+		.CreateUniqueAssetName(BP->GetOutermost()->GetName(), TEXT("_Child"), PackageName, Name);
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->ParentClass = BP->GeneratedClass;
+	FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser").Get().CreateNewAsset(
+		Name, FPackageName::GetLongPackagePath(PackageName), UClingScriptBlueprint::StaticClass(), Factory);
+}
+
+void AddScriptChildAction(FToolMenuSection& Section)
+{
+	const auto* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(Section);
+	if (!Context || !Context->bCanBeModified) return;
+	const FAssetData* Data = Context->GetSingleSelectedAssetOfType(UClingScriptBlueprint::StaticClass());
+	if (!Data || !UClingScriptBlueprintFactory::IsScriptParentAsset(*Data)) return;
+	Section.AddMenuEntry("UEClingCreateChildScriptBlueprint",
+		LOCTEXT("ScriptChild", "Create Child Script Blueprint"),
+		LOCTEXT("ScriptChildTip", "Create a C++ Script Blueprint derived from the selected script class."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&CreateScriptChild, *Data)));
+}
+
 void RegisterMenu()
 {
 	FToolMenuOwnerScoped Owner(MenuOwner);
+	UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(UClingScriptBlueprint::StaticClass())
+		->FindOrAddSection("GetAssetActions").AddDynamicEntry("UEClingScriptChild",
+			FNewToolMenuSectionDelegate::CreateStatic(&AddScriptChildAction));
 	UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
 	FToolMenuSection& Section = Menu->FindOrAddSection("UEClingScriptWorkspace", LOCTEXT("Section", "UECling"));
 	Section.AddMenuEntry("UEClingOpenScriptWorkspace",

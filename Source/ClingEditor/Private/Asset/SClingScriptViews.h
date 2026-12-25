@@ -41,6 +41,7 @@ private:
 	friend class FClingScriptFieldsTest;
 	friend class FClingScriptSignatureViewTest;
 	friend class FClingScriptPairTest;
+	friend class FClingScriptParentLoadTest;
 	friend class FClingScriptWorkflowTest;
 	friend class FClingScriptAssistTest;
 	friend class FClingScriptInputTest;
@@ -123,6 +124,7 @@ private:
 
 	TWeakObjectPtr<UClingScriptBlueprint> Asset;
 	FClingScriptDocument Doc;
+	FString ParentPrelude;
 	FString Selected = TEXT("Evaluate");
 	EView View = EView::Members;
 	FText Status;

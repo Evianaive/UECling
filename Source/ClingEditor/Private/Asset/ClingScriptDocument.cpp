@@ -3,6 +3,7 @@
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "AssetRegistry/AssetData.h"
 #include "BlueprintEditorLibrary.h"
 #include "ClingScriptBlueprint.h"
 #include "Editor.h"
@@ -10,9 +11,11 @@
 #include "Misc/ITransaction.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
+#include "Components/ActorComponent.h"
 #include "EdGraph/EdGraph.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "UObject/UObjectHash.h"
 #include "Misc/ScopeExit.h"
 #include "ScopedTransaction.h"
 #include "HAL/FileManager.h"
@@ -75,7 +78,7 @@ static const TCHAR* EditContext(bool bStructural)
 	return StructureContext;
 }
 
-static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset)
+static FClingMethodInterface LocalInterface(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset)
 {
 	FClingMethodInterface API;
 	API.Type = FString(Asset.ParentClass->GetPrefixCPP()) + Asset.GetName();
@@ -93,24 +96,120 @@ static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UC
 	return API;
 }
 
-static void ExportInterface(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset)
+static void AppendBase(FClingMethodInterface& API, const FClingMethodInterface& Base)
+{
+	// Only declarations cross this boundary. Method bodies and default values
+	// remain with their declaring asset. A nested call resolves that owner anew.
+	API.Includes = Base.Includes + TEXT("\n") + API.Includes;
+	auto AddOwner = [&](const FString& Member)
+	{
+		const FName Key(*Member);
+		const auto* Path = Base.InheritedOwners.Find(Key);
+		API.InheritedOwners.Add(Key, Path ? *Path : Base.AssetPath);
+	};
+	for (const auto& Field : Base.Fields) AddOwner(Field.Key);
+	for (const auto& Method : Base.Methods) AddOwner(Method.Name);
+	API.Fields.Append(Base.Fields);
+	API.Methods.Append(Base.Methods);
+}
+}
+
+bool FClingScriptDocument::ParentInterface(const UClass* Parent, FClingMethodInterface& Out, FString& Error)
+{
+	Out = {};
+	TSet<const UClass*> Seen;
+	while (const auto* BP = UClingScriptBlueprintFactory::InlineParent(Parent))
+	{
+		if (Seen.Contains(Parent))
+		{
+			Error = TEXT("A Script Blueprint cannot inherit from itself.");
+			return false;
+		}
+		Seen.Add(Parent);
+		FClingScriptDocument Published;
+		if (BP->Status == BS_Error || !Parse(*BP, BP->MethodDocument, Published, Error))
+		{
+			Error = TEXT("Cannot read the published parent ") + BP->GetPathName() + TEXT(". ") + Error;
+			return false;
+		}
+		auto Base = ClingScriptDocument::LocalInterface(Published, *BP);
+		if (Out.AssetPath.IsEmpty()) Out = MoveTemp(Base);
+		else ClingScriptDocument::AppendBase(Out, Base);
+		Parent = BP->ParentClass;
+	}
+	return true;
+}
+
+namespace ClingScriptDocument
+{
+static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset)
+{
+	auto API = LocalInterface(Doc, Asset);
+	FClingMethodInterface Base;
+	FString Error;
+	if (FClingScriptDocument::ParentInterface(Asset.ParentClass, Base, Error) && !Base.AssetPath.IsEmpty())
+		AppendBase(API, Base);
+	return API;
+}
+
+static FString ExportHeader(const FClingMethodInterface& API, const UClingScriptBlueprint& Asset)
 {
 	const FString Package = Asset.GetOutermost()->GetName();
 	if (Asset.HasAnyFlags(RF_Transient) || !Asset.IsAsset() || !Asset.ParentClass || !Package.StartsWith(TEXT("/Game/")) ||
-		!FPackageName::IsValidLongPackageName(Package) || !ClingScriptMethodEditor::IsMemberName(Asset.GetName())) return;
+		!FPackageName::IsValidLongPackageName(Package) || !ClingScriptMethodEditor::IsMemberName(Asset.GetName())) return {};
 	const FString Relative = TEXT("ScriptBlueprint") + Package + TEXT(".h");
 	const FString Path = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Relative;
-	const FString Header = Interface(Doc, Asset).Header(true);
+	const FString Header = API.Header(true);
 	FString Old;
-	if (FFileHelper::LoadFileToString(Old, *Path) && Old.Equals(Header, ESearchCase::CaseSensitive)) return;
+	if (FFileHelper::LoadFileToString(Old, *Path) && Old.Equals(Header, ESearchCase::CaseSensitive)) return Relative;
 	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true) ||
 		!FFileHelper::SaveStringToFile(Header, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
 		UE_LOG(LogTemp, Warning, TEXT("Could not generate the editor header %s"), *Relative);
+		return {};
+	}
+	return Relative;
+}
+
+static void ExportInterface(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset)
+{
+	if (!Asset.HasAnyFlags(RF_Transient)) ExportHeader(Interface(Doc, Asset), Asset);
 }
 
 static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset, FClingMethodProgram& Program,
-	TArray<FClingMethodSignature>& Functions, FString& Error)
+	TArray<FClingMethodSignature>& Functions, FString& Error, const UClass* NewParent = nullptr)
 {
+	// Only expose signatures whose script arguments are known to this TU.
+	auto Restrict = [&](FClingMethodInterface& API)
+	{
+		API.Methods.RemoveAll([&](const auto& Method)
+		{
+			return Method.Parameters.ContainsByPredicate([&](const auto& Param)
+			{
+				if (Param.ScriptPath.IsEmpty() || Param.ScriptPath == Asset.GetPathName()) return false;
+				const FString* Imported = Doc.Imports.Find(Param.Type);
+				return !Imported || *Imported != Param.ScriptPath;
+			});
+		});
+	};
+	if (!FClingScriptDocument::ParentInterface(NewParent ? NewParent : Asset.ParentClass.Get(), Program.Parent, Error))
+		return false;
+	if (!Program.Parent.AssetPath.IsEmpty())
+	{
+		for (const auto& Member : Doc.Members)
+		{
+			const FName Name(*Member.Name);
+			if (Name == TEXT("Super") ||
+				Program.Parent.Fields.ContainsByPredicate([&](const auto& F) { return Name == FName(*F.Key); }) ||
+				Program.Parent.Methods.ContainsByPredicate([&](const auto& M) { return Name == FName(*M.Name); }))
+			{
+				Error = TEXT("Cannot hide an inherited Script Blueprint member: ") + Member.Name;
+				return false;
+			}
+		}
+		Restrict(Program.Parent);
+		if (Program.Parent.Fields.IsEmpty() && Program.Parent.Methods.IsEmpty()) Program.Parent = {};
+	}
 	for (const auto& Import : Doc.Imports)
 	{
 		const auto* Peer = FindObject<UClingScriptBlueprint>(nullptr, *Import.Value);
@@ -122,17 +221,7 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 		}
 		ExportInterface(Other, *Peer);
 		FClingMethodInterface API = Interface(Other, *Peer);
-		// Only expose calls whose argument types are visible in this translation
-		// unit. The caller's own type is always available (Weapon->DamageFor(this)).
-		API.Methods.RemoveAll([&](const auto& Method)
-		{
-			return Method.Parameters.ContainsByPredicate([&](const auto& Param)
-			{
-				if (Param.ScriptPath.IsEmpty() || Param.ScriptPath == Asset.GetPathName()) return false;
-				const FString* Imported = Doc.Imports.Find(Param.Type);
-				return !Imported || *Imported != Param.ScriptPath;
-			});
-		});
+		Restrict(API);
 		Program.Interfaces.Add(Import.Key, MoveTemp(API));
 	}
 	Program.Includes = Doc.Includes;
@@ -179,6 +268,120 @@ static void Remember(const UClingScriptBlueprint& Asset)
 		UE_LOG(LogTemp, Warning, TEXT("Could not remember the accepted Script Blueprint %s for next session."), *Asset.GetPathName());
 	}
 }
+
+static void RestoreParent(const UClingScriptBlueprint& Asset)
+{
+	// An empty intermediate Blueprint may never have published a method. It
+	// needs no binding of its own, but its ancestors can still own methods.
+	for (auto* Parent = UClingScriptBlueprintFactory::InlineParent(Asset.ParentClass); Parent;
+		Parent = UClingScriptBlueprintFactory::InlineParent(Parent->ParentClass))
+	{
+		if (Parent->HasCompiledMethod()) return;
+		FString Detail;
+		if (FClingScriptDocument::RestoreAccepted(*Parent, Detail)) return;
+		if (!Detail.IsEmpty()) UE_LOG(LogTemp, Warning, TEXT("Script Blueprint parent %s: %s"), *Parent->GetPathName(), *Detail);
+	}
+}
+
+// K2 can rename a conflicting child variable or graph while adding a parent
+// member. It cannot also rewrite the child's saved C++ document. Check before
+// graph edits, including unsaved classes and the registry of unopened assets.
+static bool CheckChildren(UClingScriptBlueprint& Asset, const FClingScriptDocument& Doc, FString& Error)
+{
+	if (!Asset.GeneratedClass || Doc.Text.Equals(Asset.MethodDocument, ESearchCase::CaseSensitive)) return true;
+	TSet<FName> Added;
+	for (const auto& Member : Doc.Members)
+	{
+		const FName Name(*Member.Name);
+		if ((!Member.bMethod || Member.HasCallFrame()) && !FindFProperty<FProperty>(Asset.GeneratedClass, Name) &&
+			!Asset.GeneratedClass->FindFunctionByName(Name)) Added.Add(Name);
+	}
+	if (Added.IsEmpty()) return true;
+	for (FName Known : FClingScriptCatalog::DeclaredNames(Asset.PublishedScriptAPI)) Added.Remove(Known);
+	if (Added.IsEmpty()) return true;
+	auto Check = [&](const FString& Path, const FString& Metadata, const UClass* Class)
+	{
+		const auto Names = FClingScriptCatalog::DeclaredNames(Metadata);
+		for (FName Name : Added)
+		{
+			if (Names.Contains(Name) || (Class && (FindFProperty<FProperty>(Class, Name) || Class->FindFunctionByName(Name))))
+			{
+				Error = FString::Printf(TEXT("Cannot add %s: child Script Blueprint %s already declares it."),
+					*Name.ToString(), *Path);
+				return false;
+			}
+		}
+		return true;
+	};
+	TArray<UClass*> Loaded;
+	GetDerivedClasses(Asset.GeneratedClass, Loaded, true);
+	for (const UClass* Class : Loaded)
+	{
+		const auto* Child = UClingScriptBlueprintFactory::InlineParent(Class);
+		if (Child && !Check(Child->GetPathName(), Child->PublishedScriptAPI, Class)) return false;
+	}
+	if (!Asset.IsAsset() || Asset.HasAnyFlags(RF_Transient)) return true;
+	TArray<FAssetData> Assets;
+	FBlueprintEditorUtils::GetChildrenOfBlueprint(&Asset, Assets);
+	for (const FAssetData& Data : Assets)
+	{
+		FString Metadata;
+		if (!Data.IsAssetLoaded() && UClingScriptBlueprintFactory::IsScriptParentAsset(Data) &&
+			Data.GetTagValue(GET_MEMBER_NAME_CHECKED(UClingScriptBlueprint, PublishedScriptAPI), Metadata) &&
+			!Check(Data.GetObjectPathString(), Metadata, nullptr)) return false;
+	}
+	return true;
+}
+
+// K2 has already reinstanced loaded descendants by the time script literals
+// are written. Record which CDOs still inherit the old value at each edge.
+// Stop at an override, even if a grandchild happens to equal the old root.
+using FInheritedDefaults = TMap<TWeakObjectPtr<UObject>, TArray<FName>>;
+static void CollectInheritedDefaults(UClass* Parent, FProperty* Field, FInheritedDefaults& Out)
+{
+	TArray<UClass*> Children;
+	GetDerivedClasses(Parent, Children, false);
+	for (UClass* Child : Children)
+	{
+		const auto* BP = Cast<UBlueprint>(Child->ClassGeneratedBy);
+		if (!BP || BP->GeneratedClass != Child || Child->HasAnyClassFlags(CLASS_NewerVersionExists)) continue;
+		UObject* Defaults = Child->GetDefaultObject(false);
+		if (!Defaults || Defaults->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad) ||
+			!Field->Identical_InContainer(Parent->GetDefaultObject(), Defaults)) continue;
+		Out.FindOrAdd(Defaults).Add(Field->GetFName());
+		CollectInheritedDefaults(Child, Field, Out);
+	}
+}
+
+static void ApplyInheritedDefaults(UClass* Base, const FInheritedDefaults& Changes)
+{
+	for (const auto& Pair : Changes)
+	{
+		UObject* CDO = Pair.Key.Get();
+		if (!CDO || !CDO->IsA(Base) || CDO->GetClass()->GetDefaultObject(false) != CDO) continue;
+		CDO->Modify(false);
+		for (FName Name : Pair.Value)
+		{
+			FProperty* Field = FindFProperty<FProperty>(Base, Name);
+			if (Field && Field->GetOwnerClass() == Base)
+				Field->CopyCompleteValue_InContainer(CDO, Base->GetDefaultObject());
+		}
+	}
+}
+}
+
+FString FClingScriptDocument::EditorParent(const UClass* Parent)
+{
+	const auto* BP = UClingScriptBlueprintFactory::InlineParent(Parent);
+	FClingMethodInterface API;
+	FString Error;
+	if (!BP || !ParentInterface(Parent, API, Error)) return {};
+	API.Type = BaseName(Parent);
+	// Share the normal editor header with explicit imports. This also covers
+	// an asset opened on a machine that hasn't compiled its parent yet.
+	const FString Path = ClingScriptDocument::ExportHeader(API, *BP);
+	if (!Path.IsEmpty()) return TEXT("#include \"") + Path + TEXT("\"\n");
+	return API.Header(true, FClingMethodInterface::EView::EditorBase);
 }
 
 bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error)
@@ -206,6 +409,7 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 	UE_LOG(LogTemp, Display, TEXT("Restored Script Blueprint methods for %s"), *Asset.GetPathName());
 	// Bind this class before walking its imports. A -> B -> A therefore
 	// terminates at the already published A. Never compile an imported draft.
+	ClingScriptDocument::RestoreParent(Asset);
 	for (const auto& Pair : Doc.Imports)
 	{
 		TStrongObjectPtr<UClingScriptBlueprint> Peer(FindObject<UClingScriptBlueprint>(nullptr, *Pair.Value));
@@ -252,13 +456,19 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 		return false;
 	}
 	if (Parent == Previous) return true;
+	if (Parent && Parent->IsChildOf(Asset.GeneratedClass))
+	{
+		Error = TEXT("A Script Blueprint cannot use itself or one of its descendants as a parent.");
+		return false;
+	}
 	FString Header;
 	if (!UClingScriptBlueprintFactory::IsSupportedParent(Parent) ||
 		FCString::Strcmp(Previous->GetPrefixCPP(), Parent->GetPrefixCPP()) ||
+		Previous->IsChildOf<UActorComponent>() != Parent->IsChildOf<UActorComponent>() ||
 		!UBlueprintEditorLibrary::CanReparentBlueprint(&Asset, Parent) ||
 		!UClingScriptBlueprintFactory::ResolveNativeHeader(*Parent, Header) || bInline != Header.IsEmpty())
 	{
-		Error = bInline ? TEXT("Choose a compatible native Blueprint base of the same kind.")
+		Error = bInline ? TEXT("Choose a compatible native base or an inline Script Blueprint of the same kind.")
 			: TEXT("Choose a compatible, built C++ script parent with a project header.");
 		return false;
 	}
@@ -266,7 +476,7 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 	// Both documents can contain comments or string literals naming the old
 	// parent. Change the exact base token and leave unfinished method bodies alone.
 	FClingScriptDocument Accepted, Draft;
-	const FString BaseName = FString(Parent->GetPrefixCPP()) + Parent->GetName();
+	const FString NewBase = BaseName(Parent);
 	auto Prepare = [&](const FString& Source, FClingScriptDocument& Doc)
 	{
 		if (!Parse(Asset, Source, Doc, Error)) return false;
@@ -279,7 +489,7 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 				return false;
 			}
 		}
-		Doc.Text = Source.Left(Doc.ParentBegin) + BaseName + Source.Mid(Doc.ParentEnd);
+		Doc.Text = Source.Left(Doc.ParentBegin) + NewBase + Source.Mid(Doc.ParentEnd);
 		return true;
 	};
 	if (bInline && ((!Asset.MethodDocument.IsEmpty() && !Prepare(Asset.MethodDocument, Accepted)) ||
@@ -303,6 +513,28 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 			}
 		}
 	}
+	// Rebind against the proposed public API before touching the live Blueprint.
+	// Extract bodies from the original text so a change in base name length
+	// cannot shift any source ranges. Unpublished drafts stay unpublished.
+	const bool bRebind = bInline && !Asset.MethodDocument.IsEmpty() &&
+		(UClingScriptBlueprintFactory::InlineParent(Previous) || UClingScriptBlueprintFactory::InlineParent(Parent));
+	FClingMethodBinding Candidate;
+	if (bRebind)
+	{
+		if (!Asset.HasCompiledMethod() && Accepted.Members.ContainsByPredicate([](const FMember& M) { return M.bMethod; }))
+		{
+			Error = TEXT("Compile this Script Blueprint locally before changing its script parent.");
+			return false;
+		}
+		FClingScriptDocument Original;
+		FClingMethodProgram Program;
+		TArray<FClingMethodSignature> Functions;
+		if (!Parse(Asset, Asset.MethodDocument, Original, Error) ||
+			!ClingScriptDocument::MakeProgram(Original, Asset, Program, Functions, Error, Parent) ||
+			!Asset.PrepareMethods(Program, Candidate, Error)) return false;
+		Candidate.Revision = FGuid::NewGuid();
+	}
+	const FGuid NewRevision = Candidate.Revision;
 	const FString OldDocument = Asset.MethodDocument;
 	const FString OldDraft = Asset.MethodDraft;
 	const FString OldHeader = Asset.NativeScriptHeader;
@@ -321,20 +553,29 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 	}
 	else Asset.NativeScriptHeader = Header;
 	UBlueprintEditorLibrary::ReparentBlueprint(&Asset, Parent);
+	// UE builds two parallel class hierarchies. A derived SKEL class extends
+	// the parent's SKEL class when it exists, not its runtime generated class.
+	const UClass* ParentSkeleton = FBlueprintEditorUtils::GetSkeletonClass(Parent);
 	if (Asset.Status == BS_Error || Asset.ParentClass != Parent || !Asset.GeneratedClass ||
 		Asset.GeneratedClass->GetSuperClass() != Parent || !Asset.SkeletonGeneratedClass ||
-		Asset.SkeletonGeneratedClass->GetSuperClass() != Parent)
+		Asset.SkeletonGeneratedClass->GetSuperClass() != (ParentSkeleton ? ParentSkeleton : Parent) ||
+		(bRebind && !Asset.PublishMethods(MoveTemp(Candidate), Error)))
 	{
 		Asset.MethodDocument = OldDocument;
 		Asset.MethodDraft = OldDraft;
 		Asset.NativeScriptHeader = OldHeader;
 		if (Asset.ParentClass != Previous) UBlueprintEditorLibrary::ReparentBlueprint(&Asset, Previous);
 		Edit.Cancel();
-		Error = TEXT("Blueprint reparenting failed. See the Blueprint compiler log.");
+		if (Error.IsEmpty()) Error = TEXT("Blueprint reparenting failed. See the Blueprint compiler log.");
 		return false;
 	}
-	// Inline bindings receive UObject* and reflected field addresses, never a
-	// baked-in base layout. Parent prefix, fields and method bodies are unchanged.
+	if (bRebind)
+	{
+		Asset.MethodRevision = NewRevision;
+		Asset.PublishedScriptAPI = FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Accepted, Asset));
+		FClingScriptCatalog::Invalidate();
+		ClingScriptDocument::RestoreParent(Asset);
+	}
 	if (bInline && !OldDocument.IsEmpty() && Asset.HasCompiledMethod())
 	{
 		ClingScriptDocument::ExportInterface(Accepted, Asset);
@@ -365,6 +606,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	TArray<FClingMethodSignature> Functions;
 	if (!ClingScriptDocument::MakeProgram(Doc, Asset, Program, Functions, Error)) return false;
 	const int32 ExistingCount = Asset.NewVariables.Num();
+	if (!ClingScriptDocument::CheckChildren(Asset, Doc, Error)) return false;
 
 	bool bChangesGraphs = false;
 	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error, &bChangesGraphs)) return false;
@@ -398,6 +640,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	TArray<FName> Added;
 	ClingScriptMethodEditor::FGraphEdits GraphEdits;
 	TMap<FName, FClingScriptDefault> Previous;
+	ClingScriptDocument::FInheritedDefaults Inherited;
 	bool bPublished = false;
 	ON_SCOPE_EXIT
 	{
@@ -450,6 +693,8 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 			return false;
 		}
 		if (Initial.Literal(Member.Type).Equals(Old.Literal(Member.Type), ESearchCase::CaseSensitive)) continue;
+		if (FProperty* Field = FindFProperty<FProperty>(Asset.GeneratedClass, Name))
+			ClingScriptDocument::CollectInheritedDefaults(Asset.GeneratedClass, Field, Inherited);
 		if (Previous.IsEmpty()) Asset.GeneratedClass->GetDefaultObject()->Modify();
 		if (!Added.Contains(Name)) Previous.Add(Name, Old);
 		if (!Initial.Write(Asset, Name, Member.Type))
@@ -464,6 +709,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
 	GraphEdits.CommitRemovals(Asset);
 	bPublished = true;
+	ClingScriptDocument::ApplyInheritedDefaults(Asset.GeneratedClass, Inherited);
 	const FString Published = FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Doc, Asset));
 	if (Asset.bHasMethodDraft || !bSameDocument || !Asset.PublishedScriptAPI.Equals(Published, ESearchCase::CaseSensitive))
 	{
@@ -479,6 +725,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	}
 	ClingScriptDocument::ExportInterface(Doc, Asset);
 	ClingScriptDocument::Remember(Asset);
+	ClingScriptDocument::RestoreParent(Asset);
 	FClingScriptCatalog::Invalidate();
 	return true;
 }
