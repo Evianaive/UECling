@@ -17,7 +17,7 @@ import time
 
 from BuildIncremental import (compiler_arguments, digest, module_flags, read_dependencies,
                               readonly_module_args, write_clone_response)
-from FileClone import FileDiagnostic, readonly_modules
+from FileClone import FileDiagnostic, dispatch_file, readonly_modules
 
 
 def cpu_sample():
@@ -82,6 +82,7 @@ class EarlyClones:
         self.temporary = None
         self.pending = {}
         self.ready = {}
+        self.prefix_tickets = {}
         self.body = None
         self.diagnostics = {}
         self.deferred = {}
@@ -272,6 +273,8 @@ class EarlyClones:
                 slot = spare
             else:
                 prev = slot.previous_tu
+            if getattr(build, "file_prefix", None) and prev.source in build.file_prefix.formal_only:
+                continue
             if (slot in self.pending or (not restore and prev.key != slot.key)
                     or prev.key[:2] != (build.cache, build.directory)
                     or str(prev.source) != str(build.path(node["source"]))):
@@ -297,9 +300,10 @@ class EarlyClones:
                     self.temporary = tempfile.TemporaryDirectory(prefix="early-", dir=build.cache)
                 folder = Path(self.temporary.name) / node["id"]
                 folder.mkdir()
-                if cache := getattr(build, "pcm_companions", None):
-                    cache.begin(slot, prev.source, folder)
-                slot.dispatch(prev.source, folder)
+                if not dispatch_file(slot, build, prev.source, folder, provisional=True):
+                    continue
+                if getattr(build, "file_prefix", None) and slot.ticket:
+                    self.prefix_tickets[name] = slot.ticket
             except (OSError, ValueError) as exc:
                 slot.close()
                 build.report(f"early clone skipped {prev.name}: {exc}")
@@ -390,6 +394,8 @@ class EarlyClones:
                 raise RetryDiscovery(f"{output.name} changed compile environment ({reason})")
             build.report(f"early clone discarded {output.name}: environment changed ({reason})")
             return None
+        if ticket := self.prefix_tickets.pop(output.name, None):
+            ticket.verify()
         if observed is None:
             # All the same checks as for a successful object ran first.
             # Preserve the real source location after temporary cleanup.

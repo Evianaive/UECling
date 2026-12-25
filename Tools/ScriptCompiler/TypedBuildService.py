@@ -550,6 +550,10 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                 # overlap. The build thread owns the caches and linker.
                 serial = os.environ.get("UECLING_SERIAL_BUILD") == "1"
                 build.scan_jobs = compiler_slots()
+                if isinstance(parent, FileClonePool) and parent.prefix:
+                    parent.prefix.begin(build)
+                    if not retry and not serial and profile.get("win64_header_journal") is True:
+                        build.file_prefix = parent.prefix
                 build.overlap_registration = build.scan_jobs > 1
                 build.clone_registration = (build.overlap_registration and isinstance(parent, FileClonePool)
                                             and os.environ.get("UECLING_REGISTRATION_CLONE") != "off")
@@ -644,6 +648,8 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
     # The filename can become visible to the Editor while the Win32 rename
     # still holds the destination open. Publish readiness only after it returns.
     (directory / "result.ready").touch(exist_ok=False)
+    if result["ok"] and getattr(build, "file_prefix", None):
+        build.file_prefix.schedule(build)
     return result
 
 

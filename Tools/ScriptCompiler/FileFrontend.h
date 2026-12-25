@@ -5,6 +5,8 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include <memory>
+#include <functional>
+#include <string>
 
 namespace clang {
 class CompilerInvocation;
@@ -14,11 +16,19 @@ class PCHContainerOperations;
 } // namespace clang
 
 namespace uecling {
+// Present only for a dedicated, single-source parent. The callback waits
+// for work in the parent and returns only in a newly dispatched child.
+struct FilePrefix {
+  std::string Initial, Fixed, Edit, Output;
+  std::function<void()> AwaitChild;
+  bool Accepted = false;
+};
+
 std::shared_ptr<clang::CompilerInvocation>
 fileInvocation(llvm::ArrayRef<const char *> Args, clang::DiagnosticConsumer &Messages);
 std::shared_ptr<clang::PCHContainerOperations> fileContainers();
 bool emitMainFile(const clang::CompilerInvocation &Plan, llvm::StringRef Source,
                   llvm::StringRef Output, clang::DiagnosticConsumer &Messages,
                   std::shared_ptr<clang::DependencyCollector> Dependencies,
-                  llvm::SmallVectorImpl<char> &Bytes);
+                  llvm::SmallVectorImpl<char> &Bytes, FilePrefix *Prefix = nullptr);
 } // namespace uecling

@@ -328,6 +328,7 @@ Under **Project Settings → Plugins → Cling → Script Files**, the Editor en
 | `UECLING_REQUEST_WAKE=poll` | Disable the Win64 file service's queue notification. The service checks for requests on its normal 15 ms timeout. |
 | `UECLING_RESULT_WAKE=poll` | Disable the Win64 Editor's per-job directory notification. Progress and completion checks still run on the game thread. |
 | `UECLING_EARLY_CLONES=off` | Wait for discovery before compiling. Early compilation is enabled by default on eligible builds. Serial builds and dependency scan modes `off` and `verify` also exclude it. |
+| `UECLING_FILE_PREFIX=1` | Try one background main-file header prefix in the managed Win64 file service. Requires a Worker built with `UECLING_BUILD_FILE_PREFIX=ON`. Both switches default to off. |
 | `UECLING_RESTORE_RECIPES=off` | Skip restoring early compile plans on Editor restart. Normal in-session plans and OBJ reuse remain active. Restoration needs a verified OBJ hit, matching PCM and flags, and an include trace from the same successful build. Older caches without this evidence keep using regular discovery until a new compile records it. |
 | `UECLING_TRACE_INCLUDES=1` | Request a local `compile-includes.json` next to each newly compiled typed clone OBJ. Requires a trace-capable clone Worker. |
 | `UECLING_COMPILE_DISCOVERY=verify` | Compare the current clone's observations with its last complete compile and repeat the normal scan for eligible edits. Always use the normal scan. |
@@ -357,6 +358,16 @@ After a failed request the service restores the last verified native UHT header 
 The service watches its session queue and the Editor watches the current job directory. Notifications only trigger earlier checks. Timeouts preserve progress if a signal is missed. The job ID, completion protocol and current inputs still determine which result can be installed. The Editor reuses the accepted result text for its startup receipt and checks disk contents again on restart. Set the overrides above before launching the Editor.
 
 When measuring a structural change in the Actor property automation, `PROPERTY_FIRST_ACTIVE` records the first test observation of the active generation. `PROPERTY_LIVE` includes additional frames for the stability check. Neither timestamp alone proves that existing objects called the new code.
+
+### Experimental main-file header reuse
+
+Use matching static LLVM and Clang 22.1.1 sources when configuring the file Worker. Pass `-DUECLING_BUILD_FILE_PREFIX=ON`, `-DUECLING_CLANG_SOURCE=<clang>` and `-DUECLING_LLVM_SOURCE=<llvm>`. The Worker links private build-directory copies of SourceManager, Lexer and CodeViewDebug. The shared SDK remains unchanged. Use the matching Python driver files. Start a disposable Editor with `UECLING_FILE_PREFIX=1` in its process environment. Use the same Worker binary for the off and on runs. Replacing the Worker itself changes a registration compatibility input and may require a clean initial script registration in your test project.
+
+After the service publishes a successful result with a single eligible authored CPP miss, it can prepare one low-priority parent. A full OBJ hit schedules no preparation. The parent parses the real main file through its leading literal includes and the first identifier, then waits before the parser consumes that declaration. The child reads the current main file into private memory and checks it against the digest approved by the driver. It finishes the complete translation unit and emits a normal OBJ, dependencies, CodeView data and any PCM companion receipt. It shares the existing early-clone and formal compilation paths. The ordinary action cache remains authoritative.
+
+The first version requires the managed parallel file service, local journal coverage, an explicit read-only PCM set and CodeView. Changes before the cut, growth beyond 64 KiB of reserve, a different companion request, new header candidates and invalid dependency evidence retire the prefix. Ambiguous directives, remapped debug paths, embedded source, expired parents and unsupported builds use the normal path. A change detected while a child is running rejects the job so the last installed generation remains available. Keep native toolchains and engine installations stable during a session. The guard checks project inputs for open writers and watches header and directory identities in the NTFS journal. It cannot provide a transactional filesystem snapshot.
+
+Compare `file prefix ready` (one-time preparation), `file prefix dispatched`, the child PID and `early clone accepted` or `file clone` in the per-job compiler log. The Editor log reports activation separately. The prefix has a 120-second idle timeout. Notebook execution, implicit module writers, generated registration and PCM provider builds retain their usual compilation paths.
 
 ### Reusing native PCM debug types and selected math code on Win64
 

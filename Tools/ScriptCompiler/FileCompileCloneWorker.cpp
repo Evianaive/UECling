@@ -9,6 +9,7 @@
 #include "clang/Interpreter/IncrementalExecutor.h"
 #include "clang/Interpreter/Interpreter.h"
 #include "clang/Interpreter/PartialTranslationUnit.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/CommandLine.h"
@@ -16,6 +17,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/StringSaver.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -71,7 +73,7 @@ std::string DependencyFile(const CompileDependencies &dependencies, const fs::pa
   return result + '\n';
 }
 
-enum Code : DWORD { Success, ParseError = 20, EmitError, Oversize, CloneError, WaitError };
+enum Code : DWORD { Success, ParseError = 20, EmitError, Oversize, CloneError, WaitError, PrefixRejected };
 
 class FileDiagnostics final : public clang::DiagnosticConsumer {
 public:
@@ -173,6 +175,8 @@ struct CloneResult {
 };
 
 struct FileCompiler {
+  uecling::FilePrefix *Prefix = nullptr;
+  fs::path ChildSource, ChildObject, ChildDeps;
   // Manually configured include-only preambles retain the original parser.
   // Typed scripts instead share compiler options and use a fresh file frontend.
   std::unique_ptr<CloneInterpreter> Interpreter;
@@ -183,11 +187,41 @@ struct FileCompiler {
                 llvm::SmallVectorImpl<char> &bytes) {
     if (Plan)
       return uecling::emitMainFile(*Plan, source.generic_u8string(), output.generic_u8string(),
-                                   messages, Dependencies, bytes) ? Success : ParseError;
+                                   messages, Dependencies, bytes, Prefix) ? Success : ParseError;
     Interpreter->getCompilerInstance()->getDiagnostics().setClient(&messages, false);
     return EmitObject(*Interpreter, Include(source), bytes);
   }
 };
+
+[[noreturn]] void CompleteChild(FileCompiler &compiler, const fs::path &anchor, SharedProgress &progress,
+                                TerminateSelf terminate, const fs::path &objectPath,
+                                const fs::path &dependencyPath, DWORD code, FileDiagnostics &messages,
+                                llvm::SmallVectorImpl<char> &bytes) {
+  if (code != Success) {
+    // Optional evidence for reporting a failed speculative main file.
+    // Never write the normal clone.d or an OBJ for a failed action.
+    if (compiler.Plan && code == ParseError && !messages.Text.empty() &&
+        messages.Text.size() < DependencyCapacity) {
+      const auto inputs = DependencyFile(*compiler.Dependencies, anchor);
+      if (inputs.size() <= DependencyCapacity)
+        Publish(objectPath.parent_path() / "clone-error.d", inputs);
+    }
+    // Failed compilations never publish object bytes, so the dependency
+    // slot is available for the child's bounded error report.
+    const size_t length = std::min(messages.Text.size(), DependencyCapacity);
+    std::memcpy(progress.Dependencies, messages.Text.data(), length);
+    InterlockedExchange64(&progress.DependencyLength, static_cast<LONG64>(length));
+    FinishChild(terminate, code);
+  }
+  const auto dependencyBytes = DependencyFile(*compiler.Dependencies, anchor);
+  InterlockedExchange64(&progress.ArtifactLength, static_cast<LONG64>(bytes.size()));
+  InterlockedExchange64(&progress.DependencyLength, static_cast<LONG64>(dependencyBytes.size()));
+  if (!StageBuffer(objectPath, progress.Artifact, {bytes.data(), bytes.size()}) ||
+      !StageBuffer(dependencyPath, progress.Dependencies, dependencyBytes))
+    FinishChild(terminate, Oversize);
+  SetStage(&progress, Complete);
+  FinishChild(terminate, Success);
+}
 
 CloneResult CompileInChild(FileCompiler &compiler,
                           const fs::path &anchor, SharedProgress &progress,
@@ -203,35 +237,19 @@ CloneResult CompileInChild(FileCompiler &compiler,
   if (status == StatusProcessCloned) {
     InterlockedExchange(&progress.ChildPid, static_cast<LONG>(GetCurrentProcessId()));
     SetStage(&progress, ParsingContinuation);
+    if (compiler.Prefix) {
+      // Unwind to the suspended token watcher, retaining the prefix AST.
+      compiler.ChildSource = source;
+      compiler.ChildObject = objectPath;
+      compiler.ChildDeps = dependencyPath;
+      return {};
+    }
     // The clone does not inherit a usable stderr stream. Attach a diagnostic
     // consumer in the child only, preserving the parent's clean parse state.
     FileDiagnostics messages;
     llvm::SmallVector<char, 0> bytes;
     const auto code = compiler.compile(source, objectPath, messages, bytes);
-    if (code != Success) {
-      // Optional evidence for reporting a failed speculative main file.
-      // Never write the normal clone.d or an OBJ for a failed action.
-      if (compiler.Plan && code == ParseError && !messages.Text.empty() &&
-          messages.Text.size() < DependencyCapacity) {
-        const auto inputs = DependencyFile(*compiler.Dependencies, anchor);
-        if (inputs.size() <= DependencyCapacity)
-          Publish(objectPath.parent_path() / "clone-error.d", inputs);
-      }
-      // Failed compilations never publish object bytes, so the dependency
-      // slot is available for the child's bounded error report.
-      const size_t length = std::min(messages.Text.size(), DependencyCapacity);
-      std::memcpy(progress.Dependencies, messages.Text.data(), length);
-      InterlockedExchange64(&progress.DependencyLength, static_cast<LONG64>(length));
-      FinishChild(terminate, code);
-    }
-    const auto dependencyBytes = DependencyFile(*compiler.Dependencies, anchor);
-    InterlockedExchange64(&progress.ArtifactLength, static_cast<LONG64>(bytes.size()));
-    InterlockedExchange64(&progress.DependencyLength, static_cast<LONG64>(dependencyBytes.size()));
-    if (!StageBuffer(objectPath, progress.Artifact, {bytes.data(), bytes.size()}) ||
-        !StageBuffer(dependencyPath, progress.Dependencies, dependencyBytes))
-      FinishChild(terminate, Oversize);
-    SetStage(&progress, Complete);
-    FinishChild(terminate, Success);
+    CompleteChild(compiler, anchor, progress, terminate, objectPath, dependencyPath, code, messages, bytes);
   }
   CloneResult result;
   result.Native = status;
@@ -288,9 +306,15 @@ int RunDependencyScanSession();
 int wmain(int argc, wchar_t **argv) {
   if (argc == 2 && std::wcscmp(argv[1], L"--dependency-scan-v1") == 0)
     return RunDependencyScanSession();
-  const bool mainFile = argc == 6 && std::wcscmp(argv[5], L"--main-file-v1") == 0;
+#ifdef UECLING_FILE_PREFIX
+  const bool resumeFile = argc == 7 && std::wcscmp(argv[5], L"--file-prefix-v1") == 0;
+#else
+  constexpr bool resumeFile = false;
+#endif
+  const bool mainFile = resumeFile || (argc == 6 && std::wcscmp(argv[5], L"--main-file-v1") == 0);
   if (argc != 5 && !mainFile) {
-    std::fprintf(stderr, "usage: UEClingFileCompileCloneWorker session preamble owner-pid idle-ms [--main-file-v1]\n");
+    std::fprintf(stderr, "usage: UEClingFileCompileCloneWorker session preamble owner-pid idle-ms "
+                         "[--main-file-v1 | --file-prefix-v1 source]\n");
     return 64;
   }
   const fs::path session(argv[1]);
@@ -353,8 +377,8 @@ int wmain(int argc, wchar_t **argv) {
       llvm::errs() << messages.Text;
       return 13;
     }
-    // No script, PCM or header content was loaded into the parent. Each
-    // child must report the real source, forced header and transitive inputs.
+    // An options-only parent loads no source. A prefix parent replaces
+    // this with the actual dependencies seen at the suspension point.
     parentInputs = "UEClingDependencies: \"" + forced + "\"\n";
   } else {
     llvm::ExitOnError check("prepare warm clone: ");
@@ -384,50 +408,98 @@ int wmain(int argc, wchar_t **argv) {
   if (mainFile && !WriteOutput(session / L"pcm-companions-v1", "1"))
     return 14;
 #endif
-  const DWORD parent = GetCurrentProcessId();
-  if (!WriteOutput(session / L"preamble.d", parentInputs) ||
-      !Publish(session / L"ready", llvm::formatv("{0}\t{1:F6}\n", parent, Elapsed(started)).str()))
-    return 14;
+  auto serve = [&]() -> int {
+    const DWORD parent = GetCurrentProcessId();
+    if (!WriteOutput(session / L"preamble.d", parentInputs) ||
+        !Publish(session / L"ready", llvm::formatv("{0}\t{1:F6}\n", parent, Elapsed(started)).str()))
+      return 14;
 
-  const auto request = session / L"request";
-  const auto stop = session / L"stop";
-  auto lastActivity = Clock::now();
-  while (WaitForSingleObject(owner.Get(), 10) == WAIT_TIMEOUT &&
-         (idleTimeoutMs == INFINITE || Elapsed(lastActivity) < idleTimeoutMs) &&
-         GetFileAttributesW(stop.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    std::ifstream input(request, std::ios::binary);
-    if (!input)
-      continue;
-    std::string source, destination;
-    const bool valid = static_cast<bool>(std::getline(input, source) && std::getline(input, destination)) &&
-                       !source.empty() && !destination.empty();
-    input.close();
-    if (!DeleteFileW(request.c_str()) || !valid)
-      return 15;
-    const auto begin = Clock::now();
-    const auto output = fs::u8path(destination);
-    const auto result = CompileInChild(file, anchor, *view.Get(), clone, terminate,
-                                      job.Get(), fs::u8path(source), output / L"clone.obj", output / L"clone.d");
-    // Keep the eight-field reply readable by older drivers. The optional
-    // receipt is diagnostic only. The parent validates sizes before success.
-    const LONG64 objectBytes = view.Get()->ArtifactLength;
-    const LONG64 dependencyBytes = view.Get()->DependencyLength;
-    const bool largeObject = objectBytes > LONG64(ArtifactCapacity);
-    const bool largeDeps = dependencyBytes > LONG64(DependencyCapacity);
-    if (largeObject || largeDeps) {
-      const auto detail = llvm::formatv(
-          "oversize={0} obj_bytes={1} obj_limit={2} dep_bytes={3} dep_limit={4} transfer={5}\n",
-          largeObject ? (largeDeps ? "both" : "obj") : "deps", objectBytes, ArtifactCapacity,
-          dependencyBytes, DependencyCapacity, result.Code == Success ? "staged" : "failed").str();
-      if (!Publish(output / L"clone-transfer", detail))
-        llvm::errs() << detail;
+    const auto request = session / L"request";
+    const auto stop = session / L"stop";
+    auto lastActivity = Clock::now();
+    while (WaitForSingleObject(owner.Get(), 10) == WAIT_TIMEOUT &&
+           (idleTimeoutMs == INFINITE || Elapsed(lastActivity) < idleTimeoutMs) &&
+           GetFileAttributesW(stop.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      std::ifstream input(request, std::ios::binary);
+      if (!input)
+        continue;
+      std::string source, destination;
+      const bool valid = static_cast<bool>(std::getline(input, source) && std::getline(input, destination)) &&
+                         !source.empty() && !destination.empty();
+      input.close();
+      if (!DeleteFileW(request.c_str()) || !valid)
+        return 15;
+      const auto begin = Clock::now();
+      const auto output = fs::u8path(destination);
+      const auto result = CompileInChild(file, anchor, *view.Get(), clone, terminate,
+                                        job.Get(), fs::u8path(source), output / L"clone.obj", output / L"clone.d");
+      if (!file.ChildObject.empty())
+        return 0;
+      // Keep the eight-field reply readable by older drivers. The optional
+      // receipt is diagnostic only. The parent validates sizes before success.
+      const LONG64 objectBytes = view.Get()->ArtifactLength;
+      const LONG64 dependencyBytes = view.Get()->DependencyLength;
+      const bool largeObject = objectBytes > LONG64(ArtifactCapacity);
+      const bool largeDeps = dependencyBytes > LONG64(DependencyCapacity);
+      if (largeObject || largeDeps) {
+        const auto detail = llvm::formatv(
+            "oversize={0} obj_bytes={1} obj_limit={2} dep_bytes={3} dep_limit={4} transfer={5}\n",
+            largeObject ? (largeDeps ? "both" : "obj") : "deps", objectBytes, ArtifactCapacity,
+            dependencyBytes, DependencyCapacity, result.Code == Success ? "staged" : "failed").str();
+        if (!Publish(output / L"clone-transfer", detail))
+          llvm::errs() << detail;
+      }
+      if (!Publish(output / L"clone-result", llvm::formatv("{0}\t{1}\t{2}\t{3}\t{4:F6}\t{5:F6}\t{6:F6}\t{7:F6}\n",
+                   result.Code, parent, result.Child, result.Native, result.CloneMs,
+                   result.RunMs, result.WriteMs, Elapsed(begin)).str()))
+        return 16;
+      lastActivity = Clock::now();
     }
-    if (!Publish(output / L"clone-result", llvm::formatv("{0}\t{1}\t{2}\t{3}\t{4:F6}\t{5:F6}\t{6:F6}\t{7:F6}\n",
-                 result.Code, parent, result.Child, result.Native, result.CloneMs,
-                 result.RunMs, result.WriteMs, Elapsed(begin)).str()))
-      return 16;
-    lastActivity = Clock::now();
+    Publish(session / L"stopped", "\n");
+    return 0;
+  };
+  if (!resumeFile)
+    return serve();
+
+  const fs::path primary(argv[6]);
+  uecling::FilePrefix prefix;
+  // Bind what the child reads to the driver's approved edit without
+  // leaving a copy of an authored source file in the parent directory.
+  auto read = [&](const char *receipt, std::string &dest) {
+    auto proof = llvm::MemoryBuffer::getFile((session / receipt).generic_u8string());
+    if (!proof || (*proof)->getBufferSize() != 64)
+      return false;
+    auto data = llvm::MemoryBuffer::getFile(primary.generic_u8string(), false, true, true);
+    if (!data || (*data)->getBufferSize() > 65u * 1024u * 1024u)
+      return false;
+    auto hash = llvm::SHA256::hash(llvm::arrayRefFromStringRef((*data)->getBuffer()));
+    if (llvm::toHex(hash, true) != (*proof)->getBuffer())
+      return false;
+    dest = (*data)->getBuffer().str();
+    return true;
+  };
+  unsigned cut = 0;
+  if (!(std::ifstream(session / "prefix.size") >> cut) || !cut ||
+      !read("prefix.sha256", prefix.Initial) || cut > prefix.Initial.size())
+    return PrefixRejected;
+  prefix.Fixed = prefix.Initial.substr(0, cut);
+  file.Prefix = &prefix;
+  prefix.AwaitChild = [&]() {
+    parentInputs = DependencyFile(*file.Dependencies, anchor);
+    int status = serve();
+    if (file.ChildObject.empty())
+      ExitProcess(status); // A stopped parent never compiles the editable body.
+    if (file.ChildSource != primary || !read("edit.sha256", prefix.Edit))
+      FinishChild(terminate, PrefixRejected);
+    prefix.Output = file.ChildObject.generic_u8string();
+  };
+  FileDiagnostics diagnostics;
+  llvm::SmallVector<char, 0> bytes;
+  auto code = file.compile(primary, session / "clone.obj", diagnostics, bytes);
+  if (file.ChildObject.empty()) {
+    llvm::errs() << "Prefix suspension unavailable\n" << diagnostics.Text;
+    return PrefixRejected;
   }
-  Publish(session / L"stopped", "\n");
-  return 0;
+  CompleteChild(file, anchor, *view.Get(), terminate, file.ChildObject, file.ChildDeps,
+                prefix.Accepted ? code : PrefixRejected, diagnostics, bytes);
 }

@@ -12,6 +12,24 @@ class FileDiagnostic(ValueError):
     """The child completed normally, but rejected the authored source."""
 
 
+def dispatch_file(slot, build, source, folder, *, provisional=False):
+    # Both provisional and authoritative requests choose ONE parent here.
+    # Provider generation deliberately uses the raw dispatch() instead.
+    if cache := getattr(build, "pcm_companions", None):
+        cache.begin(slot, source, folder)
+    if prefixes := getattr(build, "file_prefix", None):
+        slot.ticket = prefixes.dispatch(slot, build, source, folder)
+        if slot.ticket:
+            return True
+        if provisional and source in prefixes.formal_only:
+            if cache:
+                cache.pending.pop(folder, None)
+            build.report(f"early clone deferred to normal compilation for {source.name}")
+            return False
+    slot.dispatch(source, folder)
+    return True
+
+
 MISSING_PCM = re.compile(
     r"(?:^|: )(?:fatal )?error: module '([\w.]+)' is needed but has not been provided, "
     r"and implicit use of module files is disabled\s*$", re.M)
@@ -22,6 +40,7 @@ class FileClone:
 
     def __init__(self):
         self.process = None
+        self.ticket = None
         self.unsupported_main = None
         self.previous_tu = None
 
@@ -32,6 +51,9 @@ class FileClone:
         self.close()
 
     def close(self):
+        if self.ticket:
+            self.ticket.slot.close()
+            self.ticket = None
         self.previous_tu = None
         process, self.process = self.process, None
         if process and process.poll() is None:
@@ -108,9 +130,7 @@ class FileClone:
                 write_response, read_deps, *, on_dispatched=None):
         try:
             self.prepare(build, worker, header, flags, inventory, write_response, read_deps)
-            if cache := getattr(build, "pcm_companions", None):
-                cache.begin(self, source, output.parent)
-            self.dispatch(source, output.parent)
+            dispatch_file(self, build, source, output.parent)
             if on_dispatched is not None:
                 on_dispatched()
         except (OSError, ValueError) as error:
@@ -123,8 +143,12 @@ class FileClone:
         return result
 
     def receive(self, build, header, flags, source, output, depfile, read_deps, *, provisional=False):
+        ticket, self.ticket = self.ticket, None
+        reader = ticket.slot if ticket else self
         try:
-            result = self.wait(output.parent / "clone-result", 60)
+            result = reader.wait(output.parent / "clone-result", 60)
+            if ticket:
+                ticket.verify()
             code, pid, child, native, clone_ms, child_ms, write_ms, total_ms = result
             # The receipt is optional and advisory. Only the parent's final
             # clone-result and the normal output checks authorize consumption.
@@ -140,7 +164,7 @@ class FileClone:
                 build.report(f"clone transfer {output.name} child={child} oversize=unknown "
                              "transfer=failed (worker did not report byte counts)")
             messages = output.parent / "clone.log"
-            if (int(pid) == self.process.pid and int(child) > 0 and child != pid and int(code) in (20, 21)
+            if (int(pid) == reader.process.pid and int(child) > 0 and child != pid and int(code) in (20, 21)
                     and messages.is_file() and messages.stat().st_size):
                 # Reflection can warm only a subset of this TU's module map.
                 # Keep the clone read-only. Let the ordinary Worker produce
@@ -154,7 +178,7 @@ class FileClone:
                     build.record_log(messages)
                 build.report(f"file clone diagnostic parent={pid} child={child} child_ms={child_ms}")
                 raise FileDiagnostic(f"Clang rejected {source}. See {messages}")
-            if int(pid) != self.process.pid or int(child) <= 0 or child == pid or int(code):
+            if int(pid) != reader.process.pid or int(child) <= 0 or child == pid or int(code):
                 raise ValueError(f"File clone failed code={code} parent={pid} child={child} native={native}")
             deps = output.parent / "clone.d"
             discovered = read_deps(deps, build.directory, build.regular_files)
@@ -178,7 +202,7 @@ class FileClone:
             if cache := getattr(build, "pcm_companions", None):
                 cache.attached.pop(output, None)
             # A missing or failed reply must never be used by the next request.
-            self.close()
+            reader.close()
             build.report(f"file clone fallback for {source}: {error}")
             return None
 
@@ -216,6 +240,10 @@ class FileClonePool:
         self.slots = [FileClone() for _ in range(limit)]
         self.available = list(self.slots)
         self.registration = FileClone()
+        self.prefix = None
+        if os.environ.get("UECLING_FILE_PREFIX") == "1":
+            from FilePrefix import PrefixService
+            self.prefix = PrefixService()
         # Bounded, process-local discovery recipes. No OBJ bytes or extra
         # processes survive a slot change.
         self.recipes = {}
@@ -228,6 +256,8 @@ class FileClonePool:
         return self
 
     def __exit__(self, *_):
+        if self.prefix:
+            self.prefix.close()
         for slot in [self.registration, *self.slots]:
             slot.close()
 
@@ -262,6 +292,13 @@ class FileClonePool:
         return {node["id"]: outputs[node["id"]] for node in order}
 
     def compile(self, build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps):
+        result = self._compile(build, worker, header, flags, inventory, source, output, depfile,
+                               write_response, read_deps)
+        if prefixes := getattr(build, "file_prefix", None):
+            prefixes.observe(build, worker, header, flags, inventory, source, result)
+        return result
+
+    def _compile(self, build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps):
         args = build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps
         # A lone implementation can bypass objects() even though discovery
         # launched and drained its clone. Claim it before choosing a scheduler.

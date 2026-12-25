@@ -19,6 +19,9 @@
 #endif
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/TargetParser/Host.h"
+#ifdef UECLING_FILE_PREFIX
+#include "PrefixAction.h"
+#endif
 
 namespace uecling {
 using namespace clang;
@@ -63,7 +66,7 @@ std::shared_ptr<PCHContainerOperations> fileContainers() {
 
 bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::StringRef Output,
                   DiagnosticConsumer &Messages, std::shared_ptr<DependencyCollector> Dependencies,
-                  llvm::SmallVectorImpl<char> &Bytes) {
+                  llvm::SmallVectorImpl<char> &Bytes, FilePrefix *Prefix) {
   // A file is a complete translation unit. Including it inside an interpreter
   // input instead changes __INCLUDE_LEVEL__, __BASE_FILE__ and active branches.
   auto Invocation = std::make_shared<CompilerInvocation>(Plan);
@@ -78,7 +81,15 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
   trace::Record Log;
   bool Trace = llvm::sys::Process::GetEnv("UECLING_TRACE_INCLUDES") == "1";
   auto FS = llvm::vfs::getRealFileSystem();
-  if (Trace)
+#ifdef UECLING_FILE_PREFIX
+  prefix::Observed Observed;
+  if (Prefix) {
+    if (!prefix::mapInput(*Invocation, Source, *Prefix))
+      return false;
+    FS = llvm::makeIntrusiveRefCnt<prefix::Files>(FS, Observed);
+  }
+#endif
+  if (Trace || Prefix)
     FS = llvm::makeIntrusiveRefCnt<trace::Files>(FS, Log);
   CompilerInstance CI(std::move(Invocation), fileContainers());
   CI.createVirtualFileSystem(FS, &Messages);
@@ -89,6 +100,20 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
   pcm::Session Companions(Output);
 #endif
   bool OK;
+#ifdef UECLING_FILE_PREFIX
+  if (Prefix) {
+    std::string NativeSource = Source.str();
+    std::replace(NativeSource.begin(), NativeSource.end(), '/', '\\');
+    span::MainPath = NativeSource.c_str();
+    prefix::Action Action(*Prefix, Log, Observed, Output);
+    OK = CI.ExecuteAction(Action);
+    if (!Prefix->Accepted || Observed.Volatile || (OK && !span::DebugFileSeen)) {
+      Prefix->Accepted = false;
+      return false;
+    }
+    Output = Prefix->Output;
+  } else
+#endif
   if (Trace) {
     trace::Action Action(Log);
     OK = CI.ExecuteAction(Action);
@@ -101,7 +126,7 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
     Log.write(Source, Output, OK);
 #ifdef UECLING_PCM_COMPANIONS
   if (OK)
-    Companions.finish();
+    Companions.finish(Output);
 #endif
   return OK;
 }

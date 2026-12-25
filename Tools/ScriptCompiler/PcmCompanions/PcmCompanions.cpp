@@ -20,7 +20,6 @@ using std::string;
 namespace {
 struct Job {
   bool LearnTypes = false, LearnMethods = false;
-  string Receipt;
   std::set<string> Names, Types, Methods, Provide, Replies;
   std::map<string, string> Layouts;
 };
@@ -96,7 +95,6 @@ Session::Session(StringRef Output) {
   if (Line.first != "UEPCM1")
     return;
   auto State = std::make_unique<Job>();
-  State->Receipt = (Output + ".pcm-receipt").str();
   while (!Line.second.empty()) {
     Line = Line.second.split('\n');
     auto [Op, ID] = Line.first.split('\t');
@@ -121,11 +119,11 @@ Session::~Session() {
   Current = nullptr;
 }
 
-void Session::finish() {
+void Session::finish(StringRef Output) {
   if (!Current)
     return;
   std::error_code EC;
-  llvm::raw_fd_ostream Out(Current->Receipt, EC, llvm::sys::fs::OF_None);
+  llvm::raw_fd_ostream Out((Output + ".pcm-receipt").str(), EC, llvm::sys::fs::OF_None);
   if (EC)
     return;
   Out << "UEPCM1\n";

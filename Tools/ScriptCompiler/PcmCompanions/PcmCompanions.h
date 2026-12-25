@@ -10,14 +10,15 @@ class GlobalValue;
 }
 
 namespace uecling::pcm {
-// Only used inside a single disposable file child. The parent never owns AST pointers.
+// A prefix parent freezes a single request. A disposable child publishes
+// any receipt in its own output folder, never in the parent's session.
 class Session {
 public:
   explicit Session(llvm::StringRef Output);
   ~Session();
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
-  void finish();
+  void finish(llvm::StringRef Output);
 };
 
 bool takeType(const clang::RecordDecl *);

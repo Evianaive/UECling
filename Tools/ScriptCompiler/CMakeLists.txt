@@ -63,6 +63,10 @@ option(UECLING_BUILD_PCM_COMPANIONS "Enable per-file PCM companion support in th
 if(UECLING_BUILD_PCM_COMPANIONS)
   add_subdirectory(PcmCompanions)
 endif()
+option(UECLING_BUILD_FILE_PREFIX "Experimental, resumable main-file headers in the Win64 file worker" OFF)
+if(UECLING_BUILD_FILE_PREFIX)
+  add_subdirectory(FilePrefix)
+endif()
 
 # Optional Notebook experiment, deliberately separate from ClingRuntime.
 add_library(UEClingMemoryLink SHARED NotebookMemoryLink.cpp Win64Allocation.cpp)
