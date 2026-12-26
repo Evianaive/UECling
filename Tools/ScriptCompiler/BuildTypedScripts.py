@@ -527,6 +527,12 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
             modules.add(Path(path).stem.split("-", 1)[0])
             continue
         inputs[path] = build.hashes.get(path) or build.file_hash(Path(path))
+    if reload := getattr(build, "script_reload", None):
+        if getattr(reload, "native_uht", False):
+            import ScriptLayout
+            tracked = [header, *(build.path(p) for p in declaration.get("additional_headers", []))]
+            reload.layout = ScriptLayout.evidence(build, reload, tracked, generated, metadata,
+                                                  context, inputs, modules)
     inputs[str(header)] = metadata["compatibility_header_sha256"]
     return fingerprint({"version": 1, "registration": context, "inputs": inputs, "modules": sorted(modules),
                         "header": build.file_hash(generated["header"]), "glue": metadata["glue_abi_sha256"]})
@@ -641,6 +647,10 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
         inputs[path] = build.hashes.get(path) or build.file_hash(Path(path))
     common = {"version": 3, "profile": profile, "owner": context, "inputs": inputs,
               "modules": sorted(modules), "classes": [item["path"] for item in metadata["classes"]]}
+    reload = getattr(build, "script_reload", None)
+    if reload and native_defaults and (metadata["classes"] or metadata.get("structs")):
+        import NativeMigration
+        reload.migration = NativeMigration.describe(build, reload, common, headers, metadata)
     if append_result is not None:
         # Only the owned set of declaration files, watch folders and generated
         # output path may grow. Keep all implementation bytes, effective flags,
@@ -873,6 +883,9 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
     build.check_target(profile, modules)
     configure_ue_layout(build, profile)
     configure_dynamic_crt(profile)
+    reload = getattr(build, "script_reload", None)
+    if reload:
+        reload.configure(authored)
     implementation = next(node for node in authored if node["id"] == declaration["objects"][0])
     header = build.path(declaration["header"])
     extra = declaration.get("additional_headers", [])
@@ -1030,7 +1043,11 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         # context could be produced. Never discover this directory by mtime.
         if managed_profile and native_uht:
             result["script_generated_include"] = str(build.generated_include)
-        outputs = build.link({**link, "libraries": resolved_link["libraries"]}, objects)
+        image = {**link, "libraries": resolved_link["libraries"]}
+        if reload:
+            reload.native_uht = native_uht
+            reload.inspect([*files, registration], objects)
+        outputs = build.link(image, objects)
         links = {link["id"]: {kind: str(path) for kind, path in outputs.items()}}
         build.stage = "verify"
         if build.inputs_changed(source_snapshot):
@@ -1048,6 +1065,12 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
                 result["struct_append"] = additions
             if schema:
                 result["schema_reload"] = schema
+        if reload:
+            reload.finish(image, objects, result)
+            if getattr(reload, "layout", None):
+                result["native_layout"] = reload.layout
+            if getattr(reload, "migration", None):
+                result["native_migration"] = reload.migration
         result["compatibility_scope"] = "registration" if managed_profile else "full-profile"
         generation = fingerprint({"links": links, "dll": build.file_hash(outputs["dll"])})
         save_caches(build)

@@ -2,6 +2,7 @@
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprintDependencies.h"
 #include "ClingPropertyMigration.h"
+#include "ClingNativeBatch.h"
 #include "ClingScriptClassBrowser.h"
 #include "ClingScriptWorkspaceMenu.h"
 
@@ -41,6 +42,7 @@
 #include "PropertyEditorModule.h"
 #include "Settings/EditorLoadingSavingSettings.h"
 #include "Subsystems/SubsystemCollection.h"
+#include "Subsystems/Subsystem.h"
 #include "UObject/Class.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/GarbageCollectionGlobals.h"
@@ -100,9 +102,8 @@ const TCHAR* GetReinstanceBlocker()
 	return nullptr;
 }
 
-// A typed script DLL is not an IModuleInterface. The engine's dynamic
-// subsystem module watcher will not discover a late UEditorSubsystem.
-// Activate only classes that explicitly opt in, outside the loader callback.
+// The script package is outside FModuleManager. Populate only opted-in
+// types using the engine's own initialized collections at a safe point.
 FDelegateHandle ScriptClassesChanged;
 FTSTicker::FDelegateHandle PendingSubsystemActivation;
 
@@ -118,17 +119,19 @@ bool ActivateScriptEditorSubsystems(float)
 		return true;
 	}
 	PendingSubsystemActivation.Reset();
+#if PLATFORM_WINDOWS
+	ClingFileScripts::ActivatePendingScriptModule();
+#endif
 	const ClingFileScripts::FStatus Status = ClingFileScripts::GetStatus();
 	for (const ClingFileScripts::FSourceClass& Source : Status.Classes)
 	{
 		UClass* Type = FindObject<UClass>(nullptr, *Source.ClassPath);
-		if (Type && Type->IsChildOf(UEditorSubsystem::StaticClass())
+		if (Type && Type->IsChildOf(USubsystem::StaticClass())
 			&& !Type->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
-			&& Type->GetBoolMetaData(TEXT("UEClingAutoActivate"))
-			&& !GEditor->GetEditorSubsystemBase(Type))
+			&& Type->GetBoolMetaData(TEXT("UEClingAutoActivate")))
 		{
-			// The editor collection checks ShouldCreateSubsystem and owns
-			// deinitialization. Body-only edits keep the live instance.
+			// Existing instances remain in the collection. UE checks
+			// ShouldCreateSubsystem and owns deinitialization.
 			FSubsystemCollectionBase::ActivateExternalSubsystem(Type);
 		}
 	}
@@ -141,6 +144,29 @@ void QueueScriptEditorSubsystems()
 	{
 		PendingSubsystemActivation = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateStatic(&ActivateScriptEditorSubsystems));
+	}
+}
+
+void OnScriptPackagePhase(ClingFileScripts::EPackagePhase Phase, const ClingFileScripts::FPackageChange& Change,
+	TArray<FString>&)
+{
+	using namespace ClingFileScripts;
+	if (Phase == EPackagePhase::Deactivating)
+	{
+		// Reusing the collection entry would also keep the original vtable
+		// when a full replacement has a new implementation for this service.
+		for (const FString& Path : Change.RestartedServices)
+		{
+			UClass* Class = FindObjectSafe<UClass>(nullptr, *Path);
+			if (Class && Class->IsChildOf(USubsystem::StaticClass()) && Class->GetBoolMetaData(TEXT("UEClingAutoActivate")))
+			{
+				FSubsystemCollectionBase::DeactivateExternalSubsystem(Class);
+			}
+		}
+	}
+	else if (Phase == EPackagePhase::Committed || Phase == EPackagePhase::Cancelled)
+	{
+		if (Change.Edit != EPackageEdit::Functions) QueueScriptEditorSubsystems();
 	}
 }
 
@@ -511,6 +537,13 @@ void FClingEditorModule::StartupModule()
 	ClingFileScripts::CanReinstanceTypedScript().BindLambda([] { return GetReinstanceBlocker() == nullptr; });
 	ClingFileScripts::OnCheckScriptPropertyUsers().BindStatic(&FClingScriptBlueprintDependencies::CheckPropertyUsers);
 	ClingFileScripts::OnReinstanceTypedScript().BindStatic(&ReinstanceTypedScript);
+	ClingFileScripts::OnReinstanceNativeBatch().BindLambda([](const ClingFileScripts::FNativeBatch& Batch, TFunctionRef<bool()> Install)
+	{
+		UBlueprintEditorSettings* Settings = GetBlueprintEditorSettings();
+		if (GetReinstanceBlocker() || !Settings) return ClingFileScripts::EReinstanceResult::Failed;
+		TGuardValue<TEnumAsByte<ESaveOnCompile>> SaveOnCompile(Settings->SaveOnCompile, SoC_Never);
+		return ClingNativeBatch::Apply(Batch, Install);
+	});
 	ClingFileScripts::OnExtendScriptSchema().BindStatic(&ExtendScriptSchema);
 	if (FParse::Param(FCommandLine::Get(), TEXT("UEClingExperimentalScriptReinstance")))
 	{
@@ -535,7 +568,7 @@ void FClingEditorModule::StartupModule()
 	RegisterAssetActions();
 	ClingScriptWorkspaceMenu::Startup();
 	ClingScriptClassBrowser::Startup();
-	ScriptClassesChanged = ClingFileScripts::OnActiveClassChanged().AddStatic(&QueueScriptEditorSubsystems);
+	ScriptClassesChanged = ClingFileScripts::OnPackageLifecycle().AddStatic(&OnScriptPackagePhase);
 	if (!ClingFileScripts::GetStatus().Classes.IsEmpty())
 	{
 		QueueScriptEditorSubsystems();
@@ -544,12 +577,13 @@ void FClingEditorModule::StartupModule()
 
 void FClingEditorModule::ShutdownModule()
 {
-	ClingFileScripts::OnActiveClassChanged().Remove(ScriptClassesChanged);
+	ClingFileScripts::OnPackageLifecycle().Remove(ScriptClassesChanged);
 	ScriptClassesChanged.Reset();
 	FTSTicker::RemoveTicker(PendingSubsystemActivation);
 	PendingSubsystemActivation.Reset();
 	ClingFileScripts::OnExtendScriptSchema().Unbind();
 	ClingFileScripts::OnReinstanceTypedScript().Unbind();
+	ClingFileScripts::OnReinstanceNativeBatch().Unbind();
 	ClingFileScripts::OnCheckScriptPropertyUsers().Unbind();
 	ClingFileScripts::CanReinstanceTypedScript().Unbind();
 	ClingScriptClassBrowser::Shutdown();

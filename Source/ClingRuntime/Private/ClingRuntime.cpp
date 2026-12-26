@@ -17,6 +17,7 @@
 #include "CppInterOp/CppInterOp.h"
 #include "ClingSetting.h"
 #include "ClingFileScriptCompiler.h"
+#include "ClingScriptLifecycle.h"
 #include "ClingInterpreterWorker.h"
 #include "ClingNotebookWorker.h"
 #include "ClingSavedScriptCompiler.h"
@@ -40,6 +41,10 @@ FString GetLLVMInclude()
 	return GetLLVMDir()/TEXT("include");
 }
 
+#if WITH_EDITOR && PLATFORM_WINDOWS
+static FDelegateHandle ScriptStopHandle;
+#endif
+
 void FClingRuntimeModule::StartupModule()
 {
 	FLogRedirector::RedirectToUELog();
@@ -51,6 +56,9 @@ void FClingRuntimeModule::StartupModule()
 		bDeferCompilerStartup ? TEXT("deferred") : TEXT("eager"));
 	StartupReadyHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FClingRuntimeModule::LogStartupReady);
 	FCoreDelegates::OnEnginePreExit.AddRaw(this, &FClingRuntimeModule::StopConsole);
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	ScriptStopHandle = FCoreDelegates::OnEnginePreExit.AddStatic(&ClingFileScripts::Lifecycle::Stop);
+#endif
 	if (!bDeferCompilerStartup)
 	{
 		const FName DefaultProfileName = Setting->DefaultPCHProfile.ProfileName;
@@ -70,6 +78,10 @@ void FClingRuntimeModule::StartupModule()
 void FClingRuntimeModule::ShutdownModule()
 {
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	FCoreDelegates::OnEnginePreExit.Remove(ScriptStopHandle);
+	ClingFileScripts::Lifecycle::Stop();
+#endif
 	StopConsole();
 	ClingFileScripts::StopWatching();
 #if WITH_EDITOR && PLATFORM_WINDOWS

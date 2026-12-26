@@ -175,6 +175,14 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "bFastScriptDebugInfo", DisplayName = "Reuse PCM Math Methods (Experimental)"))
 	bool bReuseScriptPcmMethods = false;
 
+	/** Emit stable entries for eligible Win64 script methods. Uses no-exception C++ and an additional call boundary. Requires the matching file Worker. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reload Script Functions (Experimental)"))
+	bool bReloadScriptFunctions = false;
+
+	/** Prepare at most one file parent in the background. Reuse declarations and earlier function bodies only when the source prefix and dependencies match. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Prewarm Script Definitions (Experimental)"))
+	bool bPrewarmScriptDefinitions = false;
+
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winvalid-offsetof (Enable warning when using offsetof macro on non-standard-layout (non-POD) types, which is undefined behavior per C++ standard)")
 	bool bEnableInvalidOffsetOf{false};
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winconsistent-missing-override (Enable warning when some overrides of a virtual function use override keyword while others omit it in the same inheritance hierarchy)")

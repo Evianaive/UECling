@@ -15,6 +15,8 @@ class FileDiagnostic(ValueError):
 def dispatch_file(slot, build, source, folder, *, provisional=False):
     # Both provisional and authoritative requests choose ONE parent here.
     # Provider generation deliberately uses the raw dispatch() instead.
+    if reload := getattr(build, "script_reload", None):
+        reload.begin(slot, source, folder)
     if cache := getattr(build, "pcm_companions", None):
         cache.begin(slot, source, folder)
     if prefixes := getattr(build, "file_prefix", None):
@@ -195,6 +197,8 @@ class FileClone:
             kind = "provisional" if provisional else "file"
             build.report(f"{kind} clone {output.name} parent={pid} child={child} clone_ms={clone_ms} "
                          f"child_ms={child_ms} write_ms={write_ms} total_ms={total_ms}")
+            if prefixes := getattr(build, "file_prefix", None):
+                prefixes.cost(source, child_ms)
             return discovered
         except FileDiagnostic:
             raise
@@ -295,7 +299,8 @@ class FileClonePool:
         result = self._compile(build, worker, header, flags, inventory, source, output, depfile,
                                write_response, read_deps)
         if prefixes := getattr(build, "file_prefix", None):
-            prefixes.observe(build, worker, header, flags, inventory, source, result)
+            prefixes.observe(build, worker, header, flags, inventory, source, result,
+                             previous_digest=self.last_sources.get(source))
         return result
 
     def _compile(self, build, worker, header, flags, inventory, source, output, depfile, write_response, read_deps):

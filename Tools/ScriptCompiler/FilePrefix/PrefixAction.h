@@ -1,5 +1,6 @@
-// Optional Win64 file Worker. Pause at the first identifier in the real
-// main file. No declaration from the editable region has reached the parser.
+// Pause on a main-file identifier at the head of a declaration. Completed
+// definitions in the frozen byte range are reusable. No token after that
+// identifier can reach the parser before dispatch.
 #pragma once
 #include "PrefixSpan.h"
 #include "clang/Lex/Lexer.h"

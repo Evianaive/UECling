@@ -366,6 +366,12 @@ TArray<FString> FClingScriptBlueprintDependencies::ListLoadedAssetPaths(const UC
 	return Paths;
 }
 
+FClingScriptBlueprintDependencies::FClingScriptBlueprintDependencies(const TSet<const UClass*>& Batch)
+	: RetiredClasses(Batch)
+{
+	Capture(RetiredClasses);
+}
+
 FClingScriptBlueprintDependencies::FClingScriptBlueprintDependencies(const TMap<UClass*, UClass*>& OldToNewClasses)
 {
 	check(IsInGameThread());

@@ -37,6 +37,10 @@ ScriptSourceDirectory=Gameplay/Abilities
 | Reuse Verified Script Dependencies | `bReuseScriptDependencies` | 开 | 验证成功才复用依赖，条件不满足时重新扫描 |
 | Reuse PCM Debug Types | `bReuseScriptPcmTypes` | 开 | 快速调试模式下复用已核验的 CodeView 类型信息 |
 | Reuse PCM Math Methods (Experimental) | `bReuseScriptPcmMethods` | 关 | 快速调试模式下尝试复用已核验的少量 UE 数学方法，首次验证有开销 |
+| Reload Script Functions (Experimental) | `bReloadScriptFunctions` | 关 | 从首版为符合条件的独立定义建立稳定入口，修改方法体时尝试保留静态状态。 |
+| Prewarm Script Definitions (Experimental) | `bPrewarmScriptDefinitions` | 关 | 在前台编译结束后，最多为一个 CPP 准备可复用的前缀及已解析的定义。 |
+
+[文件脚本热更新说明](NativeReload.zh-CN.md)列出了入口、布局检查、对象迁移和服务注册的边界。这两个选项彼此独立，均需要配套版本的 Win64 文件 Worker。
 
 启动参数 `-UEClingFullDebug` 优先于 `-UEClingFastDebug`，然后才读取项目的快速调试设置。常驻服务的诊断环境变量也可能覆盖默认行为，例如 `UECLING_PERSISTENT_SEARCH=off` 会在新进程重新检查搜索目录。请只在需要对照时使用这些开关。
 

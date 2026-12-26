@@ -15,6 +15,7 @@ from functools import lru_cache
 
 from TypedReflectionDiscovery import DiscoveryError, _tokens, scan_header
 import PropertyReload
+import NativeMigration
 
 
 def use_uht(header, mode="auto"):
@@ -316,7 +317,13 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
         obj = 'Existing' if not n else f'FindObject<UClass>(Package, TEXT("{name[1:]}"))'
         check = PropertyReload.native_call("CheckClass", name, f"C{n}, {parent}, {info}, {funcs}, Plan", bool(layout))
         checks.append(f"    UClass* C{n} = {obj};\n    if (!{check}) return false;")
-        bindings.append(f"    UEClingNative::Bind({info}, C{n});")
+        binding = f"    UEClingNative::Bind({info}, C{n});"
+        if "UEClingAutoActivate" in sources[header]:
+            # Existing services detach only when their implementation image
+            # changes. Their next instance must use that image's constructor.
+            adopt = PropertyReload.native_call("AdoptConstructor", name, info, bool(layout))
+            binding += f'\n    if (C{n}->GetBoolMetaData(TEXT("UEClingAutoActivate"))) {adopt};'
+        bindings.append(binding)
     # Keep each file's registrar deferred until the entire package is accepted.
     # UHT can repeat a parent header in the child's gen.cpp using the
     # module-relative spelling. Only rewrite the exact script inputs in
@@ -330,7 +337,7 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
         return re.sub(r'(?m)^#include "([^"]+)"', replace, text)
     parts = ['#include "UObject/GarbageCollection.h"', '#include "UObject/Reload.h"',
              _defer(absolute_includes(init), "Package")]
-    calls, struct_tables = [], []
+    calls, struct_tables, enum_bindings = [], [], []
     schema_bindings = bindings.copy()
     for i, (header, _, cpp) in enumerate(units):
         # UHT can emit the path relative to BaseDirectory for nested headers.
@@ -361,6 +368,8 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
             bind = f"UEClingNative::Bind(*R.Info, FindObject<{ue_type}>(Package, R.Name));"
             loop = f"    for (const auto& R : {scope})\n    {{\n        "
             bindings.append(loop + bind + "\n    }")
+            if ue_type == "UEnum":
+                enum_bindings.append(bindings[-1])
             skip = "if (&R != Selected) " if ue_type == "UScriptStruct" else ""
             schema_bindings.append(loop + skip + bind + "\n    }")
         if per_header:
@@ -374,6 +383,11 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
     if struct_tables:
         parts.append(_append_structs(module, package, struct_tables))
     if not ordered:
+        # Struct-only script assets still have a package and a registrar.
+        # Reuse the binding helpers, never manufacture a dummy UObject.
+        helpers = bridge.partition('extern "C" __declspec(dllexport) UClass* UEClingInstallTypedScript()')[0]
+        parts.append(helpers.replace("@CLASS_BINDINGS@", ""))
+        parts.append(NativeMigration.exports(module, package, [], struct_tables, enum_bindings, False))
         parts.append(f'''
 extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
 {{
@@ -396,6 +410,7 @@ extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
     bridge += PropertyReload.exports(primary, module, native=True, classes=class_entries, detached=bool(layout),
                                      type_checks="\n".join(checks[len(classes):]),
                                      type_bindings="\n".join(bindings[len(classes):]))
+    bridge += NativeMigration.exports(module, package, class_entries, struct_tables, enum_bindings, bool(layout))
     if struct_tables and any("UEClingSchemaOnly" in sources[h] for h, _, _ in units):
         bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries,
                                                 detached=bool(layout))
@@ -674,7 +689,7 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
     dependencies = export.with_name(NativeUhtPlan.INDEX)
     headers = [header, *additional]
     inputs = [*headers, manifest, export, Path(__file__).resolve(), bridge,
-              Path(PropertyReload.__file__).resolve(), Path(NativeUhtPlan.__file__).resolve(), Path(__file__).with_name("TypedReflectionDiscovery.py"), *host_inputs]
+              Path(PropertyReload.__file__).resolve(), Path(NativeMigration.__file__).resolve(), Path(NativeUhtPlan.__file__).resolve(), Path(__file__).with_name("TypedReflectionDiscovery.py"), *host_inputs]
     force_full = os.environ.get("UECLING_UHT_FULL_TARGET") == "1"
     if not force_full and dependencies.is_file():
         inputs.append(dependencies)

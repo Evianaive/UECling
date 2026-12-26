@@ -3,6 +3,8 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingLog/ClingLog.h"
+#include "ClingSetting.h"
+#include "HAL/PlatformMisc.h"
 #include "Containers/StringView.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
@@ -191,6 +193,14 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 	Append(Hash, FPaths::ConvertRelativePathToFull(FPaths::EngineDir()));
 	Append(Hash, FEngineVersion::Current().ToString());
 	Append(Hash, bManual ? TEXT("manual") : TEXT("managed"));
+	if (!bManual)
+	{
+		// Offline changes to the entry policy must take effect on the first
+		// live image. A restored DLL without gates cannot grow them later.
+		Append(Hash, GetDefault<UClingSetting>()->bReloadScriptFunctions ? TEXT("reload-v1") : TEXT("ordinary"));
+		Append(Hash, FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_FUNCTION_RELOAD")));
+		Append(Hash, FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_SCRIPT_LAYOUT")));
+	}
 	// An offline config edit affecting UHT needs a fresh initial registration.
 	for (const TCHAR* Name : {TEXT("DefaultEngine.ini"), TEXT("DefaultEditor.ini")})
 	{

@@ -304,6 +304,21 @@ CloneResult CompileInChild(FileCompiler &compiler,
 int RunDependencyScanSession();
 
 int wmain(int argc, wchar_t **argv) {
+#ifdef UECLING_SCRIPT_RELOAD
+  if (argc == 3 && std::wcscmp(argv[1], L"--reload-compile-v1") == 0) {
+    auto Response = llvm::MemoryBuffer::getFile(fs::path(argv[2]).generic_u8string());
+    if (!Response)
+      return 12;
+    llvm::BumpPtrAllocator Allocator;
+    llvm::StringSaver Saver(Allocator);
+    llvm::SmallVector<const char *, 128> Args;
+    llvm::cl::TokenizeWindowsCommandLine((*Response)->getBuffer(), Saver, Args);
+    llvm::InitializeNativeTarget();
+    llvm::InitializeNativeTargetAsmPrinter();
+    llvm::InitializeNativeTargetAsmParser();
+    return uecling::emitColdFile(Args);
+  }
+#endif
   if (argc == 2 && std::wcscmp(argv[1], L"--dependency-scan-v1") == 0)
     return RunDependencyScanSession();
 #ifdef UECLING_FILE_PREFIX

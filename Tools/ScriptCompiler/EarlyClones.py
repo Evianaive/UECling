@@ -410,7 +410,8 @@ class EarlyClones:
             cache.move(obj, output)
         obj.replace(output)
         deps.replace(depfile)
-        for name in ("clone-result", "clone-transfer", "clone.log", "compile-includes.json", "clone.obj.pcm-receipt"):
+        for name in ("clone-result", "clone-transfer", "clone.log", "compile-includes.json", "clone.obj.pcm-receipt",
+                     "reload.json", "reload.request"):
             if (obj.parent / name).is_file():
                 (obj.parent / name).replace(output.parent / name)
         build.report(f"early clone accepted {output.name} dependencies={len(observed)}")

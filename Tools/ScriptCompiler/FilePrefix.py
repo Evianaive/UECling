@@ -47,6 +47,41 @@ def boundary(data):
     return None
 
 
+def method_boundary(data, cuts, previous=None):
+    """Only use main-file definitions observed by Clang in this exact source.
+
+    Prefer the last function reached before the previous edit. The lexer in
+    the parent must still stop on this very token at a physical file offset.
+    """
+    opening = boundary(data)
+    if not opening:
+        return None
+    limit = min(len(data), 2 * 1024 * 1024)
+    if previous is not None and data != previous:
+        # Find the last proven common byte without a Python byte-by-byte scan.
+        low, high = 0, min(limit, len(previous))
+        while low < high:
+            mid = (low + high + 1) // 2
+            if previous[:mid] == data[:mid]:
+                low = mid
+            else:
+                high = mid - 1
+        limit = low
+    for pos in sorted((x for x in cuts if type(x) is int and len(opening) < x < limit), reverse=True):
+        first = IDENTIFIER.match(data, pos)
+        if not first or first.end() > limit:
+            continue
+        if data[data.rfind(b'\n', 0, pos)+1:pos].strip():
+            continue
+        prefix = data[:first.end()]
+        # Do not suspend inside preprocessing branches, line remaps or macros.
+        if (re.search(rb'(?m)^[ \t]*#', prefix[len(opening):]) or b'\\\n' in prefix
+                or b'\\\r\n' in prefix or b'??/' in prefix):
+            continue
+        return prefix
+    return opening
+
+
 def require(ok, cause):
     if not ok:
         raise ValueError(cause)
@@ -238,6 +273,8 @@ class PrefixService:
         self.unsupported = None
         self.formal_only = set()
         self.candidates = {}
+        self.costs = {}
+        self.last_edit = None
 
     def retire(self):
         if self.client:
@@ -257,6 +294,7 @@ class PrefixService:
 
     def begin(self, build):
         self.candidates.clear()
+        self.costs.clear()
         self.formal_only.clear()
         if self.notice:
             build.report(self.notice)
@@ -284,25 +322,69 @@ class PrefixService:
                 build.report(f"file prefix unavailable {self.active.source.name}: {error}")
                 self.retire()
 
-    def observe(self, build, worker, header, flags, inventory, source, deps):
+    def observe(self, build, worker, header, flags, inventory, source, deps, *, previous_digest=None):
         # Called only after the authoritative OBJ lookup has missed, and
         # either the early or ordinary compile has returned an accepted TU.
         if (not deps or not source.is_relative_to(build.script_root) or source.suffix.lower() != ".cpp"
                 or source.name.endswith(".generated.cpp") or not readonly_modules(flags)
                 or "-gcodeview" not in flags or not getattr(build, "typed_clones", False)):
             return
+        # An unrelated header change can rebuild an otherwise untouched TU.
+        # Do not let it evict the one deep parent the user was editing. This
+        # hint never authorizes a clone. Dispatch still checks all inputs.
+        if (self.active and self.active.source != source and previous_digest
+                and os.environ.get("UECLING_DEEP_PREFIX") == "1"
+                and build.hashes.get(str(source)) == previous_digest):
+            return
         self.candidates[source] = (worker, header, flags, inventory, frozenset(deps))
+
+    def cost(self, source, milliseconds):
+        # A hint for scheduling only. A provisional result never nominates
+        # a source until observe() sees an accepted OBJ for the same file.
+        try:
+            elapsed = float(milliseconds)
+        except (TypeError, ValueError):
+            return
+        if 0 < elapsed < float("inf"):
+            self.costs[source] = elapsed
+
+    def choose(self, deep):
+        if len(self.candidates) == 1:
+            return next(iter(self.candidates))
+        # A small edit can touch two implementations at once. Keep exactly
+        # one speculative parent. Its warm timing is not a fair estimate of
+        # the cold alternative, so do not oscillate between files.
+        if deep and 1 < len(self.candidates) <= 3:
+            if self.active and self.active.source in self.candidates:
+                return self.active.source
+            if self.candidates.keys() <= self.costs.keys():
+                return max(self.candidates, key=self.costs.get)
+        return None
 
     def schedule(self, build):
         # Called after result.ready. No I/O on an OBJ hit or a bulk build.
-        if len(self.candidates) != 1:
+        deep = os.environ.get("UECLING_DEEP_PREFIX") == "1"
+        source = self.choose(deep)
+        if source is None:
             return
-        source, (worker, header, flags, inventory, deps) = self.candidates.popitem()
+        worker, header, flags, inventory, deps = self.candidates.pop(source)
+        multiple = bool(self.candidates)
+        self.candidates.clear()
         try:
-            if self.active and self.active.source == source and self.client.process:
+            if self.active and self.active.source == source and self.client.process and not deep:
                 return
             data = read_stable(source)
             fixed = boundary(data)
+            if deep and (reload := getattr(build, "script_reload", None)):
+                previous = self.last_edit[1] if self.last_edit and self.last_edit[0] == source else None
+                # Without an edit history, a multi-file change gives no
+                # reason to assume that only the final function was edited.
+                if previous is not None or not multiple:
+                    fixed = method_boundary(data, reload.cuts.get(source, ()), previous)
+                self.last_edit = (source, data) if len(data) < LIMIT else None
+                if (fixed and self.active and self.active.source == source and self.client.process
+                        and self.active.fixed == fixed):
+                    return
             if not fixed or hashlib.sha256(data).hexdigest() != build.hashes.get(str(source)):
                 return
             snapshot = build.snapshot([worker, header, *build.global_inputs])
@@ -354,7 +436,7 @@ class PrefixService:
                 stdout=log, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
         self.future = self.executor.submit(finish_preparation, client.process, session, recipe, cursors, start)
-        self.notice = f"file prefix scheduled {recipe.source.name} session={session}"
+        self.notice = f"file prefix scheduled {recipe.source.name} bytes={len(recipe.fixed)} session={session}"
 
     def dispatch(self, slot, build, source, folder):
         if not self.active or source != self.active.source or self.guard is None:
@@ -381,6 +463,6 @@ class PrefixService:
             self.formal_only.add(source)
             self.retire()
             return None
-        build.report(f"file prefix dispatched {source.name} pid={self.client.process.pid} "
+        build.report(f"file prefix dispatched {source.name} pid={self.client.process.pid} bytes={len(recipe.fixed)} "
                      f"check_ms={(time.perf_counter()-start)*1000:.3f}")
         return ticket

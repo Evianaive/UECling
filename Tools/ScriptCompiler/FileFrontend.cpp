@@ -1,5 +1,8 @@
 #include "FileFrontend.h"
 #include "CompileTrace.h"
+#ifdef UECLING_SCRIPT_RELOAD
+#include "ScriptReload.h"
+#endif
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/CodeGen/CodeGenAction.h"
@@ -64,6 +67,27 @@ std::shared_ptr<PCHContainerOperations> fileContainers() {
   return Containers;
 }
 
+#ifdef UECLING_SCRIPT_RELOAD
+int emitColdFile(llvm::ArrayRef<const char *> Args) {
+  DiagnosticOptions Options;
+  TextDiagnosticPrinter Messages(llvm::errs(), Options);
+  Messages.setPrefix("clang");
+  auto Plan = fileInvocation(Args, Messages);
+  if (!Plan || Plan->getFrontendOpts().ProgramAction != frontend::EmitObj ||
+      Plan->getFrontendOpts().OutputFile.empty())
+    return 1;
+  // The driver owns the only writable module context. Preserve its depfile
+  // target, output path and module flags without a second syntax-only pass.
+  std::string Output = Plan->getFrontendOpts().OutputFile;
+  reload::Session Reload(Output, nullptr);
+  CompilerInstance CI(std::move(Plan), fileContainers());
+  CI.createVirtualFileSystem(llvm::vfs::getRealFileSystem(), &Messages);
+  CI.createDiagnostics(&Messages, false);
+  EmitObjAction Action;
+  return CI.ExecuteAction(Action) && !CI.getDiagnostics().hasErrorOccurred() ? 0 : 1;
+}
+#endif
+
 bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::StringRef Output,
                   DiagnosticConsumer &Messages, std::shared_ptr<DependencyCollector> Dependencies,
                   llvm::SmallVectorImpl<char> &Bytes, FilePrefix *Prefix) {
@@ -78,6 +102,9 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
   if (!CodeGen.ObjectFilenameForDebug.empty())
     CodeGen.ObjectFilenameForDebug = Output.str();
 
+#ifdef UECLING_SCRIPT_RELOAD
+  reload::Session Reload(Output, Prefix ? &Prefix->Output : nullptr);
+#endif
   trace::Record Log;
   bool Trace = llvm::sys::Process::GetEnv("UECLING_TRACE_INCLUDES") == "1";
   auto FS = llvm::vfs::getRealFileSystem();

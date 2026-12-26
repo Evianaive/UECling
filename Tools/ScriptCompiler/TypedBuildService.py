@@ -543,6 +543,9 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
                 if binary_session:
                     before = binary_session.hits, binary_session.misses, binary_session.bytes_reused
                 build.versioned_images = True
+                if os.environ.get("UECLING_SCRIPT_LAYOUT", "1") != "0":
+                    from ScriptReload import Reload
+                    build.script_reload = Reload(build, parent if isinstance(parent, FileClonePool) else None, retry)
                 if not disable_companions and any(build.environment.get(k) == "1" for k in
                                      ("UECLING_PCM_TYPES", "UECLING_PCM_METHODS")):
                     build.pcm_companions = PcmCompanions.Cache(build)
@@ -778,6 +781,8 @@ def service_options(argv=None):
     cli.add_argument("--reuse-dependencies", action="store_true")
     cli.add_argument("--pcm-types", action="store_true")
     cli.add_argument("--pcm-methods", action="store_true")
+    cli.add_argument("--reload-functions", action="store_true")
+    cli.add_argument("--prewarm-definitions", action="store_true")
     return cli.parse_args(argv)
 
 
@@ -792,6 +797,11 @@ def configure_service(args, environment):
         environment.setdefault("UECLING_PCM_TYPES", "1")
     if args.fast_debug and args.pcm_methods:
         environment.setdefault("UECLING_PCM_METHODS", "1")
+    if args.reload_functions:
+        environment.setdefault("UECLING_FUNCTION_RELOAD", "1")
+    if args.prewarm_definitions:
+        environment.setdefault("UECLING_FILE_PREFIX", "1")
+        environment.setdefault("UECLING_DEEP_PREFIX", "1")
 
 
 if __name__ == "__main__":

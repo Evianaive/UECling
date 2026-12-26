@@ -148,6 +148,13 @@ def select_textual_modules(target, entries, includes):
                 ("SlateCore" in entries and observed("Slate", "Framework/Commands/UIAction.h")) or
                 ("CoreUObject" in entries and observed("SlateCore", "Types/ReflectionMetadata.h"))):
             omitted["PropertyEditor"] = "delegate or weak pointer instantiation in PropertyEditor"
+        # PropertyEditor can stay textual while UIAction still imports an
+        # independent SlateCore PCM. In that PCM ReflectionMetadata constructs
+        # TWeakObjectPtr<UClass> without visibility of the weak pointer definition.
+        if ("SlateCore" in entries and "CoreUObject" in entries and
+                observed("SlateCore", "Types/ReflectionMetadata.h") and
+                observed("PropertyEditor", "PropertyEditorModule.h")):
+            omitted["SlateCore"] = "FWeakObjectPtr in SlateCore's FReflectionMetaData"
         for name in omitted:
             del entries[name]
 

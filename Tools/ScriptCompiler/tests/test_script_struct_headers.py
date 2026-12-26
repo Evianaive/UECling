@@ -92,6 +92,9 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_Test{
         self.assertEqual(structs, [dict(path="/Script/SampleScripts.CombatDamage",
                                         source=dict(path=str(self.primary), line=3))])
         self.assertIn("bool UEClingInstallScriptStructs()", code)
+        self.assertIn("bool UEClingReplaceNativeTypes(", code)
+        self.assertIn("UEClingStructOwner(", code)
+        self.assertNotIn("UEClingInstallTypedScript()", code)
         self.assertIn("UEClingSelectSessionPackage", code)
         self.assertIn("UEClingPackage_SampleScripts::Ansi", code)
         self.assertIn("UEClingPackage_SampleScripts::Wide", code)

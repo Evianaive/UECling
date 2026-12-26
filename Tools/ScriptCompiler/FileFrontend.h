@@ -27,6 +27,10 @@ struct FilePrefix {
 std::shared_ptr<clang::CompilerInvocation>
 fileInvocation(llvm::ArrayRef<const char *> Args, clang::DiagnosticConsumer &Messages);
 std::shared_ptr<clang::PCHContainerOperations> fileContainers();
+#ifdef UECLING_SCRIPT_RELOAD
+// A cold PCM writer must collect the same evidence as later read-only clones.
+int emitColdFile(llvm::ArrayRef<const char *> Args);
+#endif
 bool emitMainFile(const clang::CompilerInvocation &Plan, llvm::StringRef Source,
                   llvm::StringRef Output, clang::DiagnosticConsumer &Messages,
                   std::shared_ptr<clang::DependencyCollector> Dependencies,

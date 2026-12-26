@@ -17,6 +17,7 @@ class FClingScriptBlueprintDependencies
 public:
 	explicit FClingScriptBlueprintDependencies(const TMap<UClass*, UClass*>& OldToNewClasses);
 	explicit FClingScriptBlueprintDependencies(const UClass& RetiredClass);
+	explicit FClingScriptBlueprintDependencies(const TSet<const UClass*>& Batch);
 	~FClingScriptBlueprintDependencies();
 
 	FClingScriptBlueprintDependencies(const FClingScriptBlueprintDependencies&) = delete;

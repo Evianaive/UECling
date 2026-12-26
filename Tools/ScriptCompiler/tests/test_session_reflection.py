@@ -115,6 +115,27 @@ static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Test{
                     original.replace("PKG_CompiledIn | ", "")):
             self.assertEqual(NativeUht.split_package_version(bad, "Scripts"), (bad, None))
 
+    def test_managed_service_only_adopts_after_all_validation(self):
+        header = self.root / 'Probe.h'
+        generated = 'DECLARE_CLASS(UProbe, UEngineSubsystem, 0, 0, TEXT("/Script/Scripts"), Factory)'
+        cpp = '''#include "Probe.h"
+FClassRegistrationInfo Z_Registration_Info_UClass_UProbe;
+#define UHT_STATICS Z_Construct_UClass_UProbe_Statics
+static constexpr FClassParams Params{};
+#undef UHT_STATICS
+static FRegisterCompiledInInfo Z_CompiledInDeferFile_FID_Probe{ TEXT("/Script/Scripts"), ClassInfo, 1 };
+'''
+        bridge = Path(NativeUht.__file__).with_name("NativeUhtBridge.inl").read_text(encoding="utf8")
+        for marker in ('', 'meta=(UEClingAutoActivate="true")'):
+            with self.subTest(marker=marker):
+                header.write_text(f"UCLASS({marker}) class UProbe : public UEngineSubsystem {{}};", encoding="utf8")
+                code, _ = NativeUht._adapt("Scripts", [(header, generated, cpp)], self.init, bridge)
+                apply = code.split("bool UEClingApplyTypedScript(", 1)[1].split("return true;", 1)[0]
+                self.assertEqual("AdoptConstructor" in apply, bool(marker))
+                if marker:
+                    self.assertLess(apply.index("CheckClass"), apply.index("GetBoolMetaData"))
+                    self.assertLess(apply.index("Bind("), apply.index("AdoptConstructor"))
+
     def test_detached_entry_uses_per_class_bindings_and_keeps_script_inheritance(self):
         def unit(name, parent):
             header = self.root / (name + ".h")

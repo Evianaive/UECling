@@ -206,6 +206,10 @@ The cache assumes a trusted local disk with ordinary NTFS writes. Discard the ca
 
 Run `python -B -m unittest discover -s Tools/ScriptCompiler/tests -v` on Win64. Set `UECLING_TEST_WORKER` and `UECLING_TEST_CLONE_WORKER` to the absolute Worker EXE paths to include the native compiler, offline edit and file clone tests.
 
+For the Win64 file Worker used in the [native reload workflow](NativeReload.zh-CN.md), set `UECLING_CLANG_SOURCE` to the matching Clang 22.1.1 source directory and enable `UECLING_BUILD_SCRIPT_RELOAD=ON`, `UECLING_BUILD_FILE_PREFIX=ON` and `UECLING_BUILD_PCM_COMPANIONS=ON` in a static LLVM/Clang build. The reload hook modifies a private build-tree copy of CodeGenAction.cpp. CMake rejects an unrecognized insertion point. Deploy the new Worker and drivers together, then rebuild the Editor target. End users of a matching binary package do not need the Clang source tree.
+
+Set `UECLING_TEST_RELOAD_WORKER` and `UECLING_TEST_PCM_WORKER` to that file Worker and `UECLING_TEST_FILE_PREFIX=1` to exercise the optional native tests. Keep a separate writable cache on an NTFS volume with a working journal for the prefix test. Check the test log for skipped cases.
+
 ## Standalone Notebook cells
 
 On a Win64 Editor project, enable **Standalone Worker** on a Notebook cell and select **Build and Run**. The cell is a complete C++ translation unit. Its DLL must export a synchronous `extern "C" int UEClingNotebookRun()` entry point. The Notebook calls it on the game thread and shows the return value and the build log. The DLL is unloaded when the call returns, so the entry point must release its objects and callbacks before returning.
@@ -329,6 +333,9 @@ Under **Project Settings → Plugins → Cling → Script Files**, the Editor en
 | `UECLING_RESULT_WAKE=poll` | Disable the Win64 Editor's per-job directory notification. Progress and completion checks still run on the game thread. |
 | `UECLING_EARLY_CLONES=off` | Wait for discovery before compiling. Early compilation is enabled by default on eligible builds. Serial builds and dependency scan modes `off` and `verify` also exclude it. |
 | `UECLING_FILE_PREFIX=1` | Try one background main-file header prefix in the managed Win64 file service. Requires a Worker built with `UECLING_BUILD_FILE_PREFIX=ON`. Both switches default to off. |
+| `UECLING_DEEP_PREFIX=1` | With file prefix enabled, try to resume at a later definition recorded by Clang after a previous successful compile. A changed prefix falls back to the ordinary parent. |
+| `UECLING_FUNCTION_RELOAD=1` | Enable stable function entries and code-only updates for eligible unoptimized, no-exception Win64 file scripts. Requires the matching Worker and runtime. Disabled by default. |
+| `UECLING_SCRIPT_LAYOUT=0` | Disable layout receipts and function entries for troubleshooting. This leaves the existing UE reflection and compatibility checks in place. |
 | `UECLING_RESTORE_RECIPES=off` | Skip restoring early compile plans on Editor restart. Normal in-session plans and OBJ reuse remain active. Restoration needs a verified OBJ hit, matching PCM and flags, and an include trace from the same successful build. Older caches without this evidence keep using regular discovery until a new compile records it. |
 | `UECLING_TRACE_INCLUDES=1` | Request a local `compile-includes.json` next to each newly compiled typed clone OBJ. Requires a trace-capable clone Worker. |
 | `UECLING_COMPILE_DISCOVERY=verify` | Compare the current clone's observations with its last complete compile and repeat the normal scan for eligible edits. Always use the normal scan. |

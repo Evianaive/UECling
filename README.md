@@ -146,6 +146,8 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | Reuse Verified Script Dependencies | 开 | 修改简单的反射字段时，当前编译看到的包含关系、模块及输入均通过检查，才复用上次扫描结果。新增头或信息不足会重新扫描。 |
 | Reuse PCM Debug Types | 开 | 开启 Fast Script Debug Info 时，在兼容的编译环境里共享已核验的 CodeView 类型记录。 |
 | Reuse PCM Math Methods (Experimental) | 关 | 仅尝试复用三个已比对机器码与重定位的 UE 数学方法。首次建立验证数据有开销。 |
+| Reload Script Functions (Experimental) | 关 | 为可替换的函数保留稳定入口。调用时有额外分派与读者计数开销。 |
+| Prewarm Script Definitions (Experimental) | 关 | 编辑间隙为一个 CPP 预热已解析的定义。源文件前缀和依赖都一致时才复用。 |
 
 再次打开项目时，若能恢复最近一次有效脚本，已有资产可以先使用该版本。后台会核对当前源码和构建输入。启用常驻 UHT 时，服务可以在这段时间内准备并比对本次会话的反射环境。更换工具或引擎后可能需要等到编译完成，才能加载硬引用脚本类型的地图。
 
@@ -186,11 +188,15 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 | `lib/clang/22/include/` | 同版本 Clang 内置头文件 |
 | `bin/RelWithDebInfo/` | `clangCppInterOp.dll`、`UEClingScriptCompiler.exe`、`UEClingFileCompileCloneWorker.exe` 和可选的 `UEClingMemoryLink.dll` |
 
+## 文件脚本热更新
+
+[更新已有实例与注册服务](Tools/ScriptCompiler/NativeReload.zh-CN.md)说明了普通成员、按值结构体和独立脚本模块的处理范围。项目设置中的 **Reload Script Functions** 和 **Prewarm Script Definitions** 可以分别试用稳定函数入口和后台预热。两项默认关闭，需配套的 Win64 文件编译器。
+
 ## 使用边界
 
 - 自动发现支持多个反射头、纯 `USTRUCT` 和只有头文件的实现。反射头的文件基本名须各不相同，多个 .cpp 的文件基本名也须各不相同。反射生成器支持的字段与方法签名见[脚本示例](Tools/ScriptCompiler/AuthoringTypedScript.md)。非反射代码仍可使用原生 C++。
 - 独立 Worker 负责脚本编译。文件脚本按依赖重建对象文件并生成一代 DLL/PDB。Notebook 使用独立的增量会话。两者可以共享经过验证的原生头模块。脚本原生代码在 UE 中执行，只运行可信源码。
-- 修改方法体通常可以保留已有实例。若布局变更无法安全迁移，`migration_required` 表示新定义已在当前进程的临时包注册。宿主可用 [FindLatestClass 和 FindLatestStruct](Tools/ScriptCompiler/ScriptClasses.zh-CN.md) 查询新类型。旧资产和实例继续使用原类型。普通 C++ 成员和外部回调由持有者管理，临时包路径不能保存到资产。
+- 修改方法体通常可以保留已有实例。若布局变更无法安全迁移，`migration_required` 表示新定义已在当前进程的临时包注册。宿主可用 [FindLatestClass 和 FindLatestStruct](Tools/ScriptCompiler/ScriptClasses.zh-CN.md) 查询新类型。旧资产和实例继续使用原类型。已验证的普通值成员可以随宿主迁移。外部资源及回调仍由持有者管理，临时包路径不能保存到资产。
 - 自动配置默认开启快速调试信息。如需更完整的 UE 类型，启动时指定 `-UEClingFullDebug`。Notebook 内存链接由 `-UEClingExperimentalMemoryLink` 单独开启，默认用普通 DLL。
 
 更多细节见[编辑器和调试](Tools/ScriptCompiler/TypedProfile.md)、[编译器与缓存](Tools/ScriptCompiler/README.md)及[驱动测试](Tools/ScriptCompiler/tests)。

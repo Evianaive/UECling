@@ -810,6 +810,28 @@ class ModuleTests(unittest.TestCase):
         trace.write_text(f". {events}\n. {key}\n. {editor}\n")
         self.assertFalse(generate(self.target, pair, [trace], automatic=True)[1]["textual_modules"])
 
+    def test_slate_core_weak_pointer_in_details_registration(self):
+        slate = self.module("SlateCore")
+        obj = self.module("CoreUObject")
+        details = self.module("PropertyEditor")
+        meta = slate / "Types/ReflectionMetadata.h"
+        weak = obj / "UObject/WeakObjectPtr.h"
+        window = slate / "Widgets/SWindow.h"
+        editor = details / "PropertyEditorModule.h"
+        for p in (meta, weak, window, editor):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("#pragma once\n")
+        trace = self.root / "trace.txt"
+        modules = ["CoreUObject", "SlateCore", "PropertyEditor"]
+        trace.write_text(f". {weak}\n. {window}\n. {editor}\n.. {window}\n... {meta}\n.... {weak}\n")
+        opts = dict(automatic=True, with_ue_reflection=False)
+        _, info = generate(self.target, modules, [trace], **opts)
+        self.assertEqual(list(info["entries"]), ["CoreUObject"])
+        self.assertIn("FWeakObjectPtr", info["textual_modules"]["SlateCore"])
+        trace.write_text(f". {weak}\n. {window}\n.. {meta}\n... {weak}\n")
+        _, info = generate(self.target, modules[:2], [trace], **opts)
+        self.assertEqual(set(info["entries"]), set(modules[:2]))
+
     def test_discovery_cache_rejects_nontrivial_preprocessor_inputs(self):
         src = self.root / "test.cpp"
         single = '#include "Blueprint/UserWidget.h"\n'

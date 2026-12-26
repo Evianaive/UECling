@@ -694,7 +694,8 @@ class Build:
         with log.open("w", encoding="utf-8") as output:
             try:
                 result = subprocess.run(
-                    [str(self.worker), mode, str(response)], cwd=self.directory,
+                    [str(self.clone_worker if mode == "--reload-compile-v1" else self.worker),
+                     mode, str(response)], cwd=self.directory,
                     env=self.environment, stdin=subprocess.DEVNULL, stdout=output,
                     stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
                     check=False, timeout=180,
@@ -940,6 +941,8 @@ class Build:
                 # Also invalidate objects made with the same older binary.
                 # It used an interpreter input and now falls back to a TU.
                 key["typed_file_frontend"] = 1
+                if reload := getattr(self, "script_reload", None):
+                    key["script_reload"] = [2, reload.enabled, bool(reload.enabled and reload.retry), str(self.script_root)]
                 if companions := getattr(self, "pcm_companions", None):
                     key["pcm_companions"] = companions.identity
 
@@ -950,6 +953,7 @@ class Build:
                 before_miss()
             output = destination / f'{node["id"]}.{suffix}'
             depfile = destination / "dependencies.d"
+            authoritative_clone = cold_writer = False
             response = destination / "compile.rsp"
             language = "c++-header" if suffix == "pch" else "c++"
             arguments = compiler_arguments(key)
@@ -972,6 +976,7 @@ class Build:
                     # Never let a bounded child create large cold modules. A
                     # killed implicit builder can strand a PCM writer lock.
                     typed_clone = clone and bool(getattr(self, "typed_clones", False))
+                    reload = getattr(self, "script_reload", None) if typed_clone else None
                     if typed_clone and not module_inputs:
                         self.report(f'building cold modules before cloning {node["id"]}')
                     elif clone and not key.get("untracked_search"):
@@ -981,6 +986,7 @@ class Build:
                         discovered = self.file_parent.compile(
                             self, self.clone_worker, self.clone_header, clone_args, key["inventory"],
                             source, output, depfile, write_clone_response, read_dependencies)
+                        authoritative_clone = discovered is not None
                     if discovered is None:
                         ordinary = list(arguments)
                         if clone:
@@ -1007,7 +1013,10 @@ class Build:
                             overlap(response, destination / "worker.log")
                         else:
                             write_response(response, ordinary + tail)
-                            self.run_worker("--compile-only", response, destination / "worker.log")
+                            if reload and not module_inputs and not key.get("untracked_search"):
+                                cold_writer = reload.cold(source, response, destination / "cold.log")
+                            if not cold_writer:
+                                self.run_worker("--compile-only", response, destination / "worker.log")
                         discovered = read_dependencies(depfile, self.directory, self.regular_files)
                     if source not in discovered:
                         raise ValueError(f"Clang dependency list omitted {source}")
@@ -1036,6 +1045,10 @@ class Build:
             if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
             outputs = {suffix: output}
+            if (authoritative_clone or cold_writer) and (reload := getattr(self, "script_reload", None)):
+                if cold_writer and reload.enabled:
+                    reload.remember_cold(source, readonly_module_args(arguments, module_inputs or {}), key["inventory"])
+                reload.collect(source, outputs, discovered.union(dependencies))
             if companions := getattr(self, "pcm_companions", None):
                 outputs.update(companions.outputs(output))
             if module_map:
@@ -1082,11 +1095,17 @@ class Build:
 
     def link(self, node, objects):
         members = [objects[name] for name in node["objects"]]
+        reload = getattr(self, "script_reload", None)
+        if reload:
+            members.extend(reload.extra)
         if not members:
             raise ValueError(f'Link {node["id"]} needs at least one object')
         companions = getattr(self, "pcm_companions", None)
         if companions:
-            members.extend(companions.members(node, objects))
+            providers = list(companions.members(node, objects))
+            members.extend(providers)
+            if reload:
+                reload.companions = providers
         libraries = [self.path(path) for path in node.get("libraries", [])]
         arguments = node.get("arguments", [])
         managed_options = {"out", "pdb", "libpath", "defaultlib", "implib", "lib"}
@@ -1140,7 +1159,8 @@ class Build:
                 self.run_worker("--link", retry, destination / "worker-noref.log")
             if companions:
                 companions.verify()  # Before publishing a new action in the locked cache.
-            return {"dll": dll, "pdb": pdb}, dependencies
+            extra = reload.link(destination, suffix) if reload else {}
+            return {"dll": dll, "pdb": pdb, **extra}, dependencies
 
         try:
             return self.action(f'link-{node["id"]}', key, link_action)

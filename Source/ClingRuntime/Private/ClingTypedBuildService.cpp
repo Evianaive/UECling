@@ -62,6 +62,14 @@ static FString ScriptBuildOptions(bool bFast)
 	{
 		Args += TEXT(" --pcm-methods");
 	}
+	if (Settings->bReloadScriptFunctions)
+	{
+		Args += TEXT(" --reload-functions");
+	}
+	if (Settings->bPrewarmScriptDefinitions)
+	{
+		Args += TEXT(" --prewarm-definitions");
+	}
 	return Args;
 }
 

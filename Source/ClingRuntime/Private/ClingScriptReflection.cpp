@@ -1,4 +1,5 @@
 #include "ClingScriptReflection.h"
+#include "ClingFunctionReload.h"
 
 #include "CoreGlobals.h"
 #include "HAL/FileManager.h"
@@ -106,7 +107,7 @@ void Publish(FReflection&& Definitions)
 	}
 }
 
-bool InstallSession(const FString& Dll, FReflection Definitions, FString& Detail)
+bool InstallSession(const FString& Dll, FReflection Definitions, FString& Detail, const FJsonObject* Result)
 {
 	// Reuse a session graph when only a live instance or a Blueprint still
 	// prevents migration. Never bind the cached canonical DLL to this graph.
@@ -145,7 +146,9 @@ bool InstallSession(const FString& Dll, FReflection Definitions, FString& Detail
 			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingInstallTypedScript"))) : nullptr;
 		const FInstallStructs InstallStructs = Handle ? reinterpret_cast<FInstallStructs>(
 			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingInstallScriptStructs"))) : nullptr;
+		Functions::FPlan Routes;
 		if (!Select || (Definitions.Classes.IsEmpty() ? !InstallStructs : !Install) ||
+			(Result && (!Routes.Read(*Result, Dll, false, Detail) || !Routes.Bind(Handle, Detail))) ||
 			!Select(*Definitions.SessionPackage))
 		{
 			if (Handle)
@@ -157,6 +160,7 @@ bool InstallSession(const FString& Dll, FReflection Definitions, FString& Detail
 			return false;
 		}
 		Pinned.Add(Handle);
+		Routes.Commit(false);
 		const bool bInstalled = Definitions.Classes.IsEmpty() ? InstallStructs() : Install() != nullptr;
 		UPackage* Package = FindPackage(nullptr, *Definitions.SessionPackage);
 		if (Package)

@@ -40,6 +40,32 @@ CLINGRUNTIME_API UClass* FindLatestClass(const FString& DeclaredPath);
 CLINGRUNTIME_API UScriptStruct* FindLatestStruct(const FString& DeclaredPath);
 CLINGRUNTIME_API FSimpleMulticastDelegate& OnReflectionChanged();
 
+/** Canonical package events run synchronously on the game thread. A rejected
+ * build or a separate session package never replaces registered services.
+ * During Check, append a reason to Errors to veto before anything is detached.
+ * BeforeReplace can snapshot project-owned (including non-UObject) state.
+ * Deactivating follows all snapshots, before registered services detach.
+ * Reacquire types by path in Committed. Never retain old FProperty pointers. */
+enum class EPackagePhase : uint8 { Check, BeforeReplace, Committed, Cancelled, Incomplete, Shutdown, Deactivating };
+enum class EPackageEdit : uint8 { Initial, Functions, Implementation, Defaults, Types };
+struct FPackageChange
+{
+	EPackageEdit Edit = EPackageEdit::Initial;
+	FString PreviousGeneration;
+	FString NextGeneration;
+	TArray<FString> ReplacedTypes;
+	TArray<FString> AddedTypes;
+	/** Opted-in services whose constructor/vtable owner is changing,
+	 * even if their UClass and declaration did not change. */
+	TArray<FString> RestartedServices;
+};
+DECLARE_MULTICAST_DELEGATE_ThreeParams(FPackageLifecycle, EPackagePhase, const FPackageChange&, TArray<FString>&);
+CLINGRUNTIME_API FPackageLifecycle& OnPackageLifecycle();
+#if WITH_EDITOR && PLATFORM_WINDOWS
+/** Called by ClingEditor once type registration and loading are complete. */
+CLINGRUNTIME_API void ActivatePendingScriptModule();
+#endif
+
 struct FDiagnostic
 {
 	FString File;
@@ -95,6 +121,39 @@ CLINGRUNTIME_API FCanReinstanceTypedScript& CanReinstanceTypedScript();
 DECLARE_DELEGATE_RetVal_FourParams(bool, FCheckScriptPropertyUsers, UClass*, const TArray<FName>&, const TArray<FName>&, FString&);
 CLINGRUNTIME_API FCheckScriptPropertyUsers& OnCheckScriptPropertyUsers();
 CLINGRUNTIME_API FReinstanceTypedScript& OnReinstanceTypedScript();
+
+enum class EValueKind : uint8 { Scalar, String, Name, IntArray, Vector, Vector2D, Rotator, Quat, Transform, LinearColor, Color, Guid };
+struct FNativeValue
+{
+	FString Name;
+	EValueKind Kind = EValueKind::Scalar;
+	int32 Size = 0;
+	int32 OldOffset = 0;
+	int32 NewOffset = 0;
+};
+struct FNativeClassEdit
+{
+	FString Path;
+	UClass* Previous = nullptr;
+	int32 Size = 0;
+	int32 Alignment = 0;
+	TArray<FNativeValue> Values;
+	TArray<FName> AddedProperties;
+};
+struct FNativeStructEdit
+{
+	FString Path;
+	UScriptStruct* Previous = nullptr;
+	int32 Size = 0;
+	int32 Alignment = 0;
+};
+struct FNativeBatch
+{
+	TArray<FNativeClassEdit> Classes;
+	TArray<FNativeStructEdit> Structs;
+};
+DECLARE_DELEGATE_RetVal_TwoParams(EReinstanceResult, FReinstanceNativeBatch, const FNativeBatch&, TFunctionRef<bool()>);
+CLINGRUNTIME_API FReinstanceNativeBatch& OnReinstanceNativeBatch();
 DECLARE_DELEGATE_RetVal_TwoParams(bool, FExtendScriptSchema, UScriptStruct*, TFunctionRef<UScriptStruct*()>);
 CLINGRUNTIME_API FExtendScriptSchema& OnExtendScriptSchema();
 CLINGRUNTIME_API void RequestBuild();

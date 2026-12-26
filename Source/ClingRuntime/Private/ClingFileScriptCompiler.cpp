@@ -1,6 +1,10 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptReflection.h"
+#include "ClingFunctionReload.h"
+#include "ClingNativeMigration.h"
+#include "ClingScriptLifecycle.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
@@ -258,6 +262,7 @@ bool bDebugReload = false;
 bool bExplicitQueued = false;
 double CompileAfter = 0;
 FString ActiveCompatibility;
+TSharedPtr<FJsonObject> ActiveNativeLayout;
 struct FStructAppendProfile
 {
 	FString Base;
@@ -876,6 +881,42 @@ TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result, const TCH
 	return Structure;
 }
 
+// This proof is intentionally narrower than "same size". Both compiles
+// must cover every registered type. Only a literal include edge to a local
+// declaration header may change. All other inputs and actual layouts agree.
+bool SameNativeDeclarations(const TSharedPtr<FJsonObject>& A, const TSharedPtr<FJsonObject>& B)
+{
+	if (!A || !B) return false;
+	int32 OldVersion = 0, NewVersion = 0, OldCount = 0, NewCount = 0;
+	if (!A->TryGetNumberField(TEXT("version"), OldVersion) || OldVersion != 1 ||
+		!B->TryGetNumberField(TEXT("version"), NewVersion) || NewVersion != 1 ||
+		!A->TryGetNumberField(TEXT("count"), OldCount) || OldCount < 1 ||
+		!B->TryGetNumberField(TEXT("count"), NewCount) || OldCount != NewCount) return false;
+	for (const TCHAR* Key : {TEXT("abi"), TEXT("stable")})
+	{
+		FString X, Y;
+		if (!A->TryGetStringField(Key, X) || !B->TryGetStringField(Key, Y) || X.Len() != 64 || X != Y) return false;
+	}
+	const TSharedPtr<FJsonObject>* Before = nullptr;
+	const TSharedPtr<FJsonObject>* After = nullptr;
+	if (!A->TryGetObjectField(TEXT("helpers"), Before) || !B->TryGetObjectField(TEXT("helpers"), After)) return false;
+	bool bEdgeChanged = false;
+	for (const auto& Item : (*Before)->Values)
+	{
+		FString OldHash, NewHash;
+		if (!Item.Value || !Item.Value->TryGetString(OldHash) || OldHash.Len() != 64) return false;
+		if (!(*After)->HasField(Item.Key)) bEdgeChanged = true;
+		else if (!(*After)->TryGetStringField(Item.Key, NewHash) || NewHash != OldHash) return false;
+	}
+	for (const auto& Item : (*After)->Values)
+	{
+		FString NewHash;
+		if (!Item.Value || !Item.Value->TryGetString(NewHash) || NewHash.Len() != 64) return false;
+		if (!(*Before)->HasField(Item.Key)) bEdgeChanged = true;
+	}
+	return bEdgeChanged;
+}
+
 // A class-only reinstance is separate from the old one-field additive protocol.
 // Its baseline includes all non-property declarations, dependencies and target inputs.
 UClass* FindPropertyEdit(const TOptional<FStructuralProfile>& Candidate, const TArray<FSourceClass>& Classes)
@@ -1269,12 +1310,14 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			return;
 		}
 		FString Detail;
-		const bool bReady = Reflection::InstallSession(Dll, Definitions, Detail);
+		const bool bReady = Reflection::InstallSession(Dll, Definitions, Detail, &Result);
 		SetStatus(bReady ? TEXT("migration_required") : TEXT("load_failed"), Detail + TEXT(" ") + Reason);
 		UE_LOG(LogCling, Display, TEXT("file_script adoption=session generation=%s game_thread_ms=%.3f"),
 			*Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
 	};
-	if (bCanonicalBlocked || (!bFirstInstall && !bAppending && (!ActiveClass || Classes.IsEmpty())))
+	const bool bStructPackage = !bFirstInstall && !ActiveClass && Classes.IsEmpty() &&
+		!ActiveDefinitions.Structs.IsEmpty() && !Structs.IsEmpty();
+	if (bCanonicalBlocked || (!bFirstInstall && !bAppending && !bStructPackage && (!ActiveClass || Classes.IsEmpty())))
 	{
 		Separate(bCanonicalBlocked ? TEXT("Canonical registration is incomplete. Only session types can be installed.")
 			: TEXT("Existing native types retain their previous layouts."));
@@ -1298,19 +1341,42 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	TOptional<FStructuralProfile> Structure = ReadStructure(Result);
 	TOptional<FStructuralProfile> PropertyLayout = ReadStructure(Result, TEXT("property_reload"));
 	TOptional<FStructuralProfile> SchemaLayout = ReadStructure(Result, TEXT("schema_reload"));
-	const bool bStructural = !bAppending && ActiveClass && Compatibility != ActiveCompatibility;
+	const TSharedPtr<FJsonObject>* LayoutField = nullptr;
+	const TSharedPtr<FJsonObject> NativeLayout = Result.TryGetObjectField(TEXT("native_layout"), LayoutField) ?
+		*LayoutField : nullptr;
+	const bool bIncludeOnly = !bAppending && ActiveClass && Compatibility != ActiveCompatibility &&
+		SameNativeDeclarations(ActiveNativeLayout, NativeLayout);
+	const bool bStructural = !bAppending && (ActiveClass || bStructPackage) &&
+		Compatibility != ActiveCompatibility && !bIncludeOnly;
+	if (bIncludeOnly)
+	{
+		UE_LOG(LogCling, Display, TEXT("file_script checked Clang layout and registration for changed include, types=%d"),
+			Classes.Num() + Structs.Num());
+	}
 	UClass* EditedClass = bStructural ? FindPropertyEdit(PropertyLayout, Classes) : nullptr;
 	const bool bPropertyEdit = EditedClass != nullptr;
 	UScriptStruct* Schema = bStructural && !bPropertyEdit ? FindSchemaExtension(SchemaLayout) : nullptr;
+	Migration::FPlan MigrationPlan;
+	const bool bBatch = bStructural && !bPropertyEdit && !Schema && OnReinstanceNativeBatch().IsBound() &&
+		MigrationPlan.Prepare(Result, Definitions);
+	if (!bAppending && bStructPackage && (!bBatch || MigrationPlan.Batch.Structs.IsEmpty()))
+	{
+		Separate(MigrationPlan.Rejection.IsEmpty() ? FString(TEXT("No verified struct replacement matches this package. Existing native types retain their previous layouts.")) :
+			MoveTemp(MigrationPlan.Rejection));
+		return;
+	}
 	if (bStructural && (!CanReinstanceTypedScript().IsBound() ||
-		(Schema ? !OnExtendScriptSchema().IsBound() : !OnReinstanceTypedScript().IsBound()) ||
-		(!Schema && !bPropertyEdit && (Classes.Num() != 1 || Status.Classes.Num() != 1 ||
+		(!bBatch && (Schema ? !OnExtendScriptSchema().IsBound() : !OnReinstanceTypedScript().IsBound())) ||
+		(!bBatch && !Schema && !bPropertyEdit && (Classes.Num() != 1 || Status.Classes.Num() != 1 ||
 			ActivePropertyLayout || PropertyLayout || ActiveSchemaLayout || SchemaLayout || !IsAdditiveStructure(Structure, Defaults)))))
 	{
 		const bool bSchemaChanged = ActiveSchemaLayout && SchemaLayout && ActiveSchemaLayout->Fields != SchemaLayout->Fields;
-		Separate(bSchemaChanged
-			? TEXT("Only add scalar columns to the marked schema. Keep existing columns, classes and other inputs unchanged. The previous script remains active.")
-			: TEXT("Update one class's reflected properties at a time. Other declarations, untracked members and build inputs must stay unchanged. The previous script remains active."));
+		if (bSchemaChanged)
+			Separate(TEXT("Only add scalar columns to the marked schema. Keep existing columns, classes and other inputs unchanged. The previous script remains active."));
+		else if (!MigrationPlan.Rejection.IsEmpty())
+			Separate(MigrationPlan.Rejection + TEXT(" The previous script remains active."));
+		else
+			Separate(TEXT("No verified migration covers all changed native layouts, declarations and build inputs. The previous script remains active."));
 		return;
 	}
 	TArray<FName> ChangedDefaults;
@@ -1340,9 +1406,31 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		Separate(TEXT("These defaults belong to a multi-class module. The previous version is still active."));
 		return;
 	}
+	Functions::FPlan Routes;
+	FString RouteError;
+	if (!Routes.Read(Result, Dll, !bFirstInstall && !bAppending && !bStructural && ChangedDefaults.IsEmpty(), RouteError))
+	{
+		SetStatus(TEXT("load_failed"), MoveTemp(RouteError));
+		return;
+	}
 	// OnImportScriptPackage is specifically allowed to install a module
 	// during load. Never run a migration or change existing defaults there.
-	const bool bNeedsSafePoint = bStructural || bAppending;
+	TArray<FString> RestartedServices;
+	if (!Routes.bFunctionsOnly && !bFirstInstall && !IsRunningCommandlet())
+	{
+		RestartedServices = Lifecycle::ServicesToRestart(Status.Classes);
+	}
+	const bool bNeedsSafePoint = bStructural || bAppending ||
+		(!Routes.bFunctionsOnly && (Lifecycle::HasModule() || !RestartedServices.IsEmpty()) && CanReinstanceTypedScript().IsBound());
+	// Replacing executable code alone can coexist with pinned calls. Rebuilding
+	// their objects or deactivating their services must wait. Yield to the next
+	// tick so a reader that needs the game thread can still complete.
+	if (bNeedsSafePoint && Functions::HasReaders())
+	{
+		DeferredAdoption.Emplace(FDeferredAdoption{Candidate, ProfileText, ResultText, true});
+		SetStatus(TEXT("waiting_for_safe_update"), TEXT("Waiting for active script calls before rebuilding objects or restarting services."));
+		return;
+	}
 	if (((Classes.IsEmpty() && !(bFirstInstall && bWaitingOnImport)) || !ChangedDefaults.IsEmpty() || bNeedsSafePoint) &&
 		(!CanApplyDefaults() || (bNeedsSafePoint && !CanReinstanceTypedScript().Execute())))
 	{
@@ -1368,10 +1456,25 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			return;
 		}
 	}
-	void* Handle = FPlatformProcess::GetDllHandle(*Dll);
-	if (!Handle)
+	if (bBatch)
+	{
+		FString Reason;
+		if (!MigrationPlan.CanMigrate(Reason))
+		{
+			Separate(Reason.IsEmpty() ? TEXT("The native property users could not be verified.") : MoveTemp(Reason));
+			return;
+		}
+	}
+	void* Handle = Routes.Image.IsEmpty() ? nullptr : FPlatformProcess::GetDllHandle(*Routes.Image);
+	if (!Handle && !Routes.Image.IsEmpty())
 	{
 		SetStatus(TEXT("load_failed"), TEXT("Could not load the candidate DLL. See the Output Log for missing dependencies."));
+		return;
+	}
+	if (!Routes.Bind(Handle, RouteError))
+	{
+		if (Handle) FPlatformProcess::FreeDllHandle(Handle);
+		SetStatus(TEXT("load_failed"), MoveTemp(RouteError));
 		return;
 	}
 	bool bBlueprintErrors = false;
@@ -1389,7 +1492,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		const FGetOwner GetOwner = reinterpret_cast<FGetOwner>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingPropertyOwnerForClass")));
 		for (const FString& Path : PropertyLayout->Targets)
 		{
-			if (bPropertyEdit && Path != EditedClass->GetPathName())
+			if ((bPropertyEdit && Path != EditedClass->GetPathName()) || (bBatch && !MigrationPlan.Contains(Path)))
 			{
 				continue;
 			}
@@ -1403,7 +1506,66 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			NewOwners.Add(Path, Owner);
 		}
 	}
-	if (bAppending)
+	// Staged extension objects must be destroyed before their DLL can be
+	// released. An irreversible UE registration retains its image on failure.
+	const bool bAlreadyPinned = Handle && AdoptedLibraries.Contains(Handle);
+	bool bImageTransferred = false;
+	ON_SCOPE_EXIT
+	{
+		if (Handle && !bImageTransferred)
+		{
+			if (bAlreadyPinned || !AdoptedLibraries.Contains(Handle))
+			{
+				FPlatformProcess::FreeDllHandle(Handle);
+			}
+			else if (Routes.Pending && !Routes.bFunctionsOnly)
+			{
+				// UE has consumed a registrar. Its private domain, just like
+				// its DLL, must survive even if later checks failed.
+				Routes.Commit(false);
+			}
+		}
+	};
+	Lifecycle::FUpdate Transition(bCanonicalBlocked);
+	Transition.Change.PreviousGeneration = Status.ActiveGeneration;
+	Transition.Change.NextGeneration = Generation;
+	Transition.Change.Edit = bFirstInstall ? EPackageEdit::Initial : Routes.bFunctionsOnly ? EPackageEdit::Functions :
+		(bReinstance || bAppending) ? EPackageEdit::Types :
+		(NativeDefaults || !ChangedDefaults.IsEmpty()) ? EPackageEdit::Defaults : EPackageEdit::Implementation;
+	Transition.Change.AddedTypes = NewStructs;
+	Transition.Change.RestartedServices = MoveTemp(RestartedServices);
+	if (bFirstInstall)
+	{
+		for (const auto& Type : Definitions.Classes) Transition.Change.AddedTypes.Add(Type.ClassPath);
+		for (const auto& Type : Definitions.Structs) Transition.Change.AddedTypes.Add(Type.ClassPath);
+	}
+	if (bBatch)
+	{
+		if (!MigrationPlan.Install(Handle, MigrationPlan.Package(), false))
+		{
+			Separate(TEXT("The staged DLL could not validate the whole script registration batch."));
+			return;
+		}
+		for (const auto& Type : MigrationPlan.Batch.Structs) Transition.Change.ReplacedTypes.Add(Type.Path);
+		for (const auto& Type : MigrationPlan.Batch.Classes) Transition.Change.ReplacedTypes.Add(Type.Path);
+	}
+	else if (bReinstance)
+	{
+		Transition.Change.ReplacedTypes.Add(Schema ? Schema->GetPathName() :
+			(bPropertyEdit ? EditedClass : ActiveClass)->GetPathName());
+	}
+	if (!Transition.Begin(Handle, RouteError))
+	{
+		SetStatus(TEXT("update_rejected"), MoveTemp(RouteError));
+		return;
+	}
+	if (Routes.bFunctionsOnly)
+	{
+		// The original registrar and all constructors stay installed. The
+		// immutable call table is published at the common commit below.
+		check(ActiveClass && !bInstallClass && !bReinstance);
+	}
+	else if (bAppending)
 	{
 		using FAppend = bool (*)(const TCHAR* const*, int32, bool);
 		const FAppend Register = reinterpret_cast<FAppend>(
@@ -1412,7 +1574,6 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		for (const FString& Name : NewStructs) Names.Add(*Name);
 		if (!Register || !Register(Names.GetData(), Names.Num(), false))
 		{
-			FPlatformProcess::FreeDllHandle(Handle);
 			Separate(TEXT("Cannot register the new script structs in the active package. Previous types remain active."));
 			return;
 		}
@@ -1445,11 +1606,36 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			}
 			else
 			{
-				FPlatformProcess::FreeDllHandle(Handle);
 				Separate(TEXT("Cannot extend the schema safely. The previous script remains active."));
 			}
 			return;
 		}
+	}
+	else if (bBatch)
+	{
+		UPackage* Package = MigrationPlan.Package();
+		bool bEnteredRegistration = false;
+		const EReinstanceResult Application = OnReinstanceNativeBatch().Execute(MigrationPlan.Batch, [&]()
+		{
+			bEnteredRegistration = true;
+			return MigrationPlan.Install(Handle, Package, true);
+		});
+		if (Application == EReinstanceResult::Failed || !Reflection::Validate(Definitions))
+		{
+			if (bEnteredRegistration)
+			{
+				AdoptedLibraries.Add(Handle);
+				bCanonicalBlocked = true;
+				SetStatus(TEXT("registration_incomplete"), TEXT("UE could not confirm every type and value in this batch. Subsequent builds use session types."));
+			}
+			else
+			{
+				Separate(TEXT("The editor rejected the batch before native registration."));
+			}
+			return;
+		}
+		ActiveClass = Classes.IsEmpty() ? nullptr : FindObjectSafe<UClass>(nullptr, *Classes[0].ClassPath);
+		bBlueprintErrors = Application == EReinstanceResult::BlueprintErrors;
 	}
 	else if (bReinstance)
 	{
@@ -1466,7 +1652,6 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		if (!Validate || !Validate(Target) || (bPropertyEdit
 			? (!InstallProperties || !PropertyOwner || PropertyOwner->OuterSingleton != Target) : !Install))
 		{
-			FPlatformProcess::FreeDllHandle(Handle);
 			Separate(TEXT("The candidate cannot safely replace the active native class. The previous version is still active."));
 			return;
 		}
@@ -1488,7 +1673,6 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			}
 			else
 			{
-				FPlatformProcess::FreeDllHandle(Handle);
 				Separate(TEXT("The Editor rejected the update before registration. The previous script remains active."));
 			}
 			return;
@@ -1516,7 +1700,6 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		}
 		if (!bApplied)
 		{
-			FPlatformProcess::FreeDllHandle(Handle);
 			Separate(TEXT("The candidate did not match the active native class. The previous version is still active."));
 			return;
 		}
@@ -1530,7 +1713,6 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingInstallScriptStructs")));
 		if (Classes.IsEmpty() ? !InstallStructs : !Install)
 		{
-			FPlatformProcess::FreeDllHandle(Handle);
 			SetStatus(TEXT("load_failed"), TEXT("The DLL does not export a typed-script registration entry point."));
 			return;
 		}
@@ -1565,15 +1747,15 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			}
 		}
 	}
-	if (AdoptedLibraries.Contains(Handle))
-	{
-		FPlatformProcess::FreeDllHandle(Handle);
-	}
-	else
+	if (!Routes.bFunctionsOnly && !bAlreadyPinned)
 	{
 		AdoptedLibraries.Add(Handle);
 	}
+	bImageTransferred = Routes.bFunctionsOnly;
+	Routes.Commit();
+	Migration::Remember(Result, Definitions, Routes.bFunctionsOnly ? nullptr : Handle);
 	ActiveCompatibility = Compatibility;
+	ActiveNativeLayout = NativeLayout;
 	ActiveAppend = MoveTemp(Append);
 	ActiveDefaults = MoveTemp(Defaults);
 	ActiveStructure = MoveTemp(Structure);
@@ -1593,6 +1775,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	Status.SourceLine = First.SourceLine;
 	ActiveDefinitions = Definitions;
 	Reflection::Publish(FReflection(Definitions));
+	Transition.Commit();
 	if (!ResultText.IsEmpty() && !bBlueprintErrors)
 	{
 		Startup::Remember(Status.JobId, ProfileText, ResultText, Result);
@@ -1615,7 +1798,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	}
 	// Includes the game-thread checks and synchronous callbacks. The Worker
 	// and any wait for a safe point finish before this invocation of Adopt.
-	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : bAppending ? TEXT("struct_append") : (Schema ? TEXT("schema") :
+	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : Routes.bFunctionsOnly ? TEXT("functions") : bBatch ? TEXT("native_batch") : bAppending ? TEXT("struct_append") : (Schema ? TEXT("schema") :
 		(bReinstance ? TEXT("properties") : (NativeDefaults || !ChangedDefaults.IsEmpty() ? TEXT("defaults") : TEXT("body"))));
 	UE_LOG(LogCling, Display, TEXT("file_script adoption=%s generation=%s game_thread_ms=%.3f"),
 		Mode, *Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
@@ -1724,7 +1907,8 @@ bool AdvanceBuild()
 	}
 	if (DeferredAdoption.IsSet())
 	{
-		if (!CanApplyDefaults() || (DeferredAdoption->bStructural && CanReinstanceTypedScript().IsBound() && !CanReinstanceTypedScript().Execute()))
+		if (!CanApplyDefaults() || (DeferredAdoption->bStructural && (Functions::HasReaders() ||
+			(CanReinstanceTypedScript().IsBound() && !CanReinstanceTypedScript().Execute()))))
 		{
 			return true;
 		}
