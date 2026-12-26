@@ -23,6 +23,8 @@
 
 ## 下载和安装
 
+**当前源码比 12 月 25 日预览包多了哪些功能？** 脚本蓝图的三层源码视图、父脚本函数覆写和命令行补全需要使用更新后的 UECling。旧版 UECppEditor 仍可用于编辑。要在命令行启用语义补全，请同时使用提供 `UECppEditor.LanguageService.v1` 的版本并配置语言服务。
+
 [UE 5.9 Win64 预览版 2026.12.25](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261225) 提供两种完整安装包，任选一种即可。两者都需要在本机编译项目的 Editor 目标。
 
 | 文件 | 解压位置 | 用途 |
@@ -105,6 +107,10 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
+在 **C++ Source** 里选择 **Source** 编辑草稿，选择 **Expanded** 查看等价声明，选择 **Worker C++** 查看当前草稿生成的编译输入。后两个视图只读。在预览的方法体内按 **F12** 回到源码对应位置。
+
+子脚本可用 `override` 覆写允许 K2 重写的父脚本函数。调用 `Target->Score(3)` 时按实际接收对象分派，调用 `Super::Score(3)` 时执行父实现。参见[父脚本、子脚本和第三方调用示例](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让父类型的调用执行子类方法)。升级后请让编辑器从已保存的脚本源码重新生成方法模块。旧版方法 DLL 的调用接口与本版不兼容。
+
 在 **Members** 中选中函数，点签名右侧的 **Delete**，也可以右键该函数或在成员树聚焦时按 Delete。删除先进入草稿，按 **F7** 才生效。点顶部 **Parent** 可换兼容的原生类或内嵌脚本父类。文件脚本配置资产从 **Shared C++** 页的 **Parent** 换另一个已编译的脚本父类。
 
 底栏显示当前代码编辑器和最近一次成功编译的环境。悬停可查看基础编辑器的选择原因、clice 状态、可用的 PCM 数量，或 PCH 的选择与复用情况。没有文件脚本时也可以直接编译资产内的方法。
@@ -122,6 +128,8 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | [UECppEditor 0.3.1-dev](https://github.com/Evianaive/UECppEditor/tree/experiment/uecling-code-view)，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
 
 增强编辑器里的补全交互由 UECppEditor 提供。已经装了 0.3.0-dev 的工程也要更新该插件才能获得新版参数提示和按键行为。只装 UECling 也可以使用内置的光标旁提示。
+
+命令栏继续使用 UE 自带的输入框。它通过[独立语言服务接口](Source/ClingEditor/Private/Asset/CppLanguageService.h)请求候选和参数提示，与文件和片段编辑器分别检测。即使资产编辑区已使用 SCppEditor，命令栏仍可能使用内置提示。搭配源码时请检查 UECppEditor 是否注册了 `UECppEditor.LanguageService.v1`，仅看 `0.3.1-dev` 版本号无法确定。
 
 嵌入编辑时只将可见文本写回资产。`Ctrl+S` 仍由资产工具包处理。函数前后的内容只供语言服务分析。跨出可见范围的补全修改会整次拒绝。Notebook 中已锁定的 Cell 保持只读，独立执行的 Cell 不继承前序代码。UE 的 Output Log 命令栏使用引擎提供的单行输入控件。
 

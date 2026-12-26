@@ -43,6 +43,7 @@ See Licenses/UECppEditor/LICENSE and Licenses/UECppEditor/NOTICE.
 
   Asset/ClingCppEditorHost.h
   Asset/ClingCompletionPopup.h
+  Asset/CppLanguageService.h
   SlateWidgets/ClingCodeEditor.h
   SlateWidgets/ClingCodeEditor.cpp
 
