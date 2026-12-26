@@ -28,6 +28,7 @@
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SComboButton.h"
 #include "EdGraph/EdGraph.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/SSearchBox.h"
@@ -685,12 +686,64 @@ TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const
 
 TSharedRef<SWidget> SClingScriptViews::MakeSection(TSharedRef<SWidget>, int32 Section)
 {
-	return SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+	auto Add = SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
 	.ToolTipText(Section == Variables ? LOCTEXT("AddVariable", "Add Blueprint variable") : Section == Functions ?
 		LOCTEXT("AddFunction", "Add a Blueprint function") : LOCTEXT("AddCpp", "Add a C++ method without a Blueprint pin signature"))
 	.IsEnabled(this, &SClingScriptViews::CanEdit)
 	.OnClicked(this, &SClingScriptViews::BeginAdd, Section)
 	[SNew(SImage).Image(FAppStyle::GetBrush("Icons.Plus"))];
+	if (Section != Functions || !Asset.IsValid() || !UClingScriptBlueprintFactory::InlineParent(Asset->ParentClass)) return Add;
+	return SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+		[
+			SNew(SComboButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+			.IsEnabled_Lambda([this] { return CanEdit() && !HasOpenMemberForm(); })
+			.OnGetMenuContent(this, &SClingScriptViews::OverrideMenu)
+			.ButtonContent()[SNew(STextBlock).Text(LOCTEXT("Override", "Override"))]
+		]
+		+ SHorizontalBox::Slot().AutoWidth()[Add];
+}
+
+TSharedRef<SWidget> SClingScriptViews::OverrideMenu()
+{
+	FMenuBuilder Menu(true, nullptr);
+	FClingMethodInterface Parent;
+	FString Error;
+	bool bAny = false;
+	if (CanEdit() && ReadDraft() && FClingScriptDocument::ParentInterface(Asset->ParentClass, Parent, Error))
+	{
+		for (const auto& Method : Parent.Methods)
+		{
+			if (Method.IsCppOnly() || Doc.Find(Method.Name) ||
+				!FClingScriptDocument::CanOverride(Asset->ParentClass, FName(*Method.Name))) continue;
+			Menu.AddMenuEntry(FText::FromString(Method.Name), FText::FromString(Method.Declaration()), FSlateIcon(),
+				FUIAction(FExecuteAction::CreateSP(this, &SClingScriptViews::AddOverride, Method)));
+			bAny = true;
+		}
+	}
+	if (!bAny) Menu.AddWidget(SNew(STextBlock).Text(Error.IsEmpty() ?
+		LOCTEXT("NoOverrides", "No inherited functions available") : FText::FromString(Error)), FText::GetEmpty());
+	return Menu.MakeWidget();
+}
+
+void SClingScriptViews::AddOverride(FClingMethodSignature Signature)
+{
+	if (!CanEdit() || HasOpenMemberForm() || !ReadDraft() || Doc.Find(Signature.Name)) return;
+	Signature.bOverride = true;
+	FClingScriptDocument Candidate;
+	FString Error;
+	if (!FClingScriptDocument::Parse(*Asset, Doc.WriteMethod(nullptr, Signature), Candidate, Error))
+	{
+		SetStatus(FText::FromString(Error), true);
+		return;
+	}
+	const auto* Method = Candidate.Find(Signature.Name);
+	if (!Method || !Method->bOverride) return;
+	FScopedTransaction Edit(LOCTEXT("OverrideMember", "Override Script Blueprint function"));
+	FClingScriptDocument::SetDraft(*Asset, Candidate.WithTypeIncludes(*Method));
+	Selected = Signature.Name;
+	OpenDocument();
+	SetStatus(LOCTEXT("OverrideAdded", "Override added to the draft. Keep the Super call to run the parent implementation."));
 }
 
 void SClingScriptViews::SelectInTree()
@@ -800,7 +853,7 @@ void SClingScriptViews::ShowSelection()
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth()
 			[
-				SNew(SButton).Text(M->IsCppOnly() ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
+				SNew(SButton).Text(M->IsCppOnly() || M->bOverride ? LOCTEXT("EditCpp", "Edit in C++ Source") : LOCTEXT("EditSignature", "Edit signature"))
 				.IsEnabled(this, &SClingScriptViews::CanEdit)
 				.OnClicked(this, &SClingScriptViews::EditSignature, false)
 			]
@@ -946,7 +999,7 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 	if (!bNew && (!Member || !Member->bMethod)) return FReply::Handled();
 	if (Member)
 	{
-		if (Member->IsCppOnly())
+		if (Member->IsCppOnly() || Member->bOverride)
 		{
 			ShowText();
 			JumpTo(Member->DeclarationLine - 1, 0);

@@ -47,10 +47,18 @@ static bool Expand(const FClingScriptDocument& Doc, FClingMethodSource& Out, FSt
 			int32 Start = M.DeclarationOffset;
 			while (Start && (Doc.Text[Start - 1] == ' ' || Doc.Text[Start - 1] == '\t')) --Start;
 			const FString Indent = Doc.Text.Mid(Start, M.DeclarationOffset - Start);
-			Out.Code += Doc.Text.Mid(Copied, M.SpecifiersEnd - 1 - Copied);
-			Out.Code += TEXT(", BlueprintNativeEvent");
-			Out.Code += Doc.Text.Mid(M.SpecifiersEnd - 1, M.SignatureEnd - M.SpecifiersEnd + 1);
-			Out.Code += TEXT(";\n") + Indent + TEXT("virtual ") + Impl.Declaration(true);
+			if (M.bOverride)
+			{
+				Out.Code += Doc.Text.Mid(Copied, M.DeclarationOffset - Copied);
+				Out.Code += TEXT("virtual ") + Impl.Declaration(true) + TEXT(" override");
+			}
+			else
+			{
+				Out.Code += Doc.Text.Mid(Copied, M.SpecifiersEnd - 1 - Copied);
+				Out.Code += TEXT(", BlueprintNativeEvent");
+				Out.Code += Doc.Text.Mid(M.SpecifiersEnd - 1, M.SignatureEnd - M.SpecifiersEnd + 1);
+				Out.Code += TEXT(";\n") + Indent + TEXT("virtual ") + Impl.Declaration(true);
+			}
 			Copied = M.SignatureEnd;
 		}
 		Out.BodyOffsets.Add(M.Name, Out.Code.Len() + M.Begin - Copied);

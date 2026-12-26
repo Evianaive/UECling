@@ -43,7 +43,7 @@ public:
 };
 ```
 
-`AScript` 或 `UScript` 是资产内部的逻辑类名。保留新建时生成的类头和父类。该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。需要完整 UHT、原生继承、非反射数据或虚函数覆盖时，使用工程 `Scripts/` 下的文件脚本。
+`AScript` 或 `UScript` 是资产内部的逻辑类名。保留新建时生成的类头和父类。该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。需要完整 UHT、原生继承、非反射数据或原生 C++ 虚函数覆盖时，使用工程 `Scripts/` 下的文件脚本。
 
 ## 继承另一个 Script Blueprint
 
@@ -79,8 +79,33 @@ int32 Strike(int32 Amount)
 
 - 父类只改函数体时，编译父类即可让旧实例调用新实现。父类接口不兼容时，运行时会拒绝旧的调用，需要调整并重新编译子类。
 - 改初始值或新增字段时，已加载子类中仍与上一级旧默认值相同的字段跟随更新。遇到不同的默认值，更新就停在这一支。现有实例的运行状态不会被这一步重置。
-- 子类目前不能用同名声明遮蔽或覆盖父成员。父类新增成员时也会检查已加载子类及资产注册表中的子类声明。`Super::` 访问父脚本公开的方法，支持范围与跨资产调用相同。完整 C++ 虚函数覆盖请用文件脚本。
+- 子类用 `override` 覆写允许 K2 重写的父脚本 UFunction。字段和纯 C++ 辅助方法不能同名遮蔽。父类新增成员时也会检查已加载子类及资产注册表中的子类声明。
 - 在新机器上首次使用这些资产时，先检查并编译父类，再编译子类。当前工程只自动恢复本机已编译过的版本。重命名父资产后请核对派生脚本的基类名和其他脚本中的显式 include。
+
+### 让父类型的调用执行子类方法
+
+在父脚本中写函数，调用方照常使用 `Score`。
+
+```cpp
+UFUNCTION(BlueprintCallable)
+int32 Score(int32 Value = 3) { return Value + 1; }
+
+UFUNCTION(BlueprintCallable)
+int32 FromBase() { return Score(); }
+```
+
+在子脚本的 **Members → Functions → Override** 中选 `Score`，或直接在 **C++ Source** 写下面的方法。菜单生成的草稿会调用父实现，可以修改或删掉这次调用。
+
+```cpp
+int32 Score(int32 Value) override
+{
+    return Super::Score(Value) + 10;
+}
+```
+
+当第三方脚本的 `Target` 参数声明为父脚本指针、实际指向子类实例时，`Target->Score(3)` 和 `Target->FromBase()` 都应返回 14。普通调用通过实例查找 UFunction，由 `ProcessEvent` 进入实际实现。只有显式的 `Super::Score(Value)` 固定调用父脚本实现。在当前覆写中写 `Score(Value)` 会再次进入当前覆写。
+
+保留父函数的名称、返回类型、参数顺序、名称、类型、引用方向和 `const`。默认值、纯函数标志和元数据由父声明提供。省略子类的 `UFUNCTION` 即可。修改签名须先解决子类依赖。**Expanded** 中的 `_Implementation` 用来解释覆写关系。内嵌资产在 K2 中建立父子函数关系，Worker 的实际入口见 **Worker C++**。
 
 ## 类设置
 

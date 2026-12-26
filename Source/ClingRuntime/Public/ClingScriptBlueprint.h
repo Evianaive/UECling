@@ -40,7 +40,7 @@ struct FClingMethodBinding
 	FString CompilerDetail;
 	FGuid Revision;
 	TMap<FName, FEntry> Entries;
-	// Size and alignment from the actual C++ compiler for every transmitted type.
+	TArray<FName> DispatchNames;
 	TMap<FString, FIntPoint> Layouts;
 	// The native peer path has no FProperty. Compare the compiler's resolved
 	// type identity as well as size and alignment on the two sides.
@@ -130,8 +130,8 @@ private:
 	};
 	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
 		TArray<void*>& Fields, TArray<FResolvedMethod>& Functions, FString& Error) const;
-	static bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
-		void** Fields, void** Inputs, void* Result, FString& Error);
+	bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
+		void** Fields, void** Inputs, void* Result, FString& Error) const;
 	bool InvokeMethodFrame(UObject* Instance, UFunction* Function, TConstArrayView<FProperty*> Properties,
 		TArrayView<void*> Values, FString& Error) const;
 

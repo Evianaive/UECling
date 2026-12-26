@@ -221,7 +221,14 @@ struct FReader : FClingMethodDeclarationReader
 			Names.Add(Key);
 			const bool bKnownField = Asset.NewVariables.ContainsByPredicate([&](const FBPVariableDescription& V) { return V.VarName == Key; });
 			const bool bKnownGraph = Asset.FunctionGraphs.ContainsByPredicate([&](const UEdGraph* G) { return G && G->GetFName() == Key; });
-			if (!bKnownField && !bKnownGraph && FKismetNameValidator(&Asset).IsValid(Member.Name) != EValidatorResult::Ok)
+			if (Member.bOverride)
+			{
+				if (!FClingScriptDocument::CanOverride(Asset.ParentClass, Key))
+					return Fail(TEXT("No overridable Script Blueprint function named ") + Member.Name);
+				if (Member.SpecifiersEnd == 0)
+					Member.bPure = Asset.ParentClass->FindFunctionByName(Key)->HasAnyFunctionFlags(FUNC_BlueprintPure);
+			}
+			if (!Member.bOverride && !bKnownField && !bKnownGraph && FKismetNameValidator(&Asset).IsValid(Member.Name) != EValidatorResult::Ok)
 				return Fail(TEXT("This name conflicts with a Blueprint member: ") + Member.Name);
 			Doc.Members.Add(MoveTemp(Member));
 		}
@@ -253,9 +260,17 @@ struct FReader : FClingMethodDeclarationReader
 };
 }
 
+bool FClingScriptDocument::CanOverride(const UClass* Parent, FName Name)
+{
+	const auto* Function = Parent ? Parent->FindFunctionByName(Name) : nullptr;
+	return Function && Cast<UClingScriptBlueprint>(Function->GetOuterUClass()->ClassGeneratedBy) &&
+		!Function->HasAnyFunctionFlags(FUNC_Final | FUNC_Private | FUNC_Static | FUNC_Net) &&
+		UEdGraphSchema_K2::CanKismetOverrideFunction(Function);
+}
+
 FString FClingScriptDocument::FMember::Signature() const
 {
-	return bMethod ? Declaration() : Type + TEXT(" ") + Name;
+	return bMethod ? Declaration() + (bOverride ? TEXT(" override") : TEXT("")) : Type + TEXT(" ") + Name;
 }
 
 const FClingScriptDocument::FMember* FClingScriptDocument::Find(const FString& Name) const
@@ -342,6 +357,20 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 			Prefix += TEXT("#include \"ScriptBlueprint") + Package + TEXT(".h\"\n");
 			Added.Add(Param.ScriptPath);
 		}
+	}
+	if (!Member && Signature.bOverride)
+	{
+		FClingMethodSignature Override = Signature;
+		TArray<FString> Args;
+		for (auto& Param : Override.Parameters)
+		{
+			Args.Add(Param.Name);
+			Param.Default.Reset();
+		}
+		const FString Method = TEXT("\n\t") + Override.Declaration(false, false) + TEXT(" override\n\t{\n\t\t") +
+			(Override.HasReturn() ? TEXT("return ") : TEXT("")) + TEXT("Super::") + Override.Name +
+			TEXT("(") + FString::Join(Args, TEXT(", ")) + TEXT(");\n\t}\n");
+		return Prefix + Text.Left(InsertAt) + Method + Text.Mid(InsertAt);
 	}
 	FString Indent = TEXT("\t");
 	if (Member)

@@ -277,6 +277,12 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 					Previous = Token;
 					NameAt = Start;
 				}
+				else if (Token == TEXT("override"))
+				{
+					// Replay a bare override with the reflected parameter grammar.
+					At = Member.SignatureBegin;
+					return ReadSignature(Member, true);
+				}
 				else if (Token == TEXT("const")) Member.bConst = true;
 				continue;
 			}
@@ -305,11 +311,14 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		return Fail(TEXT("Expected UPROPERTY for data, UFUNCTION for a Blueprint call, or a C++ method with a body."));
 	}
 
-	bool ReadSignature(FClingScriptDocument::FMember& Member)
+	bool ReadSignature(FClingScriptDocument::FMember& Member, bool bBare = false)
 	{
 		Member.bMethod = true;
-		if (!ReadSpecifiers(Member)) return false;
-		Member.SpecifiersEnd = At;
+		if (!bBare)
+		{
+			if (!ReadSpecifiers(Member)) return false;
+			Member.SpecifiersEnd = At;
+		}
 		Skip();
 		Member.SignatureBegin = At;
 		if (!ReadType(Member.Type, true)) return false;
@@ -318,6 +327,9 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		const int32 Close = At;
 		Member.bConst = Accept(TEXT("const"));
 		Member.SignatureEnd = Member.bConst ? At : Close;
+		Member.bOverride = Accept(TEXT("override"));
+		if (Member.bOverride) Member.SignatureEnd = At;
+		else if (bBare) return Fail(TEXT("Expected override after the parameter list."));
 		if (Member.bPure)
 		{
 			if (!Member.HasReturn() && !Member.Parameters.ContainsByPredicate([](const auto& P){ return P.IsOutput(); }))

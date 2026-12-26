@@ -116,6 +116,8 @@ private:
 	void Collect(FGraphActionListBuilderBase& Actions);
 	TSharedRef<SWidget> MakeRow(FCreateWidgetForActionData* const Data);
 	TSharedRef<SWidget> MakeSection(TSharedRef<SWidget> Row, int32 Section);
+	TSharedRef<SWidget> OverrideMenu();
+	void AddOverride(FClingMethodSignature Signature);
 	void OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& Actions, ESelectInfo::Type Cause);
 	FReply BeginAdd(int32 Section);
 	bool HasSelectedMethod() const;

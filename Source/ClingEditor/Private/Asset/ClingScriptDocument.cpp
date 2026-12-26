@@ -108,9 +108,24 @@ static void AppendBase(FClingMethodInterface& API, const FClingMethodInterface& 
 		API.InheritedOwners.Add(Key, Path ? *Path : Base.AssetPath);
 	};
 	for (const auto& Field : Base.Fields) AddOwner(Field.Key);
-	for (const auto& Method : Base.Methods) AddOwner(Method.Name);
 	API.Fields.Append(Base.Fields);
-	API.Methods.Append(Base.Methods);
+	for (const auto& Method : Base.Methods)
+	{
+		// The most derived declaration owns the one public slot for this name.
+		if (auto* Local = API.Methods.FindByPredicate([&](const auto& Item) { return Item.Name == Method.Name; }))
+		{
+			// Keep the derived owner, but publish the original defaults and metadata
+			// even when a bare override leaves these out.
+			if (Local->bOverride && !Method.IsCppOnly())
+			{
+				*Local = Method;
+				Local->bOverride = true;
+			}
+			continue;
+		}
+		AddOwner(Method.Name);
+		API.Methods.Add(Method);
+	}
 }
 }
 
@@ -199,6 +214,30 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 		for (const auto& Member : Doc.Members)
 		{
 			const FName Name(*Member.Name);
+			if (Member.bOverride)
+			{
+				const auto* Base = Program.Parent.Methods.FindByPredicate([&](const auto& M)
+					{ return M.Name.Equals(Member.Name, ESearchCase::CaseSensitive); });
+				if (!Base || Base->IsCppOnly() || !Member.Type.Equals(Base->Type, ESearchCase::CaseSensitive) || Member.bPure != Base->bPure ||
+					Member.bConst != Base->bConst || Member.Parameters.Num() != Base->Parameters.Num())
+				{
+					Error = TEXT("Override must match the inherited signature of ") + Member.Name;
+					return false;
+				}
+				for (int32 I = 0; I < Member.Parameters.Num(); ++I)
+				{
+					const auto& P = Member.Parameters[I];
+					const auto& B = Base->Parameters[I];
+					if (!P.Name.Equals(B.Name, ESearchCase::CaseSensitive) || !P.Type.Equals(B.Type, ESearchCase::CaseSensitive) ||
+						P.Mode != B.Mode || P.ScriptPath != B.ScriptPath ||
+						(!P.Default.IsEmpty() && !P.Default.Equals(B.Default, ESearchCase::CaseSensitive)))
+					{
+						Error = TEXT("Override parameter must match ") + Base->Name + TEXT(".") + B.Name;
+						return false;
+					}
+				}
+				continue;
+			}
 			if (Name == TEXT("Super") ||
 				Program.Parent.Fields.ContainsByPredicate([&](const auto& F) { return Name == FName(*F.Key); }) ||
 				Program.Parent.Methods.ContainsByPredicate([&](const auto& M) { return Name == FName(*M.Name); }))
@@ -236,8 +275,20 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 	{
 		if (Member.bMethod)
 		{
-			Program.Methods.Emplace_GetRef(Member, Doc.Content(Member), Member.Line).DeclarationLine = Member.DeclarationLine;
-			if (!Member.IsCppOnly()) Functions.Add(Member);
+			auto& Method = Program.Methods.Emplace_GetRef(Member, Doc.Content(Member), Member.Line);
+			Method.DeclarationLine = Member.DeclarationLine;
+			if (Member.bOverride)
+			{
+				const auto* Base = Program.Parent.Methods.FindByPredicate([&](const auto& M) { return M.Name == Member.Name; });
+				if (!Base)
+				{
+					Error = TEXT("Missing inherited interface for override ") + Member.Name;
+					return false;
+				}
+				static_cast<FClingMethodSignature&>(Method) = *Base;
+				Method.bOverride = true;
+			}
+			if (!Method.IsCppOnly()) Functions.Add(Method);
 		}
 		else if (!Program.Fields.ContainsByPredicate([&](const auto& Pair) { return Pair.Key == Member.Name; }))
 		{

@@ -60,6 +60,7 @@ struct FClingScriptDocument
 
 	static FString EmptyClass(const UClingScriptBlueprint& Asset);
 	static FString BaseName(const UClass* Parent);
+	static bool CanOverride(const UClass* Parent, FName Name);
 	static bool ParentInterface(const UClass* Parent, FClingMethodInterface& Out, FString& Error);
 	static FString EditorParent(const UClass* Parent);
 	static FString Read(const UClingScriptBlueprint& Asset);
