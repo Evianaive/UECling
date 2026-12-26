@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from BuildIncremental import digest, lookup_proof, read_index, _parse_index
-from TypedBuildService import EditorBuild, run_job
+from TypedBuildService import EditorBuild, JobProgress, run_job
 from FileClone import FileClonePool
 from CompileDiscovery import RetryDiscovery
 from PcmCompanions import Changed
@@ -18,19 +18,25 @@ from PcmCompanions import Changed
 
 class HotValidation(unittest.TestCase):
     def test_discovery_and_link_loss_retry_once_each(self):
-        with FileClonePool(2) as parent:
+        with tempfile.TemporaryDirectory() as tmp, FileClonePool(2) as parent:
+            root = Path(tmp)
+            (root / "job").mkdir()
             for slot in [parent.registration, *parent.slots]:
                 slot.previous_tu = object()
             parent.recipes["A.obj"] = object()
             with patch("TypedBuildService._attempt", side_effect=[RetryDiscovery(), Changed(), "ok"]) as attempt:
-                self.assertEqual(run_job(None, None, "job", parent, True), "ok")
+                self.assertEqual(run_job(root, root, "job", parent, True), "ok")
                 self.assertEqual([c.kwargs for c in attempt.call_args_list],
                                  [dict(retry=False), dict(retry=True), dict(retry=True, disable_companions=True)])
-                self.assertEqual(len({c.args[-1] for c in attempt.call_args_list}), 1)
+                # All three attempts must contribute to the same job timeline.
+                traces = [next(arg for arg in call.args if isinstance(arg, JobProgress))
+                          for call in attempt.call_args_list]
+                self.assertEqual(traces[0].output, root / "job")
+                self.assertTrue(all(trace is traces[0] for trace in traces))
             self.assertFalse(parent.recipes)
             self.assertTrue(all(s.previous_tu is None for s in [parent.registration, *parent.slots]))
             with patch("TypedBuildService._attempt", side_effect=[Changed(), "ok"]) as attempt:
-                self.assertEqual(run_job(None, None, "job", parent, True), "ok")
+                self.assertEqual(run_job(root, root, "job", parent, True), "ok")
                 self.assertEqual(attempt.call_count, 2)
                 self.assertEqual(attempt.call_args.kwargs, dict(retry=True, disable_companions=True))
 
