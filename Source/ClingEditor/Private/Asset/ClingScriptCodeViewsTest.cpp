@@ -3,6 +3,7 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/SClingScriptViews.h"
 #include "ClingScriptBlueprint.h"
+#include "InputCoreTypes.h"
 #include "Misc/AutomationTest.h"
 #include "SlateWidgets/ClingCodeEditor.h"
 #include "UObject/StrongObjectPtr.h"
@@ -44,7 +45,9 @@ bool FClingScriptCodeViewsTest::RunTest(const FString&)
 	int32 Row = 0;
 	for (int32 I = 0; I < *Begin; ++I) if (Text[I] == '\n') ++Row;
 	Panel->JumpTo(Row, 3);
-	Panel->RevealSource();
+	const FKeyEvent Jump(EKeys::F12, FModifierKeysState(), 0, false, 0, 0);
+	if (!TestTrue(TEXT("F12 in Worker C++ is handled by the view"),
+		Panel->OnPreviewKeyDown(Panel->GetCachedGeometry(), Jump).IsEventHandled())) return false;
 	TestTrue(TEXT("Return to original widget"), Panel->Code == Original && Panel->Level == ELevel::Source);
 	const auto* Score = Panel->Doc.Find(TEXT("Score"));
 	TestTrue(TEXT("Map the actual inline column"), Score && Panel->Code->GetCursorLocation() ==

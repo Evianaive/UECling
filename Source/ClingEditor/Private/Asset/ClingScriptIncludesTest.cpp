@@ -1,6 +1,8 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptIncludes.h"
+#include "Asset/ClingScriptCatalog.h"
+#include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingCppEditorHost.h"
 #include "Asset/ClingScriptStruct.h"
 #include "Asset/ClingTypedScriptAsset.h"
@@ -18,8 +20,11 @@
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/ScopeExit.h"
+#include "OutputLogModule.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Templates/UnrealTemplate.h"
+#include "Widgets/Input/SMultiLineEditableTextBox.h"
+#include "Widgets/SWindow.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
 
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 5
@@ -66,8 +71,18 @@ bool FClingConsoleAssistTest::RunTest(const FString&)
 	TestTrue(TEXT("Names from the same session"), Offers(TEXT("Gui"), TEXT("Guide"), TEXT("AActor* Guide")));
 	TestTrue(TEXT("Member of a prior pointer"), Offers(TEXT("Guide->GetActorLoc"), TEXT("Guide->GetActorLocation()")));
 	TestTrue(TEXT("Dot receiver from a prior command"), Offers(TEXT("Caption.Le"), TEXT("Caption.Len()")));
-	TestTrue(TEXT("Show candidates immediately on dot or arrow"), Offers(TEXT("Caption."), TEXT("Caption.Len()")) &&
-		Offers(TEXT("Guide->"), TEXT("Guide->GetActorLocation()")));
+	TestTrue(TEXT("Dot without a prefix offers string methods"), Offers(TEXT("Caption."), TEXT("Caption.Len()")));
+	FClingScriptCatalog ActorCatalog;
+	ActorCatalog.RefreshConsole();
+	const auto All = ActorCatalog.Suggest(TEXT("AActor* Guide = nullptr; Guide->"), TEXT("Guide->"),
+		FClingScriptDocument(), false, FString());
+	const int32 Index = All.IndexOfByPredicate([](const auto& Item) { return Item->Insert == TEXT("GetActorLocation()"); });
+	const auto Rows = Suggest(TEXT("Guide->"));
+	const int32 Shown = Rows.IndexOfByPredicate([](const auto& Item) { return Item.Name == TEXT("Guide->GetActorLocation()"); });
+	AddInfo(FString::Printf(TEXT("Actor catalog=%d location_index=%d console=%d visible_index=%d"), All.Num(), Index, Rows.Num(), Shown));
+	TestTrue(TEXT("Common C++ methods survive the native receiver limit"), Index != INDEX_NONE && Shown != INDEX_NONE &&
+		Rows.Num() <= 40 && Offers(TEXT("Guide->"), TEXT("Guide->GetActorRotation()")));
+	TestTrue(TEXT("Filtering still reaches reflected methods"), Offers(TEXT("Guide->SetActorTickEn"), TEXT("Guide->SetActorTickEnabled(")));
 	TestTrue(TEXT("Correct active parameter across nested calls"), Offers(TEXT("SumPoints(FMath::Max(1, 2), "),
 		TEXT("SumPoints(FMath::Max(1, 2), "), TEXT("Parameter: int32 B")));
 	TestTrue(TEXT("No locals or mismatched receiver operators"),
@@ -80,6 +95,47 @@ bool FClingConsoleAssistTest::RunTest(const FString&)
 	ClingConsoleAssist::Commit(FString());
 	TestTrue(TEXT("Reset clears the receivers and functions"),
 		Suggest(TEXT("Guide->GetActorL")).IsEmpty() && Suggest(TEXT("SumPoin")).IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingConsoleInputTest, "UECling.Integration.ConsoleInput",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingConsoleInputTest::RunTest(const FString&)
+{
+	if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(), TEXT("UEClingTestConsoleInput")))
+	{
+		AddInfo(TEXT("Use -UEClingTestConsoleInput with the Cling executor selected in an isolated Editor."));
+		return true;
+	}
+	TGuardValue<bool> AutoInclude(GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude, true);
+	auto& App = FSlateApplication::Get();
+	TSharedPtr<SWidget> Previous = App.GetKeyboardFocusedWidget();
+	auto Executions = MakeShared<int32>(0);
+	UE::OutputLog::FConsoleInputBoxCreationParams Params;
+	Params.OnInterceptConsoleCommand.BindLambda([Executions](const FName&, const FString&) { ++*Executions; return true; });
+	auto Input = FOutputLogModule::Get().MakeConsoleInputBox(Params);
+	if (!TestTrue(TEXT("Stock Output Log controls"), Input.ConsoleInputBox && Input.ExposedEditableTextBox)) return false;
+	auto Window = SNew(SWindow).Title(FText::FromString(TEXT("Cling console input test")))
+		.ClientSize(FVector2D(800, 140))[Input.ConsoleInputBox.ToSharedRef()];
+	App.AddWindow(Window);
+	ON_SCOPE_EXIT
+	{
+		Input.ExposedEditableTextBox->SetText(FText::GetEmpty());
+		if (Previous) App.SetKeyboardFocus(Previous, EFocusCause::SetDirectly);
+		Window->RequestDestroyWindow();
+	};
+	App.SetKeyboardFocus(Input.ExposedEditableTextBox, EFocusCause::SetDirectly);
+	if (!TestTrue(TEXT("Focus in the Output Log input"), Input.ConsoleInputBox->HasFocusedDescendants())) return false;
+	Input.ExposedEditableTextBox->SetText(FText::FromString(TEXT("FPaths::ProjectD")));
+	const FKeyEvent Tab(EKeys::Tab, FModifierKeysState(), 0, false, 0, 0);
+	const bool bHandled = App.ProcessKeyDownEvent(Tab);
+	App.ProcessKeyUpEvent(Tab);
+	const FString Code = Input.ExposedEditableTextBox->GetText().ToString();
+	AddInfo(FString::Printf(TEXT("Output Log Tab handled=%d submissions=%d text=%s"), bHandled, *Executions, *Code));
+	TestTrue(TEXT("Tab handled by the input"), bHandled);
+	TestEqual(TEXT("Real Tab accepts the method and header"), Code, FString(TEXT("#include \"Misc/Paths.h\"\nFPaths::ProjectDir()")));
+	TestEqual(TEXT("Tab must not execute the command"), *Executions, 0);
 	return true;
 }
 

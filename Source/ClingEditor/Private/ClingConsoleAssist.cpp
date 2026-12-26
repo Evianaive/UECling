@@ -147,7 +147,20 @@ void Suggest(const FString& Input, TArray<FConsoleSuggestion>& Out, bool bAutoIn
 	// The stock Output Log provides a whole buffer, not a cursor offset.
 	// Return a replacement for the whole buffer and put explanations in Help.
 	Catalog.RefreshConsole();
-	const auto Candidates = Catalog.Suggest(Declarations + Input, Input, Scope, false, FString());
+	constexpr int32 MaxRows = 40;
+	auto Candidates = Catalog.Suggest(Declarations + Input, Input, Scope, false, FString());
+	// A reflected class can have hundreds of members. Reserve space for the
+	// common C++ methods before the Output Log sorts its bounded list by name.
+	// Leave typed prefixes and argument hints in the catalog's original order.
+	if (Candidates.Num() > MaxRows &&
+		(Input.EndsWith(TEXT("->")) || Input.EndsWith(TEXT(".")) || Input.EndsWith(TEXT("::"))))
+	{
+		Candidates.StableSort([](const auto& A, const auto& B)
+		{
+			return A->Symbol.Kind == FClingScriptSymbol::EKind::Method &&
+				B->Symbol.Kind != FClingScriptSymbol::EKind::Method;
+		});
+	}
 	TSet<FString> Seen;
 	for (const auto& Candidate : Candidates)
 	{
@@ -175,7 +188,7 @@ void Suggest(const FString& Input, TArray<FConsoleSuggestion>& Out, bool bAutoIn
 		Seen.Add(Replacement);
 		if (!Item.Symbol.Header.IsEmpty()) Help += TEXT("\n") + Item.Symbol.Header;
 		Out.Emplace(MoveTemp(Replacement), MoveTemp(Help));
-		if (Out.Num() >= 40) break;
+		if (Out.Num() >= MaxRows) break;
 	}
 }
 }
