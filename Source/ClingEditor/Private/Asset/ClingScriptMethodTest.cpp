@@ -18,6 +18,20 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
+#include <type_traits>
+
+namespace ClingScriptMethodTest
+{
+template <typename T>
+concept CExposesMethodAddress = requires(T& Binding, FName Name)
+{
+	Binding.Entries.FindChecked(Name).Invoke;
+};
+
+static_assert(!CExposesMethodAddress<FClingMethodBinding>, "A caller cannot retain a revision's implementation address.");
+static_assert(!std::is_copy_constructible_v<FClingMethodBinding> && !std::is_copy_assignable_v<FClingMethodBinding>);
+static_assert(std::is_move_constructible_v<FClingMethodBinding> && std::is_move_assignable_v<FClingMethodBinding>);
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptMethodTest, "UECling.ScriptBlueprint.NativeMethod",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

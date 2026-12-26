@@ -28,6 +28,22 @@ struct FClingMethodProgram
 
 struct FClingMethodBinding
 {
+	FClingMethodBinding() = default;
+	FClingMethodBinding(FClingMethodBinding&&) = default;
+	FClingMethodBinding& operator=(FClingMethodBinding&&) = default;
+	FClingMethodBinding(const FClingMethodBinding&) = delete;
+	FClingMethodBinding& operator=(const FClingMethodBinding&) = delete;
+
+	bool bReady = false;
+	FString CompilerLabel;
+	FString CompilerDetail;
+	FGuid Revision;
+
+private:
+	// The editor can move a candidate into the asset. Only the asset may
+	// resolve a method to the implementation for a particular revision.
+	friend class UClingScriptBlueprint;
+
 	// Only pointers to live, initialized values cross the DLL boundary.
 	using FInvoke = void (*)(UObject*, void**, void**, void*);
 	struct FEntry
@@ -35,11 +51,9 @@ struct FClingMethodBinding
 		FClingMethodSignature Signature;
 		FInvoke Invoke = nullptr;
 	};
-	bool bReady = false;
-	FString CompilerLabel;
-	FString CompilerDetail;
-	FGuid Revision;
 	TMap<FName, FEntry> Entries;
+
+public:
 	// Size and alignment from the actual C++ compiler for every transmitted type.
 	TMap<FString, FIntPoint> Layouts;
 	// The native peer path has no FProperty. Compare the compiler's resolved
