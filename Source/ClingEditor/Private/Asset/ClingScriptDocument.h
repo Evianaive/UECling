@@ -67,7 +67,9 @@ struct FClingScriptDocument
 	static void SetDraft(UClingScriptBlueprint& Asset, const FString& Text);
 	static void DiscardDraft(UClingScriptBlueprint& Asset);
 	static bool Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error);
-	static bool Compile(UClingScriptBlueprint& Asset, FString& Error);
+	// With an interactive build, the first call may launch the Worker. After
+	// Poll completes, call again to validate the current inputs and publish.
+	static bool Compile(UClingScriptBlueprint& Asset, FString& Error, class FClingMethodBuild* Build = nullptr);
 	bool PreviewWorker(const UClingScriptBlueprint& Asset, FClingMethodSource& Out, FString& Error) const;
 	static FString DescribeAccepted(const UClingScriptBlueprint& Asset);
 	static bool Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error);

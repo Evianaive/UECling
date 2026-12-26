@@ -69,7 +69,8 @@ public:
 private:
 	friend class FClingInterpreterSession;
 	static void BuildInterpreterArguments(FName PCHProfile, TArray<FString>& Args, bool bForNativeArtifact = false);
-	bool PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact = false, FString* OutAction = nullptr);
+	bool PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact = false, FString* OutAction = nullptr,
+		class FClingCompileTrace* Trace = nullptr);
 	void LogStartupReady();
 	void StopConsole();
 

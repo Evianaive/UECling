@@ -1,4 +1,5 @@
 #include "ClingScriptWorkspaceMenu.h"
+#include "ClingCompileTimeline.h"
 
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "AssetToolsModule.h"
@@ -193,6 +194,10 @@ void RegisterMenu()
 		LOCTEXT("ReloadScriptSymbolsTip", "After attaching Visual Studio, publish a new DLL and PDB from the saved scripts. Unchanged objects are reused."),
 		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&ClingFileScripts::RequestDebugReload),
 			FCanExecuteAction::CreateLambda([] { return ClingFileScripts::GetStatus().Phase == TEXT("active"); })));
+	Section.AddMenuEntry("UEClingCompileTimeline",
+		LOCTEXT("Timeline", "Compile Timeline"),
+		LOCTEXT("TimelineTip", "Follow a running compile or inspect a previous build."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&ClingCompileTimeline::Open)));
 	Section.AddMenuEntry("UEClingScriptBuildStatus",
 		LOCTEXT("BuildStatus", "Script Build Status"),
 		LOCTEXT("BuildStatusTip", "See the current script build and the generation loaded in this Editor."),
@@ -212,11 +217,13 @@ void RegisterMenu()
 
 void Startup()
 {
+	ClingCompileTimeline::Startup();
 	MenuStartupHandle = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateStatic(&RegisterMenu));
 }
 
 void Shutdown()
 {
+	ClingCompileTimeline::Shutdown();
 	if (MenuStartupHandle.IsValid())
 	{
 		UToolMenus::UnRegisterStartupCallback(MenuStartupHandle);

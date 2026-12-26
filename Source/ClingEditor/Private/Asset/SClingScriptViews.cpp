@@ -7,6 +7,8 @@
 #include "ClingScriptBlueprint.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingInterpreterSession.h"
+#include "ClingMethodBuild.h"
+#include "Containers/Ticker.h"
 #include "Editor.h"
 #include "EdGraphSchema_K2.h"
 #include "Framework/Application/SlateApplication.h"
@@ -1167,6 +1169,23 @@ FReply SClingScriptViews::AddMember()
 	return FReply::Handled();
 }
 
+struct SClingScriptViews::FPendingCompile
+{
+	explicit FPendingCompile(const UClingScriptBlueprint& BP)
+		: Build(BP.GetPathName()), Draft(FClingScriptDocument::Read(BP)), Revision(BP.MethodRevision), Parent(BP.ParentClass) {}
+
+	bool Matches(const UClingScriptBlueprint& BP) const
+	{
+		return Parent.Get() == BP.ParentClass && Revision == BP.MethodRevision &&
+			Draft.Equals(FClingScriptDocument::Read(BP), ESearchCase::CaseSensitive);
+	}
+
+	FClingMethodBuild Build;
+	FString Draft;
+	FGuid Revision;
+	TWeakObjectPtr<UClass> Parent;
+};
+
 FReply SClingScriptViews::Compile()
 {
 	CompileDocument();
@@ -1175,6 +1194,12 @@ FReply SClingScriptViews::Compile()
 
 bool SClingScriptViews::CompileDocument()
 {
+	return StartDocumentCompile(FSlateApplication::IsInitialized() && FSlateApplication::Get().IsProcessingInput());
+}
+
+bool SClingScriptViews::StartDocumentCompile(bool bInteractive)
+{
+	if (PendingCompile) return false;
 	if (Level != ELevel::Source) SetLevel(ELevel::Source);
 	DismissSuggestions();
 	if (HasOpenMemberForm())
@@ -1185,12 +1210,56 @@ bool SClingScriptViews::CompileDocument()
 	if (!CanEdit() || !ReadDraft()) return false;
 	FString Error;
 	bEditing = false;
+	// Programmatic callers depend on the synchronous return value. A toolbar
+	// click or F7 can yield to the editor while the Worker compiles.
+	if (bInteractive)
+	{
+		PendingCompile = MakeShared<FPendingCompile>(*Asset);
+		const bool bAccepted = FClingScriptDocument::Compile(*Asset, Error, &PendingCompile->Build);
+		if (bAccepted && PendingCompile->Build.HasStarted())
+		{
+			SetStatus(LOCTEXT("Compiling", "Compiling C++ methods…"));
+			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(SharedThis(this), &SClingScriptViews::PollCompile));
+			return true;
+		}
+		PendingCompile.Reset();
+		ShowCompileResult(bAccepted, Error);
+		return bAccepted;
+	}
 	const bool bCompiled = FClingScriptDocument::Compile(*Asset, Error);
+	ShowCompileResult(bCompiled, Error);
+	return bCompiled;
+}
+
+bool SClingScriptViews::PollCompile(float)
+{
+	if (!PendingCompile) return false;
+	const bool bExit = IsEngineExitRequested();
+	if (!bExit && (IsGarbageCollecting() || UE::IsSavingPackage() || GIsTransacting)) return true;
+	auto& Build = PendingCompile->Build;
+	const bool bCancel = bExit || !CanEdit() || HasOpenMemberForm() || !PendingCompile->Matches(*Asset);
+	if (!Build.Poll(bCancel)) return true;
+	if (Build.WasCancelled() || !CanEdit() || !PendingCompile->Matches(*Asset))
+	{
+		Build.Trace.Finish(bExit ? TEXT("cancelled") : TEXT("superseded"));
+		PendingCompile.Reset();
+		if (!bExit && Asset.IsValid()) SetStatus(LOCTEXT("ChangedDuringCompile", "Compile inputs changed. The result was discarded."));
+		return false;
+	}
+	FString Error;
+	const bool bCompiled = FClingScriptDocument::Compile(*Asset, Error, &Build);
+	if (!bCompiled) Build.Trace.Finish(TEXT("failed"));
+	PendingCompile.Reset();
+	ShowCompileResult(bCompiled, Error);
+	return false;
+}
+
+void SClingScriptViews::ShowCompileResult(bool bCompiled, const FString& Error)
+{
 	RefreshCompilerHint();
 	if (bCompiled)
 		SetStatus(LOCTEXT("Success", "Compiled. Blueprint variables and C++ methods are up to date."));
 	else SetStatus(FText::FromString(Error), true);
-	return bCompiled;
 }
 
 FReply SClingScriptViews::Revert()

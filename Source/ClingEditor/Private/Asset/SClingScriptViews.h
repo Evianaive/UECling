@@ -36,6 +36,8 @@ public:
 
 private:
 	friend class FClingScriptViewsTest;
+	friend class FClingTimelineInteractiveTest;
+	bool StartDocumentCompile(bool bInteractive);
 	friend class FClingMethodKindsViewTest;
 	friend class FClingFragmentNavigation;
 	friend class FClingScriptFieldsTest;
@@ -131,6 +133,10 @@ private:
 	FReply GoToError();
 	FReply Revert();
 	void SetStatus(const FText& Message, bool bFailure = false);
+	bool PollCompile(float);
+	void ShowCompileResult(bool bCompiled, const FString& Error);
+	struct FPendingCompile;
+	TSharedPtr<FPendingCompile> PendingCompile;
 	bool CanEdit() const;
 	void SelectInTree();
 

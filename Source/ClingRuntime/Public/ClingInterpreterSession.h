@@ -38,7 +38,7 @@ class CLINGRUNTIME_API FClingInterpreterSession
 {
 public:
 	static FClingInterpreterSession Create(EClingInterpreterBackend Backend, FName Profile, FString& OutError,
-		bool bRefillOnHit = true, const TCHAR* Consumer = TEXT("Notebook"));
+		bool bRefillOnHit = true, const TCHAR* Consumer = TEXT("Notebook"), class FClingCompileTrace* Trace = nullptr);
 
 	bool IsValid() const { return State.IsValid(); }
 	FGuid GetId() const;
@@ -53,9 +53,11 @@ public:
 private:
 	friend class UClingNotebook;
 	friend class UClingScriptBlueprint;
+	friend class FClingMethodBuild;
 	friend class FClingRuntimeModule;
 	friend struct FClingConsoleQueue;
-	FClingInterpreterExecutionResult ProcessQueued(const FString& Code, struct FClingConsoleCall& Call) const;
+	FClingInterpreterExecutionResult ProcessTraced(const FString& Code, class FClingCompileTrace& Trace,
+		struct FClingConsoleCall* Call = nullptr) const;
 	FClingInterpreterExecutionResult CheckSource(const FString& Code) const;
 	void* GetArtifactExport(const TCHAR* Name) const;
 	void Refill() const;

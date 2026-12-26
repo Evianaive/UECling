@@ -1,5 +1,7 @@
 # UECling Win64 script compiler
 
+Open **Tools → UECling → Compile Timeline** in the Editor to follow a build or inspect a previous run. See [编译时间线](CompileTimeline.zh-CN.md) for the timing conventions and on-disk format.
+
 The automatic Win64 Editor workflow supports header-only USTRUCTs. It reports successful type registration separately from migration of existing objects. See [accessing the latest types](TypedProfile.md#scope-and-maintenance) and [the Chinese authoring guide](ScriptClasses.zh-CN.md#取得刚编译的类和结构体) for the lookup API, lifetime rules and session-only paths.
 
 For C++ script assets start with [the Editor workflow](TypedProfile.md) and [an example](AuthoringTypedScript.md). The Win64 Editor discovers the sources and native dependencies, owns a serialized build service and adopts compatible script DLLs. A project with a built target needs no handwritten script build manifest.

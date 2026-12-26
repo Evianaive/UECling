@@ -6,6 +6,8 @@
 #include "AssetRegistry/AssetData.h"
 #include "BlueprintEditorLibrary.h"
 #include "ClingScriptBlueprint.h"
+#include "ClingCompileTrace.h"
+#include "ClingMethodBuild.h"
 #include "Editor.h"
 #include "EditorUndoClient.h"
 #include "Misc/ITransaction.h"
@@ -660,8 +662,12 @@ bool FClingScriptDocument::PreviewWorker(const UClingScriptBlueprint& Asset, FCl
 	return Asset.GenerateMethodSource(Program, Out, Error);
 }
 
-bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
+bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Build)
 {
+	TUniquePtr<FClingMethodBuild> Local;
+	if (!Build) Local = MakeUnique<FClingMethodBuild>(Asset.GetPathName());
+	auto& Trace = Build ? Build->Trace : Local->Trace;
+	Trace.Step(Build && Build->HasStarted() ? TEXT("Revalidate inputs") : TEXT("Parse and validate"));
 	if (!Asset.CanCompileMethods(Error)) return false;
 	FClingScriptDocument Doc;
 	if (!Asset.bNativeMethod || !Parse(Asset, Read(Asset), Doc, Error)) return false;
@@ -676,8 +682,17 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error, &bChangesGraphs)) return false;
 
 	// No graph, GUID, CDO or entry changes if C++ compilation/linking fails.
+	if (Build && !Build->HasStarted() && !Program.Methods.IsEmpty())
+	{
+		Trace.Step(TEXT("Generate Worker source"));
+		FClingMethodSource Source;
+		if (!Asset.GenerateMethodSource(Program, Source, Error)) return false;
+		Build->Launch(MoveTemp(Source.Code));
+		return true;
+	}
 	FClingMethodBinding Candidate;
-	if (!Asset.PrepareMethods(Program, Candidate, Error)) return false;
+	if (!Asset.PrepareMethods(Program, Candidate, Error, &Trace, Build && Build->HasStarted() ? Build : nullptr)) return false;
+	Trace.Step(TEXT("Apply class and fields"));
 
 	const bool bWasAbstract = Asset.bGenerateAbstractClass;
 	const bool bWasBlueprintable = Asset.bScriptBlueprintable;
@@ -745,6 +760,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 		if (!ClingScriptMethodEditor::AddField(Asset, Field.Key, Field.Value, Error)) return false;
 		Added.Add(FName(*Field.Key));
 	}
+	Trace.Step(TEXT("K2 graphs"));
 	if (!ClingScriptMethodEditor::EnsureGraphs(Asset, Functions, GraphEdits, Error)) return false;
 	for (const FMember& Member : Doc.Members)
 	{
@@ -770,6 +786,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	const bool bSameDocument = Asset.MethodRevision.IsValid() && Asset.MethodDocument.Equals(Doc.Text, ESearchCase::CaseSensitive);
 	const FGuid Revision = bSameDocument ? Asset.MethodRevision : FGuid::NewGuid();
 	Candidate.Revision = Revision;
+	Trace.Step(TEXT("Publish and refresh"));
 	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
 	GraphEdits.CommitRemovals(Asset);
 	bPublished = true;
@@ -791,5 +808,6 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	ClingScriptDocument::Remember(Asset);
 	ClingScriptDocument::RestoreParent(Asset);
 	FClingScriptCatalog::Invalidate();
+	Trace.Finish();
 	return true;
 }

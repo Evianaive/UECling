@@ -190,12 +190,34 @@ def ensure_profile(project, job_root, fast, engine_dir=None, scripts=None):
     return profile_path
 
 
+class JobProgress:
+    """One clock and one sequence for all attempts, including profile setup."""
+    def __init__(self, output):
+        self.output = output
+        self.start = time.perf_counter()
+        self.markers = []
+        self.count = 0
+        self.lock = threading.Lock()
+
+    def publish(self, stage, note=print):
+        with self.lock:
+            item = {"stage": stage, "ms": round((time.perf_counter() - self.start) * 1000, 3)}
+            self.markers.append(item)
+            # Advisory only. A missed notification is recovered from the final result.
+            try:
+                write_json(self.output / f"stage-{self.count}.json", item)
+            except OSError as error:
+                note(f"Progress unavailable for {stage}: {error}")
+            else:
+                self.count += 1
+
+
 class EditorBuild(TypedBuild):
-    def __init__(self, path, profile, output):
+    def __init__(self, path, profile, output, progress=None):
         self.output = output
         self.start = time.perf_counter()
         self.times = []
-        self.progress_count = 0
+        self.progress = progress or JobProgress(output)
         self.events = []
         self.new_pcms = set()
         self.cached_pcms = set()
@@ -460,17 +482,10 @@ class EditorBuild(TypedBuild):
         self.publish_progress(value, timed=True)
 
     def publish_progress(self, value, *, timed=False):
-        item = {"stage": value, "ms": round((time.perf_counter() - self.start) * 1000, 3)}
+        # Preserve the existing per-attempt timings contract for other consumers.
         if timed:
-            self.times.append(item)
-        # Never overwrite a file the Editor might be reading. A progress
-        # update is advisory. Only result.json can authorize adoption.
-        try:
-            write_json(self.output / f"stage-{self.progress_count}.json", item)
-        except OSError as error:
-            self.note(f"Progress unavailable for {value}: {error}")
-        else:
-            self.progress_count += 1
+            self.times.append({"stage": value, "ms": round((time.perf_counter() - self.start) * 1000, 3)})
+        self.progress.publish(value, self.note)
 
     @contextmanager
     def header_modules(self, module_map, key, arguments):
@@ -494,7 +509,7 @@ class EditorBuild(TypedBuild):
 def run_job(project, job_root, job, parent, fast, native_search=None, linker=None, uht_host=None, scan_pool=None,
             byte_cache=None, binary_session=None, engine_dir=None, scripts=None):
     args = (project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
-            byte_cache, binary_session, time.perf_counter(), engine_dir, scripts)
+            byte_cache, binary_session, JobProgress(job_root / job), engine_dir, scripts)
     try:
         return _attempt(*args, retry=False)
     except (RetryDiscovery, PcmCompanions.Changed) as error:
@@ -515,7 +530,7 @@ def run_job(project, job_root, job, parent, fast, native_search=None, linker=Non
 
 
 def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_host, scan_pool,
-             byte_cache, binary_session, start, engine_dir, scripts, *, retry, disable_companions=False):
+             byte_cache, binary_session, progress, engine_dir, scripts, *, retry, disable_companions=False):
     directory = job_root / job
     result = dict(version=1, job=job, ok=False, stage="profile", generation=None, compatibility=None,
                   links={}, graph=None, diagnostics=[], service_pid=os.getpid())
@@ -523,11 +538,12 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
     with ((directory / "compiler.log").open("a" if retry else "w", encoding="utf-8") as log,
           redirect_stdout(log), redirect_stderr(log)):
         try:
+            progress.publish("retry" if retry else "prepare profile")
             profile_path = ensure_profile(project, job_root, fast, engine_dir, scripts)
             text = profile_path.read_text(encoding="utf-8-sig")
             (directory / "profile.json").write_text(text, encoding="utf-8", newline="")
             profile = json.loads(text)
-            build = EditorBuild(profile_path, profile, directory)
+            build = EditorBuild(profile_path, profile, directory, progress)
             build.allocation_plugin = Path(__file__).resolve().parents[2]
             relink = directory / "relink"
             build.force_link = relink.is_file() and relink.read_text(encoding="utf-8-sig").strip() == job
@@ -644,7 +660,8 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
             result["timings"] = build.times
             if build.graph_path.is_file():
                 result["graph"] = str(build.graph_path)
-        result["elapsed_ms"] = round((time.perf_counter() - start) * 1000, 3)
+        result["progress"] = progress.markers
+        result["elapsed_ms"] = round((time.perf_counter() - progress.start) * 1000, 3)
         print("result", result["stage"], result["elapsed_ms"], "ms")
     # The Editor accepts only the pending job ID and an unchanged profile.
     write_json(directory / "result.json", result)

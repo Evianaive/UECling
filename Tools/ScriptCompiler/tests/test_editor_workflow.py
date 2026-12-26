@@ -15,7 +15,7 @@ from BuildIncremental import write_json
 from BuildTypedScripts import TypedBuild, compile_database, replace_json
 from GenerateTypedReflection import generated_header
 from ResolveUeModules import export_digest, target_index
-from TypedBuildService import EditorBuild, ensure_profile
+from TypedBuildService import EditorBuild, RetryDiscovery, ensure_profile, run_job
 from TypedReflectionDiscovery import header_preview
 
 
@@ -127,8 +127,40 @@ class EditorWorkflow(unittest.TestCase):
         stages = [json.loads((self.root / f"stage-{n}.json").read_text())["stage"] for n in range(3)]
         self.assertEqual(stages, ["profile", "pch", "compile"])
         self.assertEqual([p["stage"] for p in build.times], ["profile", "pch", "modules", "compile"])
+        self.assertEqual([p["stage"] for p in build.progress.markers], ["profile", "pch", "modules", "compile"])
         self.assertIn("Progress unavailable", build.events[-1])
         self.assertFalse((self.root / "result.ready").exists())
+
+    def test_retries_share_one_job_timeline_and_keep_first_attempt(self):
+        job = "test-retry"
+        directory = self.root / job
+        directory.mkdir()
+        profile = self.root / "external" / "plan.json"
+        profile.parent.mkdir()
+        profile.write_text(json.dumps(dict(version=1, cache="cache", worker="w.exe")))
+        attempts = []
+
+        def compile_candidate(build, *args, **kwargs):
+            attempts.append(build)
+            build.stage = "compile"
+            if len(attempts) == 1:
+                build.publish_progress("pcm")
+                raise RetryDiscovery("discovery changed")
+            raise ValueError("second attempt failed")
+
+        with patch("TypedBuildService.ensure_profile", return_value=profile), \
+                patch("TypedBuildService.build_candidate", side_effect=compile_candidate):
+            result = run_job(self.root, self.root, job, None, False)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "compile")
+        markers = result["progress"]
+        self.assertEqual([m["stage"] for m in markers],
+                         ["prepare profile", "profile", "compile", "pcm", "retry", "profile", "compile"])
+        self.assertEqual([json.loads((directory / f"stage-{i}.json").read_text()) for i in range(len(markers))],
+                         markers)
+        offsets = [m["ms"] for m in markers] + [result["elapsed_ms"]]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual([m["stage"] for m in result["timings"]], ["profile", "compile"])
 
     def test_export_snapshot_keeps_selection_and_detects_same_stamp_replacement(self):
         from hashlib import sha256
