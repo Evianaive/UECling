@@ -29,6 +29,16 @@ def generated_method(source, content):
             and source.suffix == ".cpp" and _STRUCT_STAMP.match(content) is not None)
 
 
+def verified_struct_stamp(content):
+    """Match the editor's LF-delimited owner and checksum, including the exact body bytes."""
+    match = _STRUCT_STAMP.match(content)
+    if not match or content[match.end():match.end()+1] != b"\n":
+        return None
+    stamp = match[0]
+    checksum = hashlib.md5(memoryview(content)[match.end()+1:], usedforsecurity=False).hexdigest()
+    return stamp if stamp[-32:] == checksum.encode("ascii") else None
+
+
 def discovery_bytes(source, content):
     """Ignore only the generated body checksum, preserving Clang's byte offsets."""
     if generated_method(source, content):

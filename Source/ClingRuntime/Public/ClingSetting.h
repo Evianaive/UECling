@@ -179,6 +179,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reload Script Functions (Experimental)"))
 	bool bReloadScriptFunctions = false;
 
+	/** Use stable entries only for verified out-of-line Script Struct methods. Requires the matching Win64 file Worker. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "!bReloadScriptFunctions", DisplayName = "Reload Script Struct Methods Only (Experimental)"))
+	bool bReloadScriptStructMethods = false;
+
 	/** Prepare at most one file parent in the background. Reuse declarations and earlier function bodies only when the source prefix and dependencies match. */
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Prewarm Script Definitions (Experimental)"))
 	bool bPrewarmScriptDefinitions = false;

@@ -104,7 +104,14 @@ def evidence(build, reload, headers, generated, metadata, context, inputs, modul
 
     frozen = inputs.copy()
     helpers = {}
-    for name, stamp in list(frozen.items()):
+    # A generated method edit can bring in the entire UHT closure. Skip
+    # construction of Path and every ancestor for obvious non-script names.
+    # This is only a negative filter. The strict digest still covers ALL
+    # inputs, including skipped names and siblings such as ScriptsBackup.
+    folder = build.script_root.name.casefold() if getattr(reload, 'stamps', None) else ''
+    for name, stamp in frozen.items():
+        if folder and folder not in name.casefold():
+            continue
         path = Path(name)
         if (path.suffix in ('.h', '.hpp') and path not in headers and path.is_relative_to(build.script_root)
                 and not name.endswith('.generated.h')):

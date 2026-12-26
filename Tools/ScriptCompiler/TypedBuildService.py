@@ -782,6 +782,7 @@ def service_options(argv=None):
     cli.add_argument("--pcm-types", action="store_true")
     cli.add_argument("--pcm-methods", action="store_true")
     cli.add_argument("--reload-functions", action="store_true")
+    cli.add_argument("--reload-struct-methods", action="store_true")
     cli.add_argument("--prewarm-definitions", action="store_true")
     return cli.parse_args(argv)
 
@@ -799,6 +800,8 @@ def configure_service(args, environment):
         environment.setdefault("UECLING_PCM_METHODS", "1")
     if args.reload_functions:
         environment.setdefault("UECLING_FUNCTION_RELOAD", "1")
+    elif args.reload_struct_methods:
+        environment.setdefault("UECLING_FUNCTION_RELOAD", "struct")
     if args.prewarm_definitions:
         environment.setdefault("UECLING_FILE_PREFIX", "1")
         environment.setdefault("UECLING_DEEP_PREFIX", "1")

@@ -942,7 +942,10 @@ class Build:
                 # It used an interpreter input and now falls back to a TU.
                 key["typed_file_frontend"] = 1
                 if reload := getattr(self, "script_reload", None):
-                    key["script_reload"] = [2, reload.enabled, bool(reload.enabled and reload.retry), str(self.script_root)]
+                    enabled = reload.enabled_for(source)
+                    key["script_reload"] = [2, enabled, bool(enabled and reload.retry), str(self.script_root)]
+                    if source in reload.stamps:
+                        key["struct_methods"] = 1
                 if companions := getattr(self, "pcm_companions", None):
                     key["pcm_companions"] = companions.identity
 
@@ -1046,7 +1049,7 @@ class Build:
                 raise ValueError(f"A compiler input changed while building {source}")
             outputs = {suffix: output}
             if (authoritative_clone or cold_writer) and (reload := getattr(self, "script_reload", None)):
-                if cold_writer and reload.enabled:
+                if cold_writer and reload.enabled_for(source):
                     reload.remember_cold(source, readonly_module_args(arguments, module_inputs or {}), key["inventory"])
                 reload.collect(source, outputs, discovered.union(dependencies))
             if companions := getattr(self, "pcm_companions", None):

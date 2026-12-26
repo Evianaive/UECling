@@ -9,10 +9,21 @@
 | 选项 | 默认 | 适用场景 |
 | --- | --- | --- |
 | Reload Script Functions (Experimental) | 关闭 | 保留函数入口、同一代全局状态和既有对象的虚调用。为符合条件的函数增加一次分派和读者计数。 |
+| Reload Script Struct Methods Only (Experimental) | 关闭 | 仅为 Script Struct 生成的独立方法启用稳定入口。普通文件脚本、注册文件和函数库沿用原编译参数。 |
 | Prewarm Script Definitions (Experimental) | 关闭 | 反复编辑同一个 CPP 靠后的函数。空闲时准备一个能复用前面声明和定义的父进程。 |
 | 原生布局检查 | 随配套 Worker 启用 | 检查包括普通 C++ 成员在内的真实布局。代码或证据不足时保持严格判定。 |
 
-诊断时可以只对测试 Editor 设置环境变量。`UECLING_FUNCTION_RELOAD=1` 开启函数入口。`UECLING_FILE_PREFIX=1` 和 `UECLING_DEEP_PREFIX=1` 一起开启定义预热，仅开启前者保留头部预热。显式变量优先于项目设置。`UECLING_SCRIPT_LAYOUT=0` 会停用新布局证据和函数入口，可用于排查工具版本差异。每个项目继续维护自己的 PCM。
+只试用资产方法时，请关闭 **Reload Script Functions**，打开 **Reload Script Struct Methods Only**。前者覆盖全部符合条件的文件，打开后优先于后者。显式环境变量优先于项目设置。`UECLING_FUNCTION_RELOAD=struct` 只选结构体方法，`1` 使用原有全局范围，`0` 关闭。`UECLING_SCRIPT_LAYOUT=0` 会停用布局证据和函数入口。每个项目继续维护自己的 PCM。
+
+`UECLING_FILE_PREFIX=1` 和 `UECLING_DEEP_PREFIX=1` 一起开启定义预热，仅开启前者保留头部预热。
+
+### 验证一次 Script Struct 方法修改
+
+1. 在已发布的结构体中修改一个类外定义的方法体。例如把 `return Adjusted() * Scale;` 改为 `return Adjusted() * Scale + 100;`。保持声明和行数不变。Script Blueprint 的内嵌方法已有独立的绑定表，无需启用这个选项。
+2. 查看 `Saved/UECling/FileScripts` 对应任务的 `compiler.log`。`function partition` 行的 `changed=1 base_obj_reused=1` 表明复用了原始 OBJ。撤销到原始实现时可以看到 `reason=restored`，已有的缓存也可能直接命中。
+3. 查看 Editor 日志。`file_script adoption=functions` 表明本次只更新了入口对应的实现。完整 DLL 和 PDB 仍会为冷启动保留。只有 Worker 生成增量的日志还不足以证明 Editor 使用了它。
+
+驱动检查脚本目录下的 `UEClingGenerated/ClingMethods_F*.cpp` 和它引用的 `Game/...h`。两份生成文件必须有相同的资产 ID 和各自有效的正文校验值。仅在计算函数外代码的指纹时，Worker 忽略首行随正文改变的 32 个十六进制字符组成的校验值。文件本身、缓存、依赖、资产 ID 和 Clang 布局证据仍按原规则校验。修改声明、函数集合、源映射或其他输入时，允许回退到常规构建。请通过资产修改源码，避免直接编辑镜像文件。
 
 ## 一次编辑怎样生效
 

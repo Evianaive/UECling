@@ -66,6 +66,10 @@ static FString ScriptBuildOptions(bool bFast)
 	{
 		Args += TEXT(" --reload-functions");
 	}
+	else if (Settings->bReloadScriptStructMethods)
+	{
+		Args += TEXT(" --reload-struct-methods");
+	}
 	if (Settings->bPrewarmScriptDefinitions)
 	{
 		Args += TEXT(" --prewarm-definitions");

@@ -197,7 +197,9 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 	{
 		// Offline changes to the entry policy must take effect on the first
 		// live image. A restored DLL without gates cannot grow them later.
-		Append(Hash, GetDefault<UClingSetting>()->bReloadScriptFunctions ? TEXT("reload-v1") : TEXT("ordinary"));
+		const UClingSetting* Settings = GetDefault<UClingSetting>();
+		Append(Hash, Settings->bReloadScriptFunctions ? TEXT("reload-v1") :
+			Settings->bReloadScriptStructMethods ? TEXT("struct-methods-v1") : TEXT("ordinary"));
 		Append(Hash, FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_FUNCTION_RELOAD")));
 		Append(Hash, FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_SCRIPT_LAYOUT")));
 	}

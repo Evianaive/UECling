@@ -30,6 +30,12 @@ class ServiceOptionsTests(unittest.TestCase):
         self.assertEqual(self.options("--full-debug", *self.all_options),
                          {"UECLING_RESIDENT_UHT": "on", "UECLING_COMPILE_DISCOVERY": "trial"})
 
+    def test_struct_reload_is_independent_and_explicit_environment_wins(self):
+        scoped = "--reload-struct-methods"
+        self.assertEqual(self.options(scoped), {"UECLING_FUNCTION_RELOAD": "struct"})
+        self.assertEqual(self.options("--reload-functions", scoped), {"UECLING_FUNCTION_RELOAD": "1"})
+        self.assertEqual(self.options(scoped, UECLING_FUNCTION_RELOAD="0"), {"UECLING_FUNCTION_RELOAD": "0"})
+
     def test_all_options_and_overrides(self):
         self.assertEqual(self.options(*self.all_options), {
             "UECLING_RESIDENT_UHT": "on", "UECLING_COMPILE_DISCOVERY": "trial",

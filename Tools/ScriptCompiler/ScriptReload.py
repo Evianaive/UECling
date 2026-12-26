@@ -14,6 +14,7 @@ import shutil
 import subprocess
 
 from CompileDiscovery import RetryDiscovery
+from DiscoveryProof import generated_method, verified_struct_stamp
 
 
 def fingerprint(value):
@@ -34,6 +35,38 @@ def parent_key(key):
 
 def signature(unit):
     return {k: unit[k] for k in ("outer", "names", "hashes")}
+
+
+def struct_method_stamp(root, source):
+    """Only the generator's own TU and matching /Game header can opt into asset reload."""
+    if (source.parent != root / "UEClingGenerated"
+            or not re.fullmatch(r"ClingMethods_F[A-Za-z0-9_]+\.cpp", source.name)):
+        return None
+    try:
+        content = source.read_bytes()
+        if not generated_method(source, content):
+            return None
+        stamp = verified_struct_stamp(content)
+        if not stamp:
+            return None
+        include = re.match(rb'#include "(Game/[^"\\:\r\n]+\.h)"\n', content[len(stamp)+1:])
+        if not include:
+            return None
+        name = include[1].decode("utf-8")
+        if any(p in ("", ".", "..") for p in name.split("/")):
+            return None
+        header = root / name
+        if not header.resolve().is_relative_to(root.resolve() / "Game"):
+            return None
+        declaration = header.read_bytes()
+        owner = verified_struct_stamp(declaration)
+        typename = source.stem.removeprefix('ClingMethods_').encode('ascii')
+        if (owner and owner[:-32] == stamp[:-32]
+                and re.search(rb'(?m)^struct ' + typename + rb'\b', declaration)):
+            return stamp.decode("ascii")
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return None
 
 
 def valid(unit):
@@ -64,7 +97,10 @@ class Reload:
         self.build = build
         self.pool = pool
         self.retry = retry
-        self.enabled = os.environ.get("UECLING_FUNCTION_RELOAD") == "1" and pool is not None
+        mode = os.environ.get("UECLING_FUNCTION_RELOAD")
+        self.enabled = mode in ("1", "struct") and pool is not None
+        self.struct_only = mode == "struct"
+        self.stamps = {}
         self.plans = {}
         self.reasons = {}
         self.anchors = {}
@@ -77,24 +113,37 @@ class Reload:
 
     def configure(self, nodes):
         if self.enabled:
-            if any(set(n.get("arguments", ())) & {"-fexceptions", "-fcxx-exceptions"} for n in nodes):
+            def exceptions(node):
+                return set(node.get("arguments", ())) & {"-fexceptions", "-fcxx-exceptions"}
+
+            if not self.struct_only and any(map(exceptions, nodes)):
                 self.enabled = False
                 return
             # The gate's leave callback requires ordinary returns. UE's normal
             # no-exceptions policy is explicit for this opt-in profile.
             for n in nodes:
+                source = self.build.path(n["source"])
+                if not exceptions(n) and (stamp := struct_method_stamp(self.build.script_root, source)):
+                    self.stamps[source] = stamp
+                elif self.struct_only:
+                    continue
                 n["arguments"] = [*n.get("arguments", ()), "-fno-exceptions"]
 
+    def enabled_for(self, source):
+        return self.enabled and (not self.struct_only or source in self.stamps)
+
     def begin(self, slot, source, folder):
-        self.request(source, folder, parent_key(slot.key) if self.enabled else None)
+        self.request(source, folder, parent_key(slot.key) if self.enabled_for(source) else None)
 
     def request(self, source, folder, key):
         build = self.build
-        eligible = (self.enabled and source.is_relative_to(build.script_root)
+        eligible = (self.enabled_for(source) and source.is_relative_to(build.script_root)
                     and source.suffix.lower() == ".cpp" and not source.name.endswith(".generated.cpp"))
         request = dict(version=1, root=build.script_root.as_posix().rstrip('/')+'/', functions=eligible)
         base = None
         if eligible:
+            if source in self.stamps:
+                request['struct_stamp'] = self.stamps[source]
             previous = getattr(self.pool, 'script_bases', {}).get(source)
             reason = 'matched'
             if self.retry:
@@ -155,7 +204,7 @@ class Reload:
                 build.report(f"function partition {source.name} entries=0 base_obj_reused=0 "
                              f"reason={receipt.get('skipped', 'no-eligible-functions')}")
             return
-        check(self.enabled and valid(unit) and source in self.plans, "unexpected function metadata")
+        check(self.enabled_for(source) and valid(unit) and source in self.plans, "unexpected function metadata")
         key, base = self.plans[source]
         undo = base and not unit['edits'] and base.unit == unit
         if unit['edits'] or undo:
@@ -217,7 +266,7 @@ class Reload:
             unit = receipt.get('unit')
             if unit is None:
                 continue
-            check(self.enabled and valid(unit), "invalid function table")
+            check(self.enabled_for(source) and valid(unit), "invalid function table")
             base = receipt.get('base', unit)
             check(valid(base) and not base['edits'] and base['id'] == unit['id'] and
                   base['outer'] == unit['outer'] and base['names'] == unit['names'], "wrong base")
