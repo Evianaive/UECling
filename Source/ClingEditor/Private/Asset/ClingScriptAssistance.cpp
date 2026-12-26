@@ -86,7 +86,7 @@ void SClingScriptViews::SyncEditorIncludes()
 {
 	// Never replace a Slate document inside its OnTextChanged callback. The asset
 	// already contains the full draft. Apply the matching line edit before paint.
-	if (View != EView::Text || !Code || AssistedIncludes.IsEmpty() || !Asset.IsValid()) return;
+	if (View != EView::Text || Level != ELevel::Source || !Code || AssistedIncludes.IsEmpty() || !Asset.IsValid()) return;
 	const auto Widget = Code->GetTextWidget();
 	const FString Original = Code->GetText().ToString();
 	const auto Block = ClingTypedScriptAssets::ReadIncludes(Original);
@@ -143,6 +143,7 @@ bool SClingScriptViews::ShowAssistPanel() const
 void SClingScriptViews::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
 {
 	SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
+	if (Level != ELevel::Source) return;
 	// The service can connect or fail while the caret is stationary. Watch the
 	// current fragment, never a process-wide "plugin installed" flag.
 	const auto Editor = ActiveEditor();
@@ -220,6 +221,7 @@ FReply SClingScriptViews::ToggleBrowser()
 
 void SClingScriptViews::RefreshSuggestions()
 {
+	if (Level != ELevel::Source) return;
 	if (!Asset.IsValid() || !SuggestionList) return;
 	const auto Editor = ActiveEditor();
 	// Manual project search can see persisted assets that a C++ document has

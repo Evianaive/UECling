@@ -45,7 +45,17 @@ private:
 	friend class FClingScriptWorkflowTest;
 	friend class FClingScriptAssistTest;
 	friend class FClingScriptInputTest;
+	friend class FClingScriptCodeViewsTest;
 	enum class EView { Members, Text };
+	enum class ELevel { Source, Expanded, Worker };
+	ELevel Level = ELevel::Source;
+	TSharedPtr<SBox> TextArea;
+	TSharedPtr<SClingCodeEditor> SourceEditor;
+	FString PreviewText;
+	TMap<FString, int32> BodyOffsets;
+	void SetLevel(ELevel Target);
+	FReply RevealSource();
+	void ResetPreview();
 	enum { Variables = 1, Functions = 2, CppFunctions = 3 };
 
 	void OpenDocument();

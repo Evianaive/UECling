@@ -232,12 +232,11 @@ bool UClingScriptBlueprint::CompileMethod(FString& Error)
 	return PublishMethods(MoveTemp(Candidate), Error);
 }
 
-bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const
+bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Program, FClingMethodSource& Output, FString& Error) const
 {
 	check(IsInGameThread());
 	Error.Reset();
-	Candidate = {};
-	if (!CanCompileMethods(Error)) return false;
+	Output = {};
 	if (!bNativeMethod)
 	{
 		Error = TEXT("This asset does not use Script Blueprint methods.");
@@ -247,17 +246,18 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	// Compile read-only bodies on a base view exposing only const references.
 	// The mutable view supplies writable fields over the same UE storage.
 	FString Members, ReadMembers, Init;
+	int32 FieldIndex = 0;
 	for (const auto& Field : Program.Fields)
 	{
 		ReadMembers += FString::Printf(TEXT("    const %s& %s;\n"), *Field.Value, *Field.Key);
 		Members += FString::Printf(TEXT("    %s& %s;\n"), *Field.Value, *Field.Key);
-		Init += FString::Printf(TEXT(", *static_cast<%s*>(Fields[%d])"), *Field.Value, Candidate.Fields.Num());
-		Candidate.Fields.Emplace(FName(*Field.Key), Field.Value);
+		Init += FString::Printf(TEXT(", *static_cast<%s*>(Fields[%d])"), *Field.Value, FieldIndex++);
 	}
 
 	// Parameter names and types are already checked by the document reader.
 	// Functions on the same view call each other directly with C++ semantics.
-	TArray<FString> Types, NativeTypes;
+	auto& Types = Output.Types;
+	auto& NativeTypes = Output.NativeTypes;
 	const auto Collect = [&](const FClingMethodSignature& Signature)
 	{
 		auto Add = [&](const FString& Type)
@@ -275,8 +275,6 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		for (const auto& P : Signature.Parameters)
 			if (!Signature.IsCppOnly() || P.ScriptPath.IsEmpty()) Add(P.Type);
 	};
-	Candidate.Interfaces = Program.Interfaces;
-	Candidate.Parent = Program.Parent;
 	FString Interfaces, Conversions;
 	// Only native peer results use this ABI. A Blueprint frame already supplies
 	// a live value. The v2 layout export prevents attaching an old cell DLL.
@@ -372,7 +370,8 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 			}
 		}
 	}
-	FString Code = Program.Includes + Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
+	FString& Code = Output.Code;
+	Code = Program.Includes + Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
 		ReadBase + TEXT(" {\n    const UObject* const Self;\n") + ReadUsing + ReadMembers;
 	FString Writable = TEXT("};\nstruct FClingMethodView final : FClingReadView") + WriteBase +
 		TEXT(" {\n    UObject* const Self;\n") + WriteUsing + Members;
@@ -385,17 +384,20 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		if (Method.IsCppOnly())
 		{
 			const int32 SignatureLine = Method.DeclarationLine;
-			View += FString::Printf(TEXT("\n#line %d \"%s.%s.cpp\"\n%s {\n#line %d \"%s.%s.cpp\"\n%s\n    }\n"),
+			View += FString::Printf(TEXT("\n#line %d \"%s.%s.cpp\"\n%s {\n#line %d \"%s.%s.cpp\"\n"),
 				FMath::Max(1, SignatureLine), *GetName(), *Method.Name, *Method.CppSignature,
-				Method.Line, *GetName(), *Method.Name, *Method.Body);
-			if (!Method.HasCallFrame()) continue;
+				Method.Line, *GetName(), *Method.Name);
 		}
 		else
 		{
 			const FString Declaration = Method.Declaration(true) + (Method.bPure && !Method.bConst ? TEXT(" const") : TEXT(""));
-			View += FString::Printf(TEXT("    %s {\n#line %d \"%s.%s.cpp\"\n%s\n    }\n"),
-				*Declaration, Method.Line, *GetName(), *Method.Name, *Method.Body);
+			View += FString::Printf(TEXT("    %s {\n#line %d \"%s.%s.cpp\"\n"),
+				*Declaration, Method.Line, *GetName(), *Method.Name);
 		}
+		Output.BodyOffsets.Add(Method.Name, View.Len());
+		View += Method.Body;
+		View += TEXT("\n    }\n");
+		if (!Method.HasCallFrame()) continue;
 		Collect(Method);
 		const FString Symbol = TEXT("UEClingMethod_") + Method.Name;
 		Exports += FString::Printf(TEXT(
@@ -437,6 +439,8 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 			Exports += TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    } catch (const FClingMissingResult&) { return; }\n#endif\n");
 		Exports += TEXT("}\n");
 	}
+	for (const auto& Method : Program.Methods)
+		if (!Method.bConst && !Method.bPure) Output.BodyOffsets.FindChecked(Method.Name) += Code.Len();
 	Code += Writable + TEXT("};\n") + Conversions + Exports;
 	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethodLayout_V2(unsigned* P) {\n");
 	for (const FString& Type : Types)
@@ -452,6 +456,21 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 			Code += TEXT("    *Ids++ = ClingTypeIdentity<") + Type + TEXT(">();\n");
 		Code += TEXT("}\n");
 	}
+	return true;
+}
+
+bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const
+{
+	check(IsInGameThread());
+	Candidate = {};
+	FClingMethodSource Source;
+	if (!CanCompileMethods(Error) || !GenerateMethodSource(Program, Source, Error)) return false;
+	for (const auto& Field : Program.Fields) Candidate.Fields.Emplace(FName(*Field.Key), Field.Value);
+	Candidate.Interfaces = Program.Interfaces;
+	Candidate.Parent = Program.Parent;
+	const bool bHasPeers = !Program.Parent.AssetPath.IsEmpty() || !Program.Interfaces.IsEmpty();
+	const auto& Types = Source.Types;
+	const auto& NativeTypes = Source.NativeTypes;
 	// Data-only classes don't need a worker or a DLL.
 	if (Program.Methods.IsEmpty())
 	{
@@ -464,7 +483,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	if (!Session.IsValid()) return false;
 	Candidate.CompilerLabel = Session.GetCompilerLabel();
 	Candidate.CompilerDetail = Session.GetCompilerDetail();
-	const auto Compiled = Session.Process(Code);
+	const auto Compiled = Session.Process(Source.Code);
 	if (!Compiled.bSuccess)
 	{
 		Error = Compiled.Diagnostics.IsEmpty() ? TEXT("C++ compilation failed.") : Compiled.Diagnostics;

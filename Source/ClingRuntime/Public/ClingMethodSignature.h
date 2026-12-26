@@ -4,6 +4,14 @@
 
 #if WITH_EDITOR
 
+/** Exact source for Session.Process. Offsets point into Code, never into a DLL. */
+struct FClingMethodSource
+{
+	FString Code;
+	TArray<FString> Types, NativeTypes;
+	TMap<FString, int32> BodyOffsets;
+};
+
 // The same declaration is consumed by the document editor, K2 graph builder,
 // Worker and call site. Type names here are canonical C++ spellings.
 enum class EClingParameterMode : uint8

@@ -177,7 +177,7 @@ static void ExportInterface(const FClingScriptDocument& Doc, const UClingScriptB
 }
 
 static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset, FClingMethodProgram& Program,
-	TArray<FClingMethodSignature>& Functions, FString& Error, const UClass* NewParent = nullptr)
+	TArray<FClingMethodSignature>& Functions, FString& Error, const UClass* NewParent = nullptr, bool bExportHeaders = true)
 {
 	// Only expose signatures whose script arguments are known to this TU.
 	auto Restrict = [&](FClingMethodInterface& API)
@@ -219,7 +219,7 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 			Error = TEXT("Cannot import the accepted interface of ") + Import.Value + TEXT(". ") + Error;
 			return false;
 		}
-		ExportInterface(Other, *Peer);
+		if (bExportHeaders) ExportInterface(Other, *Peer);
 		FClingMethodInterface API = Interface(Other, *Peer);
 		Restrict(API);
 		Program.Interfaces.Add(Import.Key, MoveTemp(API));
@@ -594,6 +594,19 @@ FString FClingScriptDocument::DescribeAccepted(const UClingScriptBlueprint& Asse
 	FString Error;
 	return Parse(Asset, Asset.MethodDocument, Accepted, Error)
 		? FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Accepted, Asset)) : FString();
+}
+
+bool FClingScriptDocument::PreviewWorker(const UClingScriptBlueprint& Asset, FClingMethodSource& Out, FString& Error) const
+{
+	FClingMethodProgram Program;
+	TArray<FClingMethodSignature> Functions;
+	if (!ClingScriptDocument::MakeProgram(*this, Asset, Program, Functions, Error, nullptr, false)) return false;
+	if (Program.Methods.IsEmpty())
+	{
+		Error = TEXT("This asset has only data. No C++ is sent to the Worker.");
+		return false;
+	}
+	return Asset.GenerateMethodSource(Program, Out, Error);
 }
 
 bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)

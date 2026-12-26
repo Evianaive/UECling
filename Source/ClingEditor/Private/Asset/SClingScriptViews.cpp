@@ -127,6 +127,7 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0)
 				[
 					SNew(SButton).Text(LOCTEXT("ScriptAPI", "Script API"))
+					.IsEnabled_Lambda([this] { return Level == ELevel::Source; })
 					.ToolTipText(LOCTEXT("APITip", "Browse script types, fields and methods. Ctrl+Shift+Space"))
 					.OnClicked(this, &SClingScriptViews::ToggleBrowser)
 				]
@@ -293,6 +294,7 @@ FReply SClingScriptViews::GoToError()
 {
 	if (MethodForm || ErrorLine <= 0 || !Asset.IsValid()) return FReply::Handled();
 	if (View != EView::Text) ShowText();
+	else SetLevel(ELevel::Source);
 	JumpTo(ErrorLine - 1, ErrorColumn - 1);
 	return FReply::Handled().SetUserFocus(Code->GetTextWidget().ToSharedRef(), EFocusCause::SetDirectly);
 }
@@ -350,7 +352,8 @@ void SClingScriptViews::UpdateSearch(const FText& Text)
 
 FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Event)
 {
-	const FReply Assistance = HandleAssistKey(Event);
+	if (Level != ELevel::Source && Event.GetKey() == EKeys::F12) return RevealSource();
+	const FReply Assistance = Level == ELevel::Source ? HandleAssistKey(Event) : FReply::Unhandled();
 	if (Assistance.IsEventHandled()) return Assistance;
 	// Escape must first reach the completion popup inside the body editor.
 	if (MethodForm && Event.GetKey() == EKeys::Escape && !HasCliceCompletion()) return CancelSignature();
@@ -407,6 +410,7 @@ void SClingScriptViews::SwitchTo(EView Target)
 		SetStatus(LOCTEXT("FormBusy", "Apply or cancel the signature before leaving this view."), true);
 		return;
 	}
+	if (Level != ELevel::Source) SetLevel(ELevel::Source);
 	const FTextLocation Cursor = Code ? Code->GetCursorLocation() : FTextLocation(0, 0);
 	if (Target == EView::Text)
 	{
@@ -531,6 +535,7 @@ bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
 void SClingScriptViews::ShowText()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
+	ResetPreview();
 	ResetAssistance();
 	MethodForm.Reset();
 	View = EView::Text;
@@ -545,18 +550,53 @@ void SClingScriptViews::ShowText()
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(12, 7)
 		[
-			SNew(STextBlock)
-			.Text(LOCTEXT("SourceHint", "Script declaration    •    Ctrl+F to find    •    F7 to compile"))
-			.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[
+				SNew(SSegmentedControl<ELevel>)
+				.Value_Lambda([this] { return Level; })
+				.OnValueChanged(this, &SClingScriptViews::SetLevel)
+				.UniformPadding(FMargin(10, 3))
+				+ SSegmentedControl<ELevel>::Slot(ELevel::Source)
+					.Text(LOCTEXT("EditText", "Source"))
+					.ToolTip(LOCTEXT("EditTip", "Edit the only document saved in the asset."))
+				+ SSegmentedControl<ELevel>::Slot(ELevel::Expanded)
+					.Text(LOCTEXT("Impl", "Expanded"))
+					.ToolTip(LOCTEXT("ImplTip", "Preview the public declaration and virtual implementation of each Blueprint function."))
+				+ SSegmentedControl<ELevel>::Slot(ELevel::Worker)
+					.Text(LOCTEXT("WorkerInput", "Worker C++"))
+					.ToolTip(LOCTEXT("WorkerTip", "Generate the C++ for this draft using the compiler's source generator. Does not run or publish it."))
+			]
+			+ SHorizontalBox::Slot().FillWidth(1).Padding(10, 0).VAlign(VAlign_Center)
+			[
+				SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+				.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+				.Text_Lambda([this]
+				{
+					if (Level == ELevel::Expanded) return LOCTEXT("ExpandedHint", "Read only   ·   Illustrative UE declarations");
+					if (Level == ELevel::Worker) return LOCTEXT("WorkerHint", "Read only   ·   Compiler input for current draft");
+					return LOCTEXT("SourceHint", "Script declaration    •    Ctrl+F to find    •    F7 to compile");
+				})
+			]
+			+ SHorizontalBox::Slot().AutoWidth()
+			[
+				SNew(SButton).Text(LOCTEXT("Reveal", "Go to source  F12"))
+				.ToolTipText(LOCTEXT("RevealHint", "Place the cursor in a method body to reveal its original source."))
+				.Visibility_Lambda([this] { return Level == ELevel::Source ? EVisibility::Collapsed : EVisibility::Visible; })
+				.OnClicked(this, &SClingScriptViews::RevealSource)
+			]
 		]
 		+ SVerticalBox::Slot().FillHeight(1)
 		[
-			SAssignNew(Code, SClingCodeEditor)
-			.DocumentKey(Asset->GetPathName())
-			.BuildContext(this, &SClingScriptViews::BuildContext)
-			.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
-			.Text(FText::FromString(FClingScriptDocument::Read(*Asset)))
-			.OnTextChanged(this, &SClingScriptViews::OnCodeChanged)
+			SAssignNew(TextArea, SBox)
+			[
+				SAssignNew(Code, SClingCodeEditor)
+				.DocumentKey(Asset->GetPathName())
+				.BuildContext(this, &SClingScriptViews::BuildContext)
+				.OnContextLocation(this, &SClingScriptViews::OnContextLocation)
+				.Text(FText::FromString(FClingScriptDocument::Read(*Asset)))
+				.OnTextChanged(this, &SClingScriptViews::OnCodeChanged)
+			]
 		]);
 	if (const auto* M = Doc.Find(Selected); M && Doc.Text == FClingScriptDocument::Read(*Asset))
 	{
@@ -567,6 +607,7 @@ void SClingScriptViews::ShowText()
 void SClingScriptViews::ShowMembers()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
+	ResetPreview();
 	MethodForm.Reset();
 	NewName.Reset();
 	View = EView::Members;
@@ -868,7 +909,7 @@ TSharedRef<SWidget> SClingScriptViews::MakeDefaultValue(const FClingScriptDocume
 
 void SClingScriptViews::OnCodeChanged(const FText& Text)
 {
-	if (bUpdating || !Asset.IsValid()) return;
+	if (bUpdating || !Asset.IsValid() || Level != ELevel::Source) return;
 	// Slate owns per-keystroke undo. Save one UE undo point for the whole edit
 	// so the user can still undo it after switching to a different widget.
 	FScopedTransaction Edit(LOCTEXT("Change", "Edit Script Blueprint source"), !bEditing);
@@ -1081,6 +1122,7 @@ FReply SClingScriptViews::Compile()
 
 bool SClingScriptViews::CompileDocument()
 {
+	if (Level != ELevel::Source) SetLevel(ELevel::Source);
 	DismissSuggestions();
 	if (HasOpenMemberForm())
 	{
