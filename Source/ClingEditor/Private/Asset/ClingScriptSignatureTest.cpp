@@ -1288,9 +1288,10 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				TestTrue(TEXT("Hosted completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("HostedOnly.png")));
 			Key(EKeys::Tab);
 			const auto Result = Input->GetText().ToString();
-			TestTrue(TEXT("One Tab, one insertion"), Result.Contains(TEXT("return Weapon->GetAmmo")) &&
+			TestTrue(TEXT("One Tab inserts the public event call, preserving Blueprint dispatch"),
+				Result.Contains(TEXT("return Weapon->GetAmmo()"), ESearchCase::CaseSensitive) &&
 				Result.Find(TEXT("GetAmmo")) == Result.Find(TEXT("GetAmmo"), ESearchCase::CaseSensitive, ESearchDir::FromEnd) &&
-				Asset->Get()->MethodDraft.Contains(TEXT("return Weapon->GetAmmo")));
+				Asset->Get()->MethodDraft.Contains(TEXT("return Weapon->GetAmmo()"), ESearchCase::CaseSensitive));
 			AddInfo(View->Code->GetProviderLabel().ToString() + TEXT(" - ") + Result);
 			// A second fragment takes the shared client, releasing the first.
 			// No process termination or mocked language server is involved.

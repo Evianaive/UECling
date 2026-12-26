@@ -23,7 +23,9 @@
 
 ## 下载和安装
 
-**2026.12.26 RC2** 支持内嵌脚本蓝图继承、父脚本函数覆写、三层源码视图和 Cling 命令行补全。组合包提供 UECppEditor 0.3.2-rc.1 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
+**2026.12.26 RC3** 支持内嵌脚本蓝图继承、父脚本函数覆写、三层源码视图和 Cling 命令行补全。组合包提供 UECppEditor 0.3.2-rc.2 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
+
+用 `Weapon->GetAm` 补全时，若 clice 同时返回 `GetAmmo()` 和 `GetAmmo_Implementation()`，组合包优先选择能触发蓝图覆写的 `GetAmmo()`。仍可输入 `GetAmmo_I` 明确选择实现。`Super::` 的候选次序保持不变。
 
 在 [GitHub Releases](https://github.com/Evianaive/UECling/releases) 下载时，请核对版本。UE 5.9 Win64 的两种完整安装包任选一种即可，都需要在本机编译项目的 Editor 目标。
 
@@ -130,7 +132,7 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | 仅 UECling 或加 `-UEClingBasicEditor` | 内置编辑器 | 内置编辑器 |
 | UECppEditor 0.2.0，仅提供 `Hosted.v1` | SCppEditor | 内置编辑器 |
 | [UECppEditor 0.3.1-dev](https://github.com/Evianaive/UECppEditor/tree/experiment/uecling-code-view)，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
-| UECppEditor 0.3.2-rc.1，另提供命令栏使用的 `LanguageService.v1` | SCppEditor | SCppEditor |
+| UECppEditor 0.3.2-rc.2，另提供命令栏使用的 `LanguageService.v1` | SCppEditor | SCppEditor |
 
 增强编辑器里的补全交互由 UECppEditor 提供。已经装了 0.3.0-dev 的工程也要更新该插件才能获得新版参数提示和按键行为。只装 UECling 也可以使用内置的光标旁提示。
 
