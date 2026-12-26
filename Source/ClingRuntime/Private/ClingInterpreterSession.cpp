@@ -620,7 +620,7 @@ FString FClingInterpreterSession::PreviewMethodCompiler()
 }
 
 FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBackend Backend, FName Profile,
-	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer)
+	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace)
 {
 	return RunInterpreterCallOnBackground([&]()
 	{
@@ -653,7 +653,8 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 			const bool bUseModules = !Environment.Identity.IsEmpty();
 			if (!bUseModules)
 				UE_LOG(LogTemp, Display, TEXT("UECling compiler [%s] selected %s. %s"), Consumer, *Label, *Reason);
-			if (bUseModules || Runtime.PrepareCompilerProfile(Profile, true, &Action))
+			if (Trace) Trace->Step(bUseModules ? TEXT("Validate shared PCM files") : TEXT("Prepare PCH profile"));
+			if (bUseModules || Runtime.PrepareCompilerProfile(Profile, true, &Action, Trace))
 			{
 				TArray<FString> Arguments;
 				if (bUseModules)
@@ -683,6 +684,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 					Arguments.Add(TEXT("-I"));
 					Arguments.Add(ScriptRoot);
 				}
+				if (Trace) Trace->Step(TEXT("Open Worker session"));
 				const auto Worker = MakeShared<FExternal, ESPMode::ThreadSafe>();
 				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer))
 				{

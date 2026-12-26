@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "ClingRuntime.h"
+#include "ClingCompileTrace.h"
 #include "CoreGlobals.h"
 #include "Misc/MessageDialog.h"
 #include "Modules/ModuleManager.h"
@@ -236,7 +237,7 @@ void FClingRuntimeModule::InvalidatePCHProfile(FName PCHProfile)
 	}
 }
 
-bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact, FString* OutAction)
+bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNativeArtifact, FString* OutAction, FClingCompileTrace* Trace)
 {
 	FScopeLock Lock(&CompilerPreparationLock);
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
@@ -255,13 +256,18 @@ bool FClingRuntimeModule::PrepareCompilerProfile(FName PCHProfile, bool bForNati
 	TSet<FName>& Prepared = bForNativeArtifact ? PreparedArtifactPCHProfiles : PreparedPCHProfiles;
 	if (!Prepared.Contains(Profile.ProfileName) || !FPaths::FileExists(Profile.GetPCHBinaryPath(bForNativeArtifact)))
 	{
-		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName, false, bForNativeArtifact, OutAction))
+		if (Trace) Trace->Step(TEXT("Check PCH inputs"));
+		if (!Setting->TryGeneratePCHForProfile(Profile.ProfileName, false, bForNativeArtifact, OutAction, Trace))
 		{
 			return false;
 		}
 		Prepared.Add(Profile.ProfileName);
 	}
-	else if (OutAction) *OutAction = TEXT("Reused the PCH already prepared in this Editor session.");
+	else
+	{
+		if (Trace) Trace->Step(TEXT("Reuse session PCH"));
+		if (OutAction) *OutAction = TEXT("Reused the PCH already prepared in this Editor session.");
+	}
 	return true;
 }
 

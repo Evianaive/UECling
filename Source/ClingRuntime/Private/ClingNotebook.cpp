@@ -1915,16 +1915,16 @@ void UClingNotebook::ResetExecutionStateForReplay(int32 InFirstInvalidatedCell)
 	MarkPackageDirty();
 }
 
-ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::GetInterpreterAsync()
+ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::GetInterpreterAsync(FClingCompileTrace& Trace)
 {
 	if (Interpreter.IsValid())
 	{
 		co_return FClingInterpreterResult{Interpreter, {}};
 	}
-	co_return co_await StartInterpreterAsync();
+	co_return co_await StartInterpreterAsync(Trace);
 }
 
-ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterAsync()
+ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterAsync(FClingCompileTrace& Trace)
 {
 	check(IsInGameThread());
 	bIsInitializingInterpreter = true;
@@ -1936,7 +1936,7 @@ ClingCoro::TClingTask<FClingInterpreterResult> UClingNotebook::StartInterpreterA
 
 	co_await ClingCoro::MoveToBackgroundTask();
 	FClingInterpreterResult Result;
-	Result.Interpreter = FClingInterpreterSession::Create(Backend, ProfileName, Result.ErrorMessage, !bForExecutionBatch);
+	Result.Interpreter = FClingInterpreterSession::Create(Backend, ProfileName, Result.ErrorMessage, !bForExecutionBatch, TEXT("Notebook"), &Trace);
 
 	co_await ClingCoro::MoveToGameThread();
 	UClingNotebook* Notebook = WeakThis.Get();
@@ -2517,7 +2517,7 @@ ClingCoro::TClingTask<void> UClingNotebook::ProcessCellCoro(
 	FClingCompileTrace Trace(TEXT("Notebook"), WeakThis->GetPathName() + FString::Printf(TEXT("   Cell %d"), CellIndex),
 		TEXT("Prepare interpreter  >  Prepare cell  >  Compile  >  Run"));
 	Trace.Step(TEXT("Prepare interpreter"));
-	const FClingInterpreterResult InterpResult = co_await WeakThis->GetInterpreterAsync();
+	const FClingInterpreterResult InterpResult = co_await WeakThis->GetInterpreterAsync(Trace);
 	UClingNotebook* Notebook = WeakThis.Get();
 	if (!Notebook)
 	{

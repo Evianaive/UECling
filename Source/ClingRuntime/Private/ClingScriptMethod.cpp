@@ -574,7 +574,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	else
 	{
 		Trace->Step(TEXT("Prepare interpreter and Worker"));
-		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"));
+		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"), Trace);
 		if (!Session.IsValid()) return false;
 		const auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
 		if (!Compiled.bSuccess)

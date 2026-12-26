@@ -248,8 +248,8 @@ private:
 	bool DoesCellEditRequireReplay(int32 CellIndex) const;
 
 	// Async operations using Coroutines
-	ClingCoro::TClingTask<FClingInterpreterResult> GetInterpreterAsync();
-	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync();
+	ClingCoro::TClingTask<FClingInterpreterResult> GetInterpreterAsync(class FClingCompileTrace& Trace);
+	ClingCoro::TClingTask<FClingInterpreterResult> StartInterpreterAsync(class FClingCompileTrace& Trace);
 	ClingCoro::TClingTask<FClingCellCompilationResult> CompileCellAsync(FClingInterpreterSession Session, int32 CellIndex, class FClingCompileTrace& Trace);
 	void OnCellCompilationComplete(int32 CellIndex, const FClingCellCompilationResult& Result);
 

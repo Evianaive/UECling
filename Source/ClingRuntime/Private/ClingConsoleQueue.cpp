@@ -89,7 +89,7 @@ private:
 			FString Error;
 			if (!Current.IsValid() && !Call->IsCancelled())
 			{
-				Current = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, true, TEXT("Console"));
+				Current = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, true, TEXT("Console"), &Trace);
 			}
 			if (!Current.IsValid() || Call->IsCancelled())
 			{

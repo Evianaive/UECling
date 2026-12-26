@@ -40,7 +40,7 @@ void FClingMethodBuild::Launch(FString Code)
 		Log->Step(TEXT("Prepare interpreter and Worker"));
 		FString Error;
 		Job->Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker,
-			TEXT("Default"), Error, false, TEXT("Script Blueprint"));
+			TEXT("Default"), Error, false, TEXT("Script Blueprint"), Log);
 		if (!Job->Session.IsValid() || Job->Call.IsCancelled()) return Error;
 		auto Result = Job->Session.ProcessTraced(Job->Source, *Log, &Job->Call);
 		if (Result.bSuccess) return {};
