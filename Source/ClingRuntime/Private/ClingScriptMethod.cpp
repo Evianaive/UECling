@@ -1,5 +1,6 @@
 #include "ClingScriptBlueprint.h"
 #include "ClingCompileTrace.h"
+#include "ClingMethodBuild.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "ClingInterpreterSession.h"
 #include "HAL/IConsoleManager.h"
@@ -535,7 +536,7 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 }
 
 bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate,
-	FString& Error, FClingCompileTrace* Trace) const
+	FString& Error, FClingCompileTrace* Trace, FClingMethodBuild* Prepared) const
 {
 	check(IsInGameThread());
 	TUniquePtr<FClingCompileTrace> Local;
@@ -556,7 +557,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	const auto& Types = Source.Types;
 	const auto& NativeTypes = Source.NativeTypes;
 	// Data-only classes don't need a worker or a DLL.
-	if (Program.Methods.IsEmpty())
+	if (Program.Methods.IsEmpty() && !Prepared)
 	{
 		Candidate.CompilerLabel = TEXT("Data only");
 		Candidate.CompilerDetail = TEXT("No methods to compile. No external Worker, PCM or PCH needed.");
@@ -565,17 +566,25 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		if (Local) Local->Finish(TEXT("prepared"));
 		return true;
 	}
-	Trace->Step(TEXT("Prepare interpreter and Worker"));
-	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"));
-	if (!Session.IsValid()) return false;
+	FClingInterpreterSession Session;
+	if (Prepared)
+	{
+		if (!Prepared->Take(Source.Code, Session, Error)) return false;
+	}
+	else
+	{
+		Trace->Step(TEXT("Prepare interpreter and Worker"));
+		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"));
+		if (!Session.IsValid()) return false;
+		const auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
+		if (!Compiled.bSuccess)
+		{
+			Error = Compiled.Diagnostics.IsEmpty() ? TEXT("C++ compilation failed.") : Compiled.Diagnostics;
+			return false;
+		}
+	}
 	Candidate.CompilerLabel = Session.GetCompilerLabel();
 	Candidate.CompilerDetail = Session.GetCompilerDetail();
-	const auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
-	if (!Compiled.bSuccess)
-	{
-		Error = Compiled.Diagnostics.IsEmpty() ? TEXT("C++ compilation failed.") : Compiled.Diagnostics;
-		return false;
-	}
 	Trace->Step(TEXT("Check layouts and exports"));
 	// The external session keeps published DLLs mapped for the Editor lifetime.
 	using FQueryLayout = void (*)(uint32*);

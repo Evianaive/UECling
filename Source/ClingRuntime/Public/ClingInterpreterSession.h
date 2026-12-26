@@ -53,6 +53,7 @@ public:
 private:
 	friend class UClingNotebook;
 	friend class UClingScriptBlueprint;
+	friend class FClingMethodBuild;
 	friend class FClingRuntimeModule;
 	friend struct FClingConsoleQueue;
 	FClingInterpreterExecutionResult ProcessTraced(const FString& Code, class FClingCompileTrace& Trace,

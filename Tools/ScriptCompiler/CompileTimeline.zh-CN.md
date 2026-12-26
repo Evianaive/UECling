@@ -14,6 +14,8 @@
 
 面板约每 200 毫秒检查进度。编辑器主线程正在执行同步工作时，画面要等到下一帧才更新。记录未结束而编辑器已重开的任务显示为 `interrupted`，仅能确认最后一次观测到的进度。没有观测到的时间显示为横线。
 
+在 Script Blueprint 源码编辑器点击编译或按 F7，会在后台准备 Worker 并编译生成的 C++。编辑器继续处理界面事件。载入代码、检查布局、修改蓝图和发布仍由游戏线程执行。草稿、父类或生成输入发生变化时会丢弃过期结果，请重新编译当前草稿。程序直接调用的同步编译接口保持原来的返回时机。
+
 ## 公共接口与目录
 
 每个编辑器编译入口创建一个 `FClingCompileTrace`，传给下层需要报告阶段的函数。同一条记录的调用按顺序发生。使用 `Step` 表示进入一个阶段，用 `Finish` 结束。未显式结束的记录在析构时标为失败。服务通知和记录文件均不参与缓存判定或授权加载。
@@ -27,4 +29,4 @@ Saved/UECling/
 
 `events.jsonl` 为 UTF-8 逐行追加。首行 `begin` 包含版本 1、会话、任务、目标及计划。其后是 `step`、`service`、`service_end` 和 `end`。时间单位为毫秒。服务最终快照可以补回实时通知丢失的阶段。读取时跳过末尾尚未写完的行。任务记录不复制脚本正文、命令行或编译诊断。目录保留到项目清理，关闭编辑器后可单独清理历史记录。原有构建目录仍由编译服务管理。
 
-编辑器自动化测试名为 `UECling.Compile.Timeline`。服务层的任务重试及 PCM 进度测试在 `tests/test_editor_workflow.py`。
+编辑器自动化测试 `UECling.Compile.Timeline` 检查读写和选择行为，传入 `-ClingTimelineTabTest` 同时验证标签页打开和关闭。`UECling.Compile.Interactive` 配合 `-ClingScriptMethodTest` 检查跨帧编译和过期结果。服务层的任务重试及 PCM 进度测试在 `tests/test_editor_workflow.py`。

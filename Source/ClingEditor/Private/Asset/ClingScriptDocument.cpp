@@ -7,6 +7,7 @@
 #include "BlueprintEditorLibrary.h"
 #include "ClingScriptBlueprint.h"
 #include "ClingCompileTrace.h"
+#include "ClingMethodBuild.h"
 #include "Editor.h"
 #include "EditorUndoClient.h"
 #include "Misc/ITransaction.h"
@@ -661,11 +662,12 @@ bool FClingScriptDocument::PreviewWorker(const UClingScriptBlueprint& Asset, FCl
 	return Asset.GenerateMethodSource(Program, Out, Error);
 }
 
-bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
+bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Build)
 {
-	FClingCompileTrace Trace(TEXT("Script Blueprint"), Asset.GetPathName(),
-		TEXT("Parse  >  Generate  >  Worker if needed  >  K2  >  Publish"));
-	Trace.Step(TEXT("Parse and validate"));
+	TUniquePtr<FClingMethodBuild> Local;
+	if (!Build) Local = MakeUnique<FClingMethodBuild>(Asset.GetPathName());
+	auto& Trace = Build ? Build->Trace : Local->Trace;
+	Trace.Step(Build && Build->HasStarted() ? TEXT("Revalidate inputs") : TEXT("Parse and validate"));
 	if (!Asset.CanCompileMethods(Error)) return false;
 	FClingScriptDocument Doc;
 	if (!Asset.bNativeMethod || !Parse(Asset, Read(Asset), Doc, Error)) return false;
@@ -680,8 +682,16 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error)
 	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error, &bChangesGraphs)) return false;
 
 	// No graph, GUID, CDO or entry changes if C++ compilation/linking fails.
+	if (Build && !Build->HasStarted() && !Program.Methods.IsEmpty())
+	{
+		Trace.Step(TEXT("Generate Worker source"));
+		FClingMethodSource Source;
+		if (!Asset.GenerateMethodSource(Program, Source, Error)) return false;
+		Build->Launch(MoveTemp(Source.Code));
+		return true;
+	}
 	FClingMethodBinding Candidate;
-	if (!Asset.PrepareMethods(Program, Candidate, Error, &Trace)) return false;
+	if (!Asset.PrepareMethods(Program, Candidate, Error, &Trace, Build && Build->HasStarted() ? Build : nullptr)) return false;
 	Trace.Step(TEXT("Apply class and fields"));
 
 	const bool bWasAbstract = Asset.bGenerateAbstractClass;

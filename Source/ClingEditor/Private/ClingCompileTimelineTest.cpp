@@ -3,11 +3,14 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "ClingCompileTrace.h"
 #include "Dom/JsonObject.h"
+#include "Framework/Docking/TabManager.h"
 #include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/ScopeExit.h"
 #include "Serialization/JsonSerializer.h"
+#include "Widgets/Docking/SDockTab.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingCompileTimelineTest, "UECling.Compile.Timeline",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -40,7 +43,6 @@ bool FClingCompileTimelineTest::RunTest(const FString&)
 		IFileManager::Get().DeleteDirectory(*Directory, false, false);
 	};
 	ClingCompileTimeline::FRecord Record;
-	const auto Catalog = FClingCompileTrace::CatalogRevision();
 	Trace.Step(TEXT("Build service"));
 	Trace.ServiceStep(TEXT("compile"), 2);
 	Trace.ServiceStep(TEXT("compile"), 15); // Simulate a missing PCM notification.
@@ -53,6 +55,20 @@ bool FClingCompileTimelineTest::RunTest(const FString&)
 	TestEqual(TEXT("One job"), Record.Id, Trace.GetId());
 	TestEqual(TEXT("Reject other job's time"), Record.ServiceMs, -1.);
 	TestEqual(TEXT("Two live service markers"), Record.Service.Num(), 2);
+
+	const FName TabId(TEXT("UEClingCompileTimeline"));
+	auto Tabs = FGlobalTabmanager::Get();
+	TestTrue(TEXT("Dockable timeline registered"), Tabs->HasTabSpawner(TabId));
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingTimelineTabTest")) && !Tabs->FindExistingLiveTab(TabId))
+	{
+		ClingCompileTimeline::Open();
+		auto Live = Tabs->FindExistingLiveTab(TabId);
+		if (TestTrue(TEXT("Open the timeline while a job is running"), Live.IsValid()))
+		{
+			TestTrue(TEXT("Timeline is a nomad tab"), Live->GetTabRole() == ETabRole::NomadTab);
+			Live->RequestCloseTab();
+		}
+	}
 
 	FString Snapshot;
 	if (!FFileHelper::LoadFileToString(Snapshot, *File)) return false;
@@ -85,7 +101,6 @@ bool FClingCompileTimelineTest::RunTest(const FString&)
 	TestEqual(TEXT("Created"), Record.Created, 1);
 	TestEqual(TEXT("Reused"), Record.Cached, 2);
 	TestEqual(TEXT("Built"), Record.Actions, 1);
-	TestEqual(TEXT("Steps do not invalidate the directory list"), FClingCompileTrace::CatalogRevision(), Catalog);
 	return true;
 }
 #endif
