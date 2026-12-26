@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 9,
-	"VersionName": "Script Assets Preview 2026.12.25",
+	"Version": 10,
+	"VersionName": "Script Assets Preview 2026.12.26 RC1",
 	"FriendlyName": "UECling",
 	"Description": "Edit C++ file scripts, script assets and Notebook cells in Unreal Editor. This preview targets UE 5.9 on Win64.",
 	"Category": "Other",

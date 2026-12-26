@@ -23,9 +23,11 @@
 
 ## 下载和安装
 
-**当前源码比 12 月 25 日预览包多了哪些功能？** 脚本蓝图的三层源码视图、父脚本函数覆写和命令行补全需要使用更新后的 UECling。旧版 UECppEditor 仍可用于编辑。要在命令行启用语义补全，请同时使用提供 `UECppEditor.LanguageService.v1` 的版本并配置语言服务。
+**2026.12.26 RC1** 支持内嵌脚本蓝图继承、父脚本函数覆写、三层源码视图和 Cling 命令行补全。组合包提供 UECppEditor 0.3.2-rc.1 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
 
-[UE 5.9 Win64 预览版 2026.12.25](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261225) 提供两种完整安装包，任选一种即可。两者都需要在本机编译项目的 Editor 目标。
+在 [GitHub Releases](https://github.com/Evianaive/UECling/releases) 下载时，请核对版本。UE 5.9 Win64 的两种完整安装包任选一种即可，都需要在本机编译项目的 Editor 目标。
+
+从 12 月 25 日版本升级前，先保存脚本并备份项目。本版方法调用接口升至 V3。保留脚本源文件和资产，使用配套的文件 Worker 和驱动，让编辑器从资产中保存的源码重新生成方法模块。避免混用不同版本的插件、工具或已编译的方法 DLL。
 
 | 文件 | 解压位置 | 用途 |
 | --- | --- | --- |
@@ -126,6 +128,7 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | 仅 UECling 或加 `-UEClingBasicEditor` | 内置编辑器 | 内置编辑器 |
 | UECppEditor 0.2.0，仅提供 `Hosted.v1` | SCppEditor | 内置编辑器 |
 | [UECppEditor 0.3.1-dev](https://github.com/Evianaive/UECppEditor/tree/experiment/uecling-code-view)，提供 `Hosted.v1` 和 `Fragment.v1` | SCppEditor | SCppEditor |
+| UECppEditor 0.3.2-rc.1，另提供命令栏使用的 `LanguageService.v1` | SCppEditor | SCppEditor |
 
 增强编辑器里的补全交互由 UECppEditor 提供。已经装了 0.3.0-dev 的工程也要更新该插件才能获得新版参数提示和按键行为。只装 UECling 也可以使用内置的光标旁提示。
 
@@ -161,6 +164,7 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | Reuse PCM Debug Types | 开 | 开启 Fast Script Debug Info 时，在兼容的编译环境里共享已核验的 CodeView 类型记录。 |
 | Reuse PCM Math Methods (Experimental) | 关 | 仅尝试复用三个已比对机器码与重定位的 UE 数学方法。首次建立验证数据有开销。 |
 | Reload Script Functions (Experimental) | 关 | 为可替换的函数保留稳定入口。调用时有额外分派与读者计数开销。 |
+| Reload Script Struct Methods Only (Experimental) | 关 | 仅为已核验的 Script Struct 独立方法保留稳定入口。试用时保持上一项关闭。 |
 | Prewarm Script Definitions (Experimental) | 关 | 编辑间隙为一个 CPP 预热已解析的定义。源文件前缀和依赖都一致时才复用。 |
 
 再次打开项目时，若能恢复最近一次有效脚本，已有资产可以先使用该版本。后台会核对当前源码和构建输入。启用常驻 UHT 时，服务可以在这段时间内准备并比对本次会话的反射环境。更换工具或引擎后可能需要等到编译完成，才能加载硬引用脚本类型的地图。
