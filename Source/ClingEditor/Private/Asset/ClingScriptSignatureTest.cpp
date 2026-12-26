@@ -1716,6 +1716,113 @@ bool FClingScriptParentTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptOverrideTest, "UECling.ScriptBlueprint.Override",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptOverrideTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	FString Error;
+	auto Build = [&](UClingScriptBlueprint& BP, const FString& Source)
+	{
+		FClingScriptDocument::SetDraft(BP, Source);
+		if (FClingScriptDocument::Compile(BP, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	auto Derive = [](UClass* Parent, const TCHAR* Name)
+	{
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Factory->ParentClass = Parent;
+		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
+			RF_Transient | RF_Transactional, nullptr, GWarn));
+	};
+	TStrongObjectPtr<UClingScriptBlueprint> Base(Create(true)), Caller(Create());
+	if (!Base || !Caller) return false;
+	FAssetRegistryModule::AssetCreated(Base.Get());
+	ON_SCOPE_EXIT
+	{
+		FAssetRegistryModule::AssetDeleted(Base.Get());
+		Base->ClearFlags(RF_Public | RF_Standalone);
+		Base->GetPackage()->SetDirtyFlag(false);
+	};
+	if (!Build(*Base, Base->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Visits = 0;\n"
+		"UFUNCTION(BlueprintCallable)\nint32 Score(int32 Value = 3) { ++Visits; return Value + 1; }\n"
+		"UFUNCTION(BlueprintCallable)\nint32 FromBase() { return Score(); }\n"
+		"UFUNCTION(BlueprintCallable)\nvoid Label(UPARAM(ref) int32& Count, FString& Output) { ++Count; Output = TEXT(\"A\"); }\n"
+		"UFUNCTION(BlueprintCallable)\nFString CallLabel() { int32 N = 2; FString Out; Label(N, Out); return Out + FString::FromInt(N); }\n"
+		"UFUNCTION(BlueprintPure)\nint32 ReadVisits() const { return Visits; }\n};")))) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Child(Derive(Base->GeneratedClass, TEXT("BP_Scorer")));
+	if (!Child) return false;
+	FClingMethodInterface Interface;
+	FClingScriptDocument Empty;
+	if (!FClingScriptDocument::ParentInterface(Child->ParentClass, Interface, Error) ||
+		!FClingScriptDocument::Parse(*Child, Child->MethodDocument, Empty, Error)) { AddError(Error); return false; }
+	auto* Override = Interface.Methods.FindByPredicate([](const auto& M) { return M.Name == TEXT("Score"); });
+	if (!TestNotNull(TEXT("Score in parent interface"), Override)) return false;
+	Override->bOverride = true;
+	const FString Draft = Empty.WriteMethod(nullptr, *Override);
+	if (!TestTrue(TEXT("Override menu uses inherited defaults and explicit Super"),
+		Draft.Contains(TEXT("int32 Score(int32 Value) override")) && Draft.Contains(TEXT("return Super::Score(Value);")))) return false;
+	const FString Text = Draft.Replace(TEXT("Super::Score(Value);"), TEXT("Super::Score(Value) + 10;")).Replace(TEXT("};"), TEXT(
+		"void Label(UPARAM(ref) int32& Count, FString& Output) override { Super::Label(Count, Output); Output += TEXT(\"B\"); }\n"
+		"int32 ReadVisits() const override { return Super::ReadVisits() + 100; }\n};"));
+	if (!Build(*Child, Text)) return false;
+	UFunction* ParentFn = Base->GeneratedClass->FindFunctionByName(TEXT("Score"));
+	UFunction* ChildFn = Child->GeneratedClass->FindFunctionByName(TEXT("Score"));
+	if (!TestTrue(TEXT("Separate K2 override with a parent"), ChildFn && ParentFn &&
+		ChildFn->GetSuperFunction() == ParentFn && ChildFn->GetOuterUClass() == Child->GeneratedClass)) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Leaf(Derive(Child->GeneratedClass, TEXT("BP_ScoreLeaf")));
+	if (!Leaf || !Build(*Leaf, Leaf->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UFUNCTION(BlueprintCallable)\nint32 FromLeaf() { return Score(); }\n};")))) return false;
+	const FString Import = TEXT("#include \"ScriptBlueprint") + Base->GetPackage()->GetName() + TEXT(".h\"\n");
+	const FString Third = TEXT("UFUNCTION(BlueprintCallable)\nint32 ThroughBase(A") + Base->GetName() +
+		TEXT("* Target) { return Target->Score(3); }\n};");
+	if (!Build(*Caller, Import + Caller->MethodDocument.Replace(TEXT("};"), *Third))) return false;
+	AActor* Receiver = Spawn(*Leaf);
+	AActor* ThirdParty = Spawn(*Caller);
+	ON_SCOPE_EXIT
+	{
+		if (IsValid(Receiver)) Receiver->Destroy();
+		if (IsValid(ThirdParty)) ThirdParty->Destroy();
+	};
+	if (!Receiver || !ThirdParty) return false;
+	auto Call = [&](const TCHAR* Name, int32 Expected, bool bExternal = false)
+	{
+		FCall Frame(bExternal ? ThirdParty : Receiver, Name);
+		if (!TestNotNull(Name, Frame.Function)) return false;
+		if (bExternal) Frame.Ref<TObjectPtr<AActor>>(TEXT("Target")) = Receiver;
+		if (Frame.Function == ChildFn) Frame.Ref<int32>(TEXT("Value")) = 3;
+		Frame.Run();
+		return TestEqual(Name, Frame.Ref<int32>(), Expected);
+	};
+	if (!Call(TEXT("Score"), 14) || !Call(TEXT("FromBase"), 14) || !Call(TEXT("FromLeaf"), 14) ||
+		!Call(TEXT("ThroughBase"), 14, true) || !Call(TEXT("ReadVisits"), 104)) return false;
+	{
+		FCall Label(Receiver, TEXT("CallLabel"));
+		if (!TestNotNull(TEXT("CallLabel"), Label.Function)) return false;
+		Label.Run();
+		if (!TestEqual(TEXT("In/out parameter and non-trivial output survive nested dispatch"),
+			Label.Ref<FString>(), FString(TEXT("AB3")))) return false;
+	}
+	const FGuid Revision = Caller->MethodRevision;
+	if (!Build(*Child, Text.Replace(TEXT("Super::Score(Value) + 10"), TEXT("Value + 20"))) ||
+		!Call(TEXT("ThroughBase"), 23, true) || !Call(TEXT("ReadVisits"), 104) ||
+		!TestTrue(TEXT("No caller rebuild"), Revision == Caller->MethodRevision)) return false;
+	for (const FString& Invalid : {Text.Replace(TEXT("int32 Value"), TEXT("float Value")),
+		Text.Replace(TEXT(") override"), TEXT(")")), Text.Replace(TEXT("Score("), TEXT("Missing("))})
+	{
+		FClingScriptDocument::SetDraft(*Child, Invalid);
+		if (!TestTrue(TEXT("Invalid override preserves the published method"),
+			!FClingScriptDocument::Compile(*Child, Error) && !Error.IsEmpty() && Call(TEXT("ThroughBase"), 23, true))) return false;
+		FClingScriptDocument::DiscardDraft(*Child);
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptDerivedTest, "UECling.ScriptBlueprint.ScriptParent",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

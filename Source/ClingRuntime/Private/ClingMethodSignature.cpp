@@ -146,41 +146,57 @@ FString FClingMethodInterface::Header(bool bForEditor, EView View) const
 			// C++ return type need not be movable.
 			Code += TEXT("    template<class ClingReturnType = ") + M.Type + TEXT(">\n");
 		}
-		Code += TEXT("    ") + M.Declaration(true);
+		Code += FString(bForEditor && !M.IsCppOnly() ? TEXT("    virtual ") : TEXT("    ")) + M.Declaration(true);
 		if (bBase && M.bPure && !M.bConst) Code += TEXT(" const");
 		if (bForEditor)
 		{
 			Code += TEXT(";\n");
+			if (!M.IsCppOnly())
+			{
+				auto Impl = M;
+				Impl.Name += TEXT("_Implementation");
+				for (auto& Param : Impl.Parameters) Param.Default.Reset();
+				Code += TEXT("    virtual ") + Impl.Declaration(true) + TEXT(";\n");
+			}
 			continue;
 		}
-		Code += TEXT(" {\n");
-		if (bNativeResult)
-		{
-			Code += TEXT("        static_assert(std::is_same_v<ClingReturnType, ") + M.Type +
-				TEXT("> && std::is_move_constructible_v<ClingReturnType> && std::is_destructible_v<ClingReturnType>, ")
-				TEXT("\"A cross-script C++ result must support construction from an rvalue and destruction. Use an output reference for this type.\");\n");
-		}
-		FString Args;
-		for (const auto& Param : M.Parameters)
-		{
-			if (!Args.IsEmpty()) Args += TEXT(", ");
-			// A view belongs to one compiled module. Rebind its UObject in the
-			// callee, even when it is this method's original caller.
-			if (!Param.ScriptPath.IsEmpty()) Args += TEXT("::ClingPeerObject(") + Param.Name + TEXT(")");
-			else Args += TEXT("const_cast<void*>(static_cast<const void*>(__builtin_addressof(") + Param.Name + TEXT(")))");
-		}
-		if (!Args.IsEmpty()) Code += TEXT("        void* ClingArguments[] = {") + Args + TEXT("};\n");
-		// The caller owns storage. The callee constructs the real return value once.
-		if (bNativeResult) Code += TEXT("        ::TClingPeerResult<ClingReturnType> ClingResult;\n");
-		else if (M.HasReturn()) Code += TEXT("        ") + M.Type + TEXT(" ClingResult{};\n");
-		const TCHAR* Out = bNativeResult ? TEXT("&ClingResult.Slot") :
-			(M.HasReturn() ? TEXT("__builtin_addressof(ClingResult)") : TEXT("nullptr"));
-		Code += FString::Printf(TEXT("        this->ClingTarget->Dispatch(this->ClingTarget->Context, %d, %s, %s);\n"),
-			I, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
-		if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
-		else if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");
-		Code += TEXT("    }\n");
+		Code += M.ForwardingBody(I, TEXT("ClingTarget"));
 	}
 	return Code + TEXT("};\n");
+}
+
+FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver) const
+{
+	const auto& M = *this;
+	const bool bNativeResult = IsCppOnly() && HasReturn();
+	FString Code;
+	Code += TEXT(" {\n");
+	if (bNativeResult)
+	{
+		Code += TEXT("        static_assert(std::is_same_v<ClingReturnType, ") + M.Type +
+			TEXT("> && std::is_move_constructible_v<ClingReturnType> && std::is_destructible_v<ClingReturnType>, ")
+			TEXT("\"A cross-script C++ result must support construction from an rvalue and destruction. Use an output reference for this type.\");\n");
+	}
+	FString Args;
+	for (const auto& Param : M.Parameters)
+	{
+		if (!Args.IsEmpty()) Args += TEXT(", ");
+		// A view belongs to one compiled module. Rebind its UObject in the
+		// callee, even when it is this method's original caller.
+		if (!Param.ScriptPath.IsEmpty()) Args += TEXT("::ClingPeerObject(") + Param.Name + TEXT(")");
+		else Args += TEXT("const_cast<void*>(static_cast<const void*>(__builtin_addressof(") + Param.Name + TEXT(")))");
+	}
+	if (!Args.IsEmpty()) Code += TEXT("        void* ClingArguments[] = {") + Args + TEXT("};\n");
+	// The caller owns storage. The callee constructs the real return value once.
+	if (bNativeResult) Code += TEXT("        ::TClingPeerResult<ClingReturnType> ClingResult;\n");
+	else if (M.HasReturn()) Code += TEXT("        ") + M.Type + TEXT(" ClingResult{};\n");
+	const TCHAR* Out = bNativeResult ? TEXT("&ClingResult.Slot") :
+		(M.HasReturn() ? TEXT("__builtin_addressof(ClingResult)") : TEXT("nullptr"));
+	Code += FString::Printf(TEXT("        this->%s->Dispatch(this->%s->Context, %d, %s, %s);\n"),
+		Receiver, Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
+	if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
+	else if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");
+	Code += TEXT("    }\n");
+	return Code;
 }
 #endif

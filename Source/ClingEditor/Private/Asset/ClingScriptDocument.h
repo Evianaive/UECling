@@ -5,6 +5,7 @@
 
 class UClingScriptBlueprint;
 struct FBPVariableDescription;
+struct FClingMethodSource;
 
 /**
  * The text is authoritative. A member is a range into that exact text, not a
@@ -59,6 +60,7 @@ struct FClingScriptDocument
 
 	static FString EmptyClass(const UClingScriptBlueprint& Asset);
 	static FString BaseName(const UClass* Parent);
+	static bool CanOverride(const UClass* Parent, FName Name);
 	static bool ParentInterface(const UClass* Parent, FClingMethodInterface& Out, FString& Error);
 	static FString EditorParent(const UClass* Parent);
 	static FString Read(const UClingScriptBlueprint& Asset);
@@ -66,6 +68,7 @@ struct FClingScriptDocument
 	static void DiscardDraft(UClingScriptBlueprint& Asset);
 	static bool Parse(const UClingScriptBlueprint& Asset, const FString& Text, FClingScriptDocument& Out, FString& Error);
 	static bool Compile(UClingScriptBlueprint& Asset, FString& Error);
+	bool PreviewWorker(const UClingScriptBlueprint& Asset, FClingMethodSource& Out, FString& Error) const;
 	static FString DescribeAccepted(const UClingScriptBlueprint& Asset);
 	static bool Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error);
 	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error);

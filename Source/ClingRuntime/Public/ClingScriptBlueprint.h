@@ -52,6 +52,7 @@ private:
 		FInvoke Invoke = nullptr;
 	};
 	TMap<FName, FEntry> Entries;
+	TArray<FName> DispatchNames;
 
 public:
 	// Size and alignment from the actual C++ compiler for every transmitted type.
@@ -117,6 +118,7 @@ public:
 	// A Worker result must not replace code or property storage still borrowed by an active native call.
 	static bool CanCompileMethods(FString& Error);
 	bool CompileMethod(FString& Error);
+	bool GenerateMethodSource(const FClingMethodProgram& Program, FClingMethodSource& Output, FString& Error) const;
 	bool PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const;
 	bool PublishMethods(FClingMethodBinding&& Candidate, FString& Error);
 	bool InvokeMethod(UObject* Instance, int32 Value, int32& Result) const;
@@ -143,8 +145,8 @@ private:
 	};
 	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
 		TArray<void*>& Fields, TArray<FResolvedMethod>& Functions, FString& Error) const;
-	static bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
-		void** Fields, void** Inputs, void* Result, FString& Error);
+	bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
+		void** Fields, void** Inputs, void* Result, FString& Error) const;
 	bool InvokeMethodFrame(UObject* Instance, UFunction* Function, TConstArrayView<FProperty*> Properties,
 		TArrayView<void*> Values, FString& Error) const;
 

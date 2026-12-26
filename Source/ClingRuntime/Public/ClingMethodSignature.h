@@ -4,6 +4,15 @@
 
 #if WITH_EDITOR
 
+/** Exact source for Session.Process. Offsets point into Code, never into a DLL. */
+struct FClingMethodSource
+{
+	FString Code;
+	TArray<FString> Types, NativeTypes;
+	TMap<FString, int32> BodyOffsets;
+	TArray<FName> DispatchNames;
+};
+
 // The same declaration is consumed by the document editor, K2 graph builder,
 // Worker and call site. Type names here are canonical C++ spellings.
 enum class EClingParameterMode : uint8
@@ -45,6 +54,7 @@ struct CLINGRUNTIME_API FClingMethodSignature
 	TArray<FClingMethodParameter> Parameters;
 	bool bConst = false;
 	bool bPure = false;
+	bool bOverride = false;
 	FString Category;
 	TArray<FClingFunctionMeta> Metadata;
 	bool bCallInEditor = false;
@@ -63,6 +73,7 @@ struct CLINGRUNTIME_API FClingMethodSignature
 
 	bool HasReturn() const { return Type != TEXT("void"); }
 	bool IsLegacy() const;
+	FString ForwardingBody(int32 Slot, const TCHAR* Receiver) const;
 	FString Declaration(bool bNative = false, bool bIncludeMetadata = true) const;
 	static FClingMethodSignature Legacy(const FString& Name);
 };
