@@ -81,7 +81,7 @@ private:
 	FReply ToggleBrowser();
 	FReply FixIncludes();
 	FReply HandleAssistKey(const FKeyEvent& Event);
-	bool HasCliceCompletion() const;
+	bool HasLanguageCompletion() const;
 	bool ShowAssistPanel() const;
 	void UseSuggestion(FSuggestion Item);
 	void RefreshSuggestions();
@@ -109,7 +109,7 @@ private:
 	bool bManualPick = false;
 	bool bAssistQueued = false;
 	bool bDismissQueuedPopup = false;
-	bool bHadClice = false;
+	bool bHadLanguageService = false;
 	bool bAutoInclude = true;
 	void UpdateSearch(const FText& Text);
 	void JumpTo(int32 LineIndex, int32 Column);

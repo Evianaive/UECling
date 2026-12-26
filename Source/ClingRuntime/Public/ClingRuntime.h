@@ -38,6 +38,9 @@ public:
 	void QueueConsoleInput(FString Source);
 	bool IsConsoleBusy() const;
 	void RestartConsoleInterpreter();
+	/** Game thread only. A successful console command, or an empty string on session reset. */
+	DECLARE_MULTICAST_DELEGATE_OneParam(FConsoleCommitted, const FString&);
+	FConsoleCommitted OnConsoleCommitted;
 	FString DiagnoseCppSource(const FString& Source);
 	int64 CompileCppNode(const FString& Source, const FString& LambdaName, FString& OutError);
 

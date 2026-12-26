@@ -68,7 +68,7 @@ void SClingScriptViews::DiscoverIncludes(const FString& Previous, const FString&
 		if (View == EView::Members)
 		{
 			// The body widget cannot show or edit includes. Let the same document
-			// change carry the new prefix to clice before it handles completion.
+			// change carry the new prefix to the language service before it handles completion.
 			if (const auto Editor = ActiveEditor(); Editor && Editor->GetHosted())
 			{
 				FString Before, After;
@@ -128,16 +128,16 @@ FReply SClingScriptViews::FixIncludes()
 	return FReply::Handled();
 }
 
-bool SClingScriptViews::HasCliceCompletion() const
+bool SClingScriptViews::HasLanguageCompletion() const
 {
 	const auto Editor = ActiveEditor();
-	return Editor && Editor->HasCliceCompletion();
+	return Editor && Editor->HasLanguageCompletion();
 }
 
 bool SClingScriptViews::ShowAssistPanel() const
 {
 	if (bBrowser) return true;
-	return !Suggestions.IsEmpty() && !HasCliceCompletion();
+	return !Suggestions.IsEmpty() && !HasLanguageCompletion();
 }
 
 void SClingScriptViews::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
@@ -147,9 +147,9 @@ void SClingScriptViews::Tick(const FGeometry& Geometry, double CurrentTime, floa
 	// The service can connect or fail while the caret is stationary. Watch the
 	// current fragment, never a process-wide "plugin installed" flag.
 	const auto Editor = ActiveEditor();
-	const bool bReady = Editor && Editor->HasCliceCompletion();
-	const bool bLost = bHadClice && !bReady;
-	bHadClice = bReady;
+	const bool bReady = Editor && Editor->HasLanguageCompletion();
+	const bool bLost = bHadLanguageService && !bReady;
+	bHadLanguageService = bReady;
 	if (bBrowser)
 	{
 		if (Editor && Editor->GetTextWidget()->HasKeyboardFocus()) DismissSuggestions();
@@ -179,7 +179,7 @@ void SClingScriptViews::QueueAssistance()
 		SyncEditorIncludes();
 		const auto Editor = ActiveEditor();
 		if (bBrowser || (!bDismissQueuedPopup && Editor && Editor->GetTextWidget()->HasKeyboardFocus() &&
-			Editor->GetTextWidget()->GetSelectedText().IsEmpty() && !Editor->HasCliceCompletion())) RefreshSuggestions();
+			Editor->GetTextWidget()->GetSelectedText().IsEmpty() && !Editor->HasLanguageCompletion())) RefreshSuggestions();
 		else DismissSuggestions();
 		return false;
 	}));
@@ -197,7 +197,7 @@ void SClingScriptViews::DismissSuggestions()
 void SClingScriptViews::ResetAssistance()
 {
 	DismissSuggestions();
-	bHadClice = false;
+	bHadLanguageService = false;
 	AssistedIncludes.Reset();
 	PreviousFormBody.Reset();
 	AssistNotice.Reset();
@@ -226,7 +226,7 @@ void SClingScriptViews::RefreshSuggestions()
 	const auto Editor = ActiveEditor();
 	// Manual project search can see persisted assets that a C++ document has
 	// never included. It owns the search field, not completion in the document.
-	if (!bBrowser && Editor && Editor->HasCliceCompletion()) { DismissSuggestions(); return; }
+	if (!bBrowser && Editor && Editor->HasLanguageCompletion()) { DismissSuggestions(); return; }
 	const bool bSource = Editor && (!MethodForm || MethodForm->IsEditingBody());
 	if (!bSource && !bBrowser) { DismissSuggestions(); return; }
 	Catalog.Refresh(*Asset);
@@ -278,7 +278,7 @@ void SClingScriptViews::RefreshSuggestions()
 void SClingScriptViews::UseSuggestion(FSuggestion Item)
 {
 	// A click can arrive after the language service connected but before Tick.
-	if (!bBrowser && HasCliceCompletion()) { DismissSuggestions(); return; }
+	if (!bBrowser && HasLanguageCompletion()) { DismissSuggestions(); return; }
 	const auto Editor = ActiveEditor();
 	if (!Item || !CanEdit() || !Editor || Item->Insert.IsEmpty() || Editor != SuggestedEditor.Pin() ||
 		(MethodForm && !MethodForm->IsEditingBody()) || !Suggestions.Contains(Item)) return;
@@ -317,8 +317,8 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 	const bool bComplete = Key == EKeys::SpaceBar && Event.IsControlDown() && !Event.IsAltDown();
 	if (bComplete && Event.IsShiftDown()) return ToggleBrowser();
 	if (bBrowser && bFocus) DismissSuggestions();
-	// Never submit a second request, even when clice has no candidates.
-	if (!bBrowser && Editor && Editor->HasCliceCompletion())
+	// Never submit a second request, even when the language service has no candidates.
+	if (!bBrowser && Editor && Editor->HasLanguageCompletion())
 	{
 		if (!Suggestions.IsEmpty() || bManualPick) DismissSuggestions();
 		return FReply::Unhandled();
@@ -375,7 +375,7 @@ FReply SClingScriptViews::HandleAssistKey(const FKeyEvent& Event)
 FMargin SClingScriptViews::GetSuggestionPlacement() const
 {
 	const auto Editor = SuggestedEditor.Pin();
-	if (!Editor || bBrowser || Suggestions.IsEmpty() || Editor->HasCliceCompletion() || !EditorOverlay) return {};
+	if (!Editor || bBrowser || Suggestions.IsEmpty() || Editor->HasLanguageCompletion() || !EditorOverlay) return {};
 	const auto Text = Editor->GetTextWidget();
 	if (!Text || !Text->HasKeyboardFocus() || AssistLocation != Text->GetCursorLocation()) return {};
 	const bool bHint = Suggestions[0]->bInsideCall;

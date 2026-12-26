@@ -35,7 +35,7 @@ public:
 	UPROPERTY(EditAnywhere, Config)
 	FSyntaxTextStyle SyntaxTextStyle;
 
-	/** Preview and add unique public headers in the Output Log's Cling input. */
+	/** Add headers when accepting a completion or submitting a command in the Cling console. */
 	UPROPERTY(EditAnywhere, Config, Category="Console")
 	bool bConsoleAutoInclude = true;
 };

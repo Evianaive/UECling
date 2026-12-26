@@ -9,7 +9,8 @@
 // previous cell's committed generation, even if the user pastes several lines.
 struct FClingConsoleQueue : TSharedFromThis<FClingConsoleQueue>
 {
-	explicit FClingConsoleQueue(FClingInterpreterSession& InSession) : Session(InSession) {}
+	explicit FClingConsoleQueue(FClingRuntimeModule& Runtime, FClingInterpreterSession& InSession)
+		: Committed(Runtime.OnConsoleCommitted), Session(InSession) {}
 
 	void Submit(FString Source)
 	{
@@ -61,6 +62,10 @@ private:
 				{
 					UE_LOG(LogTemp, Error, TEXT("%s"), *Response.Result.Diagnostics);
 				}
+				else if (!Response.Source.IsEmpty())
+				{
+					Committed.Broadcast(Response.Source);
+				}
 				if (!Response.Result.Output.IsEmpty())
 				{
 					UE_LOG(LogTemp, Log, TEXT("%s"), *Response.Result.Output);
@@ -82,9 +87,9 @@ private:
 			{
 				Current = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, true, TEXT("Console"));
 			}
-			if (!Current.IsValid() || Call->IsCancelled()) return {{}, {false, {}, MoveTemp(Error)}};
+			if (!Current.IsValid() || Call->IsCancelled()) return {{}, {false, {}, MoveTemp(Error)}, {}};
 			auto Result = Current.ProcessQueued(Code, *Call);
-			return {MoveTemp(Current), MoveTemp(Result)};
+			return {MoveTemp(Current), MoveTemp(Result), MoveTemp(Code)};
 		});
 		Commands.RemoveAt(0, 1, EAllowShrinking::No);
 		return true;
@@ -94,7 +99,9 @@ private:
 	{
 		FClingInterpreterSession Session;
 		FClingInterpreterExecutionResult Result;
+		FString Source;
 	};
+	FClingRuntimeModule::FConsoleCommitted& Committed;
 	FClingInterpreterSession& Session;
 	FTSTicker::FDelegateHandle Ticker;
 	TArray<FString> Commands;
@@ -106,7 +113,7 @@ void FClingRuntimeModule::QueueConsoleInput(FString Source)
 {
 	check(IsInGameThread());
 	if (IsEngineExitRequested() || Source.IsEmpty()) return;
-	if (!ConsoleQueue) ConsoleQueue = MakeShared<FClingConsoleQueue>(ConsoleInterpreter);
+	if (!ConsoleQueue) ConsoleQueue = MakeShared<FClingConsoleQueue>(*this, ConsoleInterpreter);
 	ConsoleQueue->Submit(MoveTemp(Source));
 }
 
@@ -119,6 +126,7 @@ void FClingRuntimeModule::RestartConsoleInterpreter()
 {
 	if (ConsoleQueue) ConsoleQueue->Cancel();
 	ConsoleInterpreter = {};
+	OnConsoleCommitted.Broadcast(FString());
 }
 
 void FClingRuntimeModule::StopConsole()

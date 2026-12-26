@@ -213,8 +213,8 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 						const auto Editor = ActiveEditor();
 						if (!Editor) return FText::GetEmpty();
 						return FText::Format(LOCTEXT("CompletionSource", "{0}\n{1}\nCtrl+Shift+Space opens the project Script API browser."),
-							Editor->GetProviderDetail(), Editor->HasCliceCompletion()
-							? LOCTEXT("CliceSource", "Completion and Ctrl+Space use clice.")
+							Editor->GetProviderDetail(), Editor->HasLanguageCompletion()
+							? LOCTEXT("LanguageSource", "Completion and Ctrl+Space use the language service.")
 							: LOCTEXT("BuiltInSource", "Completion and Ctrl+Space use the built-in script index."));
 					})
 				]
@@ -357,7 +357,7 @@ FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Ev
 	const FReply Assistance = Level == ELevel::Source ? HandleAssistKey(Event) : FReply::Unhandled();
 	if (Assistance.IsEventHandled()) return Assistance;
 	// Escape must first reach the completion popup inside the body editor.
-	if (MethodForm && Event.GetKey() == EKeys::Escape && !HasCliceCompletion()) return CancelSignature();
+	if (MethodForm && Event.GetKey() == EKeys::Escape && !HasLanguageCompletion()) return CancelSignature();
 	if (Event.GetKey() == EKeys::F7 && CanEdit()) return Compile();
 	if (Event.GetKey() == EKeys::Delete && !Event.IsRepeat() && Tree && Tree->HasFocusedDescendants() &&
 		!Tree->GetFilterTextBox()->HasKeyboardFocus() && !Tree->GetFilterTextBox()->HasFocusedDescendants() && HasSelectedMethod())

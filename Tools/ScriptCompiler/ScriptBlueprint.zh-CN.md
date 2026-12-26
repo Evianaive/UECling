@@ -151,7 +151,7 @@ public:
 
 | 底栏 | 输入时的候选和 Ctrl+Space |
 | --- | --- |
-| **UECppEditor + clice** | 仅请求 clice 的 C++ 语义补全。能看到哪些函数取决于当前文档的声明和头文件。即使没有候选，也不会弹出第二套列表。 |
+| **UECppEditor + language service** | 仅请求 UECppEditor 提供的 C++ 语义补全。能看到哪些函数取决于当前文档的声明和头文件。即使没有候选，也不会弹出第二套列表。 |
 | **UECppEditor** | 编辑控件已加载，当前文档的 clice 还未就绪或已断开。此时使用 UECling 内置提示。 |
 | **Basic editor** | 没有可用的增强控件或已指定内置编辑器，使用 UECling 内置提示。 |
 
@@ -237,7 +237,7 @@ double Scale(double Base, float Multiplier = 1.5f) const
 | 读数 | 含义 |
 | --- | --- |
 | Basic editor | 内置编辑区。鼠标悬停可区分未启用、强制基础模式、仅支持文件和接口冲突。 |
-| UECppEditor | 当前编辑区已由插件接管。clice 就绪后显示 **UECppEditor + clice**。0.2 仅支持共享文件编辑，资产内的函数体、签名表单正文和整类源码需要提供 Fragment.v1 的版本。 |
+| UECppEditor | 当前编辑区已由插件接管。clice 就绪后显示 **UECppEditor + language service**。0.2 仅支持共享文件编辑，资产内的函数体、签名表单正文和整类源码需要提供 Fragment.v1 的版本。 |
 | PCM × N | 使用当前文件脚本发布的兼容环境，N 是这套环境可用的 PCM 数量。单个方法不一定导入了全部 N 份。 |
 | PCH · Default | 当前没有已发布的文件脚本环境，或它缺少交互编译所需的公开目录、模块导入宏。悬停可查看原因、复用来源或本次生成时间。查看日志中的 PCH [Default] 可区分生成和跳过。 |
 | Text includes | 选用的配置禁用了 PCH，使用文本头文件。 |

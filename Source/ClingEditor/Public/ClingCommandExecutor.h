@@ -7,6 +7,9 @@
 class FClingCommandExecutor : public IConsoleCommandExecutor
 {
 public:
+	FClingCommandExecutor();
+	virtual ~FClingCommandExecutor() override;
+	void OnConsoleCommitted(const FString& Source);
 	static FName StaticName();
 	virtual FName GetName() const override;
 	virtual FText GetDisplayName() const override;
@@ -24,4 +27,7 @@ public:
 #if ENGINE_MAJOR_VERSION==5 && ENGINE_MINOR_VERSION>=5
 	virtual void GetSuggestedCompletions(const TCHAR* Input, TArray<FConsoleSuggestion>& Out) override;
 #endif
+private:
+	class FBridge;
+	TUniquePtr<FBridge> Bridge;
 };
