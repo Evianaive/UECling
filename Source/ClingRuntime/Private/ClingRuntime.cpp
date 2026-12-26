@@ -140,7 +140,9 @@ FClingInterpreterExecutionResult FClingRuntimeModule::ProcessConsoleInput(const 
 			return {false, {}, MoveTemp(Error)};
 		}
 	}
-	return ConsoleInterpreter.Process(Source);
+	auto Result = ConsoleInterpreter.Process(Source);
+	if (Result.bSuccess && !Source.IsEmpty() && IsInGameThread()) OnConsoleCommitted.Broadcast(Source);
+	return Result;
 }
 
 FString FClingRuntimeModule::DiagnoseCppSource(const FString& Source)

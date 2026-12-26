@@ -6,6 +6,7 @@
 #include "Asset/ClingTypedScriptAsset.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "ClingCommandExecutor.h"
+#include "ClingConsoleAssist.h"
 #include "ClingEditorSetting.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingRuntime.h"
@@ -22,6 +23,66 @@
 #include "Widgets/Text/SMultiLineEditableText.h"
 
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 5
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingConsoleAssistTest, "UECling.Integration.ConsoleAssist",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingConsoleAssistTest::RunTest(const FString&)
+{
+	if (!FApp::IsUnattended()) return true;
+	FClingCommandExecutor Console;
+	TGuardValue<bool> AutoInclude(GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude, true);
+	const auto Suggest = [&Console](const TCHAR* Source)
+	{
+		TArray<FConsoleSuggestion> Results;
+		Console.GetSuggestedCompletions(Source, Results);
+		return Results;
+	};
+	const auto Offers = [&Suggest](const TCHAR* Source, const TCHAR* Code, const TCHAR* Hint = TEXT(""))
+	{
+		return Suggest(Source).ContainsByPredicate([&](const auto& Row)
+		{
+			return Row.Name.Equals(Code, ESearchCase::CaseSensitive) && (!*Hint || Row.Help.Contains(Hint));
+		});
+	};
+	ClingConsoleAssist::Commit(FString());
+	ON_SCOPE_EXIT { ClingConsoleAssist::Commit(FString()); };
+	TestTrue(TEXT("UHT type and header"), Offers(TEXT("UUserWidg"), TEXT("#include \"Blueprint/UserWidget.h\"\nUUserWidget"), TEXT("Blueprint/UserWidget.h")));
+	TestTrue(TEXT("Accepting a static member also inserts its header"),
+		Offers(TEXT("FPaths::ProjectD"), TEXT("#include \"Misc/Paths.h\"\nFPaths::ProjectDir()"), TEXT("FString ProjectDir()")));
+	TestTrue(TEXT("Suggestions open on the operator alone"), Offers(TEXT("FPaths::"), TEXT("#include \"Misc/Paths.h\"\nFPaths::ProjectDir()")));
+	TestTrue(TEXT("Place the caret before the first input"), Offers(TEXT("FPaths::FileEx"), TEXT("#include \"Misc/Paths.h\"\nFPaths::FileExists(")));
+	TestTrue(TEXT("Do not duplicate an explicit header"), Offers(TEXT("#include <Misc/Paths.h>\nFPaths::ProjectD"),
+		TEXT("#include <Misc/Paths.h>\nFPaths::ProjectDir()")));
+	TestTrue(TEXT("Call hint keeps the input intact"), Offers(TEXT("FPaths::FileExists("),
+		TEXT("FPaths::FileExists("), TEXT("Parameter: const FString& InPath")));
+	TestTrue(TEXT("Preserve multiline prefix and get reflected method"),
+		Offers(TEXT("AActor* Target = nullptr;\nTarget->SetActorTickEn"), TEXT("#include \"GameFramework/Actor.h\"\nAActor* Target = nullptr;\nTarget->SetActorTickEnabled("), TEXT("bool")));
+	TestTrue(TEXT("No accidental completion inside comments, literals or conditional blocks"),
+		Suggest(TEXT("// FPaths::Proj")).IsEmpty() && Suggest(TEXT("\"UUserWidg")).IsEmpty() &&
+		Suggest(TEXT("#if 0\nFPaths::Proj")).IsEmpty());
+	TestTrue(TEXT("No implicit .run, reset or unrelated class completions"),
+		Suggest(TEXT(".run ")).IsEmpty() && Suggest(TEXT(".r")).IsEmpty() && Suggest(TEXT("Unknown->GetAct")).IsEmpty());
+	ClingConsoleAssist::Commit(TEXT("AActor* Guide = nullptr; FString Caption; int32 SumPoints(int32 A, int32 B) { AActor* Hidden; return A+B; }"));
+	TestTrue(TEXT("Names from the same session"), Offers(TEXT("Gui"), TEXT("Guide"), TEXT("AActor* Guide")));
+	TestTrue(TEXT("Member of a prior pointer"), Offers(TEXT("Guide->GetActorLoc"), TEXT("Guide->GetActorLocation()")));
+	TestTrue(TEXT("Dot receiver from a prior command"), Offers(TEXT("Caption.Le"), TEXT("Caption.Len()")));
+	TestTrue(TEXT("Show candidates immediately on dot or arrow"), Offers(TEXT("Caption."), TEXT("Caption.Len()")) &&
+		Offers(TEXT("Guide->"), TEXT("Guide->GetActorLocation()")));
+	TestTrue(TEXT("Correct active parameter across nested calls"), Offers(TEXT("SumPoints(FMath::Max(1, 2), "),
+		TEXT("SumPoints(FMath::Max(1, 2), "), TEXT("Parameter: int32 B")));
+	TestTrue(TEXT("No locals or mismatched receiver operators"),
+		Suggest(TEXT("Hidden->GetActorL")).IsEmpty() && Suggest(TEXT("Guide.GetActorL")).IsEmpty());
+	GetMutableDefault<UClingEditorSetting>()->bConsoleAutoInclude = false;
+	TestTrue(TEXT("Independent of the automatic include preference"),
+		Offers(TEXT("Caption.IsEm"), TEXT("Caption.IsEmpty()")) && Offers(TEXT("FPaths::ProjectD"), TEXT("FPaths::ProjectDir()")) &&
+		Suggest(TEXT("FPaths::ProjectDir();")).IsEmpty());
+	TestTrue(TEXT("Bound the native type list"), Suggest(TEXT("UAc")).Num() <= 40);
+	ClingConsoleAssist::Commit(FString());
+	TestTrue(TEXT("Reset clears the receivers and functions"),
+		Suggest(TEXT("Guide->GetActorL")).IsEmpty() && Suggest(TEXT("SumPoin")).IsEmpty());
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingConsoleTest, "UECling.Integration.ConsoleIncludes",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -94,6 +155,10 @@ bool FClingConsoleTest::RunTest(const FString&)
 				return false;
 			}
 			TestTrue(TEXT("The Editor ticked while the console was compiling"), Polls > 1);
+			TArray<FConsoleSuggestion> Suggestions;
+			FClingCommandExecutor().GetSuggestedCompletions(TEXT("ClingConsoleAns"), Suggestions);
+			TestTrue(TEXT("Successful queued function reached the live shell index"),
+				Suggestions.ContainsByPredicate([](const auto& Item) { return Item.Name == TEXT("ClingConsoleAnswer()"); }));
 			AddInfo(FString::Printf(TEXT("Console completion %.3f s after submission, %d Editor polls"),
 				FPlatformTime::Seconds() - Submitted, Polls));
 			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingTestConsoleCancel")))

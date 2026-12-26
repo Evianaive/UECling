@@ -189,7 +189,7 @@ struct FClingTypedEditorProbe
 			{
 				return Finish(Test);
 			}
-			Test.AddInfo(FString::Printf(TEXT("clice definition CounterTypes.cpp -> CounterTypes.h:%d"), Row + 1));
+			Test.AddInfo(FString::Printf(TEXT("Hosted definition CounterTypes.cpp -> CounterTypes.h:%d"), Row + 1));
 			const FModifierKeysState Alt(false, false, false, false, true, false, false, false, false);
 			Test.TestTrue(TEXT("Handle the Alt-left chord"), Editor.CppEditor->GetWidget()->OnPreviewKeyDown(
 				Editor.CppEditor->GetWidget()->GetCachedGeometry(), FKeyEvent(EKeys::Left, Alt, 0, false, 0, 0)).IsEventHandled());

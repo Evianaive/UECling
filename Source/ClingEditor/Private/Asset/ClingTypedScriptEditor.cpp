@@ -50,7 +50,7 @@ const FName PropertiesTab(TEXT("ClingScriptParentProperties"));
 FString AssetSourcePath(const FString& Path)
 {
 	// UE can return ProjectDir relative to the Editor executable. The host
-	// and clice have different working directories, including on history jumps.
+	// and the language service have different working directories, including on history jumps.
 	return FPaths::ConvertRelativePathToFull(FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()), Path);
 }
 }
@@ -297,7 +297,7 @@ TSharedRef<SWidget> FClingScriptSourcePane::CreateSourceView()
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
 			[
 				SNew(SButton).Text(LOCTEXT("GetCppEditor", "Get UECppEditor"))
-				.ToolTipText(LOCTEXT("GetCppEditorHelp", "Optional C++ editor. Install the compatible plugin, enable it and restart UE. Add clice for completion, diagnostics and F12."))
+				.ToolTipText(LOCTEXT("GetCppEditorHelp", "Optional C++ editor. Install the compatible plugin, enable it and restart UE. Configure a language service for completion, diagnostics and F12."))
 				.Visibility_Lambda([this] { return CppEditor ? EVisibility::Collapsed : EVisibility::Visible; })
 				.OnClicked_Lambda([]
 				{

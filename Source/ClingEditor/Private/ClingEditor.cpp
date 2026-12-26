@@ -7,6 +7,7 @@
 #include "ClingScriptWorkspaceMenu.h"
 
 #include "ClingRuntime.h"
+#include "ClingConsoleAssist.h"
 #include "CppHighLight/CodeEditorStyle.h"
 #include "ClingEditor/Public/ClingCommandExecutor.h"
 #include "Customization/CodeStringCustomization.h"
@@ -619,6 +620,7 @@ void FClingEditorModule::ShutdownModule()
 void FClingEditorModule::StartupCommandExecutor()
 {
 	Executor = new FClingCommandExecutor();
+	ConsoleCompletionHandle = FClingRuntimeModule::Get().OnConsoleCommitted.AddRaw(Executor, &FClingCommandExecutor::OnConsoleCommitted);
 	IModularFeatures::Get().RegisterModularFeature(IConsoleCommandExecutor::ModularFeatureName(), Executor);
 }
 
@@ -628,6 +630,9 @@ void FClingEditorModule::ShutdownCommandExecutor()
 	{
 		return;
 	}
+	if (auto* Runtime = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime")))
+		Runtime->OnConsoleCommitted.Remove(ConsoleCompletionHandle);
+	ClingConsoleAssist::Commit(FString());
 	IModularFeatures::Get().UnregisterModularFeature(IConsoleCommandExecutor::ModularFeatureName(), Executor);
 	delete Executor;
 	Executor = nullptr;

@@ -1058,7 +1058,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 	View->Code->SetText(FText::FromString(Text));
 	View->Code->GoTo(FTextLocation(9, 14));
 	const auto Input = View->Code->GetTextWidget();
-	const auto CheckEditing = [this, View, Window](int32& Step, bool bClice)
+	const auto CheckEditing = [this, View, Window](int32& Step, bool bHosted)
 	{
 		auto& Slate = FSlateApplication::Get();
 		const auto Body = View->Code;
@@ -1082,7 +1082,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			FString Folder;
 			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Folder))
 				TestTrue(TEXT("Active argument screenshot"), ClingViewTest::Capture(View, Folder,
-					bClice ? TEXT("CliceArgs.png") : TEXT("BuiltInArgs.png")));
+					bHosted ? TEXT("HostedArgs.png") : TEXT("BuiltInArgs.png")));
 			Key(EKeys::Escape);
 			Step = 61;
 			return false;
@@ -1167,7 +1167,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			FString Folder;
 			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Folder))
 				TestTrue(TEXT("Multiple choices screenshot"), ClingViewTest::Capture(View, Folder,
-					bClice ? TEXT("CliceMembers.png") : TEXT("BuiltInMembers.png")));
+					bHosted ? TEXT("HostedMembers.png") : TEXT("BuiltInMembers.png")));
 			Key(EKeys::PageDown);
 			Key(EKeys::PageUp);
 			Key(EKeys::Escape);
@@ -1184,7 +1184,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 		Input->InsertTextAtCursor(FString(TEXT(">GetAm")));
 		View->RefreshSuggestions();
 		if (!TestTrue(TEXT("Before focus the built-in index owns the fragment"), View->Code->GetHosted().IsValid() &&
-			!View->HasCliceCompletion() && View->Suggestions.Num() == 1 && View->Suggestions[0]->Symbol.Name == TEXT("GetAmmo")))
+			!View->HasLanguageCompletion() && View->Suggestions.Num() == 1 && View->Suggestions[0]->Symbol.Name == TEXT("GetAmmo")))
 		{
 			Window->RequestDestroyWindow();
 			return false;
@@ -1219,7 +1219,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			{
 				if (View->bAssistQueued || View->Suggestions.IsEmpty()) return false;
 				TestTrue(TEXT("Loss of the active service restores one built-in result without another keystroke"),
-					!View->HasCliceCompletion() && View->ShowAssistPanel() && View->Suggestions.Num() == 1 &&
+					!View->HasLanguageCompletion() && View->ShowAssistPanel() && View->Suggestions.Num() == 1 &&
 					View->Suggestions[0]->Symbol.Name == TEXT("GetAmmo"));
 				AddInfo(View->Code->GetProviderLabel().ToString() + TEXT(" - built-in fallback after the shared session changed"));
 				if (!FParse::Param(FCommandLine::Get(), TEXT("ClingTestFragmentIncludes"))) return Finish();
@@ -1234,7 +1234,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			{
 				const auto Body = View->Code;
 				Host->TickLanguageServerForAutomation();
-				if (!Body->HasCliceCompletion() || !Body->GetTextWidget()->HasKeyboardFocus()) return false;
+				if (!Body->HasLanguageCompletion() || !Body->GetTextWidget()->HasKeyboardFocus()) return false;
 				if (Step >= 6) return CheckEditing(Step, true) ? Finish() : false;
 				if (Step == 4)
 				{
@@ -1255,7 +1255,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				TestFalse(TEXT("No second list in the body"), View->ShowAssistPanel());
 				FString Screens;
 				if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens))
-					TestTrue(TEXT("Method completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("CliceBody.png")));
+					TestTrue(TEXT("Method completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("HostedBody.png")));
 				Key(EKeys::Tab);
 				TestTrue(TEXT("Non-reflected method is available without refocusing"), Asset->Get()->MethodDraft.Contains(TEXT("return Ledger.Credit(")));
 				AddInfo(Body->GetProviderLabel().ToString() + TEXT(" - ") + Asset->Get()->MethodDraft);
@@ -1263,7 +1263,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				return false;
 			}
 			Host->TickLanguageServerForAutomation();
-			if (!View->HasCliceCompletion()) return false;
+			if (!View->HasLanguageCompletion()) return false;
 			if (Step == 1)
 			{
 				if (View->bAssistQueued || !View->Suggestions.IsEmpty()) return false;
@@ -1280,12 +1280,12 @@ bool FClingScriptInputTest::RunTest(const FString&)
 				++Step;
 				return false;
 			}
-			if (!TestTrue(TEXT("Only clice owns completion after Ctrl+Space"), !View->ShowAssistPanel() &&
+			if (!TestTrue(TEXT("Only the hosted editor owns completion after Ctrl+Space"), !View->ShowAssistPanel() &&
 				!View->bManualPick && View->Suggestions.IsEmpty())) return Finish();
 			if (!HasCompletionLabel(Host->GetWidget(), TEXT("GetAmmo"))) return false;
 			FString Screens;
 			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens))
-				TestTrue(TEXT("Hosted completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("CliceOnly.png")));
+				TestTrue(TEXT("Hosted completion screenshot"), ClingViewTest::Capture(View, Screens, TEXT("HostedOnly.png")));
 			Key(EKeys::Tab);
 			const auto Result = Input->GetText().ToString();
 			TestTrue(TEXT("One Tab, one insertion"), Result.Contains(TEXT("return Weapon->GetAmmo")) &&
@@ -1300,14 +1300,14 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			Other = SNew(SClingCodeEditor).Text(INVTEXT("int foo;"));
 			if (!TestTrue(TEXT("Second fragment is hosted"), Other->GetHosted().IsValid())) return Finish();
 			Other->GetHosted()->GoToDefinition();
-			if (!TestFalse(TEXT("Previous fragment released the service"), View->HasCliceCompletion())) return Finish();
+			if (!TestFalse(TEXT("Previous fragment released the service"), View->HasLanguageCompletion())) return Finish();
 			++Step;
 			return false;
 		}));
 		return true;
 	}
 	// A hosted widget can prepare its workspace synchronously before noticing
-	// an unavailable clice executable. Allow time for that first focus.
+	// an unavailable language service. Allow time for that first focus.
 	const double Deadline = FPlatformTime::Seconds() + (View->Code->GetHosted() ? 45. : 8.);
 	AddCommand(new FFunctionLatentCommand([this, Asset, View, Window, Input, Type, Deadline, CheckEditing, Step = 0]() mutable
 	{
@@ -1348,7 +1348,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 		if (Step == 3)
 		{
 			const auto Body = View->Code;
-			if (!TestTrue(TEXT("Plain method and signature via the built-in provider"), !Body->HasCliceCompletion() &&
+			if (!TestTrue(TEXT("Plain method and signature via the built-in provider"), !Body->HasLanguageCompletion() &&
 				View->ShowAssistPanel() && View->Suggestions[0]->Symbol.Declaration == TEXT("int32 Credit(int32 Points)"))) return Finish();
 			FString Folder;
 			if (FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Folder))
@@ -1363,7 +1363,7 @@ bool FClingScriptInputTest::RunTest(const FString&)
 			Step = 6;
 			return false;
 		}
-		if (!TestTrue(TEXT("Only the built-in suggestion is visible"), !View->HasCliceCompletion() &&
+		if (!TestTrue(TEXT("Only the built-in suggestion is visible"), !View->HasLanguageCompletion() &&
 			View->ShowAssistPanel() && (!View->Code->GetHosted() ||
 				!HasCompletionLabel(View->Code->GetHosted()->GetWidget(), TEXT("GetAmmo"))))) return Finish();
 		FString Screens;

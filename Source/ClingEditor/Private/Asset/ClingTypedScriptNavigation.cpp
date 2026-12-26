@@ -181,7 +181,7 @@ FReply FClingScriptSourcePane::OnEditorKey(const FGeometry&, const FKeyEvent& Ev
 		const FText Status = CppEditor->GetServerStatus();
 		if (Conflicts.IsEmpty())
 		{
-			Notice = FText::Format(LOCTEXT("CliceSetup", "For completion and navigation, launch the Editor with -Clice=<path to clice.exe>. {0}"), Status);
+			Notice = FText::Format(LOCTEXT("LanguageSetup", "For completion and navigation, configure a language service in UECppEditor. {0}"), Status);
 		}
 		return FReply::Handled();
 	}

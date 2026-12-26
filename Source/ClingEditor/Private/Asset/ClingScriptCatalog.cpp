@@ -135,6 +135,53 @@ void FClingScriptCatalog::AddType(const FString& Type, const FString& Header)
 	Entry.Header = Header;
 }
 
+FClingScriptCatalog FClingScriptCatalog::ForConsole()
+{
+	FClingScriptCatalog Result;
+	// These are built-in type names. The Blueprint member-name validator
+	// deliberately rejects them as user-defined identifiers.
+	const auto CoreType = [&](const TCHAR* Type, const TCHAR* Header)
+	{
+		Result.Headers.Add(Type, Header);
+		auto& Entry = Result.Symbols.AddDefaulted_GetRef();
+		Entry.Owner = Entry.Name = Entry.Declaration = Type;
+		Entry.Header = Header;
+	};
+	CoreType(TEXT("FString"), TEXT("Containers/UnrealString.h"));
+	CoreType(TEXT("FName"), TEXT("UObject/NameTypes.h"));
+	CoreType(TEXT("FVector"), TEXT("Math/Vector.h"));
+	CoreType(TEXT("FRotator"), TEXT("Math/Rotator.h"));
+	CoreType(TEXT("FText"), TEXT("Internationalization/Text.h"));
+	const auto Method = [&](const TCHAR* Owner, const TCHAR* Name, const TCHAR* Declaration, bool bStatic = false)
+	{
+		FClingScriptSymbol& Entry = Result.Symbols.AddDefaulted_GetRef();
+		Entry.Kind = FClingScriptSymbol::EKind::Method;
+		Entry.Owner = Owner;
+		Entry.Name = Name;
+		Entry.Declaration = Declaration;
+		Entry.bArguments = !Entry.Declaration.Contains(TEXT("()"));
+		Entry.bStatic = bStatic;
+		Entry.Header = Result.Headers.FindRef(Owner);
+		if (Entry.Header.IsEmpty()) Entry.Header = ClingTypedScriptAssets::FindPublicTypeHeader(Owner);
+	};
+	for (const TCHAR* Name : {TEXT("ProjectDir"), TEXT("ProjectContentDir"), TEXT("ProjectConfigDir"),
+		TEXT("ProjectPluginsDir"), TEXT("ProjectLogDir"), TEXT("EngineDir")})
+		Method(TEXT("FPaths"), Name, *FString::Printf(TEXT("FString %s()"), Name), true);
+	Method(TEXT("FPaths"), TEXT("ProjectSavedDir"), TEXT("const FString& ProjectSavedDir()"), true);
+	Method(TEXT("FPaths"), TEXT("FileExists"), TEXT("bool FileExists(const FString& InPath)"), true);
+	Method(TEXT("FPaths"), TEXT("DirectoryExists"), TEXT("bool DirectoryExists(const FString& InPath)"), true);
+	Method(TEXT("FString"), TEXT("Len"), TEXT("int32 Len() const"));
+	Method(TEXT("FString"), TEXT("IsEmpty"), TEXT("bool IsEmpty() const"));
+	Method(TEXT("FString"), TEXT("Left"), TEXT("FString Left(int32 Count) const"));
+	Method(TEXT("FString"), TEXT("Right"), TEXT("FString Right(int32 Count) const"));
+	for (const TCHAR* Owner : {TEXT("FVector"), TEXT("FRotator"), TEXT("FName"), TEXT("FText")})
+		Method(Owner, TEXT("ToString"), TEXT("FString ToString() const"));
+	Method(TEXT("AActor"), TEXT("GetActorLocation"), TEXT("FVector GetActorLocation() const"));
+	Method(TEXT("AActor"), TEXT("GetActorRotation"), TEXT("FRotator GetActorRotation() const"));
+	Method(TEXT("AActor"), TEXT("GetActorTransform"), TEXT("const FTransform& GetActorTransform() const"));
+	return Result;
+}
+
 void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, const FString& Metadata, bool bBase)
 {
 	using EKind = FClingScriptSymbol::EKind;
@@ -273,6 +320,22 @@ void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForc
 		AddAsset(Name, TEXT("ScriptBlueprint") + Package + TEXT(".h"), Metadata);
 	}
 
+	AddScriptFiles(bScanFiles);
+}
+
+void FClingScriptCatalog::RefreshConsole()
+{
+	const auto& Native = ClingFileScripts::GetLatestReflection();
+	if (Revision && Generation == Native.Generation) return;
+	*this = ForConsole();
+	Revision = ClingScriptCatalog::Epoch;
+	Generation = Native.Generation;
+	AddScriptFiles(true);
+}
+
+void FClingScriptCatalog::AddScriptFiles(bool bScanFiles)
+{
+	const auto& Native = ClingFileScripts::GetLatestReflection();
 	// The file service owns type registration. Header discovery also covers plain
 	// C++ headers and generated Script Struct files while registration is pending.
 	for (const auto& Info : Native.Classes) AddNativeType(ClingFileScripts::FindLatestClass(Info.ClassPath), Info.SourceFile);
@@ -436,7 +499,7 @@ static void MarkArgument(FClingScriptSuggestion& Item, int32 Argument)
 }
 
 // Match a simple, explicitly typed receiver. More complex C++ expressions
-// (auto, calls returning objects, casts, subscripts, templates) belong to clice.
+// (auto, calls returning objects, casts, subscripts, templates) require a language service.
 TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::Suggest(const FString& BeforeCaret, const FString& Document,
 	const FClingScriptDocument& Local, bool bBrowse, const FString& Filter)
 {

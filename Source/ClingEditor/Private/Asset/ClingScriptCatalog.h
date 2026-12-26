@@ -37,6 +37,8 @@ struct FClingScriptSuggestion
 class FClingScriptCatalog
 {
 public:
+	void RefreshConsole();
+	bool HasType(const FString& Name) const { return Headers.Contains(Name); }
 	static FString Describe(const FClingMethodInterface& API);
 	static TSet<FName> DeclaredNames(const FString& Metadata);
 	static void Invalidate();
@@ -60,6 +62,8 @@ private:
 	FString LocalHeader;
 	uint64 Revision = 0;
 
+	static FClingScriptCatalog ForConsole();
+	void AddScriptFiles(bool bScanFiles);
 	void AddType(const FString& Type, const FString& Header);
 	void AddAsset(const FString& Name, const FString& Header, const FString& Metadata, bool bBase = false);
 	void AddNativeType(UStruct* Type, const FString& Source);

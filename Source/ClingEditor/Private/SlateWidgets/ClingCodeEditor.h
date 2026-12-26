@@ -11,6 +11,11 @@ struct FCppEditorHost;
 class IHostedCppEditor;
 class SCppMultiLineEditableTextBox;
 
+namespace ClingCodeWorkspace
+{
+	bool Prepare(const FString& Workspace, bool bConsole);
+}
+
 // All C++ input surfaces choose their Slate implementation here. File hosts own
 // real paths and save actions. Asset editors only supply their editable text.
 class SClingCodeEditor : public SCompoundWidget
@@ -41,7 +46,7 @@ public:
 	TSharedPtr<IHostedCppEditor> GetHosted() const { return Hosted; }
 	// A Slate host may be installed while its language service is still starting,
 	// disconnected or serving another fragment.
-	bool HasCliceCompletion() const;
+	bool HasLanguageCompletion() const;
 	// During OnTextChanged only. Supply a revised hidden header without moving
 	// focus, replacing the buffer or resetting the user's selection and undo.
 	void UpdateFragmentPrefix(FString Prefix);

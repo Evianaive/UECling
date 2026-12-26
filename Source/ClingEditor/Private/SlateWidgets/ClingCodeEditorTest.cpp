@@ -255,7 +255,7 @@ bool FClingLegacyCodeTest::RunTest(const FString&)
 	return !HasAnyErrors();
 }
 
-// Use an unsaved asset to verify an actual clice definition in the hidden part
+// Use an unsaved asset to verify an actual hosted definition in the hidden part
 // of the class, including mapping the location back to the source editor.
 class FClingFragmentNavigation final : public IAutomationLatentCommand
 {
@@ -314,7 +314,7 @@ bool FClingFragmentNavigationTest::RunTest(const FString&)
 {
 	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingTestFragmentNavigation")))
 	{
-		AddInfo(TEXT("Use -ClingTestFragmentNavigation with UECppEditor and clice to test live method navigation."));
+		AddInfo(TEXT("Use -ClingTestFragmentNavigation with UECppEditor with a language service to test live method navigation."));
 		return true;
 	}
 	auto* Factory = NewObject<UClingScriptBlueprintFactory>();

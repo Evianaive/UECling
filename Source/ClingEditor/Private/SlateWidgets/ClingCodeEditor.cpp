@@ -3,6 +3,7 @@
 
 #include "ClingCodeEditor.h"
 #include "Asset/ClingCppEditorHost.h"
+#include "Asset/ClingTypedScriptSource.h"
 #include "ClingSourceAccess.h"
 #include "ClingSetting.h"
 #include "ClingFileScriptWorkspace.h"
@@ -30,34 +31,53 @@ namespace
 		return false;
 	}
 
-	// clice guesses flags for an unsaved .cpp from a nearby command. Keep
-	// fragments away from FileScripts, where the nearest TU might only know
-	// Core. One command covers all virtual documents, even in a fresh project.
-	void PrepareFragmentWorkspace(const FString& Workspace)
+}
+
+namespace ClingCodeWorkspace
+{
+	// Keep each virtual document near a command with the same include paths
+	// as its interpreter. FileScripts can have a much smaller module set.
+	bool Prepare(const FString& Workspace, bool bConsole)
 	{
 		check(IsInGameThread());
-		static bool bPrepared = false;
-		if (bPrepared) return;
+		static TSet<FString> Prepared;
 		auto& Files = IFileManager::Get();
-		if (!Files.DirectoryExists(*Workspace) && !Files.MakeDirectory(*Workspace, true)) return;
+		if (!Files.DirectoryExists(*Workspace) && !Files.MakeDirectory(*Workspace, true)) return false;
 		const FString Database = Workspace / TEXT("compile_commands.json");
 		const FString Environment = Workspace / TEXT("UEClingEnvironment.h");
+		const FString ScriptRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory());
+		const FString Source = Workspace / (bConsole ? TEXT("UEClingConsoleIndex.cpp") : TEXT("UEClingFragment.cpp"));
+		if (bConsole)
+		{
+			// Index saved project headers separately. They must not be visible in
+			// the console document until the user accepts the corresponding edit.
+			FString Index = TEXT("// UECling script header index\n");
+			for (FString Path : ClingTypedScriptAssets::FindScriptSourceFiles(ScriptRoot))
+			{
+				if ((!Path.EndsWith(TEXT(".h")) && !Path.EndsWith(TEXT(".hpp"))) ||
+					!FPaths::MakePathRelativeTo(Path, *(ScriptRoot + TEXT("/"))) ||
+					Path.Contains(TEXT("\"")) || Path.Contains(TEXT("\n")) || Path.Contains(TEXT("\r"))) continue;
+				Index += TEXT("#include \"") + Path + TEXT("\"\n");
+			}
+			if (!WriteIfChanged(Source, Index)) return false;
+		}
+		if (Prepared.Contains(Workspace) && Files.FileExists(*Database) && Files.FileExists(*Environment)) return true;
 		const FString Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"))->GetBaseDir();
 		if (!Files.FileExists(*(Plugin / TEXT("ModuleBuildInfos.json"))) ||
 			!Files.FileExists(*(Plugin / TEXT("GeneratedHeaderPaths.txt"))) ||
-			!Files.FileExists(*UClingSetting::GetGlobalBuildDefinsPath())) return;
+			!Files.FileExists(*UClingSetting::GetGlobalBuildDefinsPath())) return false;
 
 		// Reuse the native compiler's module exports and header search order.
 		// A separate snapshot avoids changing a running compiler's settings.
 		UClingSetting* Settings = NewObject<UClingSetting>();
 		Settings->RefreshIncludePaths();
-		if (Settings->ModuleBuildInfos.IsEmpty()) return;
+		if (Settings->ModuleBuildInfos.IsEmpty()) return false;
 		TArray<FString> Args{TEXT("clang++"), TEXT("--no-default-config")};
 #if PLATFORM_WINDOWS && PLATFORM_CPU_X86_FAMILY
 		Args.Add(TEXT("--target=x86_64-pc-windows-msvc"));
 #endif
 		Settings->AppendCompileArgs(Args);
-		Args.Append({TEXT("-I"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ClingFileScripts::SourceDirectory())});
+		Args.Append({TEXT("-I"), ScriptRoot});
 		// Search the SDK before the thousands of exported UE paths. Preserve
 		// their relative order. This is strictly an analysis command.
 		TSet<FString> Seen;
@@ -67,7 +87,6 @@ namespace
 			Seen.Add(Root);
 			Args.Append({TEXT("-idirafter"), Root});
 		});
-		const FString Source = Workspace / TEXT("UEClingFragment.cpp");
 		Args.Append({TEXT("-include"), Environment, TEXT("-x"), TEXT("c++"), TEXT("-c"), Source});
 		auto Entry = MakeShared<FJsonObject>();
 		Entry->SetStringField(TEXT("directory"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
@@ -81,10 +100,15 @@ namespace
 		if (FJsonSerializer::Serialize(Entries, TJsonWriterFactory<>::Create(&Json)) &&
 			WriteIfChanged(Environment, Settings->GetEditorCommonHeader()) && WriteIfChanged(Database, Json))
 		{
-			bPrepared = true;
+			Prepared.Add(Workspace);
+			return true;
 		}
+		return false;
 	}
+}
 
+namespace
+{
 	template<class T>
 	T* FindCodeProvider()
 	{
@@ -100,15 +124,13 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 	const bool bBasic = FParse::Param(FCommandLine::Get(), TEXT("UEClingBasicEditor"));
 	if (!bBasic)
 	{
-		FString Clice;
-		FParse::Value(FCommandLine::Get(), TEXT("Clice="), Clice);
 		const FString Workspace = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
 			(bFile ? TEXT("UECling/FileScripts") : TEXT("UECling/EditorDocuments")));
 		if (bFile)
 		{
 			if (auto* Provider = FindCodeProvider<IHostedCppEditorProvider>())
 			{
-				Hosted = Provider->CreateEditor(Workspace, Clice, Args._FileHost.ToSharedRef());
+				Hosted = Provider->CreateEditor(Workspace, FString(), Args._FileHost.ToSharedRef());
 			}
 		}
 		else if (auto* Provider = FindCodeProvider<IHostedCppFragmentProvider>())
@@ -128,12 +150,12 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 			Fragment->bCompact = Args._Compact;
 			Fragment->BuildContext.BindLambda([Context = Args._BuildContext, Workspace](FString& Before, FString& After)
 			{
-				PrepareFragmentWorkspace(Workspace);
+				ClingCodeWorkspace::Prepare(Workspace, false);
 				Context.ExecuteIfBound(Before, After);
 			});
 			Fragment->OnContextLocation = Args._OnContextLocation;
 			Fragment->IsReadOnly.BindLambda([ReadOnly = Args._IsReadOnly] { return ReadOnly.Get(true); });
-			Hosted = Provider->CreateFragment(Workspace, Clice, Host, Fragment);
+			Hosted = Provider->CreateFragment(Workspace, FString(), Host, Fragment);
 
 			// Only an LSP URI. Do not create a source file or register it for compilation.
 			const FGuid Id = Args._DocumentKey.IsEmpty() ? FGuid::NewGuid() : FGuid::NewDeterministicGuid(Args._DocumentKey);
@@ -202,7 +224,7 @@ bool SClingCodeEditor::OpenExternalSource(const FString& Path, int32 Line, int32
 	return false;
 }
 
-bool SClingCodeEditor::HasCliceCompletion() const
+bool SClingCodeEditor::HasLanguageCompletion() const
 {
 	return Hosted && Hosted->IsLanguageServerReady();
 }
@@ -222,7 +244,7 @@ void SClingCodeEditor::UpdateFragmentPrefix(FString Prefix)
 FText SClingCodeEditor::GetProviderLabel() const
 {
 	if (!Hosted) return INVTEXT("Basic editor");
-	return HasCliceCompletion() ? INVTEXT("UECppEditor + clice") : INVTEXT("UECppEditor");
+	return HasLanguageCompletion() ? INVTEXT("UECppEditor + language service") : INVTEXT("UECppEditor");
 }
 
 FText SClingCodeEditor::GetProviderDetail() const
