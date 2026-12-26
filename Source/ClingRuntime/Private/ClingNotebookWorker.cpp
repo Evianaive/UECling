@@ -1,4 +1,5 @@
 #include "ClingNotebookWorker.h"
+#include "ClingCompileTrace.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingAllocationProvider.h"
@@ -277,6 +278,9 @@ ClingCoro::TClingTask<FClingCellCompilationResult> Run(
 	TWeakObjectPtr<UClingNotebook> Notebook, FString AssetPath, FGuid CellId, FString Source)
 {
 #if WITH_EDITOR && PLATFORM_WINDOWS
+	FClingCompileTrace Trace(TEXT("Standalone Notebook"), AssetPath + TEXT("   ") + CellId.ToString(),
+		TEXT("Prepare  >  Build  >  Load  >  Run"));
+	Trace.Step(TEXT("Prepare"));
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
 	if (!Plugin || !CellId.IsValid())
 	{
@@ -284,7 +288,9 @@ ClingCoro::TClingTask<FClingCellCompilationResult> Run(
 	}
 	const FString Driver = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/ScriptCompiler/BuildIncremental.py"));
 	co_await ClingCoro::MoveToBackgroundTask();
+	Trace.Step(TEXT("Standalone Worker"));
 	FBuildResult BuildResult = Build(Driver, AssetPath, CellId, Source);
+	Trace.Step(TEXT("Dispatch to editor"));
 	co_await ClingCoro::MoveToGameThread();
 	const UClingNotebook* CurrentNotebook = Notebook.Get();
 	if (!CurrentNotebook || !CurrentNotebook->Cells.ContainsByPredicate([&](const FClingNotebookCellData& Cell)
@@ -292,6 +298,7 @@ ClingCoro::TClingTask<FClingCellCompilationResult> Run(
 		return Cell.CellId == CellId && Cell.bStandaloneWorker && Cell.Content == Source;
 	}))
 	{
+		Trace.Finish(TEXT("superseded"));
 		co_return Result(TEXT("The Notebook cell was closed or changed before the Worker finished."));
 	}
 	if (BuildResult.Dll.IsEmpty())
@@ -299,6 +306,7 @@ ClingCoro::TClingTask<FClingCellCompilationResult> Run(
 		co_return Result(MoveTemp(BuildResult.Output));
 	}
 
+	Trace.Step(TEXT("Load artifact"));
 	void* Handle = FPlatformProcess::GetDllHandle(*BuildResult.Dll);
 	if (!Handle)
 	{
@@ -311,7 +319,9 @@ ClingCoro::TClingTask<FClingCellCompilationResult> Run(
 	{
 		co_return Result(TEXT("The standalone cell must export int32_t UEClingNotebookRun()."));
 	}
+	Trace.Step(TEXT("Run entry point"));
 	const int32 ReturnValue = Entry();
+	Trace.Finish();
 	FString Output = FString::Printf(TEXT("Standalone Worker returned %d"), ReturnValue);
 	if (!BuildResult.Output.IsEmpty())
 	{

@@ -1,4 +1,5 @@
 #include "ClingSavedScriptCompiler.h"
+#include "ClingCompileTrace.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 
@@ -41,6 +42,7 @@ struct FJob
 	FString SavedFilename;
 	FMD5Hash SavedHash;
 	TUniquePtr<FMonitoredProcess> Process;
+	TUniquePtr<FClingCompileTrace> Trace;
 };
 
 TOptional<FRequest> PendingScriptRequest;
@@ -115,6 +117,9 @@ bool WriteResponse(const FString& Path, const TArray<FString>& Arguments)
 
 bool Start(const FRequest& Request, const FJsonObject& Profile, FJob& Job)
 {
+	Job.Trace = MakeUnique<FClingCompileTrace>(TEXT("Saved script"), Request.PackageName,
+		TEXT("Prepare  >  Compile and link  >  Adopt"));
+	Job.Trace->Step(TEXT("Prepare"));
 	FString HeaderSetting, Header;
 	int32 Format = 0, Changelist = 0;
 	const FString PluginDir = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(TEXT("UECling"))->GetBaseDir());
@@ -144,7 +149,7 @@ bool Start(const FRequest& Request, const FJsonObject& Profile, FJob& Job)
 	}
 	ClingAllocation::Prepend(Libraries, AllocationLibrary);
 
-	Job.Id = TEXT("script-") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	Job.Id = TEXT("script-") + Job.Trace->GetId();
 	Job.Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/ScriptBuilds") / Job.Id);
 	Job.ExpectedGeneration = ClingScriptCache::GetInstalledGeneration();
 	Job.ProfileText = Request.ProfileText;
@@ -210,6 +215,7 @@ bool Start(const FRequest& Request, const FJsonObject& Profile, FJob& Job)
 
 	const FString Args = TEXT("--compile ") + Quote(PchRsp) + TEXT(" --compile ") + Quote(CompileRsp) + TEXT(" --link ") + Quote(LinkRsp);
 	Job.Process = MakeUnique<FMonitoredProcess>(Worker, Args, Job.Directory, true);
+	Job.Trace->Step(TEXT("Compile and link"));
 	if (!Job.Process->Launch())
 	{
 		UE_LOG(LogCling, Warning, TEXT("saved_script result=worker_launch_failed directory=%s"), *Job.Directory);
@@ -256,6 +262,7 @@ bool Tick(float)
 		{
 			return true;
 		}
+		Job.Trace->Step(TEXT("Validate and adopt"));
 		const FString Log = Job.Directory / TEXT("compiler.log");
 		if (!WriteUtf8(Log, Job.Process->GetFullOutputWithoutDelegate()))
 		{
@@ -284,6 +291,7 @@ bool Tick(float)
 		{
 			UE_LOG(LogCling, Display, TEXT("saved_script result=%s generation=%s exit=%d log=%s"), *Reason, *Job.Id, Code, *Log);
 		}
+		Job.Trace->Finish(Reason.IsEmpty() ? TEXT("complete") : Reason);
 		Running.Reset();
 	}
 
@@ -341,6 +349,7 @@ void ClingSavedScriptCompiler::Shutdown()
 	FTSTicker::RemoveTicker(Ticker);
 	Ticker.Reset();
 	PendingScriptRequest.Reset();
+	if (Running) Running->Trace->Finish(TEXT("cancelled"));
 	Running.Reset();
 }
 

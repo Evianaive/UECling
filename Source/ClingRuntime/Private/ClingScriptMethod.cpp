@@ -1,4 +1,5 @@
 #include "ClingScriptBlueprint.h"
+#include "ClingCompileTrace.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "ClingInterpreterSession.h"
 #include "HAL/IConsoleManager.h"
@@ -533,9 +534,18 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	return true;
 }
 
-bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error) const
+bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate,
+	FString& Error, FClingCompileTrace* Trace) const
 {
 	check(IsInGameThread());
+	TUniquePtr<FClingCompileTrace> Local;
+	if (!Trace)
+	{
+		Local = MakeUnique<FClingCompileTrace>(TEXT("Script Blueprint"), GetPathName(),
+			TEXT("Generate  >  Prepare methods  >  Validate"));
+		Trace = Local.Get();
+	}
+	Trace->Step(TEXT("Generate Worker source"));
 	Candidate = {};
 	FClingMethodSource Source;
 	if (!CanCompileMethods(Error) || !GenerateMethodSource(Program, Source, Error)) return false;
@@ -551,18 +561,22 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		Candidate.CompilerLabel = TEXT("Data only");
 		Candidate.CompilerDetail = TEXT("No methods to compile. No external Worker, PCM or PCH needed.");
 		Candidate.bReady = true;
+		Trace->Step(TEXT("Data only (Worker skipped)"));
+		if (Local) Local->Finish(TEXT("prepared"));
 		return true;
 	}
+	Trace->Step(TEXT("Prepare interpreter and Worker"));
 	const auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"));
 	if (!Session.IsValid()) return false;
 	Candidate.CompilerLabel = Session.GetCompilerLabel();
 	Candidate.CompilerDetail = Session.GetCompilerDetail();
-	const auto Compiled = Session.Process(Source.Code);
+	const auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
 	if (!Compiled.bSuccess)
 	{
 		Error = Compiled.Diagnostics.IsEmpty() ? TEXT("C++ compilation failed.") : Compiled.Diagnostics;
 		return false;
 	}
+	Trace->Step(TEXT("Check layouts and exports"));
 	// The external session keeps published DLLs mapped for the Editor lifetime.
 	using FQueryLayout = void (*)(uint32*);
 	const auto Query = reinterpret_cast<FQueryLayout>(Session.GetArtifactExport(TEXT("UEClingMethodLayout_V3")));
@@ -613,6 +627,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		Candidate.Entries.Add(FName(*Method.Name), MoveTemp(Entry));
 	}
 	Candidate.bReady = true;
+	if (Local) Local->Finish(TEXT("prepared"));
 	return true;
 }
 

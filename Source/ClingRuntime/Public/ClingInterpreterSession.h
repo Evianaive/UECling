@@ -55,7 +55,8 @@ private:
 	friend class UClingScriptBlueprint;
 	friend class FClingRuntimeModule;
 	friend struct FClingConsoleQueue;
-	FClingInterpreterExecutionResult ProcessQueued(const FString& Code, struct FClingConsoleCall& Call) const;
+	FClingInterpreterExecutionResult ProcessTraced(const FString& Code, class FClingCompileTrace& Trace,
+		struct FClingConsoleCall* Call = nullptr) const;
 	FClingInterpreterExecutionResult CheckSource(const FString& Code) const;
 	void* GetArtifactExport(const TCHAR* Name) const;
 	void Refill() const;

@@ -1,4 +1,5 @@
 #include "ClingFileScriptCompiler.h"
+#include "ClingCompileTrace.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptReflection.h"
 #include "ClingFunctionReload.h"
@@ -253,6 +254,21 @@ void PublishEnvironment(const FJsonObject& Result, const FReflection& Definition
 TArray<FWatch> Watches;
 bool bAwaitingFirstHeader = false;
 TOptional<FJob> Job;
+// Saves can be coalesced while an older job is still running. The two clocks
+// must remain independent, including time spent waiting for safe adoption.
+TUniquePtr<FClingCompileTrace> QueuedTrace, ActiveTrace;
+
+static void CloseTrace(const FString& State)
+{
+	if (ActiveTrace) ActiveTrace->Finish(State);
+	ActiveTrace.Reset();
+}
+
+static TUniquePtr<FClingCompileTrace> NewFileTrace()
+{
+	return MakeUnique<FClingCompileTrace>(TEXT("TypedScript"), FApp::GetProjectName(),
+		TEXT("Profile  >  PCH  >  Generate  >  Modules  >  Compile (PCM as needed)  >  Link  >  Verify  >  Adopt"));
+}
 TOptional<FDeferredAdoption> DeferredAdoption;
 FTSTicker::FDelegateHandle Ticker;
 double NextBuildPoll = 0;
@@ -406,6 +422,12 @@ void QueueBuild(bool bExplicit = false)
 	// The first save can happen well after startup, from either the editor or an IDE.
 	if (StartupPackage.IsNone()) StartupPackage = Startup::PackageName();
 	bAwaitingFirstHeader = false;
+	if (DeferredAdoption) CloseTrace(TEXT("superseded"));
+	if (!QueuedTrace)
+	{
+		QueuedTrace = NewFileTrace();
+		QueuedTrace->Step(TEXT("Queued"));
+	}
 	DeferredAdoption.Reset();
 	++RequestedSerial;
 	const double Now = FPlatformTime::Seconds();
@@ -613,6 +635,8 @@ bool UseFastDebugInfo()
 
 bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 {
+	auto Trace = QueuedTrace ? MoveTemp(QueuedTrace) : NewFileTrace();
+	Trace->Step(TEXT("Prepare request"));
 	StartedSerial = RequestedSerial;
 	bExplicitQueued = false;
 	Status.CandidateGeneration.Reset();
@@ -643,7 +667,7 @@ bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 			: TEXT("The UECling plugin is missing Tools/ScriptCompiler/TypedBuildService.py."));
 		return false;
 	}
-	Status.JobId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	Status.JobId = Trace->GetId();
 	const FString Directory = JobRoot() / Status.JobId;
 	if (!IFileManager::Get().MakeDirectory(*Directory, true))
 	{
@@ -675,11 +699,13 @@ bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 	Status.DebugInfo = FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json")) ?
 		TEXT("Custom") : (bFast ? TEXT("Fast PDB") : TEXT("Full PDB"));
 	auto Watch = MakeUnique<FResultWatch>(Directory);
+	Trace->Step(TEXT("Build service"));
 	if (!Service.Submit(Python, Driver, JobRoot(), Status.JobId, bFast, Error))
 	{
 		SetStatus(TEXT("build_failed"), MoveTemp(Error));
 		return false;
 	}
+	ActiveTrace = MoveTemp(Trace);
 	Job.Emplace(FJob{StartedSerial, Status.JobId, Result, FPlatformTime::Seconds(), 0, 0, MoveTemp(Published), MoveTemp(Watch)});
 	SetStatus(TEXT("building"), bDebugReload ? TEXT("Preparing a fresh DLL for the attached debugger.") : TEXT("Compiling typed C++ scripts."));
 	bDebugReload = false;
@@ -1830,6 +1856,11 @@ void FinishBuild(FJob& Finished, const FString& Text)
 		return;
 	}
 	Result->TryGetStringField(TEXT("stage"), Status.BuildStage);
+	if (ActiveTrace)
+	{
+		ActiveTrace->ServiceResult(Result.ToSharedRef());
+		ActiveTrace->Step(TEXT("Read result"));
+	}
 	Result->TryGetNumberField(TEXT("service_pid"), Status.ServicePid);
 	RecordDiagnostics(*Result);
 	bool bSucceeded = false;
@@ -1843,6 +1874,7 @@ void FinishBuild(FJob& Finished, const FString& Text)
 			QueueBuild();
 			return;
 		}
+		if (ActiveTrace) ActiveTrace->Step(TEXT("Validate and adopt"));
 		Adopt(Result.ToSharedRef(), InputProfile, Text);
 	}
 	else
@@ -1852,6 +1884,32 @@ void FinishBuild(FJob& Finished, const FString& Text)
 		SetStatus(TEXT("build_failed"), Status.Diagnostics.Num() ? Status.Diagnostics[0].Message :
 			FString::Printf(TEXT("Script build failed during %s. See %s."), *Stage, *Status.LogPath));
 	}
+}
+
+static void ReadStages(FJob& Current, const FString& Directory, int32 Limit)
+{
+	// Read through the last stage even if result.ready beat the first tick.
+	for (int32 N = 0; N < Limit; ++N)
+	{
+		const FString File = Directory / FString::Printf(TEXT("stage-%d.json"), Current.NextStage);
+		FString Text, Name;
+		TSharedPtr<FJsonObject> Stage;
+		if (!FPaths::FileExists(File) || !FFileHelper::LoadFileToString(Text, *File) ||
+			!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Stage) || !Stage.IsValid()) break;
+		++Current.NextStage;
+		if (!Stage->TryGetStringField(TEXT("stage"), Name)) continue;
+		if (Current.Serial == RequestedSerial) Status.BuildStage = Name;
+		double Ms;
+		if (ActiveTrace && Stage->TryGetNumberField(TEXT("ms"), Ms)) ActiveTrace->ServiceStep(Name, Ms);
+	}
+}
+
+static void AfterAdoption()
+{
+	if (!ActiveTrace) return;
+	if (DeferredAdoption) ActiveTrace->Step(TEXT("Wait for safe update"));
+	else if (StartedSerial != RequestedSerial) CloseTrace(TEXT("superseded"));
+	else CloseTrace(Status.Phase);
 }
 
 bool AdvanceBuild()
@@ -1865,21 +1923,7 @@ bool AdvanceBuild()
 		if (!bReady && !FPaths::FileExists(Job->ResultPath) && Service.IsRunning() && Elapsed < 600.0)
 		{
 			Status.ElapsedMs = Elapsed * 1000;
-			// Stages are immutable. A reader holding one progress file can
-			// never block the next transition, even on Win32. Bound per-frame work.
-			for (int32 N = 0; N < 8; ++N)
-			{
-				const FString File = Directory / FString::Printf(TEXT("stage-%d.json"), Job->NextStage);
-				FString StageText;
-				TSharedPtr<FJsonObject> Stage;
-				if (!FPaths::FileExists(File) || !FFileHelper::LoadFileToString(StageText, *File) ||
-					!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(StageText), Stage) || !Stage.IsValid())
-				{
-					break;
-				}
-				++Job->NextStage;
-				Stage->TryGetStringField(TEXT("stage"), Status.BuildStage);
-			}
+			ReadStages(Job.GetValue(), Directory, 8);
 			return true;
 		}
 		FString ResultText;
@@ -1901,9 +1945,11 @@ bool AdvanceBuild()
 				return true;
 			}
 		}
+		ReadStages(Job.GetValue(), Directory, 256);
 		FJob Finished = MoveTemp(Job.GetValue());
 		Job.Reset();
 		FinishBuild(Finished, ResultText);
+		AfterAdoption();
 	}
 	if (DeferredAdoption.IsSet())
 	{
@@ -1914,6 +1960,7 @@ bool AdvanceBuild()
 		}
 		FDeferredAdoption Pending = MoveTemp(DeferredAdoption.GetValue());
 		DeferredAdoption.Reset();
+		if (ActiveTrace) ActiveTrace->Step(TEXT("Adopt"));
 		FString CurrentProfile;
 		if (FFileHelper::LoadFileToString(CurrentProfile, *ProfilePath()) && CurrentProfile == Pending.ProfileText)
 		{
@@ -1923,6 +1970,7 @@ bool AdvanceBuild()
 		{
 			QueueBuild();
 		}
+		AfterAdoption();
 		if (DeferredAdoption.IsSet())
 		{
 			return true;
@@ -2170,6 +2218,9 @@ void StartWatching()
 
 void StopWatching()
 {
+	if (QueuedTrace) QueuedTrace->Finish(TEXT("cancelled"));
+	QueuedTrace.Reset();
+	CloseTrace(TEXT("cancelled"));
 	bAwaitingFirstHeader = false;
 	StartupPackage = NAME_None;
 	ClearWatches();

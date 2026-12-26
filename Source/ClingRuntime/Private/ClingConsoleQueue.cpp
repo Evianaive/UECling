@@ -1,4 +1,5 @@
 #include "ClingConsoleCall.h"
+#include "ClingCompileTrace.h"
 #include "ClingRuntime.h"
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
@@ -82,13 +83,21 @@ private:
 		Compilation = Async(EAsyncExecution::ThreadPool,
 			[Call = Active, Code = MoveTemp(Commands[0]), Current = MoveTemp(Session)]() mutable -> FResponse
 		{
+			FClingCompileTrace Trace(TEXT("Console"), TEXT("C++ command"),
+				TEXT("Prepare interpreter  >  Compile  >  Link  >  Load  >  Run"));
+			Trace.Step(TEXT("Prepare interpreter"));
 			FString Error;
 			if (!Current.IsValid() && !Call->IsCancelled())
 			{
 				Current = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, true, TEXT("Console"));
 			}
-			if (!Current.IsValid() || Call->IsCancelled()) return {{}, {false, {}, MoveTemp(Error)}, {}};
-			auto Result = Current.ProcessQueued(Code, *Call);
+			if (!Current.IsValid() || Call->IsCancelled())
+			{
+				Trace.Finish(Call->IsCancelled() ? TEXT("cancelled") : TEXT("failed"));
+				return {{}, {false, {}, MoveTemp(Error)}, {}};
+			}
+			auto Result = Current.ProcessTraced(Code, Trace, Call.Get());
+			Trace.Finish(Call->IsCancelled() ? TEXT("cancelled") : Result.bSuccess ? TEXT("complete") : TEXT("failed"));
 			return {MoveTemp(Current), MoveTemp(Result), MoveTemp(Code)};
 		});
 		Commands.RemoveAt(0, 1, EAllowShrinking::No);

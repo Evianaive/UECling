@@ -1,4 +1,5 @@
 #include "ClingInterpreterSession.h"
+#include "ClingCompileTrace.h"
 
 #include "Async/Future.h"
 #include "Async/TaskGraphInterfaces.h"
@@ -83,7 +84,8 @@ struct FClingInterpreterSession::FState
 	FString CompilerLabel;
 	FString CompilerDetail;
 	virtual ~FState() = default;
-	virtual FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call = nullptr) = 0;
+	FString ConsumerName;
+	virtual FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call, FClingCompileTrace& Trace) = 0;
 	virtual bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) = 0;
 	virtual int32 GetScope(const FString& Name, FString& OutError) = 0;
 	virtual FString GetName(int32 Token, FString& OutError) = 0;
@@ -136,7 +138,11 @@ struct FClingInterpreterSession::FEmbedded final : FState
 		return Result;
 	}
 
-	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall*) override { return Execute(Code); }
+	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall*, FClingCompileTrace& Trace) override
+	{
+		Trace.Step(TEXT("Embedded interpreter"));
+		return Execute(Code);
+	}
 
 	bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) override
 	{
@@ -267,9 +273,9 @@ struct FClingInterpreterSession::FExternal final : FState
 			Environment.Identity, ObjectLinker != nullptr, Consumer);
 	}
 
-	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call) override
+	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call, FClingCompileTrace& Trace) override
 	{
-		return BuildAndInvoke(TEXT("process"), Code, nullptr, Call);
+		return BuildAndInvoke(TEXT("process"), Code, nullptr, Trace, Call);
 	}
 
 	FClingInterpreterExecutionResult CheckSource(const FString& Code) override
@@ -289,7 +295,9 @@ struct FClingInterpreterSession::FExternal final : FState
 
 	bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) override
 	{
-		auto Result = BuildAndInvoke(TEXT("evaluate_integer"), Expression, &OutValue);
+		FClingCompileTrace Trace(ConsumerName, Id.ToString(), TEXT("Evaluate integer"));
+		auto Result = BuildAndInvoke(TEXT("evaluate_integer"), Expression, &OutValue, Trace);
+		Trace.Finish(Result.bSuccess ? TEXT("complete") : TEXT("failed"));
 		OutError = MoveTemp(Result.Diagnostics);
 		return Result.bSuccess;
 	}
@@ -338,7 +346,7 @@ struct FClingInterpreterSession::FExternal final : FState
 
 private:
 	FClingInterpreterExecutionResult BuildAndInvoke(const TCHAR* Operation, const FString& Code, int64* OutValue,
-		FClingConsoleCall* Call = nullptr)
+		FClingCompileTrace& Trace, FClingConsoleCall* Call = nullptr)
 	{
 		if (!ExecutionLock.TryLock())
 		{
@@ -359,6 +367,7 @@ private:
 			Request->SetBoolField(TEXT("measure_phases"), true);
 			Request->SetBoolField(TEXT("trace_frontend"), bTraceFrontend);
 		}
+		Trace.Step(TEXT("Compile (Worker round trip)"));
 		const double CompileStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
 		const FReply Reply = Send(Operation, Request);
 		const double CompileMs = bMeasurePhases ? (FPlatformTime::Seconds() - CompileStart) * 1000.0 : 0.0;
@@ -383,6 +392,7 @@ private:
 			bArtifactFailed = true;
 			return {false, {}, TEXT("The Notebook compiler returned a mismatched artifact generation.")};
 		}
+		Trace.Step(TEXT("Link"));
 		const double LinkStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
 		const auto OnGameThread = [Call](TFunctionRef<FString()> Work)
 		{
@@ -424,6 +434,7 @@ private:
 			bArtifactFailed = true;
 			return {false, {}, Reply.Error + Link.Error};
 		}
+		Trace.Step(TEXT("Commit artifact"));
 		const auto Commit = MakeShared<FJsonObject>();
 		Commit->SetNumberField(TEXT("generation"), Published);
 		const FReply Accepted = Send(TEXT("commit"), Commit);
@@ -438,8 +449,10 @@ private:
 			FString::Printf(TEXT("%s-Cell%d.dll"), *Id.ToString(EGuidFormats::Digits), Published);
 		double LoadMs = 0.0;
 		double ExecuteMs = 0.0;
+		Trace.Step(TEXT("Dispatch to editor"));
 		FString LoadError = OnGameThread([&]() -> FString
 		{
+			Trace.Step(TEXT("Load artifact"));
 			const double LoadStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
 			void* Handle = ObjectLinker ? nullptr : FPlatformProcess::GetDllHandle(*Dll);
 			if (bMeasurePhases)
@@ -470,6 +483,7 @@ private:
 			}
 			// Script functions can escape through UE delegates and objects. Keep
 			// activated modules mapped for the lifetime of the Editor process.
+			Trace.Step(TEXT("Run entry point"));
 			const double ExecuteStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
 			Initialize();
 			if (Evaluate)
@@ -691,6 +705,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 			OutError = TEXT("Unknown interpreter backend.");
 			break;
 		}
+		if (Session.State) Session.State->ConsumerName = Consumer;
 		return Session;
 	});
 }
@@ -712,17 +727,26 @@ FGuid FClingInterpreterSession::GetId() const
 
 FClingInterpreterExecutionResult FClingInterpreterSession::Process(const FString& Code) const
 {
-	return State ? State->Process(Code) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
+	FClingCompileTrace Trace(State ? State->ConsumerName : TEXT("Interpreter"), GetId().ToString(),
+		TEXT("Compile  >  Link  >  Load  >  Run"));
+	auto Result = ProcessTraced(Code, Trace);
+	Trace.Finish(Result.bSuccess ? TEXT("complete") : TEXT("failed"));
+	return Result;
 }
 
-FClingInterpreterExecutionResult FClingInterpreterSession::ProcessQueued(const FString& Code, FClingConsoleCall& Call) const
+FClingInterpreterExecutionResult FClingInterpreterSession::ProcessTraced(const FString& Code, FClingCompileTrace& Trace,
+	FClingConsoleCall* Call) const
 {
-	return State ? State->Process(Code, &Call) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
+	return State ? State->Process(Code, Call, Trace) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
 }
 
 FClingInterpreterExecutionResult FClingInterpreterSession::CheckSource(const FString& Code) const
 {
-	return State ? State->CheckSource(Code) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
+	FClingCompileTrace Trace(TEXT("Source check"), GetId().ToString(), TEXT("Check source"));
+	Trace.Step(TEXT("Check source"));
+	auto Result = State ? State->CheckSource(Code) : FClingInterpreterExecutionResult{false, {}, NoInterpreter};
+	Trace.Finish(Result.bSuccess ? TEXT("complete") : TEXT("failed"));
+	return Result;
 }
 
 void* FClingInterpreterSession::GetArtifactExport(const TCHAR* Name) const
