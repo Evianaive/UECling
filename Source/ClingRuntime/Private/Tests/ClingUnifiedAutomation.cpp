@@ -4,6 +4,7 @@
 #include "ClingFileScriptWorkspace.h"
 #include "ClingInterpreterSession.h"
 #include "ClingInterpreterWorker.h"
+#include "ClingNativePcm.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
@@ -110,6 +111,43 @@ bool FClingNativeEditorPcmTest::RunTest(const FString&)
 	}
 	TestEqual(TEXT("Later cell sees template, ABI and UMG declaration"), Value, int64(31));
 	TestFalse(TEXT("A native session never publishes a file script"), ClingFileScripts::GetNotebookEnvironment(Environment));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingPcmSourceTest, "UECling.Integration.PCMSelection",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingPcmSourceTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingNativePcmTest")))
+	{
+		AddInfo(TEXT("Run with -ClingNativePcmTest in a disposable Editor project."));
+		return true;
+	}
+	using namespace ClingNativePcm;
+	FEnvironment File;
+	FString Detail;
+	if (FParse::Param(FCommandLine::Get(), TEXT("UEClingLegacyPCH")))
+	{
+		return TestTrue(TEXT("Legacy disables independent preparation even when preferred"),
+			SelectDefault(File, Detail) == ESource::Profile);
+	}
+	// Use real pins, libraries and macros as a compatible file offer without
+	// changing the live package, its watcher or the production adoption state.
+	if (!ClingFileScripts::PrepareNativeEditorEnvironment(File, Detail))
+	{
+		AddError(Detail);
+		return false;
+	}
+	const auto Expected = FParse::Param(FCommandLine::Get(), TEXT("UEClingPreferNativePCM"))
+		? ESource::Native : ESource::File;
+	TestTrue(TEXT("Fixture passes actual file validation"), IsUsable(File, Detail));
+	TestTrue(TEXT("Both available before preparation"), SelectDefault(File, Detail) == Expected);
+	TestTrue(TEXT("File arrived during preparation"), SelectDefault(File, Detail, true) == Expected);
+	File.Modules.Pop();
+	TestFalse(TEXT("A missing pin is incompatible"), IsUsable(File, Detail));
+	TestTrue(TEXT("Reject partial file inputs before preparation"), SelectDefault(File, Detail) == ESource::Native);
+	TestTrue(TEXT("Reject partial file inputs after preparation"), SelectDefault(File, Detail, true) == ESource::Native);
 	return true;
 }
 

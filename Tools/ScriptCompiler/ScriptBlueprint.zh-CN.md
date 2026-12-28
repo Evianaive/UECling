@@ -246,6 +246,8 @@ double Scale(double Base, float Multiplier = 1.5f) const
 
 默认配置优先使用 UE 已接收且兼容的文件脚本环境。没有文件脚本，或已发布环境缺少交互编译所需的公开目录或导入宏时，ScriptBlueprint 和外部 Notebook 可以按需生成独立环境。工程须已构建 Win64 Development Editor 目标，并保留 UBT、UHT 导出、编译响应文件和配套 Worker。没有目标导出的工程仍可使用 PCH。显式指定的其他配置保持原行为。
 
+当项目的文件脚本覆盖大量引擎头，而交互代码只依赖通用 UE 接口时，可以给 Editor 加 `-UEClingPreferNativePCM`。它让默认配置的外部 Notebook 和 Script Blueprint 优先请求独立的 Editor 环境。预览、实际编译、等待时文件包刚刚发布，这三处遵守同一选择。交互编译只使用一套完整的模块图和导入库，保留当前已生效脚本包的生成头入口。依赖文件包独有的头路径、导入宏或库时，请移除此开关。启用后第一次使用可能需要另建缓存。没有目标导出，或同时传入 `-UEClingLegacyPCH` 时，仍走原来的兼容文件环境或既有配置。独立构建已经开始后，失败会显示错误，便于修复并重试。
+
 自动生成的 TypedScript 配置和独立环境将原生模块图和 PCM 放在项目的 `Saved/UECling/NativeEditor/Win64_Editor/cache`。编译参数、模块图、搜索路径或依赖不兼容时，各自生成不同版本。文件脚本的 UHT 头、OBJ 和 DLL 仍由自己的编译任务管理。已注册结构体通过本代生成头目录和模块宏暴露，脚本只需引用普通头文件。
 
 重开 UE 后，首次请求重新校验磁盘缓存。已打开的 Notebook 保持原会话，重建会话后重新选择。新建会话发现已发布的 PCM 缺失或绑定不完整时，优先重新准备独立环境。文件脚本自己的缓存由文件编译修复。独立 PCM 准备失败时查看 Output Log 中的 `UECling native Editor PCM`，检查构建输入并重试。排查时可以加 `-UEClingLegacyPCH`，该开关只关闭独立构建，不禁用兼容的已发布文件环境。

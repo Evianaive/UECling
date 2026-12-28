@@ -569,16 +569,14 @@ static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEn
 	{
 		Reason = FString::Printf(TEXT("Explicit profile '%s' selected."), *Profile.ToString());
 	}
-	else if (ClingFileScripts::GetNotebookEnvironment(Environment, &Phase))
+	else
 	{
-		// Do not append new macro definitions or change lookup order under a
-		// validated PCM. Select a complete context before executing any cell.
-		FString Missing;
-		if (!ClingNativePcm::IsUsable(Environment, Missing))
+		ClingFileScripts::GetNotebookEnvironment(Environment, &Phase);
+		const auto Source = ClingNativePcm::SelectDefault(Environment, Reason);
+		bNative = Source == ClingNativePcm::ESource::Native;
+		if (Source != ClingNativePcm::ESource::File)
 		{
-			Reason = TEXT("File script PCM environment is incomplete. ") + Missing;
-			// Discard all PCM inputs. Only the independently published script
-			// declaration arguments belong to both compilation modes.
+			// Only the active package's declaration arguments can be shared.
 			Environment.Identity.Reset();
 			Environment.Arguments.Reset();
 			Environment.Libraries.Reset();
@@ -586,20 +584,12 @@ static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEn
 		}
 	}
 	const bool bUseModules = !Environment.Identity.IsEmpty();
-	if (bAutomatic && !bUseModules)
-	{
-		FString Why;
-		bNative = ClingNativePcm::CanBuild(Why);
-		if (!Reason.IsEmpty()) Reason += TEXT(" ");
-		Reason += Why;
-	}
 	if (!bUseModules && !Environment.ScriptHeaderArguments.IsEmpty())
 	{
 		if (Phase == TEXT("active")) Reason += TEXT(" Using the active script generated headers.");
 		else Environment.ScriptHeaderArguments.Reset();
 	}
 	const auto& Settings = GetDefault<UClingSetting>()->GetProfile(Profile);
-	if (bUseModules) Reason = FString::Printf(TEXT("Using the file script environment (%d PCM files available)."), Environment.Modules.Num());
 	if (bNative) return TEXT("PCM · Editor");
 	return bUseModules ? FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num()) :
 		Settings.bEnabled ? TEXT("PCH · ") + Settings.ProfileName.ToString() : FString(TEXT("Text includes"));
@@ -661,9 +651,9 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 				if (!ClingFileScripts::PrepareNativeEditorEnvironment(Native, OutError)) return Session;
 				// Do not retain stale script headers or splice maps across a concurrent file build.
 				ClingFileScripts::FNotebookEnvironment Latest;
-				FString Phase, Missing;
-				if (ClingFileScripts::GetNotebookEnvironment(Latest, &Phase) &&
-					ClingNativePcm::IsUsable(Latest, Missing))
+				FString Phase, Selection;
+				ClingFileScripts::GetNotebookEnvironment(Latest, &Phase);
+				if (ClingNativePcm::SelectDefault(Latest, Selection, true) == ClingNativePcm::ESource::File)
 				{
 					Environment = MoveTemp(Latest);
 					bNative = false;
@@ -674,6 +664,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 					Environment = MoveTemp(Native);
 					if (Phase == TEXT("active")) Environment.Arguments.Append(Latest.ScriptHeaderArguments);
 					Reason = TEXT("Using independently prepared native Editor PCM files.");
+					if (!Selection.IsEmpty()) Reason += TEXT(" ") + Selection;
 				}
 				Label = FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num());
 			}

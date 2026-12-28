@@ -21,6 +21,12 @@ bool UseFastDebugInfo();
 
 // A preview never creates a file, takes the build lock or launches a Worker.
 bool CanBuild(FString& Reason);
+
+enum class ESource : uint8 { Profile, File, Native };
+// Called for the automatic profile only. Recheck after a native build because
+// a file package can be adopted while that request is in flight.
+ESource SelectDefault(const FEnvironment& File, FString& Reason, bool bNativeReady = false);
+
 // Verify a single immutable binding set before creating a Worker. The file
 // service and the on-demand service publish the same read-only representation.
 bool IsUsable(const FEnvironment& Environment, FString& Reason, bool bNative = false);

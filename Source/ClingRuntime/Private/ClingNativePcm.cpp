@@ -72,6 +72,34 @@ bool CanBuild(FString& Reason)
 	return true;
 }
 
+ESource SelectDefault(const FEnvironment& File, FString& Reason, bool bNativeReady)
+{
+	Reason.Reset();
+	// Never mix the file package's map, import macros or libraries with a
+	// different map. Its UEEngine can include far more headers than the cell needs.
+	FString Why;
+	const bool bPreferNative = FParse::Param(FCommandLine::Get(), TEXT("UEClingPreferNativePCM"));
+	if (bPreferNative && (bNativeReady || CanBuild(Why)))
+	{
+		Reason = TEXT("Independent native Editor PCM requested by -UEClingPreferNativePCM.");
+		return ESource::Native;
+	}
+	if (!File.Identity.IsEmpty())
+	{
+		FString Missing;
+		if (IsUsable(File, Missing))
+		{
+			Reason = FString::Printf(TEXT("Using the file script environment (%d PCM files available)."), File.Modules.Num());
+			return ESource::File;
+		}
+		Reason = TEXT("File script PCM environment is incomplete. ") + Missing + TEXT(" ");
+	}
+	if (bNativeReady) return ESource::Native;
+	const bool bCanBuild = !bPreferNative && CanBuild(Why);
+	Reason += Why;
+	return bCanBuild ? ESource::Native : ESource::Profile;
+}
+
 bool IsUsable(const FEnvironment& Environment, FString& Reason, bool bNative)
 {
 	const TArray<FString>& Args = Environment.Arguments;
