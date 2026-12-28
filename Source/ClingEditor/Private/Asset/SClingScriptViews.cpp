@@ -107,6 +107,15 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 						]
 					]
 				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6, 0, 0, 0)
+				[
+					SNew(SComboButton)
+					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+					.IsEnabled_Lambda([this] { return CanEdit() && Level == ELevel::Source; })
+					.ToolTipText(LOCTEXT("AssetsHint", "Pick a soft reference or drag an asset onto code. Shift-drop inserts an explicit synchronous load."))
+					.OnGetMenuContent(this, &SClingScriptViews::MakeAssetMenu)
+					.ButtonContent()[SNew(STextBlock).Text(LOCTEXT("Assets", "Assets"))]
+				]
 				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(10, 0)
 				[
 					SNew(STextBlock)
@@ -445,11 +454,12 @@ namespace
 		FString Include;
 		if (const UClass* Parent = Asset.ParentClass) Include = Parent->GetMetaData(TEXT("IncludePath"));
 		if (Include.IsEmpty()) Include = TEXT("GameFramework/Actor.h");
-		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n"), *Include) + ParentPrelude;
+		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n#include \"UObject/SoftObjectPtr.h\"\n"), *Include) + ParentPrelude;
 		Prelude += TEXT("#undef UCLASS\n#define UCLASS(...)\n#undef GENERATED_BODY\n#define GENERATED_BODY(...) ");
 		if (ParentPrelude.IsEmpty()) Prelude += TEXT("UObject* Self;");
 		else Prelude += TEXT("using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
-		Prelude += TEXT("\n");
+		Prelude += TEXT(" template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR*) const;"
+			" template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR*) const;\n");
 		// Match the forward-declared receiver type in other scripts' headers.
 		if (Asset.ParentClass && ClingScriptMethodEditor::IsMemberName(Asset.GetName()))
 		{
@@ -540,6 +550,7 @@ void SClingScriptViews::ShowText()
 	TGuardValue<bool> Guard(bUpdating, true);
 	ResetPreview();
 	ResetAssistance();
+	FormAssets.Reset();
 	MethodForm.Reset();
 	View = EView::Text;
 	bEditing = bFinding = false;
@@ -611,6 +622,7 @@ void SClingScriptViews::ShowMembers()
 {
 	TGuardValue<bool> Guard(bUpdating, true);
 	ResetPreview();
+	FormAssets.Reset();
 	MethodForm.Reset();
 	NewName.Reset();
 	View = EView::Members;
@@ -1044,6 +1056,7 @@ FReply SClingScriptViews::EditSignature(bool bNew)
 
 FReply SClingScriptViews::CancelSignature()
 {
+	FormAssets.Reset();
 	MethodForm.Reset();
 	OpenDocument();
 	return FReply::Handled();
@@ -1162,6 +1175,7 @@ FReply SClingScriptViews::AddMember()
 	Updated = Candidate.WithTypeIncludes(*Result);
 	FScopedTransaction Edit(LOCTEXT("AddMember", "Edit Script Blueprint member"));
 	FClingScriptDocument::SetDraft(*Asset, Updated);
+	if (MethodForm) Asset->ScriptAssets.Append(MoveTemp(FormAssets));
 	Selected = Name;
 	OpenDocument();
 	if (Result->IsCppOnly()) return EditSignature(false);

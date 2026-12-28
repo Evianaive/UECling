@@ -66,6 +66,23 @@ public:
 };
 #endif
 
+// One serialized binding per script, independent of object layout and code.
+// Only native type metadata is held strongly. The selected asset stays soft.
+USTRUCT()
+struct FClingScriptAssetReference
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FSoftObjectPath Target;
+
+	UPROPERTY()
+	TObjectPtr<UClass> Type = nullptr;
+
+	UPROPERTY()
+	bool bGeneratedClass = false;
+};
+
 UCLASS(BlueprintType)
 class CLINGRUNTIME_API UClingScriptBlueprint : public UBlueprint
 {
@@ -83,6 +100,10 @@ public:
 	/** A configuration child edits its parent's real files. No second copy of the C++ document. */
 	UPROPERTY()
 	FString NativeScriptHeader;
+
+	/** Stable names used by ScriptAsset<T> and ScriptClass<T>. Paths never enter Worker source. */
+	UPROPERTY()
+	TMap<FName, FClingScriptAssetReference> ScriptAssets;
 
 	/** Exact user text including comments. Empty for the original Evaluate-only assets. */
 	UPROPERTY()

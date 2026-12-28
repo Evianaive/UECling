@@ -2,7 +2,9 @@
 
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptCatalog.h"
+#include "ClingScriptBlueprint.h"
 #include "EditorUndoClient.h"
+#include "Framework/Text/TextLayout.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Views/SListView.h"
 
@@ -11,7 +13,7 @@ class SEditableTextBox;
 class SClingCodeEditor;
 class SClingMethodForm;
 class SGraphActionMenu;
-class UClingScriptBlueprint;
+struct FAssetData;
 struct FCreateWidgetForActionData;
 struct FEdGraphSchemaAction;
 struct FGraphActionListBuilderBase;
@@ -28,6 +30,9 @@ public:
 	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const override;
 	virtual void PostUndo(bool bSuccess) override;
 	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }
+	virtual void OnDragLeave(const FDragDropEvent& Event) override;
+	virtual FReply OnDragOver(const FGeometry& Geometry, const FDragDropEvent& Event) override;
+	virtual FReply OnDrop(const FGeometry& Geometry, const FDragDropEvent& Event) override;
 	virtual FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 	virtual FReply OnKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
@@ -48,6 +53,18 @@ private:
 	friend class FClingScriptAssistTest;
 	friend class FClingScriptInputTest;
 	friend class FClingScriptCodeViewsTest;
+	friend class FClingScriptAssetReferenceTest;
+	TMap<FName, FClingScriptAssetReference> FormAssets;
+	bool CanInsertAsset() const;
+	bool CanChangeAsset() const;
+	FString AssetPickerPath(FName Key) const;
+	FReply ReuseAsset(FName Key);
+	FReply FindAssetUse(FName Key);
+	bool InsertAsset(const FAssetData& Data, bool bLoad);
+	bool InsertAssetExpression(FName Key, const FClingScriptAssetReference& Ref, bool bLoad);
+	void SetAssetTarget(const FAssetData& Data, FName Key);
+	TSharedRef<SWidget> MakeAssetMenu();
+	TOptional<FTextLocation> AssetDropLocation(const FDragDropEvent& Event) const;
 	enum class EView { Members, Text };
 	enum class ELevel { Source, Expanded, Worker };
 	ELevel Level = ELevel::Source;

@@ -45,6 +45,7 @@ public:
 private:
 	friend class FClingMethodKindsViewTest;
 	friend class FClingScriptAssistTest;
+	friend class FClingScriptAssetReferenceTest;
 	friend class FClingScriptSignatureViewTest;
 	TSharedPtr<SBox> BodySlot;
 	TSharedPtr<SClingCodeEditor> BodyEditor;

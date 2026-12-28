@@ -43,12 +43,24 @@ void FClingScriptDocument::SetDraft(UClingScriptBlueprint& Asset, const FString&
 	Asset.MethodDraft = Text;
 }
 
+// Generated bindings are referenced by quoted keys. Preserve the previous
+// generation while a draft is being edited, even when compilation fails.
+static void PruneScriptAssets(UClingScriptBlueprint& Asset)
+{
+	for (auto It = Asset.ScriptAssets.CreateIterator(); It; ++It)
+	{
+		const FString Key = TEXT("\"") + It.Key().ToString() + TEXT("\"");
+		if (!Asset.MethodDocument.Contains(Key)) It.RemoveCurrent();
+	}
+}
+
 void FClingScriptDocument::DiscardDraft(UClingScriptBlueprint& Asset)
 {
 	if (!Asset.bHasMethodDraft) return;
 	Asset.Modify();
 	Asset.bHasMethodDraft = false;
 	Asset.MethodDraft.Reset();
+	PruneScriptAssets(Asset);
 }
 
 namespace ClingScriptDocument
@@ -272,7 +284,7 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 		Restrict(API);
 		Program.Interfaces.Add(Import.Key, MoveTemp(API));
 	}
-	Program.Includes = Doc.Includes;
+	Program.Includes = Doc.ModulePrefix + Doc.Includes;
 	// Preserve the published layout even when the user reorders the text.
 	for (const auto& Var : Asset.NewVariables)
 	{
@@ -864,6 +876,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 		Asset.PublishedScriptAPI = Published;
 		Asset.bHasMethodDraft = false;
 		Asset.MethodDraft.Reset();
+		PruneScriptAssets(Asset);
 		Asset.MarkPackageDirty();
 	}
 	ClingScriptDocument::ExportInterface(Doc, Asset);

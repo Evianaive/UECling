@@ -430,9 +430,37 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	FString& Code = Output.Code;
 	// The generated interface itself uses UObject and Core types. A bound PCM
 	// only makes a module available; the translation unit still has to import it.
-	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n") + Program.Includes +
+	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
+	const bool bAssetAccess = Program.Methods.ContainsByPredicate([](const auto& Method)
+	{
+		return Method.Body.Contains(TEXT("ScriptAsset"), ESearchCase::CaseSensitive) ||
+			Method.Body.Contains(TEXT("ScriptClass"), ESearchCase::CaseSensitive);
+	});
+	if (bAssetAccess && !Program.Includes.Contains(TEXT("UObject/SoftObjectPtr.h")))
+		Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
+	Code += Program.Includes +
 		Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
 		ReadBase + TEXT(" {\n    const UObject* const Self;\n    const FClingPeer* UEClingCalls;\n") + ReadUsing + ReadMembers;
+	// The two largest slot numbers cannot denote a method (TArray indices
+	// are signed). Keep the V3 call frame and existing source/cache keys for
+	// scripts that don't use asset bindings. No asset path or value is baked in.
+	if (bAssetAccess)
+	{
+		Types.AddUnique(TEXT("FSoftObjectPath"));
+		Code += TEXT(
+			"    FSoftObjectPath UEClingAssetPath(const TCHAR* Key, unsigned Slot) const {\n"
+			"        void* Arg = &Key;\n"
+			"        FSoftObjectPath Path;\n"
+			"        UEClingCalls->Dispatch(UEClingCalls->Context, Slot, &Arg, &Path);\n"
+			"        return Path;\n"
+			"    }\n"
+			"    template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR* Key) const {\n"
+			"        return TSoftObjectPtr<T>(UEClingAssetPath(Key, ~0u));\n"
+			"    }\n"
+			"    template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR* Key) const {\n"
+			"        return TSoftClassPtr<T>(UEClingAssetPath(Key, ~1u));\n"
+			"    }\n");
+	}
 	FString Writable = TEXT("};\nstruct FClingMethodView final : FClingReadView") + WriteBase +
 		TEXT(" {\n    UObject* const Self;\n") + WriteUsing + Members;
 	FString Exports;
@@ -617,6 +645,12 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 			if (!Names[I] || !Names[I][0]) { Error = TEXT("Missing C++ type identity: ") + NativeTypes[I]; return false; }
 			Candidate.NativeTypes.Add(NativeTypes[I], UTF8_TO_TCHAR(Names[I]));
 		}
+	}
+	if (const FIntPoint* PathLayout = Candidate.Layouts.Find(TEXT("FSoftObjectPath"));
+		PathLayout && *PathLayout != FIntPoint(sizeof(FSoftObjectPath), alignof(FSoftObjectPath)))
+	{
+		Error = TEXT("The Worker and Editor disagree on FSoftObjectPath layout.");
+		return false;
 	}
 	if (Candidate.Layouts.FindRef(TEXT("FClingPeer")) !=
 		FIntPoint(sizeof(ClingScriptMethod::FPeer), alignof(ClingScriptMethod::FPeer)))
@@ -895,6 +929,16 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 	{
 		auto& Self = *static_cast<FSelfCall*>(Context);
 		if (!Self.Error.IsEmpty()) return;
+		if (Index == ~0u || Index == ~1u)
+		{
+			// Resolve on the declaring script, even for an inherited method.
+			// A cleared picker is an empty soft pointer, never an implicit load.
+			const TCHAR* Key = *static_cast<const TCHAR* const*>(Arguments[0]);
+			const auto* Reference = Key ? Self.Owner.ScriptAssets.Find(FName(Key, FNAME_Find)) : nullptr;
+			if (Reference && Reference->bGeneratedClass == (Index == ~1u))
+				*static_cast<FSoftObjectPath*>(Out) = Reference->Target;
+			return;
+		}
 		if (Index >= uint32(Self.Binding.DispatchNames.Num()))
 		{
 			Self.Error = TEXT("Invalid Script Blueprint method slot.");

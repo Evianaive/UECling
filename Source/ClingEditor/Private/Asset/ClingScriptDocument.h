@@ -33,6 +33,8 @@ struct FClingScriptDocument
 
 	FString Text;
 	FString Includes;
+	// Optional early import for the Worker. Never written to the editable document.
+	FString ModulePrefix;
 	bool bAbstract = false;
 	bool bBlueprintable = false;
 	FName Placement;

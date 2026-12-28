@@ -151,6 +151,8 @@ struct FReader : FClingMethodDeclarationReader
 	{
 		Skip();
 		int32 Start = 0;
+		bool bTextBeforeEngine = false;
+		bool bEngineIncluded = false;
 		while (Peek() == '#')
 		{
 			const int32 Directive = At;
@@ -185,6 +187,20 @@ struct FReader : FClingMethodDeclarationReader
 				Doc.Includes += Source.Mid(Start, Directive - Start);
 				Start = At;
 			}
+			// NativeEditorPCM entry headers import UEEngine. If a textual header
+			// such as CurveFloat.h parsed ChaosArchive.h before that import, Clang
+			// sees incompatible definitions in the TU and the PCM (5.8 and 5.9).
+			// Only prime a requested, literal entry. Keep user include order and
+			// comments intact, and leave non-module builds alone.
+			else if (!bEngineIncluded && (Include == TEXT("GameFramework/Actor.h") ||
+				Include == TEXT("Engine/World.h") || Include == TEXT("Blueprint/UserWidget.h")))
+			{
+				if (bTextBeforeEngine)
+					Doc.ModulePrefix = TEXT("#if __has_feature(modules)\n") + Source.Mid(Directive, At - Directive) + TEXT("\n#endif\n");
+				bEngineIncluded = true;
+			}
+			else if (Include != TEXT("CoreMinimal.h") && Include != TEXT("UObject/Object.h"))
+				bTextBeforeEngine = true;
 			Skip();
 		}
 		Doc.Imports = Imports;
