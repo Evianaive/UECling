@@ -13,6 +13,8 @@
 #include "ClingInterpreterWorker.h"
 #include "ClingFileScriptCompiler.h"
 #include "ClingNativePcm.h"
+#include "Misc/App.h"
+#include "Misc/ScopedSlowTask.h"
 #include "ClingFileScriptWorkspace.h"
 #include "Dom/JsonObject.h"
 #include "HAL/PlatformProcess.h"
@@ -41,7 +43,7 @@ ClingCoro::TClingTask<void> CompleteInterpreterCall(Work Operation, TPromise<Res
 }
 
 template <typename Work>
-auto RunInterpreterCallOnBackground(Work Operation)
+auto RunInterpreterCallOnBackground(Work Operation, bool bWaitForPcm = false)
 {
 	if (!IsInGameThread() || !FTaskGraphInterface::IsRunning())
 	{
@@ -52,6 +54,31 @@ auto RunInterpreterCallOnBackground(Work Operation)
 	TPromise<decltype(Operation())> Promise;
 	auto Future = Promise.GetFuture();
 	CompleteInterpreterCall(MoveTemp(Operation), MoveTemp(Promise)).Launch(TEXT("NotebookInterpreterCall"));
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	// Interactive requests normally yield to the editor. A synchronous caller
+	// cannot tick Slate notifications while waiting for this future.
+	if (bWaitForPcm && GIsEditor && !IsRunningCommandlet() && !FApp::IsUnattended() && !GIsSlowTask &&
+		!Future.WaitFor(FTimespan::FromMilliseconds(250)))
+	{
+		TUniquePtr<FScopedSlowTask> Wait;
+		do
+		{
+			const auto Activity = ClingPcm::GetActivity(ClingPcm::EQueue::Editor);
+			if (Activity.IsActive())
+			{
+				const auto Label = Activity.Describe(ClingPcm::EQueue::Editor, FPlatformTime::Seconds());
+				if (!Wait)
+				{
+					Wait = MakeUnique<FScopedSlowTask>(0, Label);
+					Wait->MakeDialogDelayed(0.75f, false, true);
+				}
+				Wait->EnterProgressFrame(0, Label);
+			}
+			else if (Wait) break;
+		}
+		while (!Future.WaitFor(FTimespan::FromMilliseconds(100)));
+	}
+#endif
 	return Future.Get();
 }
 
@@ -648,7 +675,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 			{
 				if (Trace) Trace->Step(TEXT("Prepare native Editor PCM"));
 				ClingFileScripts::FNotebookEnvironment Native;
-				if (!ClingFileScripts::PrepareNativeEditorEnvironment(Native, OutError)) return Session;
+				if (!ClingFileScripts::PrepareNativeEditorEnvironment(Native, OutError, Trace)) return Session;
 				// Do not retain stale script headers or splice maps across a concurrent file build.
 				ClingFileScripts::FNotebookEnvironment Latest;
 				FString Phase, Selection;
@@ -728,7 +755,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 		}
 		if (Session.State) Session.State->ConsumerName = Consumer;
 		return Session;
-	});
+	}, Backend == EClingInterpreterBackend::ExternalWorker);
 }
 
 FString FClingInterpreterSession::GetCompilerLabel() const

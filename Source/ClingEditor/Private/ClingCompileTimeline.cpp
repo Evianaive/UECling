@@ -67,7 +67,9 @@ bool FRecord::Parse(const FString& Directory, FString Data)
 		{
 			auto& Lane = Event == TEXT("step") ? Editor : Service;
 			if (!Row->TryGetStringField(TEXT("label"), Label) || (!Lane.IsEmpty() && Ms < Lane.Last().Ms)) return false;
-			Lane.Add({MoveTemp(Label), Ms});
+			// A live PCM count update is part of the same build interval.
+			if (Label != TEXT("pcm") || Lane.IsEmpty() || Lane.Last().Label != Label)
+				Lane.Add({MoveTemp(Label), Ms});
 		}
 		else if (Event == TEXT("service_end"))
 		{
@@ -83,7 +85,8 @@ bool FRecord::Parse(const FString& Directory, FString Data)
 						!(*Marker)->TryGetStringField(TEXT("label"), Label) || !(*Marker)->TryGetNumberField(TEXT("ms"), Offset) ||
 						!FMath::IsFinite(Offset) || Offset < 0 || Offset > Ms ||
 						(!Service.IsEmpty() && Offset < Service.Last().Ms)) return false;
-					Service.Add({MoveTemp(Label), Offset});
+					if (Label != TEXT("pcm") || Service.IsEmpty() || Service.Last().Label != Label)
+						Service.Add({MoveTemp(Label), Offset});
 				}
 			}
 			ServiceMs = Ms;

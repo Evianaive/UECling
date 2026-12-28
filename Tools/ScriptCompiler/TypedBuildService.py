@@ -16,6 +16,7 @@ import time
 import traceback
 
 import PcmCompanions
+from PcmProgress import observe_modules
 from BuildIncremental import Build, MissingReadOnlyModule, digest, pcm_root, validate_names, write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
 from CompileDiscovery import CompileDiscovery, RetryDiscovery
@@ -192,20 +193,33 @@ def ensure_profile(project, job_root, fast, engine_dir=None, scripts=None):
 
 class JobProgress:
     """One clock and one sequence for all attempts, including profile setup."""
-    def __init__(self, output):
+    def __init__(self, output, prefix=""):
         self.output = output
+        self.prefix = prefix
         self.start = time.perf_counter()
         self.markers = []
         self.count = 0
         self.lock = threading.Lock()
+        self.pcm_batches = 0
 
-    def publish(self, stage, note=print):
+    def next_pcm_batch(self):
+        with self.lock:
+            self.pcm_batches += 1
+            return self.pcm_batches
+
+    def publish(self, stage, note=print, *, written=None, total=0, active="", batch=0):
         with self.lock:
             item = {"stage": stage, "ms": round((time.perf_counter() - self.start) * 1000, 3)}
+            if written is not None:
+                item.update(written=written, total=total)
+            if batch:
+                item["batch"] = batch
+            if active:
+                item["active_modules"] = active
             self.markers.append(item)
             # Advisory only. A missed notification is recovered from the final result.
             try:
-                write_json(self.output / f"stage-{self.count}.json", item)
+                write_json(self.output / f"{self.prefix}stage-{self.count}.json", item)
             except OSError as error:
                 note(f"Progress unavailable for {stage}: {error}")
             else:
@@ -491,14 +505,25 @@ class EditorBuild(TypedBuild):
     def header_modules(self, module_map, key, arguments):
         # The same PCM can serve discovery, an implementation and registration.
         # Count files once per job. An OBJ-only hit never opens this context.
+        batch = 0
+
+        def announce(written, total, active=""):
+            nonlocal batch
+            if not batch:
+                batch = self.progress.next_pcm_batch()
+            self.progress.publish("pcm", self.note, written=written, total=total, active=active, batch=batch)
+
         with super().header_modules(module_map, key, arguments) as inputs:
             previous = {p for p in inputs if p.endswith(".pcm")}
             self.cached_pcms.update(previous - self.new_pcms)
-            if not previous:
-                self.publish_progress("pcm")
-            yield inputs
-        self.new_pcms.update(p for p in inputs if p.endswith(".pcm") and p not in previous)
-        if not previous:
+            with observe_modules(arguments, key, inputs, announce):
+                yield inputs
+        created = {p for p in inputs if p.endswith(".pcm") and p not in previous}
+        self.new_pcms.update(created)
+        # A small extension can be written and verified between watcher polls.
+        if created and not batch:
+            announce(len(created), len(key.get("native_modules", ())))
+        if batch:
             self.publish_progress(self.stage)
 
     def note(self, message):
@@ -786,7 +811,8 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                     if (session / f"{job}.json").exists():
                         raise ValueError("Reused Editor PCM request")
                     run_editor_job(project, session, job, engine_dir=engine_dir, fast_debug=fast,
-                                   lazy_headers=lazy_headers, search=native_search, binaries=binaries)
+                                   lazy_headers=lazy_headers, search=native_search, binaries=binaries,
+                                   progress=JobProgress(session, job + "."))
                     continue
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")

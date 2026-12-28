@@ -1,0 +1,279 @@
+#include "ClingPcmPreparation.h"
+
+#if WITH_EDITOR && PLATFORM_WINDOWS
+#include "Async/Async.h"
+#include "ClingCompileTrace.h"
+#include "ClingFileScriptCompiler.h"
+#include "ClingFileScriptWorkspace.h"
+#include "ClingNativePcm.h"
+#include "Dom/JsonObject.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
+#include "Internationalization/Culture.h"
+#include "Internationalization/Internationalization.h"
+#include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
+#include "Serialization/JsonSerializer.h"
+
+namespace ClingPcm
+{
+namespace
+{
+FCriticalSection ProgressLock;
+FActivity EditorActivity, ScriptsActivity;
+TOptional<FActivity> PendingEditorResult, PendingScriptsResult;
+
+TOptional<FActivity>& PendingResult(EQueue Queue)
+{
+	return Queue == EQueue::Editor ? PendingEditorResult : PendingScriptsResult;
+}
+TFuture<void> PrebuildTask;
+TAtomic<bool> Stopping(false);
+
+FActivity& Slot(EQueue Queue)
+{
+	return Queue == EQueue::Editor ? EditorActivity : ScriptsActivity;
+}
+
+bool ReadIndex(const FString& Path, TSharedPtr<FJsonObject>& Out)
+{
+	const int64 Bytes = IFileManager::Get().FileSize(*Path);
+	FString Json;
+	return Bytes > 0 && Bytes <= 4 * 1024 * 1024 && FFileHelper::LoadFileToString(Json, *Path) &&
+		FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Out) && Out.IsValid();
+}
+}
+
+FActivity GetActivity(EQueue Queue)
+{
+	FScopeLock Lock(&ProgressLock);
+	return Slot(Queue);
+}
+
+FActivity PollNotification(EQueue Queue)
+{
+	FScopeLock Lock(&ProgressLock);
+	auto& Completed = PendingResult(Queue);
+	if (!Completed.IsSet()) return Slot(Queue);
+	FActivity Snapshot = MoveTemp(Completed.GetValue());
+	Completed.Reset();
+	return Snapshot;
+}
+
+bool FActivity::ShouldShow(double Now) const
+{
+	// Normal cache validation is deliberately quiet on a quick hit.
+	return Phase != EPhase::Idle && Phase != EPhase::Cancelled &&
+		(bExplicit || bBuilt || Phase == EPhase::Failed || (IsActive() && Now - Started >= 1.5));
+}
+
+FText FActivity::Describe(EQueue Queue, double Now) const
+{
+	const bool Zh = FInternationalization::Get().GetCurrentLanguage()->GetTwoLetterISOLanguageName() == TEXT("zh");
+	const TCHAR* Kind = Queue == EQueue::Editor ? (Zh ? TEXT("编辑器 PCM") : TEXT("Editor PCM")) :
+		(Zh ? TEXT("脚本依赖 PCM") : TEXT("Script PCM"));
+	const int32 Seconds = FMath::Max(0, FMath::FloorToInt((IsActive() ? Now : Ended) - Started));
+	const TCHAR* Action = TEXT("");
+	switch (Phase)
+	{
+	case EPhase::Checking: Action = Zh ? TEXT("正在检查") : TEXT("Checking"); break;
+	case EPhase::Building: Action = Zh ? TEXT("正在构建") : TEXT("Building"); break;
+	case EPhase::Verifying:
+		Action = Queue == EQueue::Scripts
+			? (Zh ? TEXT("正在校验并编译脚本") : TEXT("Checking and compiling scripts"))
+			: (Zh ? TEXT("正在验证") : TEXT("Verifying"));
+		break;
+	case EPhase::Ready: Action = Zh ? TEXT("已就绪") : TEXT("Ready"); break;
+	case EPhase::Failed: Action = Zh ? TEXT("准备失败") : TEXT("Preparation failed"); break;
+	case EPhase::Cancelled: Action = Zh ? TEXT("已取消") : TEXT("Cancelled"); break;
+	default: return FText::GetEmpty();
+	}
+	FString Text = FString::Printf(TEXT("UECling  ·  %s  ·  %s"), Kind, Action);
+	if (Phase == EPhase::Building && Batch > 1)
+		Text += Zh ? FString::Printf(TEXT("  第 %d 批"), Batch) : FString::Printf(TEXT("  Batch %d"), Batch);
+	if (Phase == EPhase::Building && Planned > 0)
+		Text += FString::Printf(TEXT("  %d/%d"), Written, Planned);
+	else if (Phase == EPhase::Building && Written > 0)
+		Text += Zh ? FString::Printf(TEXT("  已生成 %d 份"), Written) : FString::Printf(TEXT("  %d written"), Written);
+	else if (Phase == EPhase::Ready && Available > 0)
+		Text += FString::Printf(TEXT("  × %d"), Available);
+	Text += FString::Printf(TEXT("  ·  %d:%02d"), Seconds / 60, Seconds % 60);
+	return FText::FromString(Text);
+}
+
+static bool CanRequest()
+{
+	check(IsInGameThread());
+	return !Stopping.Load() && !IsEngineExitRequested() && (!PrebuildTask.IsValid() || PrebuildTask.IsReady()) &&
+		!GetActivity(EQueue::Editor).IsActive();
+}
+
+bool CanPrebuild()
+{
+	FString Why;
+	return CanRequest() && ClingNativePcm::CanBuild(Why);
+}
+
+EOffer StartupOffer()
+{
+	if (!CanRequest() || !FPaths::IsProjectFilePathSet() ||
+		FParse::Param(FCommandLine::Get(), TEXT("UEClingLegacyPCH"))) return EOffer::None;
+	ClingFileScripts::FNotebookEnvironment Files;
+	FString Reason;
+	ClingFileScripts::GetNotebookEnvironment(Files);
+	const auto Source = ClingNativePcm::SelectDefault(Files, Reason);
+	if (Source == ClingNativePcm::ESource::File) return EOffer::None;
+	if (Source == ClingNativePcm::ESource::Profile) return EOffer::BuildTarget;
+	const FString Cache = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
+		TEXT("UECling/NativeEditor/Win64_Editor/cache"));
+	return ClingNativePcm::HasCachedSurface(Cache, ClingNativePcm::UseFastDebugInfo()) ? EOffer::None : EOffer::Prebuild;
+}
+
+bool Prebuild()
+{
+	if (!CanPrebuild()) return false;
+	ClingNativePcm::UseFastDebugInfo(); // Resolve the setting on the game thread.
+	PrebuildTask = Async(EAsyncExecution::Thread, []()
+	{
+		FClingCompileTrace Trace(TEXT("Editor PCM"), TEXT("Win64 Editor"), TEXT("Check cached modules, build missing PCMs and validate"));
+		Trace.Step(TEXT("Check Editor PCM"));
+		FString Error;
+		ClingFileScripts::FNotebookEnvironment Result;
+		const bool bReady = ClingFileScripts::PrepareNativeEditorEnvironment(Result, Error, &Trace, true);
+		Trace.Finish(bReady ? TEXT("complete") : Stopping.Load() ? TEXT("cancelled") : TEXT("failed"));
+	});
+	return true;
+}
+}
+
+namespace ClingNativePcm
+{
+bool HasCachedSurface(const FString& Cache, bool bFast)
+{
+	// A bounded UI hint. Do not traverse the module store or trust this as
+	// proof of a hit. The service always rechecks the target and inputs.
+	const FString Surface = Cache / TEXT("obj-EditorSurface");
+	TSharedPtr<FJsonObject> Index, Context;
+	const TSharedPtr<FJsonObject>* Paths;
+	FString Path;
+	if (!ClingPcm::ReadIndex(Surface / TEXT("current.json"), Index) ||
+		!Index->TryGetObjectField(TEXT("paths"), Paths) || !Paths->IsValid() ||
+		!(*Paths)->TryGetStringField(TEXT("context"), Path)) return false;
+	FPaths::NormalizeFilename(Path);
+	const FString Folder = FPaths::GetCleanFilename(FPaths::GetPath(Path));
+	FGuid Generation;
+	if (!FGuid::ParseExact(Folder, EGuidFormats::Digits, Generation) ||
+		!ClingPcm::ReadIndex(Surface / Folder / TEXT("module-context.json"), Context)) return false;
+	TArray<FString> Modules, Args;
+	if (!Context->TryGetStringArrayField(TEXT("pcm"), Modules) || Modules.IsEmpty() ||
+		!Context->TryGetStringArrayField(TEXT("arguments"), Args) || Args.Contains(TEXT("-gmodules")) != bFast) return false;
+	for (FString& Module : Modules)
+	{
+		// Rebase only the portion inside this project's PCM store. A project
+		// opened via a junction may use a different drive letter in the index.
+		FPaths::NormalizeFilename(Module);
+		const int32 Offset = Module.Find(TEXT("/pcm/"), ESearchCase::IgnoreCase, ESearchDir::FromEnd);
+		if (Offset < 0 || Module.Contains(TEXT("..")) || !Module.EndsWith(TEXT(".pcm")) ||
+			IFileManager::Get().FileSize(*(Cache / Module.Mid(Offset + 1))) <= 0) return false;
+	}
+	return true;
+}
+
+void BeginPreparation(const FString& Id, bool bExplicit)
+{
+	FScopeLock Lock(&ClingPcm::ProgressLock);
+	auto& Activity = ClingPcm::EditorActivity;
+	Activity = {};
+	Activity.Job = Id;
+	Activity.Started = FPlatformTime::Seconds();
+	Activity.Phase = ClingPcm::EPhase::Checking;
+	Activity.bExplicit = bExplicit;
+}
+
+void ObserveStage(ClingPcm::EQueue Queue, const FString& Id, const FJsonObject& Stage)
+{
+	FString Name;
+	if (!Stage.TryGetStringField(TEXT("stage"), Name)) return;
+	FScopeLock Lock(&ClingPcm::ProgressLock);
+	auto& Activity = ClingPcm::Slot(Queue);
+	if (Name != TEXT("pcm"))
+	{
+		if (Activity.Job == Id && Activity.Phase == ClingPcm::EPhase::Building)
+			Activity.Phase = ClingPcm::EPhase::Verifying;
+		return;
+	}
+	if (Queue == ClingPcm::EQueue::Scripts && Activity.Job != Id)
+	{
+		Activity = {};
+		Activity.Job = Id;
+		Activity.Started = FPlatformTime::Seconds();
+	}
+	if (Activity.Job != Id || Activity.Ended > 0) return;
+	int32 Written = 0, Planned = 0;
+	Stage.TryGetNumberField(TEXT("written"), Written);
+	Stage.TryGetNumberField(TEXT("total"), Planned);
+	int32 Batch = 0;
+	Stage.TryGetNumberField(TEXT("batch"), Batch);
+	const bool bFirst = !Activity.bBuilt || Batch > Activity.Batch;
+	Activity.Batch = Batch;
+	Activity.bBuilt = true;
+	Activity.Phase = ClingPcm::EPhase::Building;
+	Activity.Written = FMath::Max(Written, 0);
+	Activity.Planned = FMath::Max(Planned, 0);
+	Activity.ActiveModules.Reset();
+	Stage.TryGetStringField(TEXT("active_modules"), Activity.ActiveModules);
+	Lock.Unlock();
+	if (bFirst)
+		UE_LOG(LogTemp, Display, TEXT("UECling PCM build started job=%s input=%s planned=%d batch=%d"),
+			*Id, Queue == ClingPcm::EQueue::Editor ? TEXT("Editor") : TEXT("Scripts"), Planned, FMath::Max(Batch, 1));
+}
+
+void RecoverStages(ClingPcm::EQueue Queue, const FString& Id, const FJsonObject& Result, int32 Read)
+{
+	const TArray<TSharedPtr<FJsonValue>>* Markers;
+	if (!Result.TryGetArrayField(TEXT("progress"), Markers) || Markers->Num() <= Read) return;
+	// A failed stage write does not consume a sequence number. The gap can
+	// be anywhere, so replay the complete, job-validated result in order.
+	for (const auto& Item : *Markers)
+	{
+		const TSharedPtr<FJsonObject>* Marker;
+		if (Item && Item->TryGetObject(Marker) && Marker->IsValid()) ObserveStage(Queue, Id, **Marker);
+	}
+}
+
+void FinishPreparation(ClingPcm::EQueue Queue, const FString& Id, ClingPcm::EPhase Result,
+	int32 Available, const FString& Error)
+{
+	FScopeLock Lock(&ClingPcm::ProgressLock);
+	auto& Activity = ClingPcm::Slot(Queue);
+	if (Activity.Job != Id || Activity.Ended > 0) return;
+	Activity.Phase = Result;
+	Activity.Ended = FPlatformTime::Seconds();
+	Activity.Error = Error;
+	Activity.Available = Available;
+	if (Activity.ShouldShow(Activity.Ended))
+		ClingPcm::PendingResult(Queue) = Activity;
+	const bool bLog = Activity.bBuilt || Activity.bExplicit || !Error.IsEmpty();
+	const bool bBuilt = Activity.bBuilt;
+	const double Elapsed = Activity.Ended - Activity.Started;
+	Lock.Unlock();
+	if (bLog)
+		UE_LOG(LogTemp, Display, TEXT("UECling PCM finished job=%s ready=%d built=%d available=%d %.2fs %s"),
+			*Id, Result == ClingPcm::EPhase::Ready, bBuilt, Available, Elapsed, *Error);
+}
+
+bool IsStopping()
+{
+	return ClingPcm::Stopping.Load();
+}
+
+void StopPreparation()
+{
+	ClingPcm::Stopping.Store(true);
+	if (ClingPcm::PrebuildTask.IsValid()) ClingPcm::PrebuildTask.Wait();
+}
+}
+#endif

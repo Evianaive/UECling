@@ -1,6 +1,9 @@
 """Read-only generation and input checks shared by the native Editor service and its tests."""
 
 from pathlib import Path
+from contextlib import contextmanager
+
+from PcmProgress import observe_modules
 
 from BuildIncremental import Build, digest
 from ResolveUeModules import export_digest
@@ -18,9 +21,24 @@ HEADERS = (
 
 
 class EditorSurfaceBuild(Build):
+    @contextmanager
     def consumer_modules(self, module_map, key, arguments):
         names = self.native_module_sets[module_map]
-        return self.header_modules(module_map, dict(key, native_modules=names), arguments)
+        native = dict(key, native_modules=names)
+        with self.header_modules(module_map, native, arguments) as inputs:
+            if inputs:
+                yield inputs
+                return
+            self.report("Building native Editor PCM: " + ", ".join(names))
+            progress = getattr(self, "pcm_progress", None)
+            if progress is None:
+                yield inputs
+            else:
+                def announce(written, total, active):
+                    progress.publish("pcm", self.report, written=written, total=total, active=active)
+                with observe_modules(arguments, native, inputs, announce):
+                    yield inputs
+                progress.publish("verify", self.report)
 
 
 def editor_headers(index, node, source):

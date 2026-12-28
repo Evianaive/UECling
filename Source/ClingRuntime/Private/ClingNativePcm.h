@@ -1,8 +1,11 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ClingPcmPreparation.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+class FJsonObject;
+
 namespace ClingNativePcm
 {
 // Owned value. Consumers bind a single validated generation, never a writable module cache.
@@ -21,6 +24,16 @@ bool UseFastDebugInfo();
 
 // A preview never creates a file, takes the build lock or launches a Worker.
 bool CanBuild(FString& Reason);
+bool HasCachedSurface(const FString& Cache, bool bFast);
+
+// Per-queue progress is written only by its owning request.
+void BeginPreparation(const FString& Id, bool bExplicit);
+void ObserveStage(ClingPcm::EQueue Queue, const FString& Id, const FJsonObject& Stage);
+void RecoverStages(ClingPcm::EQueue Queue, const FString& Id, const FJsonObject& Result, int32 Read);
+void FinishPreparation(ClingPcm::EQueue Queue, const FString& Id, ClingPcm::EPhase Result,
+	int32 Available = 0, const FString& Error = {});
+void StopPreparation();
+bool IsStopping();
 
 enum class ESource : uint8 { Profile, File, Native };
 // Called for the automatic profile only. Recheck after a native build because

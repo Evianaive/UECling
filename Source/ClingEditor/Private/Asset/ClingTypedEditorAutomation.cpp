@@ -5,6 +5,7 @@
 #include "Asset/ClingTypedScriptFactory.h"
 #include "Asset/ClingTypedScriptSource.h"
 #include "ClingFileScriptWorkspace.h"
+#include "ClingPcmPreparation.h"
 #include "Editor.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -599,7 +600,7 @@ bool FClingFirstUseTest::RunTest(const FString&)
 		TEXT("// #include \"Helper.generated.h\"\nstruct FHelper {};\n")))) return false;
 	const double Start = FPlatformTime::Seconds();
 	State->Step = bStagger ? 0 : 1;
-	AddCommand(new FFunctionLatentCommand([this, State, Start, WriteNew, Ticks = 0]() mutable
+	AddCommand(new FFunctionLatentCommand([this, State, Start, WriteNew, Ticks = 0, SawPcm = false]() mutable
 	{
 		const double Elapsed = FPlatformTime::Seconds() - Start;
 		const auto Status = ClingFileScripts::GetStatus();
@@ -623,13 +624,25 @@ bool FClingFirstUseTest::RunTest(const FString&)
 			AddError(FString::Printf(TEXT("First external save step %d %s %s"), State->Step, *Status.Message, *Status.LogPath));
 			return true;
 		}
-		if (Status.Phase == TEXT("building")) ++Ticks;
+		const auto Pcm = ClingPcm::GetActivity(ClingPcm::EQueue::Scripts);
+		if (Status.Phase == TEXT("building"))
+		{
+			++Ticks;
+			SawPcm |= Pcm.Phase == ClingPcm::EPhase::Building && Pcm.Job == Status.JobId &&
+				Pcm.ShouldShow(FPlatformTime::Seconds());
+		}
 		if (Status.Phase != TEXT("active") || Status.JobId == State->LastJob) return false;
 		if (State->Step == 1)
 		{
 			const FString Package = TEXT("/Script/") + FString(FApp::GetProjectName()) + TEXT("Scripts");
 			TestEqual(TEXT("Late script package"), ClingFileScripts::GetStartupPackage(), FName(*Package));
 			TestTrue(TEXT("Editor kept ticking during the first build"), Ticks > 1);
+			if (FParse::Param(FCommandLine::Get(), TEXT("ClingPcmExpectCold")))
+			{
+				TestTrue(TEXT("The first script writer published live feedback"), SawPcm);
+				TestTrue(TEXT("The script cache finished on the same job"), Pcm.Job == Status.JobId &&
+					Pcm.Phase == ClingPcm::EPhase::Ready && Pcm.Available > 0 && Status.NewPcms > 0);
+			}
 			UClass* Class = FindObjectSafe<UClass>(nullptr, *(Package + TEXT(".ScriptFirstUse")));
 			if (!TestNotNull(TEXT("New type in the same Editor"), Class)) return true;
 			State->Receiver.Reset(NewObject<UObject>(GetTransientPackage(), Class));
@@ -643,6 +656,9 @@ bool FClingFirstUseTest::RunTest(const FString&)
 			++State->Step;
 			return false;
 		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("ClingPcmExpectCold")))
+			TestTrue(TEXT("A body-only edit does not announce a new PCM writer"),
+				Status.NewPcms == 0 && Pcm.Job != Status.JobId && !Pcm.IsActive());
 		if (State->CheckInstance(*this, 42)) AddInfo(TEXT("The original object returned 42 after the external edit."));
 		return true;
 	}));

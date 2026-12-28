@@ -1,5 +1,6 @@
 #include "ClingScriptWorkspaceMenu.h"
 #include "ClingCompileTimeline.h"
+#include "ClingPcmNotifications.h"
 
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "AssetToolsModule.h"
@@ -185,6 +186,7 @@ void RegisterMenu()
 		LOCTEXT("OpenWorkspace", "Open Script Workspace"),
 		LOCTEXT("OpenWorkspaceTip", "Set up and open this project's C++ script workspace."),
 		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&OpenWorkspace)));
+	ClingPcmNotifications::AddMenuEntry(Section);
 	Section.AddMenuEntry("UEClingBuildScripts",
 		LOCTEXT("BuildScripts", "Build Scripts"),
 		LOCTEXT("BuildScriptsTip", "Build the project's saved C++ script files."),
@@ -218,11 +220,13 @@ void RegisterMenu()
 void Startup()
 {
 	ClingCompileTimeline::Startup();
+	ClingPcmNotifications::Startup();
 	MenuStartupHandle = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateStatic(&RegisterMenu));
 }
 
 void Shutdown()
 {
+	ClingPcmNotifications::Shutdown();
 	ClingCompileTimeline::Shutdown();
 	if (MenuStartupHandle.IsValid())
 	{

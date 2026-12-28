@@ -1811,6 +1811,7 @@ void FinishBuild(FJob& Finished, const FString& Text)
 {
 	if (Finished.Serial != RequestedSerial)
 	{
+		ClingNativePcm::FinishPreparation(ClingPcm::EQueue::Scripts, Finished.Id, ClingPcm::EPhase::Cancelled);
 		UE_LOG(LogCling, Log, TEXT("file_script superseded=%s"), *Finished.Id);
 		return;
 	}
@@ -1830,6 +1831,7 @@ void FinishBuild(FJob& Finished, const FString& Text)
 		const TCHAR* Reason = Text.IsEmpty() ? TEXT("No readable result") :
 			(ReplyId.IsEmpty() ? TEXT("Invalid result") : TEXT("Result belongs to a different job"));
 		SetStatus(TEXT("build_failed"), FString::Printf(TEXT("%s for script build %s. See %s."), Reason, *Finished.Id, *Status.LogPath));
+		ClingNativePcm::FinishPreparation(ClingPcm::EQueue::Scripts, Finished.Id, ClingPcm::EPhase::Failed, 0, Status.Message);
 		return;
 	}
 	Result->TryGetStringField(TEXT("stage"), Status.BuildStage);
@@ -1842,6 +1844,14 @@ void FinishBuild(FJob& Finished, const FString& Text)
 	RecordDiagnostics(*Result);
 	bool bSucceeded = false;
 	Result->TryGetBoolField(TEXT("ok"), bSucceeded);
+	ClingNativePcm::RecoverStages(ClingPcm::EQueue::Scripts, Finished.Id, *Result, Finished.NextStage);
+	// A later C++ or link error does not invalidate already published modules.
+	// A failed second generation must not report success for the entire set.
+	const auto Pcm = ClingPcm::GetActivity(ClingPcm::EQueue::Scripts);
+	const bool bPcmReady = bSucceeded || (Status.NewPcms > 0 && Pcm.Phase == ClingPcm::EPhase::Verifying);
+	ClingNativePcm::FinishPreparation(ClingPcm::EQueue::Scripts, Finished.Id,
+		bPcmReady ? ClingPcm::EPhase::Ready : ClingPcm::EPhase::Failed, Status.NewPcms + Status.CachedPcms,
+		bPcmReady ? FString() : Status.LogPath);
 	if (bSucceeded)
 	{
 		FString InputProfile, CurrentProfile;
@@ -1875,6 +1885,7 @@ static void ReadStages(FJob& Current, const FString& Directory, int32 Limit)
 			!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Stage) || !Stage.IsValid()) break;
 		++Current.NextStage;
 		if (!Stage->TryGetStringField(TEXT("stage"), Name)) continue;
+		ClingNativePcm::ObserveStage(ClingPcm::EQueue::Scripts, Current.Id, *Stage);
 		if (Current.Serial == RequestedSerial) Status.BuildStage = Name;
 		double Ms;
 		if (ActiveTrace && Stage->TryGetNumberField(TEXT("ms"), Ms)) ActiveTrace->ServiceStep(Name, Ms);
@@ -2029,11 +2040,22 @@ bool PrepareWorkspace(FString& OutPath, FString& OutError)
 	return true;
 }
 
-bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError)
+bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError, FClingCompileTrace* Trace, bool bExplicit)
 {
 	// Do not hold EnvironmentLock during compilation. The active file package
 	// remains independent of this on-demand, native-only environment.
 	FScopeLock Lock(&NativeEditorLock);
+	if (ClingNativePcm::IsStopping() || IsEngineExitRequested()) return false;
+	const FString Id = bExplicit && Trace ? Trace->GetId() : FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	ClingNativePcm::BeginPreparation(Id, bExplicit);
+	bool bReady = false;
+	ON_SCOPE_EXIT
+	{
+		const bool bCancelled = ClingNativePcm::IsStopping() || IsEngineExitRequested();
+		ClingNativePcm::FinishPreparation(ClingPcm::EQueue::Editor, Id,
+			bCancelled ? ClingPcm::EPhase::Cancelled : bReady ? ClingPcm::EPhase::Ready : ClingPcm::EPhase::Failed,
+			bReady ? Out.Modules.Num() : 0, OutError);
+	};
 	const FString Python = FindPython({});
 	const FString Driver = BuildDriver();
 	const FString Worker = FindClingCompilerWorker();
@@ -2043,13 +2065,41 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		return false;
 	}
 	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor"));
-	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	if (!NativeEditorService.Submit(Python, Driver, Root, Id, UseFastDebugInfo(), OutError)) return false;
 	const FString Path = NativeEditorService.GetDirectory() / (Id + TEXT(".json"));
 	const double Deadline = FPlatformTime::Seconds() + 300.0;
+	int32 NextStage = 0;
+	double NextPoll = 0;
+	auto ReadPreparation = [&]()
+	{
+		// Advisory markers are scoped to this service and this request.
+		// Never wait on them or authorize adoption from them.
+		for (int32 N = 0; N < 128; ++N)
+		{
+			const FString File = NativeEditorService.GetDirectory() / FString::Printf(TEXT("%s.stage-%d.json"), *Id, NextStage);
+			FString Data, Name;
+			TSharedPtr<FJsonObject> Stage;
+			if (!FPaths::FileExists(File) || !FFileHelper::LoadFileToString(Data, *File) ||
+				!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Data), Stage) || !Stage.IsValid()) break;
+			++NextStage;
+			IFileManager::Get().Delete(*File, false, false, true);
+			ClingNativePcm::ObserveStage(ClingPcm::EQueue::Editor, Id, *Stage);
+			if (Trace && Stage->TryGetStringField(TEXT("stage"), Name))
+			{
+				if (Name == TEXT("verify")) Trace->Step(TEXT("Verify Editor PCM"));
+				else if (NextStage == 1) Trace->Step(TEXT("Build Editor PCM"));
+			}
+		}
+	};
 	FString Reply;
 	while (!FPaths::FileExists(Path) || !FFileHelper::LoadFileToString(Reply, *Path))
 	{
+		if (ClingNativePcm::IsStopping() || IsEngineExitRequested()) return false;
+		if (FPlatformTime::Seconds() >= NextPoll)
+		{
+			ReadPreparation();
+			NextPoll = FPlatformTime::Seconds() + 0.2;
+		}
 		if (!NativeEditorService.IsRunning() || FPlatformTime::Seconds() >= Deadline)
 		{
 			OutError = TEXT("Native Editor PCM service stopped or timed out. See ") + NativeEditorService.GetDirectory();
@@ -2058,6 +2108,7 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		}
 		FPlatformProcess::Sleep(0.005f);
 	}
+	ReadPreparation();
 	IFileManager::Get().Delete(*Path, false, false, true);
 	TSharedPtr<FJsonObject> Result;
 	FString ResponseId, Diagnostics;
@@ -2067,6 +2118,7 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		OutError = TEXT("Invalid native Editor PCM service reply.");
 		return false;
 	}
+	ClingNativePcm::RecoverStages(ClingPcm::EQueue::Editor, Id, *Result, NextStage);
 	if (Result->TryGetStringField(TEXT("error"), Diagnostics))
 	{
 		OutError = TEXT("Native Editor PCM preparation failed. ") + Diagnostics;
@@ -2082,6 +2134,7 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		return false;
 	}
 	Out = MoveTemp(Next);
+	bReady = true;
 	return true;
 }
 
@@ -2183,7 +2236,9 @@ bool EnsureStartupTypes()
 		!HasCanonicalTypes() && !bCanonicalBlocked && !ClingSavedScriptCompiler::HasBuildWork())
 	{
 		if (!AdvanceBuild() || DeferredAdoption.IsSet() || HasCanonicalTypes()) break;
-		Progress.EnterProgressFrame(0);
+		const auto Activity = ClingPcm::GetActivity(ClingPcm::EQueue::Scripts);
+		Progress.EnterProgressFrame(0, Activity.IsActive()
+			? Activity.Describe(ClingPcm::EQueue::Scripts, FPlatformTime::Seconds()) : FText::GetEmpty());
 		if (Progress.ShouldCancel()) break;
 		FPlatformProcess::Sleep(0.02f);
 	}
@@ -2251,6 +2306,8 @@ void StartWatching()
 
 void StopWatching()
 {
+	ClingNativePcm::StopPreparation();
+	if (Job) ClingNativePcm::FinishPreparation(ClingPcm::EQueue::Scripts, Job->Id, ClingPcm::EPhase::Cancelled);
 	{
 		FScopeLock Lock(&NativeEditorLock);
 		NativeEditorService.Stop();

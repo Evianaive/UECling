@@ -48,7 +48,7 @@ def validate_context(context):
 
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
-            report=lambda message: None, search=None, binaries=None, method_codegen=False):
+            report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None):
     project = project.resolve(strict=True)
     directory = (cache_root or project.parent / "Saved/UECling/NativeEditor/Win64_Editor").resolve()
     plan, node, index, _ = editor_inputs(project, worker, engine_dir=engine_dir)
@@ -69,6 +69,7 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
             raise ValueError("Method compilation requires a no-exceptions profile")
         node["arguments"].append("-fno-exceptions")
     build = EditorSurfaceBuild(directory / "profile.json", plan, None, report)
+    build.pcm_progress = progress
     build.binary_session = binaries
     build.track_resolved_native_headers = True
     build.pcm_target = "Win64_Editor"
@@ -118,7 +119,7 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
     return context
 
 
-def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries):
+def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries, progress=None):
     """The Editor owns a separate serial queue. No shared script-state updates or UHT execution."""
     start = time.perf_counter()
     epoch, previous = search.epoch, binaries.bytes_reused
@@ -126,12 +127,15 @@ def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_header
     worker = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe"
     try:
         response = prepare(project, worker, engine_dir=engine_dir, fast_debug=fast_debug,
-                           lazy_headers=lazy_headers, report=messages.append, search=search, binaries=binaries)
+                           lazy_headers=lazy_headers, report=messages.append, search=search, binaries=binaries,
+                           progress=progress)
     except Exception as error:
         if search.epoch != epoch:
             search.rollback()
         response = {"error": str(error)[-3000:]}
     elapsed = (time.perf_counter() - start) * 1000
+    if progress is not None and progress.markers:
+        response["progress"] = progress.markers
     response.update(job=job, summary=f"prepare_ms={elapsed:.2f} bytes_reused={binaries.bytes_reused-previous} "
                     + " ".join(messages))
     write_json(session / f"{job}.json", response, compact=True)

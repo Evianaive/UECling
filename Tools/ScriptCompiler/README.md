@@ -220,6 +220,10 @@ Set `UECLING_TEST_RELOAD_WORKER` and `UECLING_TEST_PCM_WORKER` to that file Work
 
 ## Native Editor PCM for interactive sessions
 
+In the Win64 Editor, choose **Tools → UECling → Prebuild Editor PCM** to prepare common UE header modules in the background. This uses the same service as a normal request. A missing cache triggers one non-blocking offer per Editor session. **Later** defers the work until needed. Manual preparation always reports a result. Automatic checks stay quiet on a quick hit.
+
+The notification shows elapsed time, modules being written when known, and a count of completed writes. Validation still follows. A file-script build can require a different module graph and has its own notification. Open **Compile Timeline** for the individual stages. The Editor does not ship or prebuild a PCM for every possible project configuration.
+
 The default on Win64 requires a built Editor target with current UBT module metadata, Python and a matching UECling SDK. A Default or unnamed external Worker session for Notebook or a Script Blueprint method first tries the published file-script environment. If it is absent or incomplete, an independent service prepares a read-only set of UE header modules on demand. A project without scripts needs no placeholder files. Opening an empty project or previewing the selected compiler does not warm the cache.
 
 For interactive code that needs only the common Editor surface, launch with `-UEClingPreferNativePCM` to prefer it over a compatible file package, including a package adopted during preparation. This can avoid importing the file package's entire Engine header set. The first request may build a separate cache. The session keeps the active generated declarations but does not borrow the file map, project-specific flags or extra libraries. Omit this option for code that needs those inputs. A missing target export or `-UEClingLegacyPCH` disables independent preparation. This option does not change file compilation or explicit profiles.
