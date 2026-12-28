@@ -321,7 +321,11 @@ class TypedBuild(Build):
             if module_map:
                 # Use exactly the consumer's search order, flags, map and
                 # validated cache generation. The script remains textual.
+                # Keep the same tracked script roots as Build.compile. Only an
+                # independently proven native writer may omit them. The flags
+                # passed to the reflection parser retain the full search order.
                 compiler_key = {**key, "arguments": node.get("arguments", []),
+                                "script_quotes": list(map(str, quotes)),
                                 "include_dirs": list(map(str, user_includes)),
                                 "system_include_dirs": list(map(str, system_includes))}
                 context = self.consumer_modules(module_map, compiler_key, flags)

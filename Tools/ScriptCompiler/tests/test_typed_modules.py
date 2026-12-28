@@ -46,6 +46,43 @@ class TypedModulesTests(unittest.TestCase):
         for extra in (["-iquote", str(scripts / "Other")], ["-iquote"], ["-iquoteOther"]):
             self.assertTrue(has_untracked_search(dict(arguments=flags + extra), quote_roots=roots))
 
+    def test_reflection_and_object_use_the_same_quoted_search_projection(self):
+        scripts = self.root / "Scripts"
+        native = self.root / "Native"
+        generated = self.root / "Generated"
+        for folder in (scripts, native, generated):
+            folder.mkdir()
+        mapping = native / "module.modulemap"
+        mapping.write_text('module UECore { header "Core.h" export * }\n')
+        (native / "Core.h").touch()
+        build = TypedBuild(self.plan, self.data)
+        build.cache.mkdir()
+        for tool in build.global_inputs:
+            tool.touch()
+        build.script_header_root = generated
+        build.native_module_sets[mapping] = ("UECore",)
+        node = dict(header_module_map=str(mapping), include_dirs=[str(generated), str(native)],
+                    arguments=["-std=c++20", "-iquote", scripts.as_posix()])
+
+        # Stop before invoking Clang. Examine both the original reflection
+        # inputs and the private native TU passed to the module writer.
+        class StopAtWriter(Exception):
+            pass
+
+        with patch.object(build, "consumer_modules", wraps=build.consumer_modules) as consumer, \
+                patch.object(build, "header_modules", side_effect=StopAtWriter) as writer:
+            with self.assertRaises(StopAtWriter):
+                build.generate(self.data["typed_headers"][0], node, None, preview=self.header)
+        _, key, flags = consumer.call_args.args
+        self.assertIn(str(scripts), key["inventory"])
+        self.assertIn(scripts.as_posix(), flags)
+        self.assertIn(generated.as_posix(), flags)
+        _, native_key, options = writer.call_args.args
+        self.assertEqual(native_key["arguments"], ["-std=c++20"])
+        self.assertNotIn("-iquote", options)
+        self.assertNotIn(generated.as_posix(), options)
+        self.assertIn(native.as_posix(), options)
+
     def test_package_discovery_and_ambiguity(self):
         helper = self.root / "A.cpp"
         helper.touch()
