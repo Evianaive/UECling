@@ -55,7 +55,7 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 	if (bReload) BP = LoadObject<UClingScriptBlueprint>(nullptr, *Reload);
 	else
 	{
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			bSave ? CreatePackage(*PackageName) : GetTransientPackage(), FName(*Name),
 			bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn));
@@ -315,7 +315,7 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 		AddInfo(TEXT("Use -ClingScriptMethodTest to compile and verify the property defaults."));
 		return true;
 	}
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	const FName Name(*(TEXT("BP_Fields_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));
@@ -397,7 +397,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	using EView = SClingScriptViews::EView;
 	FString Screens;
 	const bool bScreen = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens);
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(), GetTransientPackage(),
 		MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_ScriptAbility")), RF_Transient | RF_Transactional, nullptr, GWarn));
 	if (!BP) return false;
@@ -582,7 +582,7 @@ bool FClingScriptSignatureViewTest::RunTest(const FString&)
 	}
 	using EView = SClingScriptViews::EView;
 	const FString Name = TEXT("BP_Ability_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8);
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), FName(*Name), RF_Transient | RF_Transactional, nullptr, GWarn));
 	if (!TestNotNull(TEXT("Script Blueprint"), BP)) return false;

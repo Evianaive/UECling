@@ -35,7 +35,7 @@ bool FClingScriptClassLookupTest::RunTest(const FString&)
 	{
 		const FString Path = Root / Name;
 		if (FindPackage(nullptr, *Path) || FPackageName::DoesPackageExist(Path)) return nullptr;
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		Factory->ParentClass = Parent;
 		auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*Path), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));

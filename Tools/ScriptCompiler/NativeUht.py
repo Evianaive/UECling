@@ -248,6 +248,65 @@ extern "C" __declspec(dllexport) bool UEClingAppendScriptStructs(const TCHAR* co
 '''
 
 
+def _append_classes(module, package, units, ordered, class_checks, type_checks, type_bindings):
+    """Use UHT's original per-file registrar for a single new class only."""
+    if len(units) < 2:
+        return ""
+    eligible = {}
+    for i, (header, _, cpp) in enumerate(units):
+        names = [name for name, source, _, _ in ordered if source == header]
+        if (len(names) == 1 and header.parent.name == "ScriptBlueprints" and names[0][1:] == header.stem
+                and not re.search(r"\b(?:FStruct|FEnum)RegisterCompiledInInfo\s+\w+\[\]", cpp)):
+            eligible[names[0]] = i
+    if not eligible:
+        return ""
+    prepare, bind = [], []
+    for i, (name, _, _, _) in enumerate(ordered):
+        info = "Z_Registration_Info_UClass_" + name
+        find = f'FindObject<UClass>(Package, TEXT("{name[1:]}"))'
+        check = f"if (!{class_checks[i]}) return false;"
+        prepare.append(f"    UClass* C{i} = {find};")
+        if name in eligible:
+            prepare.append(f'''    if (Path == FStringView(TEXT("/Script/{module}.{name[1:]}")))
+    {{
+        if (Register || {info}.InnerSingleton || {info}.OuterSingleton ||
+            FindObject<UObject>(Package, TEXT("{name[1:]}"))) return false;
+        Register = &UEClingRegisterFile_{eligible[name]};
+    }}
+    else {check}''')
+            bind.append(f"    if (C{i}) UEClingNative::Bind({info}, C{i});")
+        else:
+            prepare.append('    ' + check)
+            bind.append(f"    UEClingNative::Bind({info}, C{i});")
+    prepare.extend(type_checks)
+    bind.extend(type_bindings)
+    return f'''
+#if WITH_RELOAD
+extern "C" __declspec(dllexport) bool UEClingAppendScriptClass(const TCHAR* Name, bool bCommit)
+{{
+    if (!IsInGameThread() || IsGarbageCollecting() || !Name || {package}.OuterSingleton
+        || GetActiveReloadInterface()) return false;
+    UPackage* Package = FindPackage(nullptr, TEXT("/Script/{module}"));
+    if (!Package || Package->GetName() != TEXT("/Script/{module}")) return false;
+    const FStringView Path(Name);
+    void (*Register)() = nullptr;
+    TArray<UEClingNative::FReplacement> Plan;
+{chr(10).join(prepare)}
+    if (!Register) return false;
+    if (!bCommit) return true;
+    {package}.OuterSingleton = Package;
+{chr(10).join(bind)}
+    // Old classes retain their constructors, destructors and methods.
+    // Bind the new image's references before constructing the new CDO.
+    Register();
+    ProcessNewlyLoadedUObjects(FName(TEXT("{module}")));
+    UClass* Added = FindObject<UClass>(nullptr, Name);
+    return Added && Added->GetOutermost() == Package && Added->HasAllClassFlags(CLASS_Constructed | CLASS_Native);
+}}
+#endif
+'''
+
+
 def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=None, version=None):
     if sources is None:
         sources = {h: h.read_text(encoding="utf-8-sig") for h, _, _ in units}
@@ -275,6 +334,7 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
                     raise ValueError(f"{header}:1: cannot locate declaration for {cpp_name}")
                 structures.append(dict(path=f"/Script/{module}.{short_name}", source=dict(path=str(header), line=line)))
     classes, bindings, checks, class_entries = [], [], [], []
+    class_checks = []
     declarations = []
     layout = None
     if version is not None and split is not None and len(units) > 1 and ordered:
@@ -316,6 +376,7 @@ def _adapt(module, units, init, bridge, *, structures=None, sources=None, split=
         class_entries.append((name, parent, funcs))
         obj = 'Existing' if not n else f'FindObject<UClass>(Package, TEXT("{name[1:]}"))'
         check = PropertyReload.native_call("CheckClass", name, f"C{n}, {parent}, {info}, {funcs}, Plan", bool(layout))
+        class_checks.append(check)
         checks.append(f"    UClass* C{n} = {obj};\n    if (!{check}) return false;")
         binding = f"    UEClingNative::Bind({info}, C{n});"
         if "UEClingAutoActivate" in sources[header]:
@@ -410,6 +471,8 @@ extern "C" __declspec(dllexport) bool UEClingInstallScriptStructs()
     bridge += PropertyReload.exports(primary, module, native=True, classes=class_entries, detached=bool(layout),
                                      type_checks="\n".join(checks[len(classes):]),
                                      type_bindings="\n".join(bindings[len(classes):]))
+    bridge += _append_classes(module, package, units, ordered, class_checks, checks[len(classes):],
+                              bindings[len(classes):])
     bridge += NativeMigration.exports(module, package, class_entries, struct_tables, enum_bindings, bool(layout))
     if struct_tables and any("UEClingSchemaOnly" in sources[h] for h, _, _ in units):
         bridge += PropertyReload.schema_exports(module, package, checks, schema_bindings, struct_tables, class_entries,

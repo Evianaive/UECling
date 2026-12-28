@@ -14,7 +14,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptCodeViewsTest, "UECling.ScriptBluep
 bool FClingScriptCodeViewsTest::RunTest(const FString&)
 {
 	using ELevel = SClingScriptViews::ELevel;
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	const FName Name = MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_Preview"));
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));

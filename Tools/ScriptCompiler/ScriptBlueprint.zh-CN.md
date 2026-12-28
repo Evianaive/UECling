@@ -1,12 +1,12 @@
-# 在 Script Blueprint 中写 C++ 方法
+# 维护内嵌源码的 Script Blueprint
 
-本文介绍将源码保存在资产内的用法。选择 `Scripts/` 中已注册的类作为父类时，编辑器会打开共享源码和资产默认值，使用[原生脚本与配置资产](NativeGame.zh-CN.md)的流程。
+本文适用于已有内嵌脚本和它们的派生资产。选择 `Object`、`Actor` 等原生类新建时，UECling 默认编译真正的 C++ 父类，请先看[原生脚本与配置资产](NativeGame.zh-CN.md)。
 
 内置编辑器已在 UE 5.8.4 和 5.9.0 Win64 Editor 验证。一个 **Cling Script Blueprint** 资产可以同时定义蓝图字段、供蓝图调用的函数和只供 C++ 调用的方法。UE 负责实例、属性、默认值和蓝图函数图。方法体在独立 Worker 中编译，执行时运行在编辑器的游戏线程上。只运行可信 C++ 代码。
 
 ## 从空类开始
 
-1. 在内容浏览器新建 **Cling Script Blueprint**。选择另一个内嵌脚本蓝图，或可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
+1. 打开已有的内嵌脚本。也可以在内容浏览器新建 **Cling Script Blueprint**，选择另一个内嵌脚本蓝图作为父类。
 2. 如果选了 `Actor`，先打开视口旁的 **C++ Script**。在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
 3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**。
 4. 进入第四页 **C++ body**。顶部显示当前签名和左花括号，底部显示右花括号。只把中间的默认实现换成 `return (Base - Score) * Multiplier;`，点 **Apply**。再点 **Compile C++** 或按 **F7**，成功后保存资产。

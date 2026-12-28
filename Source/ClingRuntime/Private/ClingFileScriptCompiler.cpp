@@ -212,6 +212,8 @@ struct FStructuralProfile
 {
 	FString Base;
 	FString DefaultBase;
+	FString MethodBase;
+	TMap<FString, TMap<FName, FString>> Methods;
 	TArray<FString> Targets;
 	TArray<FStructuralField> Fields;
 };
@@ -294,6 +296,12 @@ struct FStructAppendProfile
 	TMap<FString, FString> Mirrors;
 };
 FStructAppendProfile ActiveAppend;
+struct FClassAppendProfile
+{
+	FString Base;
+	TMap<FString, FString> Units;
+};
+FClassAppendProfile ActiveClassAppend;
 TMap<FName, int32> ActiveDefaults;
 TOptional<FStructuralProfile> ActiveStructure;
 TOptional<FStructuralProfile> ActivePropertyLayout;
@@ -307,6 +315,12 @@ UClass* ActiveClass = nullptr;
 bool bCanonicalBlocked = false;
 FName StartupPackage;
 bool bWaitingOnImport = false;
+bool bWaitingForFactory = false;
+TMap<FString, TArray<uint8>> PendingPublished;
+// A synchronous factory can finish several builds before the directory
+// watcher ticks. Match exact bytes only through the following frame.
+TMap<FString, TArray<uint8>> FactoryPublished;
+uint64 FactoryFrame = 0;
 FReflection ActiveDefinitions;
 // UE keeps pointers to native class, CDO and function code after registration.
 // Keep every adopted DLL mapped until the process exits.
@@ -402,6 +416,8 @@ bool Tick(float);
 
 void QueueBuild(bool bExplicit = false)
 {
+	PendingPublished.Reset();
+	if (!bExplicit || GFrameCounter > FactoryFrame + 1) FactoryPublished.Reset();
 	// The first save can happen well after startup, from either the editor or an IDE.
 	if (StartupPackage.IsNone()) StartupPackage = Startup::PackageName();
 	bAwaitingFirstHeader = false;
@@ -432,11 +448,10 @@ void QueueBuild(bool bExplicit = false)
 
 bool MatchesPublishedSave(const FString& File)
 {
-	if (!Job || Job->Serial != RequestedSerial || Job->Published.IsEmpty())
-	{
-		return false;
-	}
-	const TArray<uint8>* Written = Job->Published.Find(FPaths::ConvertRelativePathToFull(File));
+	const FString Path = FPaths::ConvertRelativePathToFull(File);
+	const TArray<uint8>* Written = Job && Job->Serial == RequestedSerial ? Job->Published.Find(Path) : nullptr;
+	if (!Written) Written = PendingPublished.Find(Path);
+	if (!Written && GFrameCounter <= FactoryFrame + 1) Written = FactoryPublished.Find(Path);
 	TArray<uint8> Current;
 	return Written && FFileHelper::LoadFileToArray(Current, *File) && Current == *Written;
 }
@@ -483,7 +498,7 @@ void OnFilesChanged(const TArray<FFileChangeData>& Changes)
 		}
 		else
 		{
-			UE_LOG(LogCling, Log, TEXT("file_script watcher=published files=%d job=%s"), Files.Num(), *Job->Id);
+			UE_LOG(LogCling, Log, TEXT("file_script watcher=published files=%d job=%s"), Files.Num(), *Status.JobId);
 		}
 	}
 }
@@ -792,6 +807,54 @@ bool ReadTypes(const FJsonObject& Result, const TCHAR* Key, TArray<FSourceClass>
 	return true;
 }
 
+FClassAppendProfile ReadClassAppend(const FJsonObject& Result)
+{
+	const TSharedPtr<FJsonObject>* Object = nullptr;
+	const TSharedPtr<FJsonObject>* Units = nullptr;
+	FClassAppendProfile Profile;
+	if (!Result.TryGetObjectField(TEXT("class_append"), Object) || !Object->IsValid() ||
+		!(*Object)->TryGetStringField(TEXT("base"), Profile.Base) || Profile.Base.Len() != 64 ||
+		!(*Object)->TryGetObjectField(TEXT("units"), Units) || !Units->IsValid()) return {};
+	for (const auto& Entry : (*Units)->Values)
+	{
+		const FString File = ProjectPath(FString(Entry.Key));
+		FString Digest;
+		if (!Entry.Value || !Entry.Value->TryGetString(Digest) || Digest.Len() != 64 ||
+			Profile.Units.Contains(File)) return {};
+		Profile.Units.Add(File, MoveTemp(Digest));
+	}
+	return Profile;
+}
+
+FString FindClassAddition(const FClassAppendProfile& Next, const FReflection& Types)
+{
+	// A factory creates one header and its .cpp. Keep the existing declaration
+	// identities and all the old translation units, including their inputs.
+	if (Next.Base.IsEmpty() || Next.Base != ActiveClassAppend.Base || ActiveClassAppend.Units.IsEmpty() ||
+		Types.Classes.Num() != ActiveDefinitions.Classes.Num() + 1 || Types.Structs != ActiveDefinitions.Structs ||
+		Next.Units.Num() != ActiveClassAppend.Units.Num() + 2) return {};
+	for (const auto& Unit : ActiveClassAppend.Units)
+	{
+		if (Next.Units.FindRef(Unit.Key) != Unit.Value) return {};
+	}
+	for (const FSourceClass& Old : ActiveDefinitions.Classes)
+	{
+		if (!Types.Classes.Contains(Old)) return {};
+	}
+	for (const FSourceClass& Added : Types.Classes)
+	{
+		if (ActiveDefinitions.Classes.Contains(Added)) continue;
+		const FString& File = Added.SourceFile;
+		const FString Body = FPaths::ChangeExtension(File, TEXT("cpp"));
+		if (FPaths::GetPath(File) != ProjectPath(SourceDirectory() / TEXT("ScriptBlueprints")) ||
+			Added.ClassPath != StartupPackage.ToString() + TEXT(".") + FPaths::GetBaseFilename(File) ||
+			ActiveClassAppend.Units.Contains(File) || ActiveClassAppend.Units.Contains(Body) ||
+			!Next.Units.Contains(File) || !Next.Units.Contains(Body)) return {};
+		return Added.ClassPath;
+	}
+	return {};
+}
+
 FStructAppendProfile ReadStructAppend(const FJsonObject& Result, const FReflection& Types)
 {
 	const TSharedPtr<FJsonObject>* Object = nullptr;
@@ -854,6 +917,30 @@ TOptional<FStructuralProfile> ReadStructure(const FJsonObject& Result, const TCH
 		return {};
 	}
 	(*Object)->TryGetStringField(TEXT("default_base"), Structure.DefaultBase);
+	if ((*Object)->TryGetStringField(TEXT("method_base"), Structure.MethodBase))
+	{
+		const TSharedPtr<FJsonObject>* Owners = nullptr;
+		if (Structure.MethodBase.Len() != 64 || !(*Object)->TryGetObjectField(TEXT("methods"), Owners) ||
+			!Owners->IsValid()) return {};
+		for (const auto& Owner : (*Owners)->Values)
+		{
+			const FString Path(Owner.Key);
+			const TSharedPtr<FJsonObject>* Entries = nullptr;
+			if (!Structure.Targets.Contains(Path) || !Owner.Value || !Owner.Value->TryGetObject(Entries) ||
+				!Entries->IsValid()) return {};
+			auto& Functions = Structure.Methods.Add(Path);
+			for (const auto& Entry : (*Entries)->Values)
+			{
+				const FString Method(Entry.Key);
+				FString Signature;
+				if (Method.IsEmpty() || Method.Len() >= NAME_SIZE || !Entry.Value ||
+					!Entry.Value->TryGetString(Signature) || Signature.Len() != 64) return {};
+				const FName Name(*Method);
+				if (Name.IsNone() || Functions.Contains(Name)) return {};
+				Functions.Add(Name, MoveTemp(Signature));
+			}
+		}
+	}
 	TSet<FName> Names;
 	for (const TSharedPtr<FJsonValue>& Value : *Fields)
 	{
@@ -919,14 +1006,55 @@ bool SameNativeDeclarations(const TSharedPtr<FJsonObject>& A, const TSharedPtr<F
 	return bEdgeChanged;
 }
 
+// A newly created file-backed Blueprint starts empty. Let UHT register
+// additional native methods by rebuilding one class with the existing
+// property migration path. Never change an existing call signature here.
+FString FindMethodAddition(const FStructuralProfile& Old, const FStructuralProfile& Next)
+{
+	if (Old.MethodBase.IsEmpty() || Next.MethodBase != Old.MethodBase ||
+		Next.Methods.Num() != Old.Methods.Num()) return {};
+	FString Owner;
+	for (const auto& Pair : Old.Methods)
+	{
+		const auto* NewMethods = Next.Methods.Find(Pair.Key);
+		if (!NewMethods) return {};
+		for (const auto& Previous : Pair.Value)
+		{
+			if (NewMethods->FindRef(Previous.Key) != Previous.Value) return {};
+		}
+		if (NewMethods->Num() == Pair.Value.Num()) continue;
+		if (!Owner.IsEmpty()) return {};
+		UClass* Target = FindObjectSafe<UClass>(nullptr, *Pair.Key);
+		if (!Target) return {};
+		TArray<UClass*> Classes;
+		GetDerivedClasses(Target, Classes);
+		Classes.AddUnique(Target);
+		for (const auto& Method : *NewMethods)
+		{
+			if (Pair.Value.Contains(Method.Key)) continue;
+			for (UClass* Class : Classes)
+			{
+				if (Class->FindFunctionByName(Method.Key) || Class->FindPropertyByName(Method.Key)) return {};
+			}
+		}
+		Owner = Pair.Key;
+	}
+	return Owner;
+}
+
 // A class-only reinstance is separate from the old one-field additive protocol.
-// Its baseline includes all non-property declarations, dependencies and target inputs.
 UClass* FindPropertyEdit(const TOptional<FStructuralProfile>& Candidate, const TArray<FSourceClass>& Classes)
 {
 	if (!ActiveClass || !ActivePropertyLayout || !Candidate || Classes.Num() != Status.Classes.Num() ||
-		ActivePropertyLayout->Base != Candidate->Base || ActivePropertyLayout->Targets != Candidate->Targets)
+		ActivePropertyLayout->Targets != Candidate->Targets)
 	{
 		return nullptr;
+	}
+	FString MethodOwner;
+	if (ActivePropertyLayout->Base != Candidate->Base)
+	{
+		MethodOwner = FindMethodAddition(ActivePropertyLayout.GetValue(), Candidate.GetValue());
+		if (MethodOwner.IsEmpty()) return nullptr;
 	}
 	for (int32 Index = 0; Index < Classes.Num(); ++Index)
 	{
@@ -939,7 +1067,7 @@ UClass* FindPropertyEdit(const TOptional<FStructuralProfile>& Candidate, const T
 	for (const FString& Path : Candidate->Targets)
 	{
 		const auto IsOwner = [&Path](const FStructuralField& Field) { return Field.Owner == Path; };
-		if (ActivePropertyLayout->Fields.FilterByPredicate(IsOwner) == Candidate->Fields.FilterByPredicate(IsOwner))
+		if (MethodOwner != Path && ActivePropertyLayout->Fields.FilterByPredicate(IsOwner) == Candidate->Fields.FilterByPredicate(IsOwner))
 		{
 			continue;
 		}
@@ -1302,7 +1430,10 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	FStructAppendProfile Append = ReadStructAppend(Result, Definitions);
 	const TArray<FString> NewStructs = !bFirstInstall && !bCanonicalBlocked && CanReinstanceTypedScript().IsBound()
 		? FindStructAdditions(Append, Definitions) : TArray<FString>();
-	const bool bAppending = !NewStructs.IsEmpty();
+	FClassAppendProfile ClassAppend = ReadClassAppend(Result);
+	const FString NewClass = !bFirstInstall && !bCanonicalBlocked && CanReinstanceTypedScript().IsBound()
+		? FindClassAddition(ClassAppend, Definitions) : FString();
+	const bool bAppending = !NewStructs.IsEmpty() || !NewClass.IsEmpty();
 	auto Separate = [&](FString Reason)
 	{
 		if (!CanApplyDefaults() || (CanReinstanceTypedScript().IsBound() && !CanReinstanceTypedScript().Execute()))
@@ -1486,7 +1617,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		NativeDefaults = PlanNativeDefaults(Handle, EditedClass, PropertyLayout.GetValue());
 	}
 	const bool bReinstance = bStructural && !NativeDefaults;
-	const bool bInstallClass = !bAppending && (!ActiveClass || (bReinstance && !Schema));
+	const bool bInstallClass = !NewClass.IsEmpty() || (!bAppending && (!ActiveClass || (bReinstance && !Schema)));
 	TMap<FString, const FClassRegistrationInfo*> NewOwners;
 	if (bInstallClass && PropertyLayout)
 	{
@@ -1494,7 +1625,8 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		const FGetOwner GetOwner = reinterpret_cast<FGetOwner>(FPlatformProcess::GetDllExport(Handle, TEXT("UEClingPropertyOwnerForClass")));
 		for (const FString& Path : PropertyLayout->Targets)
 		{
-			if ((bPropertyEdit && Path != EditedClass->GetPathName()) || (bBatch && !MigrationPlan.Contains(Path)))
+			if ((!NewClass.IsEmpty() && Path != NewClass) ||
+				(bPropertyEdit && Path != EditedClass->GetPathName()) || (bBatch && !MigrationPlan.Contains(Path)))
 			{
 				continue;
 			}
@@ -1535,6 +1667,19 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		(bReinstance || bAppending) ? EPackageEdit::Types :
 		(NativeDefaults || !ChangedDefaults.IsEmpty()) ? EPackageEdit::Defaults : EPackageEdit::Implementation;
 	Transition.Change.AddedTypes = NewStructs;
+	using FAppendClass = bool (*)(const TCHAR*, bool);
+	FAppendClass RegisterClassInPackage = nullptr;
+	if (!NewClass.IsEmpty())
+	{
+		RegisterClassInPackage = reinterpret_cast<FAppendClass>(
+			FPlatformProcess::GetDllExport(Handle, TEXT("UEClingAppendScriptClass")));
+		if (!RegisterClassInPackage || !RegisterClassInPackage(*NewClass, false))
+		{
+			Separate(TEXT("The new class cannot be registered independently. Previous types remain active."));
+			return;
+		}
+		Transition.Change.AddedTypes.Add(NewClass);
+	}
 	Transition.Change.RestartedServices = MoveTemp(RestartedServices);
 	if (bFirstInstall)
 	{
@@ -1566,6 +1711,19 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 		// The original registrar and all constructors stay installed. The
 		// immutable call table is published at the common commit below.
 		check(ActiveClass && !bInstallClass && !bReinstance);
+	}
+	else if (RegisterClassInPackage)
+	{
+		if (!RegisterClassInPackage(*NewClass, true) || !Reflection::Validate(Definitions))
+		{
+			AdoptedLibraries.Add(Handle);
+			bCanonicalBlocked = true;
+			SetStatus(TEXT("registration_incomplete"), TEXT("UE could not confirm the new class. Subsequent builds use session types."));
+			return;
+		}
+		// UHT can now choose the new header as the primary one. Later method
+		// updates pass the first class of this generation to the DLL.
+		ActiveClass = FindObjectSafe<UClass>(nullptr, *Classes[0].ClassPath);
 	}
 	else if (bAppending)
 	{
@@ -1759,6 +1917,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	ActiveCompatibility = Compatibility;
 	ActiveNativeLayout = NativeLayout;
 	ActiveAppend = MoveTemp(Append);
+	ActiveClassAppend = MoveTemp(ClassAppend);
 	ActiveDefaults = MoveTemp(Defaults);
 	ActiveStructure = MoveTemp(Structure);
 	if (bInstallClass)
@@ -1800,7 +1959,7 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 	}
 	// Includes the game-thread checks and synchronous callbacks. The Worker
 	// and any wait for a safe point finish before this invocation of Adopt.
-	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : Routes.bFunctionsOnly ? TEXT("functions") : bBatch ? TEXT("native_batch") : bAppending ? TEXT("struct_append") : (Schema ? TEXT("schema") :
+	const TCHAR* Mode = bFirstInstall ? TEXT("initial") : Routes.bFunctionsOnly ? TEXT("functions") : bBatch ? TEXT("native_batch") : !NewClass.IsEmpty() ? TEXT("class_append") : bAppending ? TEXT("struct_append") : (Schema ? TEXT("schema") :
 		(bReinstance ? TEXT("properties") : (NativeDefaults || !ChangedDefaults.IsEmpty() ? TEXT("defaults") : TEXT("body"))));
 	UE_LOG(LogCling, Display, TEXT("file_script adoption=%s generation=%s game_thread_ms=%.3f"),
 		Mode, *Generation, (FPlatformTime::Seconds() - AdoptionStart) * 1000.);
@@ -1957,6 +2116,11 @@ bool AdvanceBuild()
 		FJob Finished = MoveTemp(Job.GetValue());
 		Job.Reset();
 		FinishBuild(Finished, ResultText);
+		if (bWaitingForFactory && Finished.Serial == RequestedSerial)
+		{
+			FactoryFrame = GFrameCounter;
+			FactoryPublished.Append(MoveTemp(Finished.Published));
+		}
 		AfterAdoption();
 	}
 	if (DeferredAdoption.IsSet())
@@ -1990,7 +2154,7 @@ bool AdvanceBuild()
 		{
 			return true;
 		}
-		if (LaunchBuild())
+		if (LaunchBuild(MoveTemp(PendingPublished)))
 		{
 			return true;
 		}
@@ -2000,13 +2164,14 @@ bool AdvanceBuild()
 
 bool Tick(float)
 {
+	if (!FactoryPublished.IsEmpty() && GFrameCounter > FactoryFrame + 1) FactoryPublished.Reset();
 	// Poll only a waitable handle per frame. Keep the normal checks for a
 	// dead service, a missed change or a legacy service without result.ready.
 	const double Now = FPlatformTime::Seconds();
 	const bool bChanged = Job && Job->ResultWatch->Changed();
 	if (!bChanged && Now < NextBuildPoll) return true;
 	NextBuildPoll = Now + 0.016;
-	if (AdvanceBuild()) return true;
+	if (AdvanceBuild() || !FactoryPublished.IsEmpty()) return true;
 	Ticker.Reset();
 	return false;
 }
@@ -2210,9 +2375,10 @@ void RequestSavedBuild(TMap<FString, TArray<uint8>> Published)
 		const bool bSubmitNow = !Published.IsEmpty() && !Job && StartedSerial == RequestedSerial &&
 			!ClingSavedScriptCompiler::HasBuildWork() && Service.CanReuse(ClingPython::ConfiguredPath(Profile.Python), BuildDriver(), UseFastDebugInfo());
 		QueueBuild(true);
+		PendingPublished = MoveTemp(Published);
 		// All editor writes are already visible. Only submit a request here. Adoption
 		// still runs on the ticker, and external changes still supersede this job.
-		if (bSubmitNow && LaunchBuild(MoveTemp(Published)))
+		if (bSubmitNow && LaunchBuild(MoveTemp(PendingPublished)))
 		{
 			UE_LOG(LogCling, Log, TEXT("file_script submitted=save job=%s"), *Status.JobId);
 		}
@@ -2221,6 +2387,49 @@ void RequestSavedBuild(TMap<FString, TArray<uint8>> Published)
 	{
 		SetStatus(TEXT("configuration_required"), MoveTemp(Error));
 	}
+}
+
+bool WaitForSavedBuild(FString& Error)
+{
+	check(IsInGameThread());
+	if (bWaitingOnImport || bWaitingForFactory || ClingSavedScriptCompiler::HasBuildWork() || !CanApplyDefaults())
+	{
+		Error = TEXT("The editor cannot wait for the build while loading, saving, collecting objects, or compiling another script. Check Script Build Status before retrying.");
+		return false;
+	}
+	if (bCanonicalBlocked || (!Job && RequestedSerial == StartedSerial))
+	{
+		Error = !Status.Message.IsEmpty() ? Status.Message : TEXT("A canonical C++ script build is unavailable.");
+		return false;
+	}
+	TGuardValue<bool> Waiting(bWaitingForFactory, true);
+	const uint64 Requested = RequestedSerial;
+	const double Start = FPlatformTime::Seconds();
+	FScopedSlowTask Progress(0, NSLOCTEXT("UECling", "CreateNativeScript", "Building the C++ parent for this Script Blueprint…"));
+	Progress.MakeDialogDelayed(0.3f, true);
+	CompileAfter = 0;
+	while (!IsEngineExitRequested() && FPlatformTime::Seconds() - Start < 600.0 &&
+		Requested == RequestedSerial && !ClingSavedScriptCompiler::HasBuildWork())
+	{
+		// The normal ticker stays installed. Cancelling only stops the wait,
+		// so an in-flight compiler can finish without a partially created asset.
+		if (!AdvanceBuild())
+		{
+			if (Requested == RequestedSerial && Status.Phase == TEXT("active") && HasCanonicalTypes() &&
+				Status.ActiveGeneration == Status.CandidateGeneration && GetLatestReflection().SessionPackage.IsEmpty())
+				return true;
+			Error = Status.Message;
+			return false;
+		}
+		if (DeferredAdoption || bCanonicalBlocked) break;
+		const auto Activity = ClingPcm::GetActivity(ClingPcm::EQueue::Scripts);
+		Progress.EnterProgressFrame(0, Activity.IsActive()
+			? Activity.Describe(ClingPcm::EQueue::Scripts, FPlatformTime::Seconds()) : FText::FromString(Status.Message));
+		if (Progress.ShouldCancel()) break;
+		FPlatformProcess::Sleep(0.02f);
+	}
+	Error = TEXT("The wait for a canonical C++ class ended before registration. Check the script build and retry.");
+	return false;
 }
 
 void RequestDebugReload()
@@ -2246,7 +2455,7 @@ bool EnsureStartupTypes()
 {
 	check(IsInGameThread());
 	if (HasCanonicalTypes()) return true;
-	if (StartupPackage.IsNone() || bCanonicalBlocked || bWaitingOnImport ||
+	if (StartupPackage.IsNone() || bCanonicalBlocked || bWaitingOnImport || bWaitingForFactory ||
 		IsGarbageCollecting() || UE::IsSavingPackage() || GIsTransacting ||
 		ClingSavedScriptCompiler::HasBuildWork() || (!Job && RequestedSerial == StartedSerial))
 	{
@@ -2351,6 +2560,8 @@ void StopWatching()
 	Ticker.Reset();
 	Service.Stop();
 	Job.Reset();
+	PendingPublished.Reset();
+	FactoryPublished.Reset();
 }
 
 bool HasBuildWork()
@@ -2380,6 +2591,7 @@ bool ClingFileScripts::HasCanonicalTypes() { return false; }
 bool ClingFileScripts::EnsureStartupTypes() { return false; }
 void ClingFileScripts::RequestBuild() {}
 void ClingFileScripts::RequestSavedBuild(TMap<FString, TArray<uint8>>) {}
+bool ClingFileScripts::WaitForSavedBuild(FString& Error) { Error = TEXT("Requires the Windows Editor."); return false; }
 void ClingFileScripts::RequestDebugReload() {}
 void ClingFileScripts::StartWatching() {}
 void ClingFileScripts::StopWatching() {}

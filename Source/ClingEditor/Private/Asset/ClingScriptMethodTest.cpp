@@ -56,7 +56,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	}
 	else
 	{
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			bSave ? CreatePackage(*PackageName) : GetTransientPackage(), FName(*Name),
 			bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient, nullptr, GWarn));
@@ -198,7 +198,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	// A second asset publishes the same named method and export with a
 	// different body. Neither the DLL nor the receiver can be selected by name alone.
 	const FString OtherName = TEXT("BP_Other_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	TStrongObjectPtr<UClingScriptBlueprint> Other(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), CreatePackage(*(TEXT("/Temp/") + OtherName)), FName(*OtherName),
 		RF_Transient, nullptr, GWarn)));

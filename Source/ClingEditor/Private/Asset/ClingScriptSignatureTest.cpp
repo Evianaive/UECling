@@ -51,7 +51,7 @@ namespace ClingSignatureTest
 static UClingScriptBlueprint* Create(bool bSave = false)
 {
 	const FString Name = TEXT("BP_CombatStats_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(14);
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		bSave ? CreatePackage(*(TEXT("/Game/") + Name)) : GetTransientPackage(), FName(*Name),
 		bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn));
@@ -794,7 +794,7 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 	if (!bLoad)
 	{
 		const FString Name = TEXT("BP_Weapon_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(7);
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		Weapon.Reset(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*(TEXT("/Game/Combat/") + Name)), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn)));
 		if (!Weapon) return false;
@@ -1689,7 +1689,7 @@ bool FClingScriptParentTest::RunTest(const FString&)
 	TestFalse(TEXT("Interface parent excluded"), UClingScriptBlueprintFactory::IsSupportedParent(UInterface::StaticClass()));
 	for (UClass* Class : {UObject::StaticClass(), UActorComponent::StaticClass()})
 	{
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		Factory->ParentClass = Class;
 		if (!TestTrue(*Class->GetName(), Factory->IsSupportedParent(Class))) return false;
 		const FName Name(*(TEXT("BP_Logic_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12)));
@@ -1736,7 +1736,7 @@ bool FClingScriptOverrideTest::RunTest(const FString&)
 	};
 	auto Derive = [](UClass* Parent, const TCHAR* Name)
 	{
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		Factory->ParentClass = Parent;
 		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
@@ -1843,7 +1843,7 @@ bool FClingScriptDerivedTest::RunTest(const FString&)
 	};
 	auto Derive = [](UClass* Parent, const TCHAR* Name)
 	{
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		Factory->ParentClass = Parent;
 		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
@@ -1961,7 +1961,7 @@ bool FClingScriptParentLoadTest::RunTest(const FString&)
 		const FString Package = Root / Name;
 		if (bReload) return LoadObject<UClingScriptBlueprint>(nullptr, *(Package + TEXT(".") + Name));
 		if (FPackageName::DoesPackageExist(Package) || FindPackage(nullptr, *Package)) return nullptr;
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		Factory->ParentClass = UObject::StaticClass();
 		auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
@@ -2326,7 +2326,7 @@ bool FClingScriptPairTest::RunTest(const FString&)
 		const FString Package = Root / Name;
 		if (bReload) return LoadObject<UClingScriptBlueprint>(nullptr, *(Package + TEXT(".") + Name));
 		if (FPackageName::DoesPackageExist(Package) || FindPackage(nullptr, *Package)) return nullptr;
-		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
 	};

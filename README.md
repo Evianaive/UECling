@@ -7,7 +7,7 @@
 | 使用方式 | 编辑和保存的位置 | 编译后由谁管理类型 |
 | --- | --- | --- |
 | 文件脚本 | 工程的脚本目录，默认 `Scripts/`，可用外部 IDE 或 UECling Typed Script 编辑 | 文件编译服务调用 UHT 和独立 Worker，向 UE 注册原生脚本类型 |
-| [原生脚本与配置资产](Tools/ScriptCompiler/NativeGame.zh-CN.md) | 共享 C++ 放在 `Scripts/`，每份资产独立保存默认值 | 选择已注册的脚本父类，UE 生成资产子类。支持导出独立的 Win64 Development 游戏工程 |
+| [Script Blueprint（默认）](Tools/ScriptCompiler/NativeGame.zh-CN.md) | 从引擎原生类新建时生成 `Scripts/ScriptBlueprints/` 下的 `.h` 和 `.cpp`，每份资产独立保存默认值 | UHT 和独立 Worker 构建 C++ 父类，UE 生成配置子类。也可选择已注册的脚本父类复用源码 |
 | [Script Struct](Tools/ScriptCompiler/examples/StructMirror/README.zh-CN.md) | Content 下的定义资产，点击 **Compile Script Struct** 生成供 C++ 使用的文件 | 与手写文件共用编译服务，注册 `UScriptStruct` |
 | [内嵌源码的 Script Blueprint](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md) | Content 下的蓝图资产，保存字段、签名、C++ 方法和草稿 | Kismet 生成蓝图类，Worker 编译 C++ 方法，限 Editor 和 PIE |
 
@@ -51,7 +51,7 @@
 
 ## 先运行一个脚本
 
-- 新建 **Cling Script Blueprint** 并选择 **Actor**，可在同一个资产窗口使用 **Components**、**Viewport** 和 **C++ Script**。类设置支持 `UCLASS(Abstract, Blueprintable)`。
+- 新建 **Cling Script Blueprint** 并选择 **Actor**，可在同一个资产窗口使用组件树、视口和 C++ 源码。首次构建完成后保存配置资产，把 `.h`、`.cpp` 和 `.uasset` 一同加入版本管理。
 - 函数编辑时可在光标旁选择候选。按 **Tab** 插入，直接按 **Enter** 换行，主动选择候选后也可按 **Enter** 接受。
 - 文件脚本只改一个 CPP 时可以复用已校验的提前编译结果。新版 Worker 支持传回超过 8 MiB 的 OBJ 或超过 1 MiB 的依赖清单。仅替换 Worker 无法升级编辑器功能。
 
@@ -109,7 +109,9 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 ## Script Blueprint
 
-**把资产拖进方法体**。内嵌源码的脚本可以从内容浏览器拖入资产，也可以用 **Assets** 选择、替换并定位引用。软引用保存在脚本资产中，移动目标时可保留代码里的键。[用曲线和 Actor 蓝图试一遍](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从内容浏览器引用资产)。
+新建 **Cling Script Blueprint**，选 `Actor`，命名为 `BP_Weapon`。UECling 在项目脚本目录下创建 `ScriptBlueprints/BP_Weapon.h` 和 `BP_Weapon.cpp`，用 UHT 和 Worker 编译 `ABP_Weapon : public AActor`，注册成功后创建配置资产。编辑器和外部 IDE 看到的是同一份代码。首次可能需要准备 PCM。现有脚本父类可直接复用，创建配置不会复制文件。
+
+`ABP_Weapon::StaticClass()` 返回原生脚本父类，`Super::StaticClass()` 返回 `AActor`，配置实例上的 `this->GetClass()` 返回资产生成的子类。多份配置能共享一个 C++ 类型。要使用某份配置的默认值和组件，请选择它的生成类。
 
 **准备打包游戏时**，先在 `Scripts/` 里编写并编译 C++ 类。新建 **Cling Script Blueprint** 时选这个已注册的脚本类作为父类。**Shared C++** 修改父类文件，**Asset Defaults** 只修改当前子类的默认值。多份武器资产可以共用一份实现。详见[示例与原生打包命令](Tools/ScriptCompiler/NativeGame.zh-CN.md)。
 
@@ -117,11 +119,15 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 继承 `AActor` 的配置资产还会打开 UE 原生**组件树、视口和细节**。双击组件可以从源码页回到视口。组件属于当前资产。父类可声明 `FComponentReference`，各个子类在 **Asset Defaults** 里指定不同组件。[可运行的父类示例](Tools/ScriptCompiler/examples/ComponentBinding) 也演示了按标签查找。普通 `UObject` 和 `UActorComponent` 的配置资产只提供源码、字段和默认值。配置资产编辑器不提供事件图。
 
-**使用内嵌源码时**，选择普通引擎父类，如 `Actor`。这种资产需要编辑器的脚本编译服务，不能直接用上述命令打包。
+### 已有的内嵌源码资产
 
-直接选 `Actor` 也能使用 UE 的 **Components**、**Viewport**、**Details** 和 **Asset Defaults**。点视口旁的 **C++ Script** 编辑当前资产的代码。可在 **C++ Source** 中用 `UCLASS(Abstract, Blueprintable)` 声明抽象基类，再派生普通蓝图。可用的[类标记与编辑操作](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类设置)见使用指南。
+旧资产保留原来的文档和方法绑定，打开或升级插件不会改写它们。内嵌脚本派生的子资产仍使用同一格式。以下成员表单、方法体编辑器和资产引用操作仅适用于这一格式。
 
-在内容浏览器中新建 **Cling Script Blueprint**，选择原生类或另一个内嵌脚本蓝图作为父类。也可以右键已编译的脚本资产，选择 **Create Child Script Blueprint**。子类直接使用继承的属性和方法，例如 `Armor += Boost;` 或 `Super::AddArmor(3)`。普通蓝图仍可继承脚本。无继承关系的脚本之间可以通过显式 include 互相读写字段、调用方法。
+**把资产拖进方法体**。从内容浏览器拖入资产，也可以用 **Assets** 选择、替换并定位引用。软引用保存在脚本资产中，移动目标时可保留代码里的键。[用曲线和 Actor 蓝图试一遍](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从内容浏览器引用资产)。
+
+已有的内嵌 Actor 也能使用 UE 的 **Components**、**Viewport**、**Details** 和 **Asset Defaults**。点视口旁的 **C++ Script** 编辑当前资产的代码。可在 **C++ Source** 中用 `UCLASS(Abstract, Blueprintable)` 声明抽象基类，再派生普通蓝图。可用的[类标记与编辑操作](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类设置)见使用指南。
+
+在内容浏览器中新建 **Cling Script Blueprint**，选择已有的内嵌脚本蓝图作为父类。也可以右键已编译的内嵌脚本资产，选择 **Create Child Script Blueprint**。子类直接使用继承的属性和方法，例如 `Armor += Boost;` 或 `Super::AddArmor(3)`。普通蓝图仍可继承脚本。无继承关系的脚本之间可以通过显式 include 互相读写字段、调用方法。
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
@@ -136,6 +142,8 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
 
 在同步脚本方法中，`StaticClass()` 返回声明类，`Super::StaticClass()` 返回直接父类，`Self->GetClass()` 返回实例类型。导入脚本资产后可直接用 `ABP_ScriptWeapon::StaticClass()` 获得它当前的生成类。`Saved` 下的镜像供代码提示使用，脚本源码只需要逻辑导入路径。
+
+### 本地 Agent
 
 可通过 [Script Blueprint MCP](Tools/MCPBridge/README.md) 让本地 Agent 查找脚本、读取源码、建立派生脚本、修改草稿、编译和保存。默认关闭，在 UE 控制台输入 `UECling.MCP read` 或 `UECling.MCP write` 开启，客户端按 `.uproject` 与实例 ID 选择目标。
 

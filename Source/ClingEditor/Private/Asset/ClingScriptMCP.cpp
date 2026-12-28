@@ -8,6 +8,9 @@
 #include "Asset/ClingScriptCatalog.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingTypedScriptEditor.h"
+#include "Asset/ClingTypedScriptSource.h"
+#include "ClingFileScriptWorkspace.h"
 #include "Asset/SClingScriptViews.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "BlueprintEditorSettings.h"
@@ -85,8 +88,8 @@ UClingScriptBlueprint* FindScript(const FString& Package)
 	if (Data.AssetClassPath != UClingScriptBlueprint::StaticClass()->GetClassPathName() ||
 		!Data.PackageName.ToString().Equals(Package, ESearchCase::CaseSensitive)) return nullptr;
 	auto* BP = Cast<UClingScriptBlueprint>(Data.GetAsset());
-	return IsValid(BP) && BP->GetOutermost()->GetFName() == Data.PackageName && BP->IsAsset() && BP->bNativeMethod &&
-		BP->NativeScriptHeader.IsEmpty() && BP->ParentClass && BP->GeneratedClass ? BP : nullptr;
+	return IsValid(BP) && BP->GetOutermost()->GetFName() == Data.PackageName && BP->IsAsset() &&
+		(BP->bNativeMethod == BP->NativeScriptHeader.IsEmpty()) && BP->ParentClass && BP->GeneratedClass ? BP : nullptr;
 }
 
 FString Revision(const UClingScriptBlueprint& BP)
@@ -102,6 +105,7 @@ FReplyObject Describe(const UClingScriptBlueprint& BP, bool bSource = false)
 {
 	auto Out = MakeShared<FJsonObject>();
 	const FString Package = BP.GetOutermost()->GetName();
+	Out->SetStringField(TEXT("format"), TEXT("inline"));
 	Out->SetStringField(TEXT("asset"), Package);
 	Out->SetStringField(TEXT("class_path"), GetPathNameSafe(BP.GeneratedClass.Get()));
 	Out->SetStringField(TEXT("parent_class"), GetPathNameSafe(BP.ParentClass.Get()));
@@ -151,7 +155,6 @@ FReplyObject ListScripts(const FJsonObject& Args)
 	{
 		const FString Path = Data.PackageName.ToString();
 		if (!After.IsEmpty() && !Cursor.LexicalLess(Data.PackageName)) continue;
-		if (!UClingScriptBlueprintFactory::IsScriptParentAsset(Data)) continue;
 		if (Entries.Num() >= 100)
 		{
 			Out->SetStringField(TEXT("next_after"), Last);
@@ -165,7 +168,104 @@ FReplyObject ListScripts(const FJsonObject& Args)
 	return Out;
 }
 
-FReplyObject CreateScript(const FString& Package, const FString& ParentPath)
+// Native assets share the actual class files. Buffer edits per editor
+// session, not on the UObject or in an embedded method document.
+struct FNativeDraft
+{
+	FString Disk;
+	FString Header;
+	FString Body;
+	FGuid Id;
+};
+
+struct FNativeDocument
+{
+	TArray<ClingTypedScriptAssets::FSource> Files;
+	FString Disk;
+
+	bool Load(const UClingScriptBlueprint& BP, FText& Error)
+	{
+		FString Header;
+		if (!BP.ParentClass || !UClingScriptBlueprintFactory::ResolveNativeHeader(*BP.ParentClass.Get(), Header) ||
+			Header.IsEmpty() || Header != BP.NativeScriptHeader)
+		{
+			Error = INVTEXT("The native parent and its canonical project header must be available.");
+			return false;
+		}
+		Files.SetNum(2);
+		if (!ClingTypedScriptAssets::LoadSource(Header, Files[0], Error) || !Files[0].bExists ||
+			!ClingTypedScriptAssets::LoadSource(FPaths::ChangeExtension(Header, TEXT("cpp")), Files[1], Error)) return false;
+		FString Identity = BP.GetPathName() + TEXT("\n") + BP.ParentClass->GetPathName() + TEXT("\n") + Header;
+		for (const auto& File : Files)
+		{
+			Identity += File.bExists ? LexToString(FBlake3::HashBuffer(File.SavedBytes.GetData(), File.SavedBytes.Num())) :
+				FString(TEXT("missing"));
+		}
+		Disk = LexToString(FBlake3::HashBuffer(*Identity, uint64(Identity.Len()) * sizeof(TCHAR)));
+		return true;
+	}
+
+	FString Version(const FNativeDraft* Draft) const
+	{
+		if (!Draft) return Disk;
+		const FString Value = Disk + Draft->Id.ToString(EGuidFormats::Digits);
+		return LexToString(FBlake3::HashBuffer(*Value, uint64(Value.Len()) * sizeof(TCHAR)));
+	}
+
+	bool CanWriteFiles() const
+	{
+		return FPaths::GetPath(Files[0].RelativePath) == (ClingFileScripts::SourceDirectory() / TEXT("ScriptBlueprints")) &&
+			Files[1].bExists && !FPaths::FileExists(FPaths::ProjectConfigDir() / TEXT("UEClingTypedScripts.json"));
+	}
+
+	FReplyObject DescribeFiles(const UClingScriptBlueprint& BP, const FNativeDraft* Draft, bool bSource) const
+	{
+		const UClass* Type = BP.ParentClass.Get();
+		auto Out = MakeShared<FJsonObject>();
+		Out->SetStringField(TEXT("format"), TEXT("native"));
+		Out->SetStringField(TEXT("asset"), BP.GetOutermost()->GetName());
+		Out->SetStringField(TEXT("class_path"), GetPathNameSafe(BP.GeneratedClass.Get()));
+		Out->SetStringField(TEXT("parent_class"), Type->GetPathName());
+		Out->SetStringField(TEXT("base_class"), GetPathNameSafe(Type->GetSuperClass()));
+		Out->SetStringField(TEXT("type"), Type->GetPrefixCPP() + Type->GetName());
+		Out->SetStringField(TEXT("header_file"), Files[0].RelativePath);
+		if (Files[1].bExists) Out->SetStringField(TEXT("implementation_file"), Files[1].RelativePath);
+		Out->SetBoolField(TEXT("file_edits_supported"), CanWriteFiles());
+		Out->SetStringField(TEXT("revision"), Version(Draft));
+		Out->SetBoolField(TEXT("has_draft"), Draft != nullptr);
+		Out->SetBoolField(TEXT("disk_conflict"), Draft && Disk != Draft->Disk);
+		Out->SetBoolField(TEXT("dirty"), BP.GetOutermost()->IsDirty());
+		Out->SetBoolField(TEXT("has_live_binding"), BP.GeneratedClass && BP.GeneratedClass->GetSuperClass() == Type &&
+			ClingFileScripts::HasCanonicalTypes());
+		Out->SetStringField(TEXT("build_phase"), ClingFileScripts::GetStatus().Phase);
+		if (bSource)
+		{
+			Out->SetStringField(TEXT("source"), Draft ? Draft->Header : Files[0].Text);
+			Out->SetStringField(TEXT("implementation"), Draft ? Draft->Body : Files[1].Text);
+			if (Draft)
+			{
+				Out->SetStringField(TEXT("disk_source"), Files[0].Text);
+				Out->SetStringField(TEXT("disk_implementation"), Files[1].Text);
+			}
+		}
+		return Out;
+	}
+};
+
+FReplyObject SaveAsset(UClingScriptBlueprint& BP, FReplyObject Result)
+{
+	UPackage* Outer = BP.GetOutermost();
+	const FString File = FPackageName::LongPackageNameToFilename(Outer->GetName(), FPackageName::GetAssetPackageExtension());
+	FSavePackageArgs Save;
+	Save.TopLevelFlags = RF_Public | RF_Standalone;
+	Save.SaveFlags = SAVE_NoError;
+	if (!UPackage::SavePackage(Outer, &BP, *File, Save))
+		return Failure(TEXT("save_failed"), TEXT("Could not save the requested package. Check file permissions and source control."));
+	Result->SetBoolField(TEXT("dirty"), Outer->IsDirty());
+	return Result;
+}
+
+FReplyObject CreateScript(const FString& Package, const FString& ParentPath, bool bInline, bool bDerive)
 {
 	if (!ClingScriptMethodEditor::IsMemberName(FPackageName::GetShortName(Package)))
 		return Failure(TEXT("invalid_name"), TEXT("Choose an asset name usable as a public C++ identifier."));
@@ -176,19 +276,28 @@ FReplyObject CreateScript(const FString& Package, const FString& ParentPath)
 		FPackageName::IsValidObjectPath(ParentPath) && FSoftObjectPath(ParentPath).IsAsset())
 		Parent = FindObject<UClass>(nullptr, *ParentPath);
 	else if (auto* BP = FindScript(ParentPath))
-		Parent = BP->GeneratedClass;
+		Parent = BP->bNativeMethod ? BP->GeneratedClass.Get() : nullptr;
 	FString Header;
 	if (!Parent || !UClingScriptBlueprintFactory::IsSupportedParent(Parent) ||
-		!UClingScriptBlueprintFactory::ResolveNativeHeader(*Parent, Header) || !Header.IsEmpty())
+		!UClingScriptBlueprintFactory::ResolveNativeHeader(*Parent, Header) || (bInline && !Header.IsEmpty()) ||
+		(bDerive && (bInline || Header.IsEmpty() || FPaths::GetPath(Header) != ClingFileScripts::SourceDirectory() / TEXT("ScriptBlueprints"))))
 		return Failure(TEXT("invalid_parent"), TEXT("Choose a loaded native Blueprint base or an inline Script Blueprint package."));
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = bDerive ? UClingScriptBlueprintFactory::ForNativeSubclass(Parent) :
+		(bInline ? UClingScriptBlueprintFactory::ForInlineDocument() : NewObject<UClingScriptBlueprintFactory>());
 	Factory->ParentClass = Parent;
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		CreatePackage(*Package), FName(*FPackageName::GetShortName(Package)), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
-	if (!BP || !BP->bNativeMethod) return Failure(TEXT("creation_failed"), TEXT("The Script Blueprint factory could not create this class."));
+	if (!BP) return Failure(TEXT("creation_failed"), TEXT("The Script Blueprint factory could not create this class."));
 	FAssetRegistryModule::AssetCreated(BP);
 	BP->MarkPackageDirty();
 	FClingScriptCatalog::Invalidate();
+	if (!BP->NativeScriptHeader.IsEmpty())
+	{
+		FNativeDocument Document;
+		FText Error;
+		if (!Document.Load(*BP, Error)) return Failure(TEXT("native_source_unavailable"), Error.ToString());
+		return Document.DescribeFiles(*BP, nullptr, true);
+	}
 	return Describe(*BP, true);
 }
 
@@ -322,6 +431,7 @@ private:
 	bool bWritable = false;
 	TUniquePtr<FJob> Job;
 	TArray<FReplyObject> Recent;
+	TMap<FString, FNativeDraft> NativeDrafts;
 
 	FReplyObject Progress()
 	{
@@ -350,6 +460,80 @@ private:
 		return Result;
 	}
 
+	FReplyObject ExecuteNative(const FString& Tool, const FJsonObject& Args, UClingScriptBlueprint& BP)
+	{
+		const FString Package = BP.GetOutermost()->GetName();
+		FNativeDocument Doc;
+		FText Error;
+		if (!Doc.Load(BP, Error)) return Failure(TEXT("native_source_unavailable"), Error.ToString());
+		auto* Draft = NativeDrafts.Find(Package);
+		if (Tool == TEXT("sbp_read")) return Doc.DescribeFiles(BP, Draft, true);
+		if (Doc.Version(Draft) != Field(Args, TEXT("expected_revision")))
+			return Failure(TEXT("stale_revision"), TEXT("The class files or draft changed. Read them before retrying."));
+		if (Tool == TEXT("sbp_discard_draft"))
+		{
+			NativeDrafts.Remove(Package);
+			return Doc.DescribeFiles(BP, nullptr, true);
+		}
+		if (Draft && Draft->Disk != Doc.Disk)
+			return Failure(TEXT("disk_conflict"), TEXT("Files changed after drafting. Read both versions and reconcile before discarding the old draft."));
+		if (BP.bBeingCompiled || FClingScriptSourcePane::HasPendingEditsFor(Doc.Files[0].RelativePath, Doc.Files[1].RelativePath))
+			return Failure(TEXT("busy"), TEXT("Finish pending source and field edits in the editor first."));
+		if (Tool == TEXT("sbp_save"))
+		{
+			if (Draft || BP.Status == BS_Error || ClingFileScripts::GetStatus().Phase != TEXT("active") ||
+				!BP.GeneratedClass || BP.GeneratedClass->GetSuperClass() != BP.ParentClass)
+				return Failure(TEXT("unpublished"), TEXT("Compile the current C++ parent successfully before saving."));
+			return SaveAsset(BP, Doc.DescribeFiles(BP, nullptr, false));
+		}
+		if (!Doc.CanWriteFiles())
+			return Failure(TEXT("managed_sources_required"), TEXT("Edit this shared C++ parent through its existing source workspace."));
+		if (Tool == TEXT("sbp_write_draft"))
+		{
+			FNativeDraft Next;
+			Next.Body = Draft ? Draft->Body : Doc.Files[1].Text;
+			if (!Args.TryGetStringField(TEXT("source"), Next.Header) ||
+				(Args.HasField(TEXT("implementation")) && !Args.TryGetStringField(TEXT("implementation"), Next.Body)) ||
+				Next.Header.IsEmpty() || Next.Header.Len() > MaxSource || Next.Body.Len() > MaxSource ||
+				FCString::Strlen(*Next.Header) != Next.Header.Len() || FCString::Strlen(*Next.Body) != Next.Body.Len())
+				return Failure(TEXT("invalid_source"), TEXT("Expected a header and optional implementation with up to 524288 characters each."));
+			bool bInclude = false;
+			if (Args.TryGetBoolField(TEXT("auto_include"), bInclude) && bInclude)
+				return Failure(TEXT("explicit_includes_required"), TEXT("Keep the native header and implementation includes explicit for MCP edits."));
+			Next.Disk = Doc.Disk;
+			Next.Id = FGuid::NewGuid();
+			return Doc.DescribeFiles(BP, &NativeDrafts.Add(Package, MoveTemp(Next)), true);
+		}
+		if (Tool != TEXT("sbp_compile")) return Failure(TEXT("unknown_tool"), TEXT("Unsupported native Script Blueprint operation."));
+		bool bPublish = false;
+		if (Draft && (!Args.TryGetBoolField(TEXT("publish_files"), bPublish) || !bPublish))
+			return Failure(TEXT("publish_files_required"), TEXT("Native compilation writes the shared header and .cpp, including on a compile error. Specify publish_files=true."));
+		if (!ClingFileScripts::CanReinstanceTypedScript().IsBound() || !ClingFileScripts::CanReinstanceTypedScript().Execute())
+			return Failure(TEXT("busy"), TEXT("Wait for a safe editor state."));
+		if (Draft)
+		{
+			Doc.Files[0].Text = Draft->Header;
+			Doc.Files[1].Text = Draft->Body;
+		}
+		const bool bChanged = Doc.Files[0].IsModified() || Doc.Files[1].IsModified();
+		if (bChanged && !ClingTypedScriptAssets::SaveSources(Doc.Files, Error))
+			return Failure(TEXT("source_save_failed"), Error.ToString());
+		if (!bChanged) ClingFileScripts::RequestBuild();
+		NativeDrafts.Remove(Package);
+		FString Detail;
+		const bool bActive = ClingFileScripts::WaitForSavedBuild(Detail);
+		auto Result = MakeShared<FJsonObject>();
+		Result->SetStringField(TEXT("asset"), Package);
+		Result->SetStringField(TEXT("job_id"), ClingFileScripts::GetStatus().JobId);
+		Result->SetStringField(TEXT("state"), bActive ? TEXT("succeeded") : TEXT("failed"));
+		Result->SetStringField(TEXT("diagnostics"), Detail.Left(32768));
+		Result->SetBoolField(TEXT("files_written"), bChanged);
+		if (Doc.Load(BP, Error)) Result->SetObjectField(TEXT("document"), Doc.DescribeFiles(BP, nullptr, false));
+		if (Recent.Num() == 32) Recent.RemoveAt(0);
+		Recent.Add(Result);
+		return Result;
+	}
+
 	FReplyObject Execute(const FString& Tool, const FJsonObject& Args)
 	{
 		if (Tool == TEXT("sbp_list")) return ListScripts(Args);
@@ -371,10 +555,20 @@ private:
 			if (Job || GEditor->PlayWorld || GEditor->IsTransactionActive())
 				return Failure(TEXT("busy"), TEXT("Finish the active compile, edit or PIE session first."));
 		}
-		if (Tool == TEXT("sbp_create")) return CreateScript(Package, Field(Args, TEXT("parent")));
+		if (Tool == TEXT("sbp_create"))
+		{
+			bool bInline = false, bDerive = false;
+			if ((Args.HasField(TEXT("legacy_inline")) && !Args.TryGetBoolField(TEXT("legacy_inline"), bInline)) ||
+				(Args.HasField(TEXT("derive_native")) && !Args.TryGetBoolField(TEXT("derive_native"), bDerive)))
+				return Failure(TEXT("invalid_options"), TEXT("Use boolean flags for legacy_inline and derive_native."));
+			return CreateScript(Package, Field(Args, TEXT("parent")), bInline, bDerive);
+		}
 		TStrongObjectPtr<UClingScriptBlueprint> Script(FindScript(Package));
-		if (!Script) return Failure(TEXT("not_inline_script"), TEXT("No embedded Script Blueprint at that exact asset path."));
+		if (!Script) return Failure(TEXT("not_script_blueprint"), TEXT("No Script Blueprint at that exact asset path."));
 		auto& BP = *Script;
+		if (!BP.NativeScriptHeader.IsEmpty()) return ExecuteNative(Tool, Args, BP);
+		if (Args.HasField(TEXT("implementation")) || Args.HasField(TEXT("publish_files")))
+			return Failure(TEXT("inline_document"), TEXT("An embedded asset has a single document."));
 		if (bRead)
 		{
 			auto Info = Describe(BP, true);
@@ -428,14 +622,7 @@ private:
 		{
 			if (BP.bHasMethodDraft || !BP.HasCompiledMethod() || BP.Status == BS_Error)
 				return Failure(TEXT("unpublished"), TEXT("Compile the current source successfully before saving."));
-			UPackage* Outer = BP.GetOutermost();
-			const FString File = FPackageName::LongPackageNameToFilename(Package, FPackageName::GetAssetPackageExtension());
-			FSavePackageArgs Save;
-			Save.TopLevelFlags = RF_Public | RF_Standalone;
-			Save.SaveFlags = SAVE_NoError;
-			if (!UPackage::SavePackage(Outer, &BP, *File, Save))
-				return Failure(TEXT("save_failed"), TEXT("Could not save the requested package. Check file permissions and source control."));
-			return Describe(BP);
+			return SaveAsset(BP, Describe(BP));
 		}
 		return Failure(TEXT("unknown_tool"), TEXT("Unsupported Script Blueprint operation."));
 	}

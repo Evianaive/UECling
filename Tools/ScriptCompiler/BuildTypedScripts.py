@@ -654,8 +654,68 @@ def _append_inputs(actions, inputs, paths, inline_parts, mirrors):
     return fixed
 
 
+def _class_append_profile(build, profile, declaration, layout_headers, parts, inputs, roots):
+    """Prove each old TU independently. Adding a new actor may need extra PCMs,
+    but never permit a change to an existing TU's inputs or flags."""
+    if len(profile["links"]) != 1 or len(parts) != len(layout_headers):
+        return None
+    plan = {k: v for k, v in profile.items() if k not in ("source_roots", "typed_headers", "objects", "links")}
+    plan["registration"] = {k: v for k, v in declaration.items() if k not in ("header", "additional_headers", "objects")}
+    plan["link"] = {k: v for k, v in profile["links"][0].items() if k != "objects"}
+    plan["tools"] = {path: inputs[path] for path in roots}
+    # When one joined registrar becomes per-header TUs, a source may start
+    # using the clone Worker. Compare the tools once for both generations.
+    # Never ignore a forced header containing actual declarations or macros.
+    shared = set()
+    if getattr(build, "typed_clones", False):
+        shared.add(str(build.clone_worker))
+        text = build.clone_header.read_text(encoding="utf-8-sig")
+        if re.sub(r"//[^\n]*", "", text).strip() == "#pragma once":
+            shared.add(str(build.clone_header))
+        plan["tools"].update(build.snapshot([Path(p) for p in shared]))
+    units = {}
+    generated = {str(build.generated_include / (h.stem + ".generated.h")): h
+                 for h, *_ in layout_headers}
+    known = {str(h) for h, *_ in layout_headers}
+
+    def dependencies(name):
+        action = build.actions.get("obj-" + name)
+        if action is None:
+            return None
+        edges = {}
+        for dep in action["inputs"]:
+            if dep in shared:
+                continue
+            if dep in generated:
+                edges["generated:" + str(generated[dep])] = True
+            elif dep in known:
+                edges["header:" + dep] = True
+            elif dep in inputs:
+                edges[dep] = inputs[dep]
+            elif dep.endswith(".pcm") and Path(dep).is_relative_to(module_root(build)):
+                edges["pcm:" + Path(dep).stem.split("-", 1)[0]] = True
+        return fingerprint(edges)
+
+    for path_info, part in zip(layout_headers, parts, strict=True):
+        path, _, digest, generated_hash, owners, types, _ = path_info
+        key = part["id"] if len(parts) > 1 else declaration["id"]
+        edges = dependencies(key)
+        if edges is None:
+            return None
+        options = {k: v for k, v in part.items() if k not in ("id", "source")}
+        options["include_dirs"] = [p for p in options.get("include_dirs", ()) if p != str(build.generated_include)]
+        units[str(path)] = fingerprint([digest, generated_hash, owners, types, options, edges])
+    for node in profile["objects"]:
+        path = build.path(node["source"])
+        edges = dependencies(node["id"])
+        if edges is None or str(path) in units:
+            return None
+        units[str(path)] = fingerprint([node, build.file_hash(path), edges])
+    return dict(base=fingerprint(plan), units=units)
+
+
 def property_layout(build, profile, header, metadata, owner, *, schema_result=None, native_defaults=False,
-                    append_result=None):
+                    append_result=None, class_result=None):
     """Separate key used only when the ordinary body compatibility check fails.
 
     The class is reconstructed by UE. Preserve the effective compilation
@@ -671,6 +731,7 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
     excluded = set(generated.values())
     excluded.update(getattr(build, "registration_sources", {}))
     shells, targets, fields = {}, [], []
+    method_shells, methods = {}, {}
     schema_shells, schemas = {}, []
     default_shells = {}
     fixed, mirrors, layout_headers = {}, {}, []
@@ -689,7 +750,19 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
             candidate = payload if native_defaults and not owners and not mirror else None
             layout_headers.append((source_header, mirror, digest, build.file_hash(generated_header), owners, types, candidate))
         text = payload.decode("utf-8-sig")
-        shape = PropertyReload.describe(text, owners[0], defaults=native_defaults) if len(owners) == 1 else None
+        record = None
+        reload = getattr(build, "script_reload", None)
+        if (native_defaults and reload and not reload.conflicts and len(owners) == 1 and
+                source_header.parent == build.script_root / "ScriptBlueprints"):
+            short = owners[0].rsplit(".", 1)[1]
+            matches = [reload.records[(str(source_header), p + short)] for p in "UA"
+                       if (str(source_header), p + short) in reload.records]
+            if len(matches) == 1:
+                record = matches[0]
+        shape = PropertyReload.describe(text, owners[0], defaults=native_defaults, method_record=record) if len(owners) == 1 else None
+        if shape and "method_shell" in shape:
+            method_shells[str(source_header)] = shape["method_shell"]
+            methods[owners[0]] = shape["methods"]
         if native_defaults:
             default_shells[str(source_header)] = ((shape["default_shell"], payload.startswith(b"\xef\xbb\xbf"))
                                                    if shape and "default_shell" in shape else digest)
@@ -739,6 +812,7 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
                GENERATOR.with_name("NativeUht.py"), GENERATOR.with_name("NativeUhtBridge.inl"),
                GENERATOR.with_name("BuildIncremental.py")]
     inputs = build.snapshot([p.resolve() for p in [*sources, *libraries]])
+    tool_paths = list(inputs)
     append_paths = paths.difference(inputs) if append_result is not None else set()
     if append_paths:
         append_paths.difference_update(map(str, getattr(build, "global_inputs", ())))
@@ -789,6 +863,10 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
         immutable = _append_inputs(build.actions, inputs, append_paths, inline_parts, mirrors)
         base = fingerprint(dict(common, profile=plan, owner=None, bodies=bodies, fixed=fixed, inputs=immutable))
         append_result.update(base=base, mirrors=mirrors)
+        if class_result is not None and (len(layout_headers) == 1 or context.get("parts")):
+            proof = _class_append_profile(build, profile, declaration, layout_headers, parts, inputs, tool_paths)
+            if proof:
+                class_result.update(proof)
     if len(schemas) == 1:
         path = schemas[0]["path"]
         schema_result.update(base=fingerprint(dict(common, schema_shells=schema_shells, schema=path)),
@@ -796,6 +874,9 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
     if not targets:
         return None
     result = {"base": fingerprint(dict(common, shells=shells, targets=targets)), "targets": targets, "fields": fields}
+    if methods:
+        result["method_base"] = fingerprint(dict(common, shells={**shells, **method_shells}, targets=targets))
+        result["methods"] = methods
     if native_defaults and any("literal" in f for f in fields):
         # Reinstance can also change method bodies. In-place default edits
         # require the whole authored implementation to be byte-identical.
@@ -1007,7 +1088,10 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         native_uht = False
         if modules:
             import NativeUht
-            native_uht = bool(additional) or NativeUht.use_uht(header, declaration.get("reflection", "auto"))
+            # File-backed Script Blueprints need UHT from the first class, including
+            # an empty UObject. Do not change registration ABI on the second save.
+            blueprint = managed_profile and header.parent == build.script_root / "ScriptBlueprints"
+            native_uht = blueprint or bool(additional) or NativeUht.use_uht(header, declaration.get("reflection", "auto"))
         if native_uht or (managed_profile and modules):
             # Both generators build the same script package inside this DLL.
             # Moving a field to UHT (e.g. FString) must keep the owner flags.
@@ -1148,9 +1232,12 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
         if managed_profile:
             schema = {}
             additions = {} if native_uht else None
+            class_addition = {}
             result["property_reload"] = property_layout(build, original_profile, header, metadata, consumer,
                                                         schema_result=schema, native_defaults=native_uht,
-                                                        append_result=additions)
+                                                        append_result=additions, class_result=class_addition)
+            if class_addition:
+                result["class_append"] = class_addition
             if additions:
                 result["struct_append"] = additions
             if schema:

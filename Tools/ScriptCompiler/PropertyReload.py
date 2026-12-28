@@ -205,7 +205,24 @@ def _default_proof(text, tokens, fields, ranges):
     return hashlib.sha256(b"\0".join(pieces)).hexdigest()
 
 
-def describe(text, class_path, *, defaults=False):
+def _callable_signature(items, first, end, record):
+    """Only new non-virtual native UFUNCTIONs. No new slots or event dispatch."""
+    start = _end(items, first + 1, '(', ')')
+    specifiers = set(items[first + 2:start - 1])
+    if not specifiers.intersection(('BlueprintCallable', 'BlueprintPure')) or specifiers.intersection((
+            'BlueprintImplementableEvent', 'BlueprintNativeEvent', 'CustomThunk', 'NetMulticast',
+            'Server', 'Client', 'Exec', 'WithValidation', 'SealedEvent')):
+        return None
+    pos = items.index('(', start, end)
+    name = items[pos - 1]
+    found = [m for m in record['methods'] if m['name'] == name]
+    if len(found) != 1 or any(found[0][key] for key in ('virtual', 'static', 'pure', 'overrides')):
+        return None
+    # Include the exact declaration and the effective type and access from Clang.
+    return name, _hash([items[first:end], found[0]])
+
+
+def describe(text, class_path, *, defaults=False, method_record=None):
     """Fingerprint the unchanged shell, including any sibling USTRUCT / UENUM."""
     try:
         tokens = list(_tokens(text))
@@ -226,6 +243,7 @@ def describe(text, class_path, *, defaults=False):
             return None
         i = start + 1
         fields, shell, ranges = [], items[:i], []
+        fixed, methods = list(shell), {}
         while i < end:
             if items[i] == 'UPROPERTY':
                 start_field = _end(items, i + 1, '(', ')')
@@ -240,13 +258,31 @@ def describe(text, class_path, *, defaults=False):
                 i += 1
             elif items[i] in ('GENERATED_BODY', 'UFUNCTION'):
                 i = _end(items, i + 1, '(', ')')
+                if items[first] == 'UFUNCTION' and method_record:
+                    i = _method(items, i, name)
+                    entry = _callable_signature(items, first, i, method_record)
+                    if entry:
+                        method, signature = entry
+                        if method in methods:
+                            return None
+                        methods[method] = signature
+                        shell.extend(items[first:i])
+                        continue
             else:
                 i = _method(items, i, name)
             shell.extend(items[first:i])
+            fixed.extend(items[first:i])
         if i != end or len({x['name'].casefold() for x in fields}) != len(fields):
             return None
         shell.extend(items[end:])
         result = dict(shell=_hash(shell), fields=fields)
+        if method_record:
+            # Keep existing virtuals, constructors and generated overrides in
+            # the proof. UHT adds a static exec wrapper per reflected method.
+            fixed.extend(items[end:])
+            abi = {k: method_record[k] for k in ('bases', 'vfptr', 'vbptr', 'trivial_destructor')}
+            abi['virtuals'] = [m for m in method_record['methods'] if m['virtual']]
+            result.update(method_shell=_hash([fixed, abi]), methods=methods)
         if defaults:
             proof = _default_proof(text, tokens, fields, ranges)
             if proof:

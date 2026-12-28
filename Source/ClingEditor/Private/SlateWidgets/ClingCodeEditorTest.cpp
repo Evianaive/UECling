@@ -244,7 +244,7 @@ bool FClingLegacyCodeTest::RunTest(const FString&)
 {
 	FString Expected;
 	if (!FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCodeView="), Expected)) return true;
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	const FName Name(*(TEXT("BP_LegacyView_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12)));
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn));
@@ -329,7 +329,7 @@ bool FClingFragmentNavigationTest::RunTest(const FString&)
 		AddInfo(TEXT("Use -ClingTestFragmentNavigation with UECppEditor with a language service to test live method navigation."));
 		return true;
 	}
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	const FName Name(*(TEXT("BP_CodeView_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12)));
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn));

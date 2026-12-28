@@ -27,6 +27,21 @@ UClingScriptBlueprintFactory::UClingScriptBlueprintFactory()
 	ParentClass = AActor::StaticClass();
 }
 
+UClingScriptBlueprintFactory* UClingScriptBlueprintFactory::ForInlineDocument()
+{
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->Creation = ECreation::InlineDocument;
+	return Factory;
+}
+
+UClingScriptBlueprintFactory* UClingScriptBlueprintFactory::ForNativeSubclass(UClass* Base)
+{
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->Creation = ECreation::NativeSubclass;
+	Factory->ParentClass = Base;
+	return Factory;
+}
+
 UClingScriptBlueprint* UClingScriptBlueprintFactory::InlineParent(const UClass* Candidate)
 {
 	const auto* Class = Cast<UClingScriptBlueprintGeneratedClass>(Candidate);
@@ -100,7 +115,7 @@ bool UClingScriptBlueprintFactory::IsSupportedParent(const UClass* Candidate)
 
 bool UClingScriptBlueprintFactory::ConfigureProperties()
 {
-	if (FApp::IsUnattended()) return IsSupportedParent(ParentClass.Get());
+	if (FApp::IsUnattended() || Creation == ECreation::NativeSubclass) return IsSupportedParent(ParentClass.Get());
 	struct FParentFilter final : IClassViewerFilter
 	{
 		FClingParentCandidates Candidates;
@@ -199,8 +214,26 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Build the canonical script parent and its header under %s before creating a configuration child: %s"), *ClingFileScripts::SourceDirectory(), *ParentClass->GetPathName());
 		return nullptr;
 	}
+	UClass* BlueprintParent = ParentClass.Get();
+	if (Creation == ECreation::NativeSubclass && (NativeHeader.IsEmpty() || !BlueprintParent->HasAnyClassFlags(CLASS_Native)))
+	{
+		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Select a registered C++ script class to derive a new class."));
+		return nullptr;
+	}
+	if (Creation == ECreation::NativeSubclass ||
+		(Creation == ECreation::Automatic && NativeHeader.IsEmpty() && !InlineParent(BlueprintParent)))
+	{
+		FText Error;
+		BlueprintParent = CreateNativeParent(*BlueprintParent, InName, NativeHeader, Error);
+		if (!BlueprintParent)
+		{
+			if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Script Blueprint: %s"), *Error.ToString());
+			if (!FApp::IsUnattended()) FMessageDialog::Open(EAppMsgType::Ok, Error);
+			return nullptr;
+		}
+	}
 	UBlueprint* Created = FKismetEditorUtilities::CreateBlueprint(
-		ParentClass.Get(),
+		BlueprintParent,
 		InParent,
 		InName,
 		BPTYPE_Normal,

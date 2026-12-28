@@ -2,12 +2,43 @@
 
 适用于 UE 5.9 Win64、C++ 工程和自动发现的 `Scripts/` 目录。首轮已验证 Development Game。请用可信的工程和源码，UBT 与编辑器会执行工程自己的代码。
 
+## 从空工程创建第一个脚本
+
+在内容浏览器中新建 **Cling Script Blueprint**，选择原生类 `Object`，命名为 `BP_Counter`。编辑器会写入项目脚本目录下的 `ScriptBlueprints/BP_Counter.h` 和 `BP_Counter.cpp`，等待独立编译服务注册 `UBP_Counter`，再用它生成配置子类。首次可能要编译引擎 PCM。资产名称需在项目脚本文件中唯一。非 ASCII 名称会生成合法的 C++ 文件名。手动配置的脚本工程请先在对应配置中构建父类，再直接选择已经注册的类。
+
+右键受管脚本资产选择 **Derive C++ Script Class** 会创建新的 C++ 子类和它自己的配置资产。新类通过 C++ 继承父类的属性和方法，能在实现里直接调用 `Super::Score()`。父资产单独覆盖的默认值和组件树仍归父资产所有。若只想换一套默认值，新建时直接选择已注册的脚本类即可，几份配置会共用那两个源文件。
+
+在头文件的 `public:` 下添加
+
+```cpp
+UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Counter")
+int32 Seed = 37;
+
+UFUNCTION(BlueprintCallable, Category="Counter")
+int32 Score() const;
+```
+
+在实现文件的已有 include 下添加
+
+```cpp
+int32 UBP_Counter::Score() const
+{
+    return Seed + 4;
+}
+```
+
+用 **Save and Build C++** 编译。资产实例的 `Score()` 返回 41。把 4 改为 9 并再次编译，当前实例通过反射调用可得到 46。直接的 C++ 调用仍按实际编译和链接的代码执行。
+
+在编辑器中新增单个独立脚本类时，插件核对旧声明、实现、编译参数、依赖与已注册类，仅注册新类。新增普通非虚的 `BlueprintCallable` 或 `BlueprintPure` 方法可随同一个类的属性重建。改变已有函数签名、虚函数或继承关系等需要另外验证可迁移性。某个版本只注册到临时包时，配置资产继续使用正式包，创建流程不会将临时类写入资产。创建被取消或构建失败时请检查留下的文件，修复后直接选择已编译的脚本父类。
+
+在版本库中同时保存源码和配置资产。移动或复制配置不会重命名或复制共享代码，修改文件会影响使用它的所有配置。旧内嵌资产保留原格式。下面的打包示例沿用独立的 NativeConfig 工程。
+
 ## 同一把武器可以有不同的默认值
 
 将 [NativeConfig](examples/NativeConfig) 下两对 `.h` 和 `.cpp` 放入工程根目录的 `Scripts/`。脚本使用普通 C++ 继承、`UCLASS`、`UPROPERTY` 和 `UFUNCTION`。`AScriptPlayer` 与 `AScriptWeapon` 通过前置声明相互引用，在各自的实现文件里包含对方的头文件。
 
 1. 在启用 UECling 的创作工程中编译脚本。确认 **Script Build Status** 里已注册 `/Script/<工程名>Scripts.ScriptWeapon`。如果当前只有临时会话类型，请先处理编译和迁移诊断。
-2. 在内容浏览器中新建 **Cling Script Blueprint**。从父类选择器里选刚注册的 `ScriptWeapon`。选择引擎的 `Actor` 会创建另一种[内嵌源码资产](ScriptBlueprint.zh-CN.md)。
+2. 在内容浏览器中新建 **Cling Script Blueprint**。从父类选择器里选刚注册的 `ScriptWeapon`。直接选择引擎的 `Actor` 则会另外创建一对源码文件。
 3. 建立 `BP_ScriptWeapon` 和 `BP_StrongWeapon` 两份资产。打开后在 **Asset Defaults** 中将 `Power` 分别设为 20 和 25，并保存。直接生成 `AScriptWeapon` 时仍用代码中的 10。
 4. 在任一资产的 **Shared C++** 中打开 `ScriptWeapon.cpp`。修改 `CalculateDamage`、保存并编译，共用这个父类的资产都会看到新实现。同一脚本也能用外部 IDE 编辑。头文件与实现文件保存在磁盘，资产仅记住相对头文件路径和自己的配置。若找不到原头文件，请先恢复文件再重新加载。
 5. 普通蓝图或关卡需要某份配置时，引用该资产的生成类。只需要父类行为时用 C++ 类型本身。代码里已有的普通成员、辅助类和模板不需要逐个创建资产，未反射成员也不会自动出现在属性面板。

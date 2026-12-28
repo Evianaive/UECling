@@ -128,7 +128,7 @@ bool FClingSavedScriptCompilerTest::RunTest(const FString&)
 	{
 		return false;
 	}
-	UClingScriptBlueprintFactory* Factory = NewObject<UClingScriptBlueprintFactory>();
+	UClingScriptBlueprintFactory* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	State->Asset = Cast<UClingScriptBlueprint>(FAssetToolsModule::GetModule().Get().CreateAsset(
 		TEXT("CompileActor"), TEXT("/Game/SdkTest"), UClingScriptBlueprint::StaticClass(), Factory));
 	if (!TestNotNull(TEXT("Real Script Blueprint asset"), State->Asset))

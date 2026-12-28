@@ -12,7 +12,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptDocumentTest, "UECling.ScriptBluepr
 
 bool FClingScriptDocumentTest::RunTest(const FString&)
 {
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	const FName Name(*FString::Printf(TEXT("BP_Test_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn));

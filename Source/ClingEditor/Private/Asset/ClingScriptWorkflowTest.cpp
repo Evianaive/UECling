@@ -45,7 +45,7 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 	const bool bSave = FApp::IsUnattended() && FParse::Param(FCommandLine::Get(), TEXT("ClingWorkflowSave"));
 	const FString AssetName = TEXT("BP_MethodWorkflow_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12);
 	const FString Package = TEXT("/Game/") + AssetName;
-	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		bSave ? CreatePackage(*Package) : GetTransientPackage(), FName(*AssetName),
 		bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn)));

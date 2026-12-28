@@ -25,6 +25,9 @@ public:
 	TSharedRef<SWidget> CreateSourceView();
 	TSharedRef<SWidget> CreatePropertyView(FSimpleDelegate ShowSource);
 	bool ConfirmClose();
+	/** Do not publish external script changes over pending edits in any
+	 * configuration of the same C++ parent. */
+	static bool HasPendingEditsFor(const FString& Header, const FString& Body);
 	bool SaveEditedAsset();
 	virtual bool MatchesContext(const FTransactionContext& Context, const TArray<TPair<UObject*, FTransactionObjectEvent>>& Objects) const override;
 	virtual void PostUndo(bool bSuccess) override;
@@ -48,6 +51,7 @@ private:
 	friend struct FClingTypedSaveProbe;
 	friend class FClingNativeChildTest;
 	friend class FClingFileReparentTest;
+	friend class FClingNativeCreationTest;
 	friend class FClingNativePropertyTest;
 #endif
 	void OnDefaultsChanged(const FPropertyChangedEvent& Event);

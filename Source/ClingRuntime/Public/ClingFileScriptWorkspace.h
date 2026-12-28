@@ -159,6 +159,9 @@ CLINGRUNTIME_API FExtendScriptSchema& OnExtendScriptSchema();
 CLINGRUNTIME_API void RequestBuild();
 /** Published editor files, keyed by absolute filename. Coalesce only matching watcher echoes. */
 CLINGRUNTIME_API void RequestSavedBuild(TMap<FString, TArray<uint8>> Published);
+/** Synchronous asset factories must have a canonical native parent before
+ * returning. Only drain the current file build, never tick the engine. */
+CLINGRUNTIME_API bool WaitForSavedBuild(FString& Error);
 /** Re-publish the current code after attaching VS. All input and ABI checks still apply. */
 CLINGRUNTIME_API void RequestDebugReload();
 }

@@ -43,6 +43,7 @@
 
 namespace
 {
+TArray<TWeakPtr<FClingScriptSourcePane>> OpenSourcePanes;
 const FName SourcesTab(TEXT("ClingTypedScriptSources"));
 const FName DetailsTab(TEXT("ClingTypedScriptDetails"));
 const FName PropertiesTab(TEXT("ClingScriptParentProperties"));
@@ -75,6 +76,8 @@ void FClingTypedScriptEditor::InitNativeChild(EToolkitMode::Type Mode, const TSh
 
 void FClingScriptSourcePane::Init(UClingTypedScriptAsset* InAsset, UClingScriptBlueprint* InChild, FSimpleDelegate InSavePackage)
 {
+	OpenSourcePanes.RemoveAll([](const auto& Pane) { return !Pane.IsValid(); });
+	OpenSourcePanes.Add(AsShared());
 	Asset = InAsset;
 	NativeChild = InChild;
 	if (NativeChild && GEditor) GEditor->RegisterForUndo(this);
@@ -914,6 +917,22 @@ void FClingScriptSourcePane::OnPathsChanged(const FPropertyChangedEvent&)
 		return;
 	}
 	ReloadSources();
+}
+
+bool FClingScriptSourcePane::HasPendingEditsFor(const FString& Header, const FString& Body)
+{
+	for (const auto& Weak : OpenSourcePanes)
+	{
+		if (const auto Pane = Weak.Pin())
+		{
+			for (const auto& File : Pane->Sources)
+			{
+				if ((File.RelativePath == Header || File.RelativePath == Body) &&
+					(File.IsModified() || Pane->HasUnappliedFields() || Pane->Conflicts.Contains(File.RelativePath))) return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool FClingScriptSourcePane::HasSourceEdits() const
