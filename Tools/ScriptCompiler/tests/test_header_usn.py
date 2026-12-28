@@ -54,6 +54,21 @@ class HeaderUsnTests(unittest.TestCase):
                 self.assertEqual(cache.digest(h, digest), digest(h))
             self.assertEqual((cache.hits, cache.fallbacks, cache.current), (0, len(headers), {}))
 
+    def test_disabled_journal_probed_once_per_batch_but_every_file_rehashed(self):
+        header = self.native / "Engine.h"
+        header.write_bytes(b"old")
+        stamp = header.stat()
+        with patch("BinaryUsn.volume_journal", side_effect=OSError("journal off")) as query:
+            for iteration in range(2):
+                cache = BinaryUsn.BinaryUsnCache(self.index, batch_volumes=True)
+                for content in (b"old", b"new"):
+                    header.write_bytes(content)
+                    os.utime(header, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    self.assertEqual(cache.digest(header, digest), digest(header))
+                self.assertEqual(cache.current, {})
+                self.assertEqual(cache.fallbacks, 2)
+                self.assertEqual(query.call_count, iteration + 1)
+
     def test_journal_discontinuity_or_later_write_never_hits(self):
         header = self.native / "Core.h"
         header.write_bytes(b"header")

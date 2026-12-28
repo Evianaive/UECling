@@ -68,7 +68,16 @@ def stamp(handle, volumes, drive):
         volume, journal, end, lowest = volume_journal(handle)
     else:
         if key not in volumes:
-            volumes[key] = volume_journal(handle)
+            # A disabled or inaccessible journal is common on project drives.
+            # Remember only the lack of proof for this one header batch. Every
+            # file still goes through the normal full-content fallback.
+            try:
+                volumes[key] = volume_journal(handle)
+            except (OSError, struct.error):
+                volumes[key] = None
+                raise
+        if volumes[key] is None:
+            raise OSError("Volume journal unavailable for this batch")
         volume, journal, end, lowest = volumes[key]
     data = control(handle, READ_FILE_USN)
     size, version, _, file_id, _, usn = struct.unpack_from("<IHHQQq", data)
