@@ -1,12 +1,12 @@
-# 维护内嵌源码的 Script Blueprint
+# 在 Script Blueprint 中写 C++ 方法
 
-本文适用于已有内嵌脚本和它们的派生资产。选择 `Object`、`Actor` 等原生类新建时，UECling 默认编译真正的 C++ 父类，请先看[原生脚本与配置资产](NativeGame.zh-CN.md)。
+本文介绍将源码保存在资产内的用法。选择 `Scripts/` 中已注册的类作为父类时，编辑器会打开共享源码和资产默认值，使用[原生脚本与配置资产](NativeGame.zh-CN.md)的流程。
 
 内置编辑器已在 UE 5.8.4 和 5.9.0 Win64 Editor 验证。一个 **Cling Script Blueprint** 资产可以同时定义蓝图字段、供蓝图调用的函数和只供 C++ 调用的方法。UE 负责实例、属性、默认值和蓝图函数图。方法体在独立 Worker 中编译，执行时运行在编辑器的游戏线程上。只运行可信 C++ 代码。
 
 ## 从空类开始
 
-1. 打开已有的内嵌脚本。也可以在内容浏览器新建 **Cling Script Blueprint**，选择另一个内嵌脚本蓝图作为父类。
+1. 在内容浏览器新建 **Cling Script Blueprint**。选择另一个内嵌脚本蓝图，或可创建普通蓝图的原生类，例如 `Actor`、`ActorComponent` 或 `Object`。需要专用蓝图编译器或专用生成类的父类不在这条路径内。
 2. 如果选了 `Actor`，先打开视口旁的 **C++ Script**。在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
 3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**。
 4. 进入第四页 **C++ body**。顶部显示当前签名和左花括号，底部显示右花括号。只把中间的默认实现换成 `return (Base - Score) * Multiplier;`，点 **Apply**。再点 **Compile C++** 或按 **F7**，成功后保存资产。
@@ -43,9 +43,21 @@ public:
 };
 ```
 
-内嵌源码的声明读取器要求类名为 `AScript`（Actor）或 `UScript`（其他常用父类）。这个名字只在本资产内使用。复制或重命名资产时，原有声明和草稿仍能解析。不同资产仍有各自的生成类。例如 `BP_Light` 继承 Actor 时，在自己的声明中写 `AScript`，另一个脚本导入它后用 `ABP_Light`，UE 中的生成类名为 `BP_Light_C`。如果资产名加前缀后与已加载的原生类重名（例如 `Object` 与 `UObject`），在本资产内用 `UScript` 指代自己，`UObject` 仍指原生类。需要跨资产引用时，请选择不重名的资产名。
+默认类名用父类的 C++ 前缀加资产名。例如 Actor 脚本资产 `BP_Light` 默认写成 `class ABP_Light : public AActor`，生成类路径仍为 `/Game/…/BP_Light.BP_Light_C`。本资产内也可以写符合前缀的其他类名，例如 `ALightRig`。编译器将它作为同一个类型的别名。跨资产 include 和类型名跟随资产。请避免与原生类型重名。
 
-该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。内嵌方法中的 `this` 指向临时方法视图，`Self` 指向 UE 实例。调用 UObject 接口时使用 `Self->GetClass()` 等写法。`Super::StaticClass()` 可以查询父类，但模板不可假设 `Super` 就是原生 C++ 基类。需要真实的 C++ `this`、原生继承、非反射数据或原生虚函数覆盖时，在 `Scripts/` 下声明代码父类，编译后选择它来创建[配置资产](NativeGame.zh-CN.md)。
+声明保存在 `.uasset` 内。UECling 读取支持的声明，Kismet 创建属性和函数，独立 Worker 让 Clang 编译继承自真实父类的 C++ 类，同时导出大小、对齐、成员偏移和构造入口。UE 用这份布局链接生成类，在实例本体上构造 C++ 对象。`this`、`Super` 和传入的脚本参数遵循 C++ 继承关系。`Self` 是 `this` 的便捷名称。脚本编译不运行 UHT，不需要维护 `.generated.h`、`.gen.cpp` 或 `Build.cs`。构建插件自身仍按 UE 正常流程进行。
+
+### 父类需要哪些信息
+
+Clang 要能看到父类声明并调用可链接的构造函数，UE 也要能确认实际对象有一样的大小、对齐和字段位置。原生类使用可访问的 C++ 头。脚本父类提供已通过编译的声明和布局。若 Kismet 还在父类末尾追加了组件指针等字段，子类声明会为它们保留空间，再放自己的成员。例如一份 Win64 Actor 样例的 C++ 父类占 1136 字节，UE 在偏移 1136 处又存了 8 字节的 `DefaultSceneRoot`，子类从 1144 以后放字段。这些数字由当前构建计算。
+
+即使没有组件，编译器也可能复用父类末尾的对齐填充。实测 Win64 UE 5.8.4 的 `ACharacter` 大小为 2144 字节，普通派生类的首个 `int32` 可以出现在偏移 2136 处。脚本生成器会让首个字段从 2144 开始，保留 UE 记录的整段父类空间。在 UE 5.9 上对应的起点为 2160。发布前还会对照每个反射字段的类型和最终偏移。
+
+成员列表用 `C++` 标出普通实例字段。点 **Edit in C++ Source** 可以修改初值。运行中的值不会写进蓝图默认值，也不会随实例保存。脚本依赖的另一个类若改变已有字段的布局，旧调用方会拒绝按过期偏移读写，请重新编译调用方。
+
+普通蓝图能继承脚本类。反过来，作为脚本的直接父类，只有蓝图反射数据仍缺少对应的 C++ 声明。依赖专用编译器或生成类的资产也不能直接作为父类。编译或布局验证失败时，应解决诊断后再使用新版本。
+
+若需要完整的 UHT 语法、原生虚函数覆盖、模块注册或游戏打包，使用 [文件脚本和配置资产](NativeGame.zh-CN.md)。
 
 ## 继承另一个 Script Blueprint
 
@@ -62,7 +74,7 @@ UFUNCTION(BlueprintPure)
 int32 ReadArmor() const { return Armor; }
 ```
 
-右键该资产，选 **Create Child Script Blueprint**。也可以在新建脚本的父类选择器中搜索 `BP_ClingBase`。子类会生成 `class AScript : public ABP_ClingBase`。保留类头，在子类的 `public:` 下添加以下成员。
+右键该资产，选 **Create Child Script Blueprint**。也可以在新建脚本的父类选择器中搜索 `BP_ClingBase`。子类会生成类似 `class ABP_ClingChild : public ABP_ClingBase` 的声明。保留类头，在子类的 `public:` 下添加以下成员。
 
 ```cpp
 UPROPERTY(EditAnywhere, BlueprintReadWrite)
@@ -136,7 +148,7 @@ public:
 
 ## 两种视图
 
-在 **C++ Source** 中用第二行切换代码层级。**Source** 编辑资产中唯一的源文档。**Expanded** 只读展示公开声明和虚 `_Implementation` 的等价写法。**Worker C++** 用 F7 的同一生成器根据当前草稿生成编译输入，包含读写视图、脚本调用及导出入口。切换不会发布、编译或执行草稿。没有方法时不会生成 Worker 输入。内嵌资产通过 K2 建图，没有单独的 UHT `.gen.cpp`。
+在 **C++ Source** 中用第二行切换代码层级。**Source** 编辑资产中唯一的源文档。**Expanded** 只读展示公开声明和虚 `_Implementation` 的等价写法。**Worker C++** 用 F7 的同一生成器根据当前草稿生成编译输入，包含 C++ 继承关系、成员、构造和方法入口。切换不会发布、编译或执行草稿。内嵌资产通过 K2 建图，没有单独的 UHT `.gen.cpp`。
 
 将光标放在预览的方法体内，按 **F12** 或 **Go to source** 回到对应位置。选择 **Source** 可回到原来的编辑器和光标。预览支持 Ctrl+F 和已有的高亮服务。**F7** 编译可编辑的原始文档。
 
@@ -319,9 +331,13 @@ double AddScore(
 
 ### C++ 方法的范围
 
-同一资产内可使用方法模板、`auto`、`TOptional` 和普通 C++ 类型，声明与实现写在类中。当前一个成员名对应一个声明，不支持同名重载、手写虚函数和非反射成员变量。函数体可以直接访问本类字段。`const` 或蓝图纯函数只能直接调用可在只读视图执行的方法。
+同一资产内可使用方法模板、`auto`、`TOptional` 和普通 C++ 类型，声明与实现写在类中。当前一个成员名对应一个声明，不支持同名重载和手写虚函数。函数体可直接访问本类字段。`const` 和蓝图纯函数按只读方式编译。
 
-跨资产调用使用具名的普通方法和显式类型。可传值、`const T&`、可写 `T&` 或另一脚本的临时指针。返回值支持 `void` 和能从右值构造、能析构的值类型，包括 `TSharedRef<T>` 和 `TUniquePtr<T>`。调用方提供对齐的存储，被调用方直接构造结果，取回后由调用方销毁临时值。跨脚本原生值返回依赖脚本编译器的 C++ 异常支持，未启用时请用输出引用。不能把它们声明为蓝图参数或非反射数据成员。
+普通成员可以使用 `bool`、`uint8`、`int32`、`int64`、`uint32`、`uint64`、`float`、`double`、`FString`、`FName`、`FVector`、`FVector2D`、`FColor`、`FRotator`、`FTransform` 和这些类型的一层 `TArray`。可省略初值或使用声明读取器支持的字面量。它们由 C++ 构造和析构，不能通过 Details 面板编辑，不写入资产实例的序列化数据。需要 GC 追踪的引用请声明成受支持的 `UPROPERTY`。
+
+只改方法体时，现有实例与其普通字段保留。脚本结构编译替换实例时，UE 迁移反射属性，UECling 按声明所在类、名字、类型和布局校验复制普通值。新字段或改型字段由新构造函数初始化。外部保存的实例地址、成员地址和任意自定义 C++ 类型没有迁移保证。
+
+跨资产调用使用具名的普通方法和显式类型。可传值、`const T&`、可写 `T&` 或另一脚本的对象指针。返回值支持 `void` 和能从右值构造、能析构的值类型，包括 `TSharedRef<T>` 和 `TUniquePtr<T>`。调用方提供对齐的存储，被调用方直接构造结果，取回后由调用方销毁临时值。跨脚本原生值返回依赖脚本编译器的 C++ 异常支持，未启用时请用输出引用。不能把它们声明为蓝图参数或非反射数据成员。
 
 例如 `Weapon->DamageFor(this, 21).GetValue()`。方法模板、静态方法、推导返回值、引用返回和无法安全表达的复杂声明仅供本类调用。只改实现时调用方可继续运行。修改被调用方的声明或类型后重新编译引用方。双方的原生类型及头文件必须一致，接口检查无法证明任意 C++ 类型的内部布局相同。
 
@@ -350,7 +366,7 @@ double AddScore(
 | `TArray<T>`、`TSet<T>`、`TMap<K, V>` | 单层容器。集合元素和映射键要可哈希。对象元素用 `TObjectPtr<T>`，如 `TArray<TObjectPtr<AActor>>` |
 | 另一脚本类 | 作为带具体蓝图类型的指针输入，在当前同步调用中访问它的字段和方法 |
 
-字段使用 `UPROPERTY(EditAnywhere, BlueprintReadWrite)`。上表第一行的九种类型和 `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor` 共 14 种提供字面默认值与属性编辑控件。其他字段省略初值，由 UE 初始化，可在实例的 Details 面板或方法内赋值。文本字面量按字符串处理，不能用来声明本地化键。普通蓝图用户定义结构体没有对应的原生 C++ 布局。另见 [Script Struct 镜像和注册](examples/StructMirror/README.zh-CN.md)，文件脚本类型需单独确认其注册、头文件和 Worker 可见性。
+反射字段使用 `UPROPERTY(EditAnywhere, BlueprintReadWrite)`。上表第一行的九种类型和 `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor` 共 14 种提供字面默认值与属性编辑控件。其他字段省略初值，由 UE 初始化，可在实例的 Details 面板或方法内赋值。文本字面量按字符串处理，不能用来声明本地化键。普通蓝图用户定义结构体没有对应的原生 C++ 布局。另见 [Script Struct 镜像和注册](examples/StructMirror/README.zh-CN.md)，文件脚本类型需单独确认其注册、头文件和 Worker 可见性。
 
 ## 玩家和武器互相调用
 
@@ -401,8 +417,8 @@ int32 Attack(ABP_ScriptWeapon* Weapon, int32 Bonus = 0)
 
 - 资产 `/Game/Combat/BP_ScriptWeapon` 对应 `ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h`，类型名为父类前缀加资产名。请使用可作为 C++ 标识符的资产名。同一编译单元中不能导入两个同名脚本类型。移动或重命名资产后，更新引用方的显式 include 并重新编译。
 - `Saved/UECling/EditorDocuments/ScriptBlueprint/` 下的镜像头供代码分析使用。Worker 根据引用资产的已接受声明构造接口。修改生成文件不会改变实际执行的代码。自动 include 只写逻辑路径。继承声明已有父类上下文，不需要为这一行再加入头文件。
-- 编译内嵌方法时总会提供类查询接口。外部头文件里的模板可以直接调用 `T::StaticClass()`，即使脚本正文没有写出该调用。类查询使用当前同步调用的上下文。请勿把方法视图或查询上下文保留到异步回调中。
-- 在脚本同步方法中，`StaticClass()`、`UScript::StaticClass()`（Actor 用 `AScript`）返回声明该方法的生成类，`Super::StaticClass()` 返回它的直接父类，`Self->GetClass()` 返回实例实际类型。通过脚本类型名可以直接取另一个 SBP 当前的生成类，无需创建实例。例如在上面玩家的头部保留 `#include "ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h"`，在类内加入下面的方法。普通蓝图可以从它的返回引脚获得类引用。
+- 编译内嵌方法时总会提供类查询接口。外部头文件里的模板可以直接调用 `T::StaticClass()`，即使脚本正文没有写出该调用。类查询使用当前同步调用的上下文。请勿把查询上下文保留到异步回调中。
+- 在脚本同步方法中，`StaticClass()`、`当前脚本类名::StaticClass()`返回声明该方法的生成类，`Super::StaticClass()` 返回它的直接父类，`this->GetClass()` 返回实例实际类型。通过脚本类型名可以直接取另一个 SBP 当前的生成类，无需创建实例。例如在上面玩家的头部保留 `#include "ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h"`，在类内加入下面的方法。普通蓝图可以从它的返回引脚获得类引用。
 
 ```cpp
 UFUNCTION(BlueprintPure)
@@ -413,10 +429,10 @@ TSubclassOf<AActor> WeaponClass() const
 }
 ```
 
-类查询使用本次方法调用的上下文。离开方法后再执行的回调不应依赖该上下文。声明类的镜像没有原生 UObject 子类的对象布局，创建对象或生成 Actor 应使用受支持的原生基类与实际 `UClass*`。需要在后续调用中看到新版类时，请重新查询。
-- `Self` 为当前真实的 `UObject*`，只读方法中是 `const UObject*`。需要引擎父类方法时先包含对应头，再使用 `Cast<AActor>(Self)` 等原生写法。`this` 和脚本类型参数是此调用内的 C++ 视图，字段引用指向真实实例。传给另一个脚本时，接收方根据真实 UObject 重新核对接口。
-- 不要把视图或字段引用保存到全局、异步任务、计时器、委托或下一帧。跨帧引用应由 UE 属性、弱引用或实际对象的生命周期机制管理。不要把视图强转为 UObject。不能通过视图返回或存储另一个脚本类指针。
-- 普通蓝图可继承脚本并调用公开函数。脚本间的直接方法调用使用本机函数表，不经过蓝图事件派发。对普通蓝图覆写、事件和其他纯蓝图接口，请用 UE 自身的反射调用。跨脚本同步调用沿用引擎的 `bp.ScriptRecurseLimit`。同一方法体里的原生 C++ 代码仍由作者保证安全。
+在同步脚本方法里，可以直接用 `NewObject<UCounter>()` 创建一个可构造的 UObject 脚本类型，或用 `Cast<UCounter>(Object)` 检查类型。Actor 需通过世界的 `SpawnActor` 创建。类查询依赖同步调用上下文，离开方法之后的异步回调应重新获取有效的类引用。
+- 脚本成员函数中的 `this` 指向真实对象。可直接调用可访问的父类方法。只读方法里的 `this` 指向 const 对象。
+- 结构编译可能替换实例。跨帧引用应由 UE 属性、弱引用或实际对象的生命周期机制管理。不要保存跨代的字段引用或缓存某个版本的方法地址。
+- 普通蓝图可继承脚本并调用公开函数。可覆写的脚本蓝图函数按实际实例查询 UFunction。显式调用 `Super` 时指定父实现。跨脚本 C++ 辅助函数用方法绑定表路由。跨脚本同步调用沿用引擎的 `bp.ScriptRecurseLimit`。原生 C++ 代码仍由作者保证安全。
 
 ## 编辑、发布与恢复
 

@@ -5,10 +5,6 @@
 #include "Asset/SClingScriptViews.h"
 #include "Asset/ClingScriptMCP.h"
 #include "ClingScriptBlueprint.h"
-#include "ClingFileScriptWorkspace.h"
-#include "Editor.h"
-#include "UObject/Script.h"
-#include "UObject/UnrealType.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
@@ -25,9 +21,7 @@ bool FClingScriptMCPTest::RunTest(const FString&)
 {
 	FString Token;
 	FGuid Id;
-	const bool bNative = FParse::Param(FCommandLine::Get(), TEXT("ClingMCPNative"));
-	if (!FApp::IsUnattended() || (bNative ? !ClingFileScripts::SourceDirectory().StartsWith(TEXT("NativeMcp")) :
-		!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) ||
+	if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) ||
 		!FParse::Value(FCommandLine::Get(), TEXT("ClingMCPProbe="), Token) || !FGuid::ParseExact(Token, EGuidFormats::Digits, Id))
 	{
 		AddInfo(TEXT("Use a fresh -ClingMCPProbe=<GUID> with the Script Blueprint MCP client test."));
@@ -37,7 +31,7 @@ bool FClingScriptMCPTest::RunTest(const FString&)
 	const FString Signal = FPaths::ProjectSavedDir() / TEXT("Automation/UEClingMCP") / Token;
 	const FString Path = TEXT("/Game/ClingMCP_") + Token + TEXT("/BP_Consumer.BP_Consumer");
 	UE_LOG(LogTemp, Display, TEXT("ClingMCPProbe ready %s"), *Token);
-	AddCommand(new FFunctionLatentCommand([this, Signal, Path, bReopen, bNative, Token, bChecked = false, View = TSharedPtr<SClingScriptViews>(),
+	AddCommand(new FFunctionLatentCommand([this, Signal, Path, bReopen, bChecked = false, View = TSharedPtr<SClingScriptViews>(),
 		Instance = TStrongObjectPtr<UObject>(), Timeout = FPlatformTime::Seconds() + 160.]() mutable
 	{
 		if (FPlatformTime::Seconds() > Timeout || FPaths::FileExists(Signal + TEXT(".abort")))
@@ -85,24 +79,6 @@ bool FClingScriptMCPTest::RunTest(const FString&)
 		}
 		TestTrue(TEXT("Saved accepted document and finished the failure check"),
 			(bChecked || bReopen) && !BP->bHasMethodDraft && !BP->GetOutermost()->IsDirty());
-		if (bNative)
-		{
-			const FString Name = TEXT("BP_Native_") + Token.Left(10);
-			const FString NativePath = (TEXT("/Game/ClingMCP_") + Token) / (Name + TEXT(".") + Name);
-			auto* Native = FindObject<UClingScriptBlueprint>(nullptr, *NativePath);
-			if (!TestTrue(TEXT("MCP created a native class"), Native && !Native->bNativeMethod &&
-				!Native->NativeScriptHeader.IsEmpty() && Native->ParentClass && Native->ParentClass->HasAnyClassFlags(CLASS_Native) &&
-				Native->GeneratedClass && Native->GeneratedClass->GetSuperClass() == Native->ParentClass.Get())) return true;
-			auto* Object = NewObject<UObject>(GetTransientPackage(), Native->GeneratedClass);
-			auto* Method = Object->FindFunction(TEXT("Probe"));
-			if (!TestTrue(TEXT("UHT published the MCP method"), Method && Method->NumParms == 1 &&
-				Method->HasAnyFunctionFlags(FUNC_Native) && CastField<FIntProperty>(Method->GetReturnProperty()))) return true;
-			FEditorScriptExecutionGuard Guard;
-			int32 Result = 0;
-			Object->ProcessEvent(Method, &Result);
-			TestEqual(TEXT("MCP native result"), Result, 43);
-			UE_LOG(LogTemp, Display, TEXT("ClingMCPProbe native=%d reopened=%d"), Result, bReopen);
-		}
 		UE_LOG(LogTemp, Display, TEXT("ClingMCPProbe final=%d reopened=%d class=%s"), Value, bReopen, *GetPathNameSafe(BP->GeneratedClass.Get()));
 		return true;
 	}));

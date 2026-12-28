@@ -1,266 +1,264 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
-#include "Asset/ClingActorScriptEditor.h"
+
 #include "Asset/ClingScriptBlueprintFactory.h"
-#include "Asset/ClingScriptIncludes.h"
-#include "Asset/ClingTypedScriptEditor.h"
-#include "Asset/ClingTypedScriptSource.h"
-#include "AssetToolsModule.h"
-#include "BlueprintEditorTabs.h"
-#include "ClingFileScriptWorkspace.h"
+#include "Asset/ClingScriptDocument.h"
 #include "ClingScriptBlueprint.h"
-#include "GameFramework/Actor.h"
 #include "Editor.h"
-#include "Framework/Docking/TabManager.h"
-#include "Misc/ScopeExit.h"
-#include "SSubobjectEditor.h"
-#include "Subsystems/AssetEditorSubsystem.h"
-#include "Widgets/Docking/SDockTab.h"
-#include "UObject/Script.h"
-#include "UObject/UnrealType.h"
-#include "Misc/App.h"
+#include "Engine/World.h"
+#include "GameFramework/Character.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
-#include "Misc/PackageName.h"
-#include "Misc/Parse.h"
-#include "Misc/Paths.h"
-#include "UObject/SavePackage.h"
 #include "UObject/StrongObjectPtr.h"
-
-namespace ClingNativeCreationTest
-{
-int32 Call(UObject* Instance, const TCHAR* Name = TEXT("NativeScore"))
-{
-	if (!Instance) return MIN_int32;
-	UFunction* Method = Instance->FindFunction(Name);
-	if (!Method || !Method->HasAllFunctionFlags(FUNC_Native | FUNC_BlueprintCallable) ||
-		Method->NumParms != 1 || !CastField<FIntProperty>(Method->GetReturnProperty())) return MIN_int32;
-	FEditorScriptExecutionGuard Guard;
-	int32 Result = 0;
-	Instance->ProcessEvent(Method, &Result);
-	return Result;
-}
-
-bool Edit(FAutomationTestBase& Test, UClingScriptBlueprint& BP, const FString& Owner, const FString& Peer, bool bReopen)
-{
-	using namespace ClingTypedScriptAssets;
-	if (bReopen)
-	{
-		return Test.TestEqual(TEXT("Updated implementation survives restart"),
-			Call(NewObject<UObject>(GetTransientPackage(), BP.GeneratedClass)), 46);
-	}
-	TArray<FSource> Files;
-	Files.SetNum(2);
-	FText Error;
-	const FString Header = BP.NativeScriptHeader;
-	if (!LoadSource(Header, Files[0], Error) || !LoadSource(FPaths::ChangeExtension(Header, TEXT("cpp")), Files[1], Error))
-	{
-		Test.AddError(Error.ToString());
-		return false;
-	}
-	// Call actual C++ from a template in the implementation file. The source
-	// uses both headers and never explicitly calls its own StaticClass().
-	Files[0].Text.ReplaceInline(TEXT("};"), TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category=\"Test\")\n")
-		TEXT("    int32 Seed = 37;\n\n    UFUNCTION(BlueprintCallable, Category=\"Test\")\n    int32 NativeScore() const;\n};"));
-	Files[1].Text += FString::Printf(TEXT("#include \"%s.h\"\n\n")
-		TEXT("template<class T> static bool IsScriptOwner(const T* Value)\n{\n")
-		TEXT("    const UObject* Root = Value;\n")
-		TEXT("    using Parent = typename T::Super;\n")
-		TEXT("    return Root->IsA(T::StaticClass()) && Parent::StaticClass() == UObject::StaticClass();\n}\n")
-		TEXT("int32 U%s::NativeScore() const\n{\n")
-		TEXT("    return IsScriptOwner(this) && Super::StaticClass() == UObject::StaticClass() &&\n")
-		TEXT("           A%s::StaticClass()->IsChildOf(AActor::StaticClass()) ? Seed + 4 : -1;\n}\n"), *Peer, *Owner, *Peer);
-	auto Apply = [&]
-	{
-		FString Detail;
-		if (!SaveSources(Files, Error) || !ClingFileScripts::WaitForSavedBuild(Detail))
-		{
-			Test.AddError(Error.ToString() + TEXT(" ") + Detail);
-			return false;
-		}
-		return true;
-	};
-	if (!Apply()) return false;
-	TStrongObjectPtr<UObject> Live(NewObject<UObject>(GetTransientPackage(), BP.GeneratedClass));
-	if (!Test.TestEqual(TEXT("Native this, Super, T::StaticClass and cross-script calls"), Call(Live.Get()), 41)) return false;
-	UClass* Before = BP.ParentClass.Get();
-	Files[1].Text.ReplaceInline(TEXT("Seed + 4"), TEXT("Seed + 9"));
-	if (!Apply()) return false;
-	Test.AddInfo(TEXT("NativeSBP UFUNCTION invoked on the same instance, expected 41 then 46"));
-	return Test.TestTrue(TEXT("Body edit preserves owner class"), BP.ParentClass.Get() == Before && Live->GetClass() == BP.GeneratedClass) &&
-		Test.TestEqual(TEXT("Live instance uses current implementation"), Call(Live.Get()), 46);
-}
-}
+#include "UObject/UObjectGlobals.h"
+#include "UObject/UnrealType.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingNativeCreationTest, "UECling.ScriptBlueprint.NativeCreate",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FClingNativeCreationTest::RunTest(const FString& Parameters)
+bool FClingNativeCreationTest::RunTest(const FString&)
 {
-	using namespace ClingFileScripts;
-	FString Suffix;
-	if (!FParse::Value(FCommandLine::Get(), TEXT("ClingNativeCreate="), Suffix))
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->ParentClass = UObject::StaticClass();
+	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
+		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(),
+			UClingScriptBlueprint::StaticClass(), TEXT("BP_InlineCounter")), RF_Transient | RF_Transactional, nullptr, GWarn)));
+	if (!TestTrue(TEXT("Asset owns the document"), BP && BP->bNativeMethod && BP->NativeScriptHeader.IsEmpty() &&
+		BP->ParentClass == UObject::StaticClass())) return false;
+	auto Compile = [&](const FString& Doc)
 	{
-		AddInfo(TEXT("Use -ClingNativeCreate=N and a dedicated NativeSBPN source root to create persistent test assets."));
-		return true;
-	}
-	if (!FApp::IsUnattended() || !Suffix.IsNumeric() || Suffix.Len() > 9 ||
-		SourceDirectory() != TEXT("NativeSBP") + Suffix || !FPaths::ValidatePath(Suffix))
-	{
-		AddError(TEXT("Use a disposable NativeSBP fixture."));
+		FClingScriptDocument::SetDraft(*BP, Doc);
+		FString Error;
+		if (FClingScriptDocument::Compile(*BP, Error)) return true;
+		AddError(Error);
 		return false;
-	}
-	const bool bReopen = FParse::Param(FCommandLine::Get(), TEXT("ClingNativeReopen"));
-	const FString Folder = TEXT("/Game/NativeSBP") + Suffix;
-	const FString Source = SourceDirectory() / TEXT("ScriptBlueprints");
-	const FString First = TEXT("BP_ZOwner") + Suffix;
-	const FString Second = TEXT("BP_AActor") + Suffix;
-	const bool bSubclass = FParse::Param(FCommandLine::Get(), TEXT("ClingNativeSubclass"));
-	const FString ChildName = First + TEXT("_Child");
-	auto Create = [&](const FString& Name, UClass* Parent) -> UClingScriptBlueprint*
-	{
-		const FString Path = Folder / Name;
-		if (bReopen) return LoadObject<UClingScriptBlueprint>(nullptr, *(Path + TEXT(".") + Name));
-		if (FPackageName::DoesPackageExist(Path) || FindPackage(nullptr, *Path)) return nullptr;
-		auto* Factory = Name == ChildName ? UClingScriptBlueprintFactory::ForNativeSubclass(Parent) :
-			NewObject<UClingScriptBlueprintFactory>();
-		Factory->ParentClass = Parent;
-		return Cast<UClingScriptBlueprint>(FAssetToolsModule::GetModule().Get().CreateAsset(Name, Folder,
-			UClingScriptBlueprint::StaticClass(), Factory));
 	};
-	auto Verify = [&](UClingScriptBlueprint* BP, const FString& Name, UClass* Base)
-	{
-		const FString Path = GetStartupPackage().ToString() + TEXT(".") + Name;
-		UClass* Native = FindLatestClass(Path);
-		if (!TestTrue(TEXT("Persistent Blueprint with a real parent"), BP && Native &&
-			Native->HasAnyClassFlags(CLASS_Native) && Native->GetPathName() == Path && Native->GetSuperClass() == Base &&
-			GetLatestReflection().SessionPackage.IsEmpty() && BP->ParentClass == Native && BP->GeneratedClass &&
-			BP->GeneratedClass->GetSuperClass() == Native && BP->GeneratedClass->GetDefaultObject()->IsA(Native) &&
-			BP->NativeScriptHeader == Source / (Name + TEXT(".h")) && !BP->bNativeMethod &&
-			BP->MethodDocument.IsEmpty() && !BP->HasCompiledMethod())) return false;
-		FText Error;
-		ClingTypedScriptAssets::FSource Header, Body;
-		if (!TestTrue(TEXT("Normal C++ declarations on disk"),
-			ClingTypedScriptAssets::LoadSource(BP->NativeScriptHeader, Header, Error) &&
-			ClingTypedScriptAssets::LoadSource(FPaths::ChangeExtension(BP->NativeScriptHeader, TEXT("cpp")), Body, Error) &&
-			Header.bExists && Body.bExists && Header.Text.Contains(FString(TEXT("class ")) + Native->GetPrefixCPP() + Name + TEXT(" : public ") + Base->GetPrefixCPP() + Base->GetName()) &&
-			Body.Text.Contains(TEXT("#include \"") + Name + TEXT(".h\"")))) return false;
-		AddInfo(FString::Printf(TEXT("NativeSBP asset=%s class=%s parent=%s gen=%s"), *BP->GetPathName(), *Path,
-			*Base->GetPathName(), *GetLatestReflection().Generation));
-		if (bReopen) return true;
-		FSavePackageArgs Args;
-		Args.TopLevelFlags = RF_Public | RF_Standalone;
-		const FString File = FPackageName::LongPackageNameToFilename(BP->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
-		return TestTrue(TEXT("Saved configuration"), !FPaths::FileExists(File) && UPackage::SavePackage(BP->GetOutermost(), BP, *File, Args));
-	};
-
-	if (bReopen && !HasCanonicalTypes() && !EnsureStartupTypes())
-	{
-		AddError(GetStatus().Message);
-		return false;
-	}
-	TStrongObjectPtr<UClingScriptBlueprint> One(Create(First, UObject::StaticClass()));
-	if (!Verify(One.Get(), First, UObject::StaticClass())) return false;
-	UClass* Original = One->ParentClass.Get();
-	TStrongObjectPtr<UObject> Live(NewObject<UObject>(GetTransientPackage(), One->GeneratedClass));
-	TStrongObjectPtr<UClingScriptBlueprint> Two(Create(Second, AActor::StaticClass()));
-	if (!Verify(Two.Get(), Second, AActor::StaticClass())) return false;
-	if (!TestTrue(TEXT("Existing class and instances survive append; Actor has SCS"), Two->SimpleConstructionScript &&
-		One->ParentClass == Original && Live->GetClass() == One->GeneratedClass && Live->IsA(Original))) return false;
-	const FString Generation = GetLatestReflection().Generation;
-	TStrongObjectPtr<UClingScriptBlueprint> Variant(Create(TEXT("BP_Config") + Suffix, Original));
-	if (!Verify(Variant.Get(), First, UObject::StaticClass()) ||
-		!TestTrue(TEXT("Existing parent is reused"), Variant->ParentClass == Original && GetLatestReflection().Classes.Num() == (bReopen && bSubclass ? 3 : 2) &&
-			GetLatestReflection().Generation == Generation)) return false;
+	const FString Doc = TEXT(
+		"UCLASS(Blueprintable)\nclass UCounter : public UObject\n{\nGENERATED_BODY()\npublic:\n"
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) int32 Health = 37;\n"
+		"int32 Scratch = 5;\n"
+		"TArray<int32> History;\n"
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) int32 Power = 2;\n"
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) FString Label;\n"
+		"UFUNCTION(BlueprintCallable)\nint32 Evaluate(int32 Value) {\n"
+		"  static_assert(std::is_same_v<decltype(this), UCounter*>);\n"
+		"  UObject* Object = this;\n"
+		"  UCounter* Other = NewObject<UCounter>();\n"
+		"  if (Cast<UCounter>(Object) != this || Other->GetClass() != StaticClass() ||\n"
+		"      Other->Scratch != 5 || Super::StaticClass() != UObject::StaticClass()) return -1;\n"
+		"  History.Add(Value); Scratch++; Label += TEXT(\"ok\"); Health += Value;\n"
+		"  Power = Scratch + History.Num(); return Health + Power;\n"
+		"}\n};");
+	if (!Compile(Doc)) return false;
+	auto* Class = CastChecked<UClingScriptBlueprintGeneratedClass>(BP->GeneratedClass);
+	const auto Layout = Class->GetCppLayout();
+	if (!TestTrue(TEXT("Kismet owns a linked native object"), Layout && Class->ClassGeneratedBy == BP.Get() &&
+		Class->UsesLayout(*Layout) && Class->GetStructureSize() >= Layout->Size)) return false;
+	auto* A = FindFProperty<FIntProperty>(Class, TEXT("Health"));
+	auto* B = FindFProperty<FIntProperty>(Class, TEXT("Power"));
+	auto* S = FindFProperty<FStrProperty>(Class, TEXT("Label"));
+	if (!TestTrue(TEXT("Non-reflected storage occupies real space"), A && B && S &&
+		!FindFProperty<FProperty>(Class, TEXT("Scratch")) && !FindFProperty<FProperty>(Class, TEXT("History")) &&
+		B->GetOffset_ForInternal() >= A->GetOffset_ForInternal() + 2 * sizeof(int32) + sizeof(TArray<int32>))) return false;
+	TStrongObjectPtr<UObject> Live(NewObject<UObject>(GetTransientPackage(), Class));
+	int32 Value = 0;
+	if (!TestTrue(TEXT("Native construction, Cast and direct field access"),
+		BP->InvokeMethod(Live.Get(), 4, Value) && Value == 48 &&
+		A->GetPropertyValue_InContainer(Live.Get()) == 41 && B->GetPropertyValue_InContainer(Live.Get()) == 7 &&
+		S->GetPropertyValue_InContainer(Live.Get()) == TEXT("ok"))) return false;
+	const auto* Previous = Live.Get();
+	const FString BodyOnly = Doc.Replace(TEXT("return Health + Power;"), TEXT("return Health + Power + 100;"));
+	if (!Compile(BodyOnly)) return false;
+	if (!TestTrue(TEXT("Body rebind preserves the actual instance and hidden C++ state"),
+		BP->GeneratedClass == Class && Class->GetCppLayout() == Layout && Previous == Live.Get() &&
+		BP->InvokeMethod(Live.Get(), 1, Value) && Value == 151 &&
+		S->GetPropertyValue_InContainer(Live.Get()) == TEXT("okok"))) return false;
+	AddInfo(FString::Printf(TEXT("SBP native class=%s size=%d offsets=%d/%d same-instance=48->151"),
+		*Class->GetPathName(), Layout->Size, A->GetOffset_ForInternal(), B->GetOffset_ForInternal()));
+	// Growing only non-UPROPERTY storage must still make Kismet replace objects.
+	// Observe UE's replacement map, never dereference the address of the old object.
+	const int32 Offset = B->GetOffset_ForInternal();
+	const FString Grown = BodyOnly.Replace(TEXT("int32 Scratch = 5;"), TEXT("int32 Scratch = 5;\nint64 NonReflected = 120;"));
+	TStrongObjectPtr<UObject> Replacement;
+	const auto Handle = FCoreUObjectDelegates::OnObjectsReinstanced.AddLambda(
+		[&](const FCoreUObjectDelegates::FReplacementObjectMap& Replaced)
+		{
+			if (UObject* New = Replaced.FindRef(Replacement ? Replacement.Get() : Live.Get())) Replacement.Reset(New);
+		});
+	const bool bCompiled = Compile(Grown);
+	FCoreUObjectDelegates::OnObjectsReinstanced.Remove(Handle);
+	if (!bCompiled) return false;
+	Class = CastChecked<UClingScriptBlueprintGeneratedClass>(BP->GeneratedClass);
+	A = FindFProperty<FIntProperty>(Class, TEXT("Health"));
+	B = FindFProperty<FIntProperty>(Class, TEXT("Power"));
+	S = FindFProperty<FStrProperty>(Class, TEXT("Label"));
+	if (!TestTrue(TEXT("Hidden field growth moves the actual reflected offset and reinstantiates the object"),
+		A && B && S && B->GetOffset_ForInternal() > Offset && Replacement.IsValid() && Replacement.Get() != Previous &&
+		Replacement->GetClass() == Class && Class->GetStructureSize() > Layout->Size)) return false;
+	if (!TestTrue(TEXT("Reinstancing preserves reflected values"),
+		A->GetPropertyValue_InContainer(Replacement.Get()) == 42 && B->GetPropertyValue_InContainer(Replacement.Get()) == 9 &&
+		S->GetPropertyValue_InContainer(Replacement.Get()) == TEXT("okok"))) return false;
 	Live.Reset();
-	if (FParse::Param(FCommandLine::Get(), TEXT("ClingNativeViews")))
+	CollectGarbage(RF_NoFlags);
+	if (!TestTrue(TEXT("Scratch and TArray survive replacement and collection of the previous instance"),
+		BP->InvokeMethod(Replacement.Get(), 2, Value) && Value == 155)) return false;
+	AddInfo(FString::Printf(TEXT("SBP grew %d->%d Power=%d->%d replacement result=%d"), Layout->Size,
+		Class->GetStructureSize(), Offset, B->GetOffset_ForInternal(), Value));
+	// Same size and offset do not imply the same C++ lifetime or type.
+	const FString Retyped = Grown.Replace(TEXT("TArray<int32> History;"), TEXT("FString History;"))
+		.Replace(TEXT("History.Add(Value);"), TEXT("if (!History.IsEmpty()) return -3; History += TEXT(\"X\");"))
+		.Replace(TEXT("History.Num()"), TEXT("History.Len()"));
+	const UObject* Original = Replacement.Get();
+	const auto SecondHandle = FCoreUObjectDelegates::OnObjectsReinstanced.AddLambda(
+		[&](const FCoreUObjectDelegates::FReplacementObjectMap& Replaced)
+		{
+			if (UObject* New = Replaced.FindRef(Replacement.Get())) Replacement.Reset(New);
+		});
+	const bool bRetyped = Compile(Retyped);
+	FCoreUObjectDelegates::OnObjectsReinstanced.Remove(SecondHandle);
+	if (!TestTrue(TEXT("Retyping an equally sized non-reflected field rebuilds the object"),
+		bRetyped && Replacement.Get() != Original && BP->InvokeMethod(Replacement.Get(), 1, Value) && Value == 155)) return false;
+	Replacement.Reset();
+	CollectGarbage(RF_NoFlags);
+	return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingNativeHierarchyTest, "UECling.ScriptBlueprint.NativeHierarchy",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingNativeHierarchyTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	auto Create = [](UClass* Parent, const TCHAR* Name)
 	{
-		auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
-		auto Check = [&](UClingScriptBlueprint* Asset, bool bActor)
-		{
-			if (!TestTrue(TEXT("Open native configuration"), Editors &&
-				Editors->OpenEditorForAsset(Asset, EToolkitMode::Standalone, nullptr, false))) return false;
-			ON_SCOPE_EXIT { Editors->CloseAllEditorsForAsset(Asset); };
-			auto* Host = Editors->FindEditorForAsset(Asset, false);
-			const FName Kind = bActor ? TEXT("ClingActorScriptEditor") : TEXT("ClingTypedScriptEditor");
-			if (!TestTrue(TEXT("Expected native editor"), Host && Host->GetEditorName() == Kind)) return false;
-			FClingScriptSourcePane* Pane;
-			if (bActor)
-			{
-				auto* Actor = static_cast<FClingActorScriptEditor*>(Host);
-				const auto Tabs = Actor->GetTabManager();
-				const auto Tree = Actor->GetSubobjectEditor();
-				if (!TestTrue(TEXT("Native component tree, viewport and shared source"),
-					!Actor->IsInlineScript() && Tree && Tree->GetBlueprint() == Asset && Tree->IsEditingAllowed() &&
-					Actor->GetSubobjectViewport().IsValid() && Tabs && !Tabs->HasTabSpawner(FBlueprintEditorTabs::GraphEditorID) &&
-					Tabs->TryInvokeTab(FBlueprintEditorTabs::SCSViewportID) &&
-					Tabs->TryInvokeTab(FName(TEXT("ClingActorSharedSource"))))) return false;
-				Pane = &Actor->GetSourcePane();
-			}
-			else Pane = &static_cast<FClingTypedScriptEditor*>(Host)->GetSourcePane();
-			if (!TestTrue(TEXT("Both real C++ files are open"), Pane->NativeChild == Asset && Pane->Sources.Num() == 2 &&
-				Pane->Sources[0].RelativePath == Asset->NativeScriptHeader &&
-				Pane->Sources[1].RelativePath == FPaths::ChangeExtension(Asset->NativeScriptHeader, TEXT("cpp")))) return false;
-			if (bActor)
-			{
-				const FString& Before = Pane->Sources[1].Text;
-				const FString After = Before + TEXT("\nUClass* OwnerClass() { return U") + First + TEXT("::StaticClass(); }\n");
-				const auto Edit = ClingTypedScriptAssets::FindIncludes(Pane->Sources, 1, Before, After, &Pane->ScriptHeaders);
-				AddInfo(TEXT("NativeSBP auto include ") + Edit.Insert.TrimStartAndEnd().Replace(TEXT("\n"), TEXT(" ")));
-				const FString Sibling = TEXT("#include \"") + First + TEXT(".h\"\n");
-				const FString Engine = TEXT("#include \"UObject/Class.h\"\n");
-				if (!TestEqual(TEXT("Only the authored sibling and UClass headers"), Edit.Insert, Sibling + Engine)) return false;
-				const FString Deduced = Before + TEXT("\nauto OwnerClass() { return U") + First + TEXT("::StaticClass(); }\n");
-				const auto Single = ClingTypedScriptAssets::FindIncludes(Pane->Sources, 1, Before, Deduced, &Pane->ScriptHeaders);
-				if (!TestEqual(TEXT("A deduced return type only needs the sibling"), Single.Insert, Sibling)) return false;
-			}
-			return true;
-		};
-		if (!Check(One.Get(), false) || !Check(Two.Get(), true)) return false;
-		// In this synchronous probe the very next statement can change the class layout.
-		// Let UE finish the viewport resource requests before editing in the same frame.
-		if (IsAsyncLoading())
-		{
-			AddInfo(TEXT("NativeSBP waiting for preview packages before synchronous test edit"));
-			FlushAsyncLoading();
-		}
-	}
-	if ((bSubclass || FParse::Param(FCommandLine::Get(), TEXT("ClingNativeEdit"))) &&
-		!ClingNativeCreationTest::Edit(*this, *One, First, Second, bReopen)) return false;
-	if (!bSubclass) return true;
-	UClass* Base = One->ParentClass.Get();
-	TStrongObjectPtr<UClingScriptBlueprint> Child(Create(ChildName, Base));
-	if (!Verify(Child.Get(), ChildName, Base) ||
-		!TestTrue(TEXT("Configuration is separate from the native parent"),
-			Child->GeneratedClass->IsChildOf(Base) && !Child->GeneratedClass->IsChildOf(One->GeneratedClass))) return false;
-	if (!bReopen)
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Factory->ParentClass = Parent;
+		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
+			RF_Transactional | RF_Transient, nullptr, GWarn));
+	};
+	auto Build = [&](UClingScriptBlueprint& Asset, const FString& Text)
 	{
-		TArray<ClingTypedScriptAssets::FSource> Files;
-		Files.SetNum(2);
-		FText Error;
-		FString Detail;
-		const FString& Header = Child->NativeScriptHeader;
-		if (!ClingTypedScriptAssets::LoadSource(Header, Files[0], Error) ||
-			!ClingTypedScriptAssets::LoadSource(FPaths::ChangeExtension(Header, TEXT("cpp")), Files[1], Error))
+		FClingScriptDocument::SetDraft(Asset, Text);
+		FString Error;
+		if (FClingScriptDocument::Compile(Asset, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	TStrongObjectPtr<UClingScriptBlueprint> Base(Create(UObject::StaticClass(), TEXT("BP_Stats")));
+	if (!Base) return false;
+	const FString Parent = Base->MethodDocument.Replace(TEXT("UCLASS()"), TEXT("UCLASS(Blueprintable)")).Replace(TEXT("};"), TEXT(
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) int32 Strength = 3;\n"
+		"int32 Counter = 1;\nTArray<int32> History;\n"
+		"UFUNCTION(BlueprintCallable) int32 Advance(int32 Value) { History.Add(Value); ++Counter; Strength += Value; return Strength; }\n};"));
+	if (!Build(*Base, Parent)) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Child(Create(Base->GeneratedClass, TEXT("BP_SpecialStats")));
+	if (!Child) return false;
+	const FString Derived = Child->MethodDocument.Replace(TEXT("UCLASS()"), TEXT("UCLASS(Blueprintable)")).Replace(TEXT("};"), TEXT(
+		"TArray<FString> Notes;\n"
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) int32 Modifier = 7;\n"
+		"UFUNCTION(BlueprintCallable) int32 Evaluate(int32 Value) {\n"
+		"  Super* Up = this; UObject* AsObject = Up;\n"
+		"  if (Cast<Super>(AsObject) != Up || Super::StaticClass() != StaticClass()->GetSuperClass()) return -2;\n"
+		"  Notes.Add(TEXT(\"call\"));\n"
+		"  return Super::Advance(Value)*1000 + Modifier*100 + Counter*10 + History.Num() + Notes.Num();\n"
+		"}\n};"));
+	if (!Build(*Child, Derived)) return false;
+	TStrongObjectPtr<UBlueprint> Leaf(FKismetEditorUtilities::CreateBlueprint(Child->GeneratedClass, GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("BP_SpecialLeaf")), BPTYPE_Normal,
+		UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass(), TEXT("ClingNativeHierarchy")));
+	if (!TestTrue(TEXT("Ordinary Blueprint can inherit scripts but lacks a C++ declaration for further script inheritance"),
+		Leaf && Leaf->GeneratedClass && !UClingScriptBlueprintFactory::IsSupportedParent(Leaf->GeneratedClass))) return false;
+	TStrongObjectPtr<UObject> Instances[2];
+	Instances[0].Reset(NewObject<UObject>(GetTransientPackage(), Child->GeneratedClass));
+	Instances[1].Reset(NewObject<UObject>(GetTransientPackage(), Leaf->GeneratedClass));
+	auto Verify = [&](int32 Delta, int32 ExpectedChild, int32 ExpectedLeaf)
+	{
+		for (int32 I = 0; I < 2; ++I)
 		{
-			AddError(Error.ToString());
-			return false;
+			int32 Actual = 0;
+			if (!TestTrue(TEXT("Direct native parent call"), Child->InvokeMethod(Instances[I].Get(), Delta + I, Actual)) ||
+				!TestEqual(TEXT("Independent inherited and local C++ state"), Actual, I == 0 ? ExpectedChild : ExpectedLeaf))
+				return false;
 		}
-		Files[0].Text.ReplaceInline(TEXT("};"), TEXT("    UFUNCTION(BlueprintCallable, Category=\"Test\")\n    int32 ChildScore() const;\n};"));
-		Files[1].Text += TEXT("int32 U") + ChildName + TEXT("::ChildScore() const\n{\n")
-			TEXT("    Super* Other = NewObject<Super>(GetTransientPackage());\n")
-			TEXT("    return Other && Other->GetClass() == Super::StaticClass() && Other->NativeScore() == 46\n")
-			TEXT("        ? Super::NativeScore() + 7 : -1;\n}\n");
-		if (!ClingTypedScriptAssets::SaveSources(Files, Error) || !WaitForSavedBuild(Detail))
+		return true;
+	};
+	if (!Verify(4, 7722, 8722)) return false;
+	int32 Changes[2] = {};
+	const auto Handle = FCoreUObjectDelegates::OnObjectsReinstanced.AddLambda(
+		[&](const FCoreUObjectDelegates::FReplacementObjectMap& Replaced)
 		{
-			AddError(Error.ToString() + TEXT(" ") + Detail);
-			return false;
-		}
-	}
-	UObject* Instance = NewObject<UObject>(GetTransientPackage(), Child->GeneratedClass);
-	const int32 Inherited = ClingNativeCreationTest::Call(Instance);
-	const int32 Derived = ClingNativeCreationTest::Call(Instance, TEXT("ChildScore"));
-	AddInfo(FString::Printf(TEXT("NativeSBP inherited=%d derived=%d"), Inherited, Derived));
-	return TestEqual(TEXT("Inherited UFUNCTION on child"), Inherited, 46) &&
-		TestEqual(TEXT("C++ Super call from subclass"), Derived, 53);
+			for (int32 I = 0; I < 2; ++I)
+				if (UObject* New = Replaced.FindRef(Instances[I].Get()))
+				{
+					Instances[I].Reset(New);
+					++Changes[I];
+				}
+		});
+	const bool bBuilt = Build(*Base, Parent.Replace(TEXT("int32 Counter = 1;"), TEXT("FString Extra;\nint32 Counter = 1;")));
+	FCoreUObjectDelegates::OnObjectsReinstanced.Remove(Handle);
+	if (!bBuilt) return false;
+	CollectGarbage(RF_NoFlags);
+	if (!TestTrue(TEXT("Parent growth replaced both objects"), Changes[0] > 0 && Changes[1] > 0 &&
+		IsValid(Instances[0].Get()) && Instances[0]->GetClass() == Child->GeneratedClass &&
+		IsValid(Instances[1].Get()) && Instances[1]->GetClass() == Leaf->GeneratedClass)) return false;
+	if (!Verify(2, 9734, 11734)) return false;
+	AddInfo(FString::Printf(TEXT("SBP parent growth script child and K2 leaf replaced %d/%d. State 7722->9734 and 8722->11734"),
+		Changes[0], Changes[1]));
+	return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingNativeCharacterTest, "UECling.ScriptBlueprint.NativeCharacter",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingNativeCharacterTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	struct FCharacterExtent : public ACharacter { int32 First; };
+	AddInfo(FString::Printf(TEXT("MSVC ACharacter sizeof=%d align=%d derived first=%d UE=%d"),
+		int32(sizeof(ACharacter)), int32(alignof(ACharacter)), int32(STRUCT_OFFSET(FCharacterExtent, First)), ACharacter::StaticClass()->GetStructureSize()));
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->ParentClass = ACharacter::StaticClass();
+	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
+		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(),
+			UClingScriptBlueprint::StaticClass(), TEXT("BP_Runner")), RF_Transient | RF_Transactional, nullptr, GWarn)));
+	if (!TestTrue(TEXT("Native character parent"), BP && BP->bNativeMethod && BP->ParentClass == ACharacter::StaticClass())) return false;
+	const FString Doc = TEXT(
+		"UCLASS(Blueprintable)\nclass ARunner : public ACharacter\n{\nGENERATED_BODY()\npublic:\n"
+		"int32 Laps = 3;\n"
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) int32 Stamina = 20;\n"
+		"UFUNCTION(BlueprintCallable)\nint32 Evaluate(int32 Value) {\n"
+		"  static_assert(std::is_base_of_v<ACharacter, ARunner>);\n"
+		"  ACharacter* Character = this; UObject* Object = Character;\n"
+		"  if (Cast<ARunner>(Object) != this || StaticClass() != GetClass() || Super::StaticClass() != ACharacter::StaticClass()) return -1;\n"
+		"  if (!GetRootComponent() || !Super::GetCapsuleComponent() || !Character->GetCharacterMovement()) return -2;\n"
+		"  return ++Laps + (Stamina -= Value);\n"
+		"}\n};");
+	auto Check = [&](const FString& Document, bool bReflectedFirst)
+	{
+		FClingScriptDocument::SetDraft(*BP, Document);
+		FString Error;
+		if (!FClingScriptDocument::Compile(*BP, Error)) { AddError(Error); return false; }
+		auto* World = GEditor->GetEditorWorldContext().World();
+		FActorSpawnParameters Spawn;
+		Spawn.ObjectFlags |= RF_Transient;
+		Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		auto* Runner = World ? World->SpawnActor<ACharacter>(BP->GeneratedClass, Spawn) : nullptr;
+		if (!TestNotNull(TEXT("Concrete script Character"), Runner)) return false;
+		int32 Result = 0;
+		const bool bOk = BP->InvokeMethod(Runner, 2, Result);
+		Runner->Destroy();
+		const auto Layout = CastChecked<UClingScriptBlueprintGeneratedClass>(BP->GeneratedClass)->GetCppLayout();
+		if (!TestTrue(TEXT("Native Character construction, components and direct parent calls"), bOk && Result == 22 && Layout &&
+			Layout->BaseSize == sizeof(ACharacter) && Layout->Fields.Num() == 2 && Layout->Fields[0].Offset >= Layout->BaseSize &&
+			Layout->Fields[0].bReflected == bReflectedFirst)) return false;
+		AddInfo(FString::Printf(TEXT("SBP ACharacter base=%d script=%d UE=%d first=%s@%d result=%d"), Layout->BaseSize, Layout->Size,
+			BP->GeneratedClass->GetStructureSize(), *Layout->Fields[0].Name.ToString(), Layout->Fields[0].Offset, Result));
+		return true;
+	};
+	if (!Check(Doc, false)) return false;
+	const FString Reflected = Doc.Replace(TEXT("int32 Laps = 3;\n"), TEXT("")).Replace(
+		TEXT("int32 Stamina = 20;"), TEXT("int32 Stamina = 20;\nint32 Laps = 3;"));
+	if (!Check(Reflected, true)) return false;
+	return true;
 }
 #endif

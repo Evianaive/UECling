@@ -4,10 +4,33 @@
 
 #if WITH_EDITOR
 
+// A real script subobject has the same field order in its own TU, in derived
+// classes and in every importing TU. Metadata only, never an object adapter.
+struct FClingCppField
+{
+	FString Name;
+	FString Type;
+	bool bReflected = true;
+	FString Initializer;
+};
+
+struct CLINGRUNTIME_API FClingCppClass
+{
+	FString Type;
+	FString Base;
+	FString BaseHeader;
+	FString NativePath;
+	FString AssetPath;
+	int32 ParentTail = 0;
+	TArray<FClingCppField> Fields;
+	FString BeginClass(bool bEditor, bool bScriptBase, int32 MaskStart) const;
+};
+
 /** Exact source for Session.Process. Offsets point into Code, never into a DLL. */
 struct FClingMethodSource
 {
 	FString Code;
+	TArray<FClingCppClass> Classes;
 	TArray<FString> Types, NativeTypes;
 	TMap<FString, int32> BodyOffsets;
 	TArray<FName> DispatchNames;
@@ -90,7 +113,9 @@ struct CLINGRUNTIME_API FClingMethodInterface
 	// Project a complete inherited API without moving property storage or
 	// function implementations into a child. Own members use AssetPath.
 	TMap<FName, FString> InheritedOwners;
-	enum class EView : uint8 { Peer, ReadBase, WriteBase, EditorBase };
+	// Ordered from the first script class above the native base to this class.
+	TArray<FClingCppClass> Classes;
+	enum class EView : uint8 { Peer, EditorBase };
 	FString Header(bool bForEditor, EView View = EView::Peer) const;
 };
 

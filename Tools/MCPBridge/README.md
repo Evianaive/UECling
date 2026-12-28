@@ -2,7 +2,7 @@
 
 ## 操作 Script Blueprint
 
-在使用新版 UECling 的 Win64 编辑器中打开项目。在 Output Log 的 UE 控制台输入 `UECling.MCP read` 开启只读访问。要允许本机受信任的 Agent 操作脚本源码、编译和保存，改用 `UECling.MCP write`。命令行启动可分别加 `-UEClingMCP` 或 `-UEClingMCPWrite`。默认关闭。模式切换或重开项目都会生成新的实例 ID。`UECling.MCP off` 关闭本次会话。
+在使用新版 UECling 的 Win64 编辑器中打开项目。在 Output Log 的 UE 控制台输入 `UECling.MCP read` 开启只读访问。要允许本机受信任的 Agent 操作内嵌 C++、编译和保存，改用 `UECling.MCP write`。命令行启动可分别加 `-UEClingMCP` 或 `-UEClingMCPWrite`。默认关闭。模式切换或重开项目都会生成新的实例 ID。`UECling.MCP off` 关闭本次会话。
 
 MCP 客户端用 Node.js 18 或更高版本启动 `bridge.mjs`。只用 Node 内置模块，无需 npm 安装或研究工作区。把下面两个绝对路径换成本项目实际位置。如果 Node 不在 PATH 上，把 `command` 改为 `node.exe` 的绝对路径。
 
@@ -18,21 +18,21 @@ args = ['D:\MyProject\Plugins\UECling\Tools\MCPBridge\bridge.mjs', '--project', 
 | --- | --- |
 | `sbp_instances` | 只显示指定工程启用的 Editor 实例、PID、版本、时间线会话和有效权限。从这里选择 `instance_id`，其余每个工具都需要它 |
 | `sbp_list` | 从资产注册表分页列举脚本包。可传 `folder`，每页最多 100 个，有 `next_after` 时将它作为下一页的 `after`。若 `discovering` 为真，初始扫描未结束 |
-| `sbp_read` | 按 `asset` 读取类路径、父类和版本。`format=native` 返回 `source`（头）、`implementation`（实现）、文件位置和 `file_edits_supported`。内嵌脚本返回单份源码和已发布接口 |
+| `sbp_read` | 按 `asset` 读取当前源码、类路径、父类、脚本类型、逻辑 include、已发布接口、软引用和版本。草稿存在时同时返回 `accepted_source` |
 | `sbp_job` | 用 `job_id` 查询异步编译。ID 与 Compile Timeline 一致。每个实例保留最近 32 个完成结果 |
-| `sbp_create` | 指定新包名和 `parent`。选 `/Script/Engine.Actor` 等引擎类会立即写入并编译一对项目源码，再创建配置子类。选已有原生脚本类复用其源码。以 `sbp_read` 返回的 `parent_class` 作 `parent`，给出 `derive_native=true` 可从受管类派生独立 C++ 子类。资产需要另行保存。旧内嵌文档可用 `legacy_inline=true`，选内嵌父资产时沿用其格式 |
-| `sbp_write_draft` | 原生脚本传完整的 `source`，省略 `implementation` 会保留当前实现。草稿只留在当前 MCP 会话。头文件引用要写全。旧内嵌文档可用 `auto_include=true` 补入无歧义的头 |
-| `sbp_compile` | 原生草稿须显式给 `publish_files=true`，先写共享源码，再等待编译。编译失败后文件仍保留，查看 `files_written` 和 `diagnostics`。内嵌文档若返回 `running`，用 `sbp_job` 轮询 |
-| `sbp_discard_draft` | 放弃未提交的草稿。已经落盘的源码不会回滚 |
+| `sbp_create` | 指定新包名和 `parent`。可用已加载的原生父类路径，如 `/Script/Engine.Actor`、`/Script/CoreUObject.Object`，也可用已支持的内嵌脚本包名。返回起始源码，不保存 |
+| `sbp_write_draft` | 用 `source` 替换整份内嵌源码。可传 `auto_include=true` 在编辑时补入无歧义的头，检查 `inserted_includes` 和 `ambiguous_type`。不触发发布 |
+| `sbp_compile` | 使用编辑器的编译流程。返回 `running` 时用 `sbp_job` 轮询。只有 `succeeded` 表示已发布。纯数据类可能立即完成 |
+| `sbp_discard_draft` | 放弃草稿，恢复已接受的版本 |
 | `sbp_save` | 显式保存这一个已经编译的包，包含包内的其他待保存编辑。不保存未发布的草稿，不自动签出源代码管理文件 |
 
-资产参数使用 `/Game/Combat/BP_Weapon` 这样的包名。不要附加 `.uasset`、对象名或 `_C`。可编辑 `/Game` 下 Script Blueprint 的受管原生父类和旧内嵌文档。原生文件写入仅适用于自动发现的脚本根目录中 `ScriptBlueprints` 下已有的同名 `.h` 和 `.cpp`。同一父类的所有配置子类都将使用修改后的代码。普通蓝图和 Script Struct 不走此接口。读取会加载明确指定的资产及其正常依赖。列举不逐个加载资产。桥接不提供任意控制台命令、文件访问或函数调用工具。
+资产参数使用 `/Game/Combat/BP_Weapon` 这样的包名。不要附加 `.uasset`、对象名或 `_C`。当前可编辑的范围是 `/Game` 下内嵌方法的 Script Blueprint。文件脚本配置子类、普通蓝图和 Script Struct 不走此接口。读取会加载明确指定的资产及其正常依赖。列举不逐个加载资产。桥接不提供任意控制台命令、文件访问或函数调用工具。
 
 ### 一次实际修改
 
 1. 调用 `sbp_instances`，核对工程、PID 和 `writable`。用 `sbp_read` 读取目标。如果 `has_draft` 为真，保留用户已经写入的修改。
-2. 调用 `sbp_write_draft`，带上 `asset`、`instance_id`、完整 `source` 和上次读取的 `revision` 作为 `expected_revision`。修改 `.cpp` 时同时传完整 `implementation`。
-3. 用草稿的新 `revision` 调 `sbp_compile`。原生模式先对照 `disk_source`、`disk_implementation` 确认差异，确认写盘后带 `publish_files=true`。遇到 `disk_conflict` 时先保留并合并两份修改，再丢弃过期草稿、重新读取并建草稿。编译失败后从磁盘版本继续修正，上一版可用实现仍保留。
+2. 在返回的 `source` 上修改。调用 `sbp_write_draft`，带上 `asset`、`instance_id`、完整 `source` 和上次读取的 `revision` 作为 `expected_revision`。
+3. 检查回传的源码和实际补全的引用。用草稿的新 `revision` 调 `sbp_compile`。结果为 `running` 时，传入 `instance_id` 和 `job_id` 调 `sbp_job`。出现 `failed` 时读取 `diagnostics`，继续修正草稿。上一版可用实现仍保留。
 4. 编译成功后从 `document.revision` 取得新版本。需要保存时，将它传给 `sbp_save` 的 `expected_revision`。
 
 修改、放弃、编译和保存都检查版本。出现 `stale_revision` 或 `superseded` 必须重新读取并核对差异。超时后先重新读取，避免重复提交。存在未应用的成员表单、正在运行的编译或 PIE 时，请先解决 `busy`。视口中的对象行为仍受现有 Script Blueprint 热更新边界约束。

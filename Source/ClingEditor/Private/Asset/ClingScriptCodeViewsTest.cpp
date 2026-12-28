@@ -14,7 +14,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptCodeViewsTest, "UECling.ScriptBluep
 bool FClingScriptCodeViewsTest::RunTest(const FString&)
 {
 	using ELevel = SClingScriptViews::ELevel;
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	const FName Name = MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_Preview"));
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));
@@ -36,11 +36,12 @@ bool FClingScriptCodeViewsTest::RunTest(const FString&)
 		!Panel->PreviewText.Contains(TEXT("Helper_Implementation")));
 	Panel->SetLevel(ELevel::Worker);
 	if (!TestTrue(TEXT("Shared generator"), Panel->Level == ELevel::Worker &&
-		Panel->PreviewText.Contains(TEXT("UEClingMethod_Score")) && Panel->PreviewText.Contains(TEXT("FClingReadView")))) return false;
+		Panel->PreviewText.Contains(TEXT("UEClingMethod_Score")) && Panel->PreviewText.Contains(TEXT(" : public AActor")) &&
+		Panel->PreviewText.Contains(TEXT("UEClingConstruct_V1")) && !Panel->PreviewText.Contains(TEXT("FClingMethodView")))) return false;
 	const auto& Text = Panel->PreviewText;
 	const int32* Begin = Panel->BodyOffsets.Find(TEXT("Score"));
 	if (!TestNotNull(TEXT("Writable body map"), Begin)) return false;
-	TestTrue(TEXT("Same text in different views"), *Begin > Panel->BodyOffsets.FindRef(TEXT("Other")) &&
+	TestTrue(TEXT("Same text in different views"), *Begin < Panel->BodyOffsets.FindRef(TEXT("Other")) &&
 		Text.Mid(*Begin).StartsWith(TEXT(" return Value + 1;")));
 	int32 Row = 0;
 	for (int32 I = 0; I < *Begin; ++I) if (Text[I] == '\n') ++Row;

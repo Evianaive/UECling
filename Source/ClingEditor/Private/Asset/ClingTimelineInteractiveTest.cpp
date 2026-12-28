@@ -13,7 +13,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingTimelineInteractiveTest, "UECling.Compile
 bool FClingTimelineInteractiveTest::RunTest(const FString&)
 {
 	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	const FName Name = MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_Timeline"));
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));

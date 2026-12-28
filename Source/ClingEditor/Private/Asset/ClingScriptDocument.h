@@ -17,6 +17,7 @@ struct FClingScriptDocument
 	struct FMember : FClingMethodSignature
 	{
 		bool bMethod = false;
+		bool bCppField = false;
 		int32 Begin = 0;
 		int32 End = 0;
 		int32 Line = 1;
@@ -33,6 +34,7 @@ struct FClingScriptDocument
 
 	FString Text;
 	FString Includes;
+	FString DeclaredName;
 	// Optional early import for the Worker. Never written to the editable document.
 	FString ModulePrefix;
 	bool bAbstract = false;
@@ -60,6 +62,7 @@ struct FClingScriptDocument
 	// Called on Apply in the declaration form, never during compilation.
 	FString WithTypeIncludes(const FMember& Member) const;
 
+	static FClingCppClass CppClass(const UClingScriptBlueprint& Asset, const FClingScriptDocument& Doc, const UClass* Parent);
 	static FString EmptyClass(const UClingScriptBlueprint& Asset);
 	static FString BaseName(const UClass* Parent);
 	static bool CanOverride(const UClass* Parent, FName Name);

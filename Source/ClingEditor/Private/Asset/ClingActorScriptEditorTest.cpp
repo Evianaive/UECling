@@ -46,7 +46,7 @@ const FVector Move(20, 0, 0);
 UClingScriptBlueprint* Create(UClass* Parent, const FString& Path)
 {
 	if (!Parent || FindPackage(nullptr, *Path) || FPackageName::DoesPackageExist(Path)) return nullptr;
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	Factory->ParentClass = Parent;
 	return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		CreatePackage(*Path), FName(*FPackageName::GetShortName(Path)), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
@@ -165,7 +165,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptClassOptionsTest, "UECling.ScriptBl
 bool FClingScriptClassOptionsTest::RunTest(const FString&)
 {
 	using Doc = FClingScriptDocument;
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	auto NewScript = [Factory](UClass* Parent)
 	{
 		Factory->ParentClass = Parent;

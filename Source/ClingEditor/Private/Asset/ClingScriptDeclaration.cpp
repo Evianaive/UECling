@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptInstanceState.h"
 #include "Asset/ClingMethodDeclarationReader.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
@@ -32,7 +33,10 @@ static FString ParentName(const UClingScriptBlueprint& Asset)
 // must not invalidate a saved draft or require rewriting a user's comments.
 static FString ClassName(const UClingScriptBlueprint& Asset)
 {
-	return ParentName(Asset).Left(1) + TEXT("Script");
+	const FString Prefix = ParentName(Asset).Left(1);
+	const FString Name = Prefix + Asset.GetName();
+	return ClingScriptMethodEditor::IsMemberName(Name) && !Asset.ConflictsWithNativeClassName() ?
+		Name : Prefix + TEXT("Script");
 }
 
 static FString FieldType(const FBPVariableDescription& Variable)
@@ -121,6 +125,43 @@ struct FReader : FClingMethodDeclarationReader
 		}
 		++At;
 		return true;
+	}
+
+	// Probe just the declaration envelope. A failed probe must leave templates,
+	// lambdas and other native method syntax to the existing method reader.
+	bool IsDataMember() const
+	{
+		FString Ignored, Type;
+		FClingMethodDeclarationReader R(Source, Ignored);
+		R.At = At;
+		if (!R.TypeSpelling(Type) || R.Identifier().IsEmpty()) return false;
+		R.Skip();
+		return R.Peek() == '=' || R.Peek() == ';';
+	}
+
+	bool ReadNativeField(FClingScriptDocument::FMember& Member)
+	{
+		if (!TypeSpelling(Member.Type)) return false;
+		// Unreflected storage has no GC token or serialization contract. Only
+		// admit value types that cannot hide an owning UObject reference.
+		if (!FClingScriptInstanceState::Supports(Member.Type))
+			return Fail(TEXT("Unsupported unreflected field. Use UPROPERTY for UObject references and GC-managed data."));
+		Member.Name = Identifier();
+		Member.bCppField = true;
+		Member.Line = Line(At);
+		Member.Begin = Member.End = At;
+		if (Accept(TEXT("=")))
+		{
+			Member.bHasInitializer = true;
+			Skip();
+			Member.Begin = At;
+			if (!ScanUntil(';', &Member.End)) return false;
+			FClingScriptDefault Default;
+			const FString Value = Source.Mid(Member.Begin, Member.End - Member.Begin);
+			if (!Default.Parse(Member.Type, Value))
+				return Fail(TEXT("Use a supported literal or omit the initializer for ") + Member.Name);
+		}
+		return Expect(TEXT(";"));
 	}
 
 	bool ReadField(FClingScriptDocument::FMember& Member)
@@ -221,8 +262,13 @@ struct FReader : FClingMethodDeclarationReader
 		Doc.Imports = Imports;
 		Doc.Includes += Source.Mid(Start, At - Start);
 		if (!Expect(TEXT("UCLASS")) || !ReadClassOptions(Asset, Doc) ||
-			!Expect(TEXT("class")) || !Expect(*ClassName(Asset)) || !Expect(TEXT(":")) ||
-			!Expect(TEXT("public"))) return false;
+			!Expect(TEXT("class"))) return false;
+		Doc.DeclaredName = Identifier();
+		if (!ClingScriptMethodEditor::IsMemberName(Doc.DeclaredName) ||
+			!Doc.DeclaredName.StartsWith(ParentName(Asset).Left(1), ESearchCase::CaseSensitive) ||
+			Doc.DeclaredName == ParentName(Asset) || Imports.Contains(Doc.DeclaredName + TEXT("*")))
+			return Fail(TEXT("Use a unique C++ class name with the parent's U or A prefix."));
+		if (!Expect(TEXT(":")) || !Expect(TEXT("public"))) return false;
 		Skip();
 		Doc.ParentBegin = At;
 		if (!Expect(*ParentName(Asset))) return false;
@@ -241,6 +287,10 @@ struct FReader : FClingMethodDeclarationReader
 			if (Accept(TEXT("UPROPERTY")))
 			{
 				if (!ReadField(Member)) return false;
+			}
+			else if (IsDataMember())
+			{
+				if (!ReadNativeField(Member)) return false;
 			}
 			else if (!ReadMethod(Member, Accept(TEXT("UFUNCTION")))) return false;
 			Member.DeclarationEnd = At;
@@ -275,7 +325,7 @@ struct FReader : FClingMethodDeclarationReader
 			const auto* Field = Doc.Find(Variable.VarName.ToString());
 			FEdGraphPinType Pin;
 			FString Reason;
-			if (!Field || Field->bMethod || !ClingScriptMethodEditor::MakeFieldPin(Field->Type, Pin, Reason) || Variable.VarType != Pin)
+			if (!Field || Field->bMethod || Field->bCppField || !ClingScriptMethodEditor::MakeFieldPin(Field->Type, Pin, Reason) || Variable.VarType != Pin)
 				return Fail(TEXT("Keep the name and type of published property ") + Variable.VarName.ToString() + TEXT("."));
 		}
 		for (const UEdGraph* Graph : Asset.FunctionGraphs)

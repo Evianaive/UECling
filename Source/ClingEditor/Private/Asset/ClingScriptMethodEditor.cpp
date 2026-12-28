@@ -94,8 +94,8 @@ bool IsMemberName(const FString& Name)
 	return bIdentifier && Name.Len() < FKismetNameValidator::GetMaximumNameLength() &&
 		!ClingScriptSyntax::IsKeyword(Name) &&
 		!Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("StaticClass"), ESearchCase::IgnoreCase) &&
-		!Name.Equals(TEXT("None"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("FClingMethodView"), ESearchCase::IgnoreCase) &&
-		!Name.Equals(TEXT("FClingReadView"), ESearchCase::IgnoreCase) && Name != TEXT("ClingTarget") &&
+		!Name.Equals(TEXT("None"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("Super"), ESearchCase::IgnoreCase) &&
+		!Name.StartsWith(TEXT("UECling")) && Name != TEXT("ClingTarget") &&
 		Name != TEXT("UEClingCalls") && !Name.StartsWith(TEXT("UEClingBody_")) && !LegacyFieldTypes().Contains(Name);
 }
 
@@ -508,15 +508,7 @@ bool EnsureGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSign
 
 bool Build(UClingScriptBlueprint& Asset, FString& Error)
 {
-	if (!Asset.CanCompileMethods(Error)) return false;
-	if (Asset.bHasMethodDraft || !Asset.MethodDocument.IsEmpty())
-		return FClingScriptDocument::Compile(Asset, Error);
-	const FClingMethodSignature Legacy = FClingMethodSignature::Legacy(TEXT("Evaluate"));
-	const TConstArrayView<FClingMethodSignature> Methods(&Legacy, 1);
-	if (!Asset.bNativeMethod || !CheckGraphs(Asset, Methods, Error)) return false;
-	FGraphEdits Edits;
-	if (EnsureGraphs(Asset, Methods, Edits, Error) && Asset.CompileMethod(Error)) return true;
-	Edits.Restore(Asset);
-	return false;
+	// All authoring surfaces share a single C++ class pipeline.
+	return FClingScriptDocument::Compile(Asset, Error);
 }
 }

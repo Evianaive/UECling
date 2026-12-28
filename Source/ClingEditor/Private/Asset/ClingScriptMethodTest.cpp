@@ -56,7 +56,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	}
 	else
 	{
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			bSave ? CreatePackage(*PackageName) : GetTransientPackage(), FName(*Name),
 			bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient, nullptr, GWarn));
@@ -100,7 +100,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	}
 	TestEqual(TEXT("All original fields and the original method"), Original.Members.Num(), BP->NewVariables.Num() + 1);
 	TestEqual(TEXT("Project legacy body without rewriting it"), Original.Content(*Original.Find(TEXT("Evaluate"))), Body);
-	TestTrue(TEXT("Reading an old asset is a no-op"), !BP->bHasMethodDraft && BP->MethodDocument.IsEmpty());
+	TestTrue(TEXT("Reading a projection does not create a draft"), !BP->bHasMethodDraft && (bReload || BP->MethodDocument.IsEmpty()));
 	if (!Build(*BP, Error))
 	{
 		AddError(TEXT("Build: ") + Error);
@@ -184,13 +184,17 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	// Zero is a read-only call for the initial body. It preserves the state
 	// used by the original actor-isolation and compiler-failure checks.
 	if (!CheckSavedEntry(TEXT("initial"), 0, 16)) return false;
-	BP->SourceCode = TEXT("return MissingMethodSymbol + ;");
+	auto ChangeBody = [&](const TCHAR* BodyText)
+	{
+		FClingScriptDocument::SetDraft(*BP, Original.Replace(*Original.Find(TEXT("Evaluate")), BodyText));
+	};
+	ChangeBody(TEXT("return MissingMethodSymbol + ;"));
 	TestFalse(TEXT("Broken body rejected"), Build(*BP, Error));
 	TestFalse(TEXT("Diagnostic supplied"), Error.IsEmpty());
 	if (!CheckSavedEntry(TEXT("rejected"), 0, 16)) return false;
 	const int32 Previous = Call(First, 1);
 	TestEqual(TEXT("Old entry remains active"), Previous, 18);
-	BP->SourceCode = TEXT("return Score * Value;");
+	ChangeBody(TEXT("return Score * Value;"));
 	if (!Build(*BP, Error)) { AddError(Error); return false; }
 	if (!CheckSavedEntry(TEXT("updated"), 3, 42)) return false;
 	const int32 Updated = Call(First, 3);
@@ -198,7 +202,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	// A second asset publishes the same named method and export with a
 	// different body. Neither the DLL nor the receiver can be selected by name alone.
 	const FString OtherName = TEXT("BP_Other_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	TStrongObjectPtr<UClingScriptBlueprint> Other(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), CreatePackage(*(TEXT("/Temp/") + OtherName)), FName(*OtherName),
 		RF_Transient, nullptr, GWarn)));
@@ -211,7 +215,7 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	if (!CheckSavedEntry(TEXT("other_asset"), 3, 42)) return false;
 	TestEqual(TEXT("Original implementation stays bound"), Call(First, 3), 42);
 	// Same actor, same state and input, only the body changes.
-	BP->SourceCode = TEXT("return Score * Value + 100;");
+	ChangeBody(TEXT("return Score * Value + 100;"));
 	if (!Build(*BP, Error)) { AddError(Error); return false; }
 	if (!CheckSavedEntry(TEXT("updated_again"), 3, 142)) return false;
 	TestEqual(TEXT("Unchanged state across both body edits"), Score->GetPropertyValue_InContainer(First), 14);
@@ -223,7 +227,6 @@ bool FClingScriptMethodTest::RunTest(const FString&)
 	UE_LOG(LogTemp, Display, TEXT("ClingMethod other=%d stale_invoked=%d"), Distinct, bStale);
 	UE_LOG(LogTemp, Display, TEXT("ClingMethod reload=%d graph_bytes=%d native=%d results=%d,%d fallback=%d updated=%d"),
 		bReload, Method->Script.Num(), Bridge->HasAnyFunctionFlags(FUNC_Native), A, B, Previous, Updated);
-	BP->SourceCode = Body;
 	return true;
 }
 #endif

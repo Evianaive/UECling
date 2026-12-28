@@ -35,7 +35,7 @@ bool FClingScriptClassLookupTest::RunTest(const FString&)
 	{
 		const FString Path = Root / Name;
 		if (FindPackage(nullptr, *Path) || FPackageName::DoesPackageExist(Path)) return nullptr;
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		Factory->ParentClass = Parent;
 		auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*Path), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
@@ -135,7 +135,7 @@ bool FClingScriptClassLookupTest::RunTest(const FString&)
 	FString Interface;
 	TestTrue(TEXT("Completion mirror agrees with the public class tag"),
 		FFileHelper::LoadFileToString(Interface, *DiskHeader) &&
-		Interface.Contains(TEXT("class ") + Type + TEXT(" {")) && Interface.Contains(TEXT("static UClass* StaticClass();")));
+		Interface.Contains(TEXT("class ") + Type + TEXT(" : public UObject {")) && Interface.Contains(TEXT("static UClass* StaticClass();")));
 	TStrongObjectPtr<UObject> Caller(NewObject<UObject>(GetTransientPackage(), Other->GeneratedClass));
 	TestEqual(TEXT("No parameter or instance needed to resolve a peer"), FromEvent(Caller.Get(), TEXT("PeerClass")), Base->GeneratedClass.Get());
 	const FGuid CallerRevision = Other->MethodRevision;
@@ -155,6 +155,27 @@ bool FClingScriptClassLookupTest::RunTest(const FString&)
 		Source.Replace(TEXT("PeerClass()"), TEXT("StaticClass()")), Doc, Error));
 	UE_LOG(LogTemp, Display, TEXT("ClingClassLookup target=%s caller=%s unchanged=%d"), *GetPathNameSafe(Current),
 		*Other->GetPathName(), CallerRevision == Other->MethodRevision);
+	// A class-only import can be used in NewObject<T>() without ever passing
+	// a peer through a UFunction parameter. A moved field must stop that old
+	// native body, while a class query above may tolerate a trailing addition.
+	TStrongObjectPtr<UClingScriptBlueprint> DirectTarget(Target.Get());
+	if (!DirectTarget) return false;
+	const FString NewObjectCall = Source.Replace(TEXT("};"),
+		*(TEXT("UFUNCTION(BlueprintCallable)\nint32 Evaluate(int32 Value) { auto* Created = NewObject<") + Type +
+		TEXT(">(); UObject* Raw = Created; return Cast<") + Type +
+		TEXT(">(Raw) == Created ? Value + Created->Ammo : -1; }\n};")));
+	if (!Build(*Other, NewObjectCall)) return false;
+	Caller.Reset(NewObject<UObject>(GetTransientPackage(), Other->GeneratedClass));
+	int32 Total = 0;
+	if (!TestTrue(TEXT("Native cross-script NewObject and typed access without a peer parameter"),
+		Other->InvokeMethod(Caller.Get(), 3, Total) && Total == 20)) return false;
+	const FString Moved = Changed.Replace(TEXT("UPROPERTY(EditAnywhere"), TEXT("FString Prefix;\nUPROPERTY(EditAnywhere"));
+	if (!Build(*DirectTarget, Moved)) return false;
+	if (!TestFalse(TEXT("Old direct caller cannot read a displaced peer field"),
+		Other->InvokeMethod(Caller.Get(), 3, Total))) return false;
+	if (!Build(*Other, NewObjectCall) || !TestTrue(TEXT("Republishing the caller uses the new peer offsets"),
+		Other->InvokeMethod(Caller.Get(), 3, Total) && Total == 20)) return false;
+	AddInfo(TEXT("SBP imported NewObject and Cast: 20 -> stale blocked -> 20"));
 	const FString ActorName = TEXT("BP_Pickup_") + Id;
 	TStrongObjectPtr<UClingScriptBlueprint> Actor(Create(AActor::StaticClass(), ActorName));
 	if (!Actor || !Build(*Actor, Actor->MethodDocument.Replace(TEXT("};"), TEXT(

@@ -95,81 +95,90 @@ FClingMethodSignature FClingMethodSignature::Legacy(const FString& Name)
 	return Result;
 }
 
-FString FClingMethodInterface::Header(bool bForEditor, EView View) const
+FString FClingCppClass::BeginClass(bool bEditor, bool bScriptBase, int32 MaskStart) const
 {
-	const bool bBase = View != EView::Peer;
-	const bool bRead = View == EView::ReadBase;
-	const FString Name = View == EView::ReadBase ? TEXT("FClingSuperRead") :
-		View == EView::WriteBase ? TEXT("FClingSuper") : Type;
-	// A real object with references to validated UE properties. Do not cast a
-	// Blueprint-generated UObject to a C++ subclass that was never constructed.
-	FString Code = bForEditor && !bBase ? TEXT("#pragma once\n// UECling Script Blueprint interface for completion only. Edit the asset.\n// StaticClass() returns its generated UClass. This view has no native UObject layout.\n") : TEXT("");
-	if (View != EView::WriteBase) Code += Includes + TEXT("\n");
-	if (bForEditor)
-	{
-		TSet<FString> Forward;
-		for (const auto& M : Methods)
-		{
-			for (const auto& P : M.Parameters)
-			{
-				if (P.ScriptPath.IsEmpty() || Forward.Contains(P.Type)) continue;
-				Forward.Add(P.Type);
-				Code += TEXT("class ") + P.Type.LeftChop(1) + TEXT(";\n");
-			}
-		}
-	}
-	// Match the user's class declaration, including reciprocal forward declarations.
-	Code += TEXT("class ") + Name + (bBase || bForEditor ? TEXT(" {\npublic:\n") : TEXT(" final {\npublic:\n"));
-	if (bForEditor) Code += TEXT("    static UClass* StaticClass();\n");
+	FString Code = TEXT("class ") + Type + TEXT(" : public ") + Base + TEXT(" {\npublic:\n    using Super = ") + Base + TEXT(";\n");
+	if (bEditor)
+		Code += TEXT("    static UClass* StaticClass();\n");
 	else
-	{
-		Code += bBase ? TEXT("    static UClass* StaticClass() { return ::UEClingResolveClass(~3u); }\n") :
-			FString::Printf(TEXT("    static UClass* StaticClass() { return ::UEClingResolveClass(~2u, TEXT(\"%s*\")); }\n"), *Type);
-	}
-	if (!bBase || bForEditor) Code += TEXT("    UObject* const Self;\n");
-	FString Initializers = bBase ? FString() : TEXT("Self(Peer->Object), ");
+		Code += TEXT("    static UClass* StaticClass() { return ::UEClingResolveClass(TEXT(\"") + Type + TEXT("*\")); }\n");
+	if (ParentTail > 0)
+		Code += FString::Printf(TEXT("    alignas(Super) unsigned char UEClingBlueprintTail_%s[%d];\n"), *Type, ParentTail);
+	FString Zero;
 	for (int32 I = 0; I < Fields.Num(); ++I)
 	{
-		const auto& Field = Fields[I];
-		Code += FString::Printf(TEXT("    %s%s& %s;\n"), bRead ? TEXT("const ") : TEXT(""), *Field.Value, *Field.Key);
-		Initializers += FString::Printf(TEXT("%s(*static_cast<%s*>(Peer->Fields[%d])), "), *Field.Key, *Field.Value, I);
-	}
-	if (!bForEditor)
-	{
-		Code += TEXT("private:\n    const FClingPeer* ClingTarget;\npublic:\n");
-		Code += FString::Printf(TEXT("    %s%s(const FClingPeer* Peer) : %sClingTarget(Peer) {}\n"),
-			bBase ? TEXT("") : TEXT("explicit "), *Name, *Initializers);
-	}
-	Code += FString::Printf(TEXT("    %s(const %s&) = delete;\n    %s& operator=(const %s&) = delete;\n"),
-		*Name, *Name, *Name, *Name);
-	for (int32 I = 0; I < Methods.Num(); ++I)
-	{
-		const auto& M = Methods[I];
-		if (bRead && !M.bConst && !M.bPure) continue;
-		const bool bNativeResult = M.IsCppOnly() && M.HasReturn();
-		if (!bForEditor && bNativeResult)
+		const auto& F = Fields[I];
+		const FString Decl = F.Type + TEXT(" ") + F.Name;
+		// On Win64 both MSVC and clang-cl may reuse the last eight bytes of
+		// a 16-byte-aligned base under /Zp8 (e.g. ACharacter). UE owns its
+		// full sizeof, including that padding. Align the first derived slot
+		// when necessary. A Kismet tail already starts on this boundary.
+		const FString Boundary = I == 0 && !ParentTail
+			? TEXT("alignas((alignof(Super) > alignof(void*) && alignof(Super) > alignof(") + F.Type + TEXT(")) ? alignof(Super) : 0) ")
+			: FString();
+		if (!F.bReflected)
 		{
-			// Check movability only when a peer actually calls this method. A local
-			// C++ return type need not be movable.
-			Code += TEXT("    template<class ClingReturnType = ") + M.Type + TEXT(">\n");
-		}
-		Code += FString(bForEditor && !M.IsCppOnly() ? TEXT("    virtual ") : TEXT("    ")) + M.Declaration(true);
-		if (bBase && M.bPure && !M.bConst) Code += TEXT(" const");
-		if (bForEditor)
-		{
+			Code += TEXT("    ") + Boundary + Decl;
+			if (!bEditor) Code += F.Initializer.IsEmpty() ? TEXT("{}") : TEXT(" = ") + F.Initializer;
 			Code += TEXT(";\n");
-			if (!M.IsCppOnly())
-			{
-				auto Impl = M;
-				Impl.Name += TEXT("_Implementation");
-				for (auto& Param : Impl.Parameters) Param.Default.Reset();
-				Code += TEXT("    virtual ") + Impl.Declaration(true) + TEXT(";\n");
-			}
 			continue;
 		}
-		Code += M.ForwardingBody(I, TEXT("ClingTarget"));
+		// One real, typed slot. UE owns the lifetime of reflected properties.
+		// An anonymous union prevents implicit member construction/destruction.
+		// Start zero-constructible members here since InitNonNativeProperty
+		// deliberately skips them. UE constructs all other reflected members.
+		Code += TEXT("    union ") + Boundary + TEXT("{ ") + Decl + TEXT("; };\n");
+		if (bEditor) continue;
+		Zero += FString::Printf(TEXT("        if (Zero[%d]) ::new(static_cast<void*>(__builtin_addressof(this->%s))) %s{};\n"),
+			MaskStart + I, *F.Name, *F.Type);
 	}
-	return Code + TEXT("};\n");
+	if (bEditor)
+		Code += TEXT("    ~") + Type + TEXT("() override;\n");
+	else
+	{
+		Code += TEXT("    explicit ") + Type + TEXT("(const FObjectInitializer& Init, const uint8* Zero) : Super(Init") +
+			(bScriptBase ? TEXT(", Zero") : TEXT("")) + TEXT(") {\n") + Zero + TEXT("    }\n    ~") + Type + TEXT("() override {}\n");
+	}
+	return Code;
+}
+
+FString FClingMethodInterface::Header(bool bForEditor, EView View) const
+{
+	check(bForEditor);
+	FString Code = View == EView::Peer ? TEXT("#pragma once\n// UECling Script Blueprint. Edit the asset, not this generated declaration.\n") : TEXT("");
+	if (Classes.IsEmpty()) return Code;
+	if (!Classes[0].BaseHeader.IsEmpty())
+		Code += TEXT("#include \"") + Classes[0].BaseHeader + TEXT("\"\n");
+	Code += Includes + TEXT("\n");
+	TSet<FString> Forward;
+	for (const auto& M : Methods)
+		for (const auto& P : M.Parameters)
+		{
+			if (P.ScriptPath.IsEmpty() || Forward.Contains(P.Type)) continue;
+			Forward.Add(P.Type);
+			Code += TEXT("class ") + P.Type.LeftChop(1) + TEXT(";\n");
+		}
+	for (const auto& C : Classes)
+	{
+		Code += TEXT("#ifndef UECLING_DECL_") + C.Type + TEXT("\n#define UECLING_DECL_") + C.Type + TEXT("\n");
+		Code += C.BeginClass(true, false, 0);
+		if (C.Type == Type)
+		{
+			for (const auto& M : Methods)
+			{
+				Code += FString(M.IsCppOnly() ? TEXT("    ") : TEXT("    virtual ")) + M.Declaration(true) + TEXT(";\n");
+				if (!M.IsCppOnly())
+				{
+					auto Impl = M;
+					Impl.Name += TEXT("_Implementation");
+					for (auto& Param : Impl.Parameters) Param.Default.Reset();
+					Code += TEXT("    virtual ") + Impl.Declaration(true) + TEXT(";\n");
+				}
+			}
+		}
+		Code += TEXT("};\n#endif\n");
+	}
+	return Code;
 }
 
 FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver) const
@@ -188,8 +197,7 @@ FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver)
 	for (const auto& Param : M.Parameters)
 	{
 		if (!Args.IsEmpty()) Args += TEXT(", ");
-		// A view belongs to one compiled module. Rebind its UObject in the
-		// callee, even when it is this method's original caller.
+		// Script parameters are actual UObject pointers, with no second receiver.
 		if (!Param.ScriptPath.IsEmpty()) Args += TEXT("::ClingPeerObject(") + Param.Name + TEXT(")");
 		else Args += TEXT("const_cast<void*>(static_cast<const void*>(__builtin_addressof(") + Param.Name + TEXT(")))");
 	}
@@ -199,8 +207,8 @@ FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver)
 	else if (M.HasReturn()) Code += TEXT("        ") + M.Type + TEXT(" ClingResult{};\n");
 	const TCHAR* Out = bNativeResult ? TEXT("&ClingResult.Slot") :
 		(M.HasReturn() ? TEXT("__builtin_addressof(ClingResult)") : TEXT("nullptr"));
-	Code += FString::Printf(TEXT("        this->%s->Dispatch(this->%s->Context, %d, %s, %s);\n"),
-		Receiver, Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
+	Code += FString::Printf(TEXT("        ::UEClingDispatch(this, %s, %d, %s, %s);\n"),
+		Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
 	if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
 	else if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");
 	Code += TEXT("    }\n");

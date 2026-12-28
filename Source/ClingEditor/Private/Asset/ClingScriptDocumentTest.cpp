@@ -12,7 +12,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptDocumentTest, "UECling.ScriptBluepr
 
 bool FClingScriptDocumentTest::RunTest(const FString&)
 {
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	const FName Name(*FString::Printf(TEXT("BP_Test_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn));
@@ -93,7 +93,11 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 	Reject(TEXT("Duplicate, case-insensitive"), Doc.AppendField(TEXT("int32"), TEXT("bonus")));
 	Reject(TEXT("No raw fields"), Doc.AppendField(TEXT("void*"), TEXT("Raw")));
 	Reject(TEXT("No globals"), Valid + TEXT("int32 Leak;\n"));
-	Reject(TEXT("No non-reflected members"), Valid.Replace(TEXT("public:"), TEXT("public:\nint32 Leak;")));
+	FClingScriptDocument WithCpp;
+	TestTrue(TEXT("Plain C++ storage stays outside reflection"), FClingScriptDocument::Parse(*BP,
+		Valid.Replace(TEXT("public:"), TEXT("public:\nint32 Scratch;")), WithCpp, Error) &&
+		WithCpp.Find(TEXT("Scratch")) && WithCpp.Find(TEXT("Scratch"))->bCppField);
+	Reject(TEXT("No untracked UObject storage"), Valid.Replace(TEXT("public:"), TEXT("public:\nTObjectPtr<UObject> Leak;")));
 	Reject(TEXT("Reserved C++ keyword"), Doc.AppendMethod(TEXT("void for()")));
 	Reject(TEXT("Receiver name"), Doc.AppendField(TEXT("int32"), TEXT("Self")));
 	FClingScriptDocument Typed;

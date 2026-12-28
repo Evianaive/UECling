@@ -251,7 +251,7 @@ bool FClingScriptAssetReferenceTest::RunTest(const FString&)
 	if (!Beacon) return false;
 	FAssetRegistryModule::AssetCreated(Beacon.Get());
 	if (!Save(Beacon.Get())) return false;
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	Factory->ParentClass = UObject::StaticClass();
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), CreatePackage(*Package), TEXT("BP_Consumer"),
@@ -394,7 +394,7 @@ bool FClingScriptAssetReferenceTest::RunTest(const FString&)
 	// changing the first. A raw path in a string is not a registry edge.
 	const FString PeerPackage = Root / TEXT("BP_Peer");
 	if (!Unused(PeerPackage)) return false;
-	auto* PeerFactory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* PeerFactory = NewObject<UClingScriptBlueprintFactory>();
 	PeerFactory->ParentClass = UObject::StaticClass();
 	TStrongObjectPtr<UClingScriptBlueprint> Peer(Cast<UClingScriptBlueprint>(PeerFactory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), CreatePackage(*PeerPackage), TEXT("BP_Peer"),

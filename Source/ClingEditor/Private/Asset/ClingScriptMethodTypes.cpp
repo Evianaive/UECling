@@ -150,8 +150,8 @@ bool IsParameterName(const FString& Name)
 	for (TCHAR C : Name) if (C > 127 || (!FChar::IsAlnum(C) && C != '_')) return false;
 	const FName Key(*Name);
 	return !Key.IsNone() && Key != UEdGraphSchema_K2::PN_Execute && Key != UEdGraphSchema_K2::PN_Then &&
-		Key != UEdGraphSchema_K2::PN_Self && Key != UEdGraphSchema_K2::PN_ReturnValue && Key != TEXT("FClingMethodView") &&
-		Key != TEXT("FClingReadView") && Key != TEXT("ClingArguments") && Key != TEXT("ClingResult");
+		Key != UEdGraphSchema_K2::PN_Self && Key != UEdGraphSchema_K2::PN_ReturnValue && Key != TEXT("Super") &&
+		Key != TEXT("StaticClass") && Key != TEXT("ClingArguments") && Key != TEXT("ClingResult");
 }
 
 // Only accept literals with an unambiguous K2 representation. Keep the user's

@@ -295,8 +295,12 @@ SClingScriptViews::~SClingScriptViews()
 
 void SClingScriptViews::RefreshCompilerHint()
 {
-	CompilerHint = FText::Format(LOCTEXT("CompilePreview", "Compile the script (F7)\nCurrent environment for methods: {0}"),
-		FText::FromString(FClingInterpreterSession::PreviewMethodCompiler()));
+	const FText Preview = FText::FromString(FClingInterpreterSession::PreviewMethodCompiler());
+	const FString Last = Asset.IsValid() ? Asset->GetCompilerLabel() : FString();
+	CompilerHint = Last.IsEmpty()
+		? FText::Format(LOCTEXT("CompilePreview", "Compile the script (F7)\nCurrent environment for methods: {0}"), Preview)
+		: FText::Format(LOCTEXT("CompilePreviewAndLast", "Compile the script (F7)\nCurrent environment for methods: {0}\nLast successful compile: {1}"),
+			Preview, FText::FromString(Last));
 }
 
 TSharedPtr<SClingCodeEditor> SClingScriptViews::ActiveEditor() const
@@ -719,16 +723,17 @@ TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const
 	if (!M) return SNullWidget::NullWidget;
 	FEdGraphPinType Pin;
 	FString Reason;
-	if (!M->bMethod) ClingScriptMethodEditor::MakeFieldPin(M->Type, Pin, Reason);
-	const auto* Icon = M->bMethod ? FAppStyle::GetBrush("GraphEditor.Function_16x") : FBlueprintEditorUtils::GetIconFromPin(Pin);
-	const auto Color = M->bMethod ? FLinearColor::White : GetDefault<UEdGraphSchema_K2>()->GetPinTypeColor(Pin);
+	const bool bPin = !M->bMethod && !M->bCppField && ClingScriptMethodEditor::MakeFieldPin(M->Type, Pin, Reason);
+	const auto* Icon = bPin ? FBlueprintEditorUtils::GetIconFromPin(Pin) :
+		FAppStyle::GetBrush(M->bMethod ? "GraphEditor.Function_16x" : "Icons.Edit");
+	const auto Color = bPin ? GetDefault<UEdGraphSchema_K2>()->GetPinTypeColor(Pin) : FLinearColor::White;
 	return SNew(SHorizontalBox).ToolTipText(FText::FromString(M->Signature()))
 	+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 3, 6, 3)
 	[SNew(SBox).WidthOverride(16).HeightOverride(16)[SNew(SImage).Image(Icon).ColorAndOpacity(Color)]]
 	+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
 	[SNew(STextBlock).Text(Name).HighlightText(Data->HighlightText).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]
 	+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4, 0, 7, 0)
-	[SNew(SBox).MaxDesiredWidth(96)[SNew(STextBlock).Text(FText::FromString(M->Type)).OverflowPolicy(ETextOverflowPolicy::Ellipsis).ColorAndOpacity(FSlateColor::UseSubduedForeground())]];
+	[SNew(SBox).MaxDesiredWidth(96)[SNew(STextBlock).Text(FText::FromString(M->bCppField ? TEXT("C++ ") + M->Type : M->Type)).OverflowPolicy(ETextOverflowPolicy::Ellipsis).ColorAndOpacity(FSlateColor::UseSubduedForeground())]];
 }
 
 TSharedRef<SWidget> SClingScriptViews::MakeSection(TSharedRef<SWidget>, int32 Section)
@@ -912,6 +917,24 @@ void SClingScriptViews::ShowSelection()
 				.OnClicked(this, &SClingScriptViews::DeleteMethod, true)
 			]));
 		return;
+	}
+	else if (M->bCppField)
+	{
+		Editor = SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(16, 12, 16, 4)
+		[SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("CppFieldHint",
+			"This C++ field belongs to each instance. Its value is not saved or exposed to Blueprint. Edit its initializer in the source."))]
+		+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(16, 6)
+		[
+			SNew(SButton).Text(LOCTEXT("EditCpp", "Edit in C++ Source"))
+			.IsEnabled(this, &SClingScriptViews::CanEdit)
+			.OnClicked_Lambda([this, Line = M->DeclarationLine]
+			{
+				ShowText();
+				JumpTo(Line - 1, 0);
+				return FReply::Handled();
+			})
+		];
 	}
 	else
 	{

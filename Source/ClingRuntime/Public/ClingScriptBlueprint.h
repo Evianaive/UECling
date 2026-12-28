@@ -20,10 +20,20 @@ struct FClingMethodProgram
 		int32 DeclarationLine = 1;
 	};
 	FString Includes;
+	FClingCppClass Cpp;
+	FString DeclaredName;
+	const UClass* BaseClass = nullptr;
 	TArray<TPair<FString, FString>> Fields;
 	TArray<FMethod> Methods;
 	FClingMethodInterface Parent;
 	TMap<FString, FClingMethodInterface> Interfaces;
+};
+
+// C ABI used only for the duration of a synchronous method call.
+struct FClingMethodCall
+{
+	void* Context;
+	void (*Dispatch)(void*, UObject*, const TCHAR*, uint32, void**, void*);
 };
 
 struct FClingMethodBinding
@@ -35,6 +45,8 @@ struct FClingMethodBinding
 	FClingMethodBinding& operator=(const FClingMethodBinding&) = delete;
 
 	bool bReady = false;
+	TSharedPtr<const FClingScriptClassLayout> Layout;
+	TMap<FString, TSharedPtr<const FClingScriptClassLayout>> ImportedLayouts;
 	FString CompilerLabel;
 	FString CompilerDetail;
 	FGuid Revision;
@@ -45,7 +57,7 @@ private:
 	friend class UClingScriptBlueprint;
 
 	// Only pointers to live, initialized values cross the DLL boundary.
-	using FInvoke = void (*)(UObject*, void**, void**, void*);
+	using FInvoke = void (*)(UObject*, const FClingMethodCall*, void**, void*);
 	struct FEntry
 	{
 		FClingMethodSignature Signature;
@@ -143,10 +155,12 @@ public:
 	bool ConflictsWithNativeClassName() const;
 	// A Worker result must not replace code or property storage still borrowed by an active native call.
 	static bool CanCompileMethods(FString& Error);
-	bool CompileMethod(FString& Error);
 	bool GenerateMethodSource(const FClingMethodProgram& Program, FClingMethodSource& Output, FString& Error) const;
 	bool PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error,
 		class FClingCompileTrace* Trace = nullptr, class FClingMethodBuild* Prepared = nullptr) const;
+	// The compiler reads this only after the previous class has been reinstanced.
+	TSharedPtr<const FClingScriptClassLayout> PendingLayout;
+	TSharedPtr<const FClingScriptClassLayout> CompilationLayout() const;
 	bool PublishMethods(FClingMethodBinding&& Candidate, FString& Error);
 	bool InvokeMethod(UObject* Instance, int32 Value, int32& Result) const;
 	bool InvokeNamedMethod(UObject* Instance, FName Name, int32 Value, int32& Result) const;
@@ -171,9 +185,9 @@ private:
 		const FClingMethodBinding::FEntry* Entry;
 	};
 	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
-		TArray<void*>& Fields, TArray<FResolvedMethod>& Functions, FString& Error) const;
+		TArray<FResolvedMethod>& Functions, FString& Error) const;
 	bool InvokeNative(UObject* Instance, const FClingMethodBinding& Active, const FClingMethodBinding::FEntry& Entry,
-		void** Fields, void** Inputs, void* Result, FString& Error) const;
+		void** Inputs, void* Result, FString& Error) const;
 	bool InvokeMethodFrame(UObject* Instance, UFunction* Function, TConstArrayView<FProperty*> Properties,
 		TArrayView<void*> Values, FString& Error) const;
 

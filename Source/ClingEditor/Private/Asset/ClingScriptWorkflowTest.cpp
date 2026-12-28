@@ -45,7 +45,7 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 	const bool bSave = FApp::IsUnattended() && FParse::Param(FCommandLine::Get(), TEXT("ClingWorkflowSave"));
 	const FString AssetName = TEXT("BP_MethodWorkflow_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12);
 	const FString Package = TEXT("/Game/") + AssetName;
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		bSave ? CreatePackage(*Package) : GetTransientPackage(), FName(*AssetName),
 		bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn)));
@@ -78,7 +78,14 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 	};
 	const FString Preview = V->CompilerHint.ToString();
 	if (!Compile() || !Select(TEXT("Score")) || !TestTrue(TEXT("Initial function runs"), Invoke(TEXT("Score"), 21))) return false;
-	TestTrue(TEXT("Compile tooltip predicts the actual method environment"), Preview.Contains(BP->GetCompilerLabel()));
+	// A native Editor request has no resolved module count until the first
+	// compile. Its preview identifies the source and the result gives the count.
+	const bool bNativePreview = Preview.Contains(TEXT("PCM · Editor"));
+	TestTrue(TEXT("Compile tooltip predicts the method environment"),
+		bNativePreview ? BP->GetCompilerLabel().StartsWith(TEXT("PCM × ")) &&
+			BP->GetCompilerDetail().Contains(TEXT("independently prepared native Editor PCM"))
+			: Preview.Contains(BP->GetCompilerLabel()));
+	TestTrue(TEXT("Updated tooltip shows the actual build"), V->CompilerHint.ToString().Contains(BP->GetCompilerLabel()));
 	FString Expected;
 	if (FParse::Value(FCommandLine::Get(), TEXT("ClingExpectedCodeView="), Expected))
 	{
@@ -172,7 +179,7 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 	}
 	if (!Compile() || !TestTrue(TEXT("Data-only after deleting last method"), V->Doc.Members.IsEmpty() &&
 		!BP->GeneratedClass->FindFunctionByName(TEXT("Score")) && !BP->GeneratedClass->FindFunctionByName(TEXT("Extra")) &&
-		BP->GetCompilerLabel() == TEXT("Data only"))) return false;
+		BP->HasCompiledMethod() && BP->NativeScriptHeader.IsEmpty())) return false;
 	return true;
 }
 

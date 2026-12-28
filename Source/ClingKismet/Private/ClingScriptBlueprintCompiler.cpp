@@ -27,6 +27,14 @@ FClingScriptBlueprintCompiler::~FClingScriptBlueprintCompiler()
 void FClingScriptBlueprintCompiler::CleanAndSanitizeClass(UBlueprintGeneratedClass* ClassToClean, UObject*& InOldCDO)
 {
 	Super::CleanAndSanitizeClass(ClassToClean, InOldCDO);
+	// The old CDO and any REINST instances keep the previous version's vtable.
+	// Skeletons remain metadata only.
+	if (auto* Target = Cast<UClingScriptBlueprintGeneratedClass>(ClassToClean);
+		Target && !Target->HasAnyClassFlags(CLASS_NewerVersionExists) &&
+		!Target->GetName().StartsWith(TEXT("SKEL_")) && !Target->GetName().StartsWith(TEXT("REINST_")))
+	{
+		Target->StageLayout(ClingScriptBlueprint()->CompilationLayout());
+	}
 }
 
 void FClingScriptBlueprintCompiler::CreateClassVariablesFromBlueprint()

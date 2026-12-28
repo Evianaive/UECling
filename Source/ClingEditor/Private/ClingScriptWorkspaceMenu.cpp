@@ -147,20 +147,17 @@ void OpenFirstDiagnostic()
 void CreateScriptChild(FAssetData Data)
 {
 	auto* BP = Cast<UClingScriptBlueprint>(Data.GetAsset());
-	const bool bNative = BP && !BP->bNativeMethod && !BP->NativeScriptHeader.IsEmpty();
-	UClass* Base = !BP ? nullptr : bNative ? BP->ParentClass.Get() : BP->GeneratedClass.Get();
-	if (!BP || !UClingScriptBlueprintFactory::IsSupportedParent(Base) ||
-		(bNative && FPaths::GetPath(BP->NativeScriptHeader) != ClingFileScripts::SourceDirectory() / TEXT("ScriptBlueprints")))
+	if (!BP || !BP->bNativeMethod || !UClingScriptBlueprintFactory::IsSupportedParent(BP->GeneratedClass))
 	{
 		FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("ScriptParentNotReady",
-			"Choose a compiled Script Blueprint with a managed C++ parent or an inline document."));
+			"Choose an inline Script Blueprint with a valid compiled class."));
 		return;
 	}
 	FString PackageName, Name;
 	FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get()
 		.CreateUniqueAssetName(BP->GetOutermost()->GetName(), TEXT("_Child"), PackageName, Name);
-	auto* Factory = bNative ? UClingScriptBlueprintFactory::ForNativeSubclass(Base) : NewObject<UClingScriptBlueprintFactory>();
-	Factory->ParentClass = Base;
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->ParentClass = BP->GeneratedClass;
 	FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser").Get().CreateNewAsset(
 		Name, FPackageName::GetLongPackagePath(PackageName), UClingScriptBlueprint::StaticClass(), Factory);
 }
@@ -170,12 +167,10 @@ void AddScriptChildAction(FToolMenuSection& Section)
 	const auto* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(Section);
 	if (!Context || !Context->bCanBeModified) return;
 	const FAssetData* Data = Context->GetSingleSelectedAssetOfType(UClingScriptBlueprint::StaticClass());
-	if (!Data) return;
-	const bool bNative = !UClingScriptBlueprintFactory::IsScriptParentAsset(*Data);
+	if (!Data || !UClingScriptBlueprintFactory::IsScriptParentAsset(*Data)) return;
 	Section.AddMenuEntry("UEClingCreateChildScriptBlueprint",
-		bNative ? LOCTEXT("NativeScriptChild", "Derive C++ Script Class") : LOCTEXT("ScriptChild", "Create Child Script Blueprint"),
-		bNative ? LOCTEXT("NativeScriptChildTip", "Create a new C++ subclass and a configuration asset. The selected asset's default overrides and component tree stay with that asset.") :
-			LOCTEXT("ScriptChildTip", "Create a C++ Script Blueprint derived from the selected script class."),
+		LOCTEXT("ScriptChild", "Create Child Script Blueprint"),
+		LOCTEXT("ScriptChildTip", "Create a C++ Script Blueprint derived from the selected script class."),
 		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&CreateScriptChild, *Data)));
 }
 

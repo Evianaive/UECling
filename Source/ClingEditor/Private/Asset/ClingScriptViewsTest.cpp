@@ -55,12 +55,15 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 	if (bReload) BP = LoadObject<UClingScriptBlueprint>(nullptr, *Reload);
 	else
 	{
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			bSave ? CreatePackage(*PackageName) : GetTransientPackage(), FName(*Name),
 			bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn));
 	}
 	if (!TestNotNull(TEXT("Blueprint fixture"), BP)) return false;
+	// The asset contains text only. Opening the source tab can already rebind
+	// its last accepted revision, so check the bare package before opening it.
+	if (bReload && !TestFalse(TEXT("No executable method is deserialized with the package"), BP->HasCompiledMethod())) return false;
 	if (!bReload)
 	{
 		// Exercise the original Evaluate-only asset projection and its undo history.
@@ -149,13 +152,15 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 			ExpectedView == TEXT("hosted"))) return false;
 		const FString Text = Views->Code->GetText().ToString();
 		if (!Check(TEXT("Exact in-place body and default"), Text.Contains(FirstBody) && Text.Contains(Bonus) && Text.Contains(TEXT("int32 Score = 7;")))) return false;
-		const FString Extra = TEXT("\t// 命中提示和击飞偏移\n")
+		const FString Extra = TEXT("\tint32 LocalScore = 99;\n\t// 命中提示和击飞偏移\n")
 			TEXT("\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tFString HitLabel = TEXT(\"Hit\");\n\n")
 			TEXT("\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tFVector LaunchOffset = FVector(10, 0, 2);\n\n");
 		const FString Full = TEXT("// Combat rules\n") + Text.Replace(TEXT("public:\n"), *(TEXT("public:\n") + Extra));
 		Views->Code->SetText(FText::FromString(Full));
 		Views->SwitchTo(EView::Members);
-		if (!Check(TEXT("Source to members"), Views->View == EView::Members && Views->Doc.Members.Num() == 5)) return false;
+		if (!Check(TEXT("Source to members"), Views->View == EView::Members && Views->Doc.Members.Num() == 6)) return false;
+		if (!Select(TEXT("LocalScore")) || !Check(TEXT("A C++ instance field has no Blueprint default widget"),
+			Views->Doc.Find(TEXT("LocalScore"))->bCppField && !Views->PropertyView && !Views->DefaultEditor && !Views->Code)) return false;
 		if (!Select(TEXT("Score")) || !Check(TEXT("Number widget restored"), Views->PropertyView.IsValid())) return false;
 		TestEqual(TEXT("Edited literal"), Views->DefaultLiteral, FString(TEXT("7")));
 		if (!Select(TEXT("Evaluate"))) return false;
@@ -198,7 +203,9 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 		}
 		else if (!Check(TEXT("Recovered unfinished text after restart"), BP->bHasMethodDraft && BP->MethodDraft == BP->MethodDocument + Broken &&
 			Views->View == EView::Text && Views->Code && Views->Code->GetText().ToString() == BP->MethodDraft)) return false;
-		TestFalse(TEXT("No serialized function address"), BP->HasCompiledMethod());
+		const auto* Restored = Cast<UClingScriptBlueprintGeneratedClass>(BP->GeneratedClass);
+		if (!Check(TEXT("Opening the asset restores the accepted code and C++ constructor, not the unfinished draft"),
+			BP->HasCompiledMethod() && Restored && Restored->GetCppLayout() && Restored->UsesLayout(*Restored->GetCppLayout()))) return false;
 		TestTrue(TEXT("Last valid text intact"), BP->MethodDocument.Contains(Updated) && BP->MethodDocument.Contains(TEXT("// ")));
 		Views->Revert();
 		Views->SwitchTo(EView::Members);
@@ -315,7 +322,7 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 		AddInfo(TEXT("Use -ClingScriptMethodTest to compile and verify the property defaults."));
 		return true;
 	}
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	const FName Name(*(TEXT("BP_Fields_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
 	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 		UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));
@@ -397,7 +404,7 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	using EView = SClingScriptViews::EView;
 	FString Screens;
 	const bool bScreen = FParse::Value(FCommandLine::Get(), TEXT("ClingViewScreenshots="), Screens);
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(), GetTransientPackage(),
 		MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_ScriptAbility")), RF_Transient | RF_Transactional, nullptr, GWarn));
 	if (!BP) return false;
@@ -582,7 +589,7 @@ bool FClingScriptSignatureViewTest::RunTest(const FString&)
 	}
 	using EView = SClingScriptViews::EView;
 	const FString Name = TEXT("BP_Ability_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8);
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		GetTransientPackage(), FName(*Name), RF_Transient | RF_Transactional, nullptr, GWarn));
 	if (!TestNotNull(TEXT("Script Blueprint"), BP)) return false;

@@ -51,7 +51,7 @@ namespace ClingSignatureTest
 static UClingScriptBlueprint* Create(bool bSave = false)
 {
 	const FString Name = TEXT("BP_CombatStats_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(14);
-	auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 		bSave ? CreatePackage(*(TEXT("/Game/") + Name)) : GetTransientPackage(), FName(*Name),
 		bSave ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn));
@@ -749,8 +749,8 @@ bool FClingScriptSignatureTest::RunTest(const FString&)
 	Other.Run();
 	TestEqual(TEXT("Caller still works after rejected deletion"), Other.Ref<double>(), 25.0);
 	FClingScriptDocument::SetDraft(*BP, V2.Replace(TEXT("return 0.25f;"), TEXT("Score = 123; return 0.25f;")));
-	TestFalse(TEXT("Const cannot write a member via the generated view"), ClingScriptMethodEditor::Build(*BP, Error));
-	TestTrue(TEXT("Read-only view yields a C++ diagnostic"), Error.Contains(TEXT("const")));
+	TestFalse(TEXT("Const cannot write a member of the native receiver"), ClingScriptMethodEditor::Build(*BP, Error));
+	TestTrue(TEXT("Const member access yields a C++ diagnostic"), Error.Contains(TEXT("const")));
 	FClingScriptDocument::SetDraft(*BP, V2.Replace(TEXT("return 0.25f;"), TEXT("return MissingOperand + ;")));
 	TestFalse(TEXT("Worker rejects invalid body"), ClingScriptMethodEditor::Build(*BP, Error));
 	TestTrue(TEXT("Actionable diagnostic"), Error.Contains(TEXT("MissingOperand")));
@@ -794,7 +794,7 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 	if (!bLoad)
 	{
 		const FString Name = TEXT("BP_Weapon_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(7);
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		Weapon.Reset(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*(TEXT("/Game/Combat/") + Name)), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn)));
 		if (!Weapon) return false;
@@ -1435,7 +1435,7 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	const FString HeaderPath = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include;
 	FString Header;
 	if (!TestTrue(TEXT("Mirrored public C++ header"), FFileHelper::LoadFileToString(Header, *HeaderPath) &&
-		Header.Contains(TEXT("int32& Power;")) && Header.Contains(TEXT("FString Describe(const FString& Prefix)")) &&
+		Header.Contains(TEXT("int32 Power;")) && Header.Contains(TEXT("FString Describe(const FString& Prefix)")) &&
 		Header.Contains(TEXT("TOptional<int32> NativeDamage(")) && !Weapon->GeneratedClass->FindFunctionByName(TEXT("NativeDamage")))) return false;
 	FClingScriptDocument Selection, Selected;
 	if (!FClingScriptDocument::Parse(*Player, Player->MethodDocument, Selection, Error)) return false;
@@ -1689,14 +1689,14 @@ bool FClingScriptParentTest::RunTest(const FString&)
 	TestFalse(TEXT("Interface parent excluded"), UClingScriptBlueprintFactory::IsSupportedParent(UInterface::StaticClass()));
 	for (UClass* Class : {UObject::StaticClass(), UActorComponent::StaticClass()})
 	{
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		Factory->ParentClass = Class;
 		if (!TestTrue(*Class->GetName(), Factory->IsSupportedParent(Class))) return false;
 		const FName Name(*(TEXT("BP_Logic_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12)));
 		TStrongObjectPtr<UClingScriptBlueprint> Script(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
 			UClingScriptBlueprint::StaticClass(), GetTransientPackage(), Name, RF_Transient | RF_Transactional, nullptr, GWarn)));
 		if (!Script || !Script->GeneratedClass->IsChildOf(Class)) return false;
-		const FString Head = TEXT("class UScript : public U") + Class->GetName();
+		const FString Head = TEXT("class U") + Script->GetName() + TEXT(" : public U") + Class->GetName();
 		if (!TestTrue(TEXT("Native base in document"), Script->MethodDocument.Contains(Head))) return false;
 		const FString Source = Script->MethodDocument.Replace(TEXT("};"), TEXT(
 			"\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Value = 2;\n"
@@ -1736,7 +1736,7 @@ bool FClingScriptOverrideTest::RunTest(const FString&)
 	};
 	auto Derive = [](UClass* Parent, const TCHAR* Name)
 	{
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		Factory->ParentClass = Parent;
 		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
@@ -1843,7 +1843,7 @@ bool FClingScriptDerivedTest::RunTest(const FString&)
 	};
 	auto Derive = [](UClass* Parent, const TCHAR* Name)
 	{
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		Factory->ParentClass = Parent;
 		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), Name),
@@ -1859,7 +1859,7 @@ bool FClingScriptDerivedTest::RunTest(const FString&)
 	if (!Build(*Base, ParentText)) return false;
 	TStrongObjectPtr<UClingScriptBlueprint> Child(Derive(Base->GeneratedClass, TEXT("BP_ClingChild")));
 	if (!TestTrue(TEXT("Use the asset name as the C++ base"), Child &&
-		Child->MethodDocument.Contains(TEXT("class AScript : public A") + Base->GetName() + TEXT("\n")))) return false;
+		Child->MethodDocument.Contains(TEXT("class A") + Child->GetName() + TEXT(" : public A") + Base->GetName() + TEXT("\n")))) return false;
 	const FString ChildText = Child->MethodDocument.Replace(TEXT("};"), TEXT(
 		"UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Boost = 2;\n"
 		"UFUNCTION(BlueprintCallable)\nint32 Strike(int32 Amount) { Armor += Boost; int32 Total = Super::AddArmor(Amount); return Total + ReadArmor(); }\n"
@@ -1961,7 +1961,7 @@ bool FClingScriptParentLoadTest::RunTest(const FString&)
 		const FString Package = Root / Name;
 		if (bReload) return LoadObject<UClingScriptBlueprint>(nullptr, *(Package + TEXT(".") + Name));
 		if (FPackageName::DoesPackageExist(Package) || FindPackage(nullptr, *Package)) return nullptr;
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		Factory->ParentClass = UObject::StaticClass();
 		auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
@@ -2101,7 +2101,7 @@ bool FClingScriptParentLoadTest::RunTest(const FString&)
 	TestTrue(TEXT("Hosted editor sees the updated base and Super outside the user's document"),
 		Before.Contains(Include) && Before.Contains(TEXT("using Super = UBP_Base;")) && !Child->MethodDocument.Contains(Include) &&
 		FFileHelper::LoadFileToString(Header, *(FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include)) &&
-		Header.Contains(TEXT("class UBP_Base {")) && Header.Contains(TEXT("static UClass* StaticClass();")) && Header.Contains(TEXT("int32& Extra;")) && Header.Contains(TEXT("int32 Gain(")));
+		Header.Contains(TEXT("class UBP_Base : public UObject {")) && Header.Contains(TEXT("static UClass* StaticClass();")) && Header.Contains(TEXT("int32 Extra;")) && Header.Contains(TEXT("int32 Gain(")));
 	UE_LOG(LogTemp, Display, TEXT("ClingScriptParentPersistence reload=%d root=%s result=20"), bReload, *Root);
 	return true;
 }
@@ -2326,7 +2326,7 @@ bool FClingScriptPairTest::RunTest(const FString&)
 		const FString Package = Root / Name;
 		if (bReload) return LoadObject<UClingScriptBlueprint>(nullptr, *(Package + TEXT(".") + Name));
 		if (FPackageName::DoesPackageExist(Package) || FindPackage(nullptr, *Package)) return nullptr;
-		auto* Factory = UClingScriptBlueprintFactory::ForInlineDocument();
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
 			CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
 	};

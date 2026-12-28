@@ -17,16 +17,6 @@ static int32 DispatchDepth = 0;
 // ProcessEvent cannot return a bridge failure. Scope it to the synchronous call.
 static FString* FrameError = nullptr;
 
-// Kept in sync with the generated Win64 bridge, including its layout check.
-// No pointer to this record survives the synchronous call.
-struct FPeer
-{
-	UObject* Object;
-	void** Fields;
-	void* Context;
-	void (*Dispatch)(void*, uint32, void**, void*);
-};
-
 // Derive the identity from the reflected type, never from a byte count alone.
 // int32 and float, for example, must not be interchangeable.
 static FString ClassName(const UClass* Class)
@@ -234,17 +224,15 @@ static bool CallPublic(UObject* Object, const UClingScriptBlueprint& Owner, cons
 	return true;
 }
 
-static bool GetFields(const UClingScriptBlueprint& Asset, const FClingMethodBinding& Active, UObject* Instance, FAddresses& Addresses)
+static bool HasStorage(const UClingScriptBlueprint& Asset, const FClingMethodBinding& Active, UObject* Instance)
 {
-	if (Active.Fields.Num() != Asset.NewVariables.Num()) return false;
-	for (int32 Index = 0; Index < Active.Fields.Num(); ++Index)
+	const auto* Script = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
+	if (Active.Fields.Num() != Asset.NewVariables.Num() || !Active.Layout || !Script || !IsValid(Instance) || !Instance->IsA(Script) || !Script->UsesLayout(*Active.Layout))
+		return false;
+	for (const UClass* C = Instance->GetClass(); C && C != Script; C = C->GetSuperClass())
 	{
-		const auto& Field = Active.Fields[Index];
-		if (Field.Key != Asset.NewVariables[Index].VarName) return false;
-		FProperty* Property = FindFProperty<FProperty>(Instance->GetClass(), Field.Key);
-		if (!Property || Property->GetOwnerClass() != Asset.GeneratedClass || NativeField(Property, &Active) != Field.Value)
-			return false;
-		Addresses.Add(Property->ContainerPtrToValuePtr<void>(Instance));
+		if (auto* Child = Cast<UClingScriptBlueprintGeneratedClass>(C); Child && Child->GetCppLayout() &&
+			!Child->UsesLayout(*Child->GetCppLayout())) return false;
 	}
 	return true;
 }
@@ -257,39 +245,6 @@ bool UClingScriptBlueprint::CanCompileMethods(FString& Error)
 	return false;
 }
 
-bool UClingScriptBlueprint::CompileMethod(FString& Error)
-{
-	check(IsInGameThread());
-	Error.Reset();
-	if (!MethodDocument.IsEmpty() || bHasMethodDraft)
-	{
-		Error = TEXT("Use the document compiler for a multi-method Script Blueprint.");
-		return false;
-	}
-	if (!bNativeMethod || !GeneratedClass || Status == BS_Error || SourceCode.TrimStartAndEnd().IsEmpty())
-	{
-		Error = TEXT("Compile the Blueprint and supply an Evaluate body first.");
-		return false;
-	}
-	FClingMethodProgram Program;
-	for (const FBPVariableDescription& Var : NewVariables)
-	{
-		FProperty* Field = FindFProperty<FProperty>(GeneratedClass, Var.VarName);
-		const FString Type = ClingScriptMethod::NativeField(Field);
-		if (Type.IsEmpty() || Field->GetOwnerClass() != GeneratedClass)
-		{
-			Error = FString::Printf(TEXT("Unsupported or missing Blueprint property: %s"), *Var.VarName.ToString());
-			return false;
-		}
-		Program.Fields.Emplace(Var.VarName.ToString(), Type);
-	}
-	Program.Methods.Emplace(FClingMethodSignature::Legacy(TEXT("Evaluate")), SourceCode, 1);
-	FClingMethodBinding Candidate;
-	if (!PrepareMethods(Program, Candidate, Error)) return false;
-	Candidate.Revision = MethodRevision;
-	return PublishMethods(MoveTemp(Candidate), Error);
-}
-
 bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Program, FClingMethodSource& Output, FString& Error) const
 {
 	check(IsInGameThread());
@@ -300,23 +255,11 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		Error = TEXT("This asset does not use Script Blueprint methods.");
 		return false;
 	}
-	// C++ const on a reference member alone doesn't protect its referent.
-	// Compile read-only bodies on a base view exposing only const references.
-	// The mutable view supplies writable fields over the same UE storage.
-	FString Members, ReadMembers, Init;
-	int32 FieldIndex = 0;
-	for (const auto& Field : Program.Fields)
-	{
-		ReadMembers += FString::Printf(TEXT("    const %s& %s;\n"), *Field.Value, *Field.Key);
-		Members += FString::Printf(TEXT("    %s& %s;\n"), *Field.Value, *Field.Key);
-		Init += FString::Printf(TEXT(", *static_cast<%s*>(Fields[%d])"), *Field.Value, FieldIndex++);
-	}
-
-	// Parameter names and types are already checked by the document reader.
-	// Reflected methods have separate public and exact (frame) entry points.
+	// All classes in this TU use the same physical class definitions as the
+	// owning asset. The call context carries routing information, never storage.
 	auto& Types = Output.Types;
 	auto& NativeTypes = Output.NativeTypes;
-	const auto Collect = [&](const FClingMethodSignature& Signature)
+	auto Collect = [&](const FClingMethodSignature& Signature)
 	{
 		auto Add = [&](const FString& Type)
 		{
@@ -328,217 +271,196 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 			}
 		};
 		Add(Signature.Type);
-		// Borrowed script parameters cross this boundary as UObjects. The local
-		// view may be an alias for FClingMethodView when a caller passes this.
 		for (const auto& P : Signature.Parameters)
 			if (!Signature.IsCppOnly() || P.ScriptPath.IsEmpty()) Add(P.Type);
 	};
-	FString Interfaces, Conversions;
-	// Only native peer results use this ABI. A Blueprint frame already supplies
-	// a live value. V3 adds the self-dispatch slot to every exported call.
 	const bool bHasParent = !Program.Parent.AssetPath.IsEmpty();
 	const bool bHasPeers = bHasParent || !Program.Interfaces.IsEmpty();
-	if (bHasPeers || Program.Methods.ContainsByPredicate([](const auto& M)
-		{ return M.IsCppOnly() && M.HasCallFrame() && M.HasReturn(); }))
+	const auto& Own = Program.Cpp.Type;
+	if (!Program.BaseClass || Own.IsEmpty() || Program.Cpp.Base.IsEmpty() ||
+		(!bHasParent && !Program.BaseClass->HasAnyClassFlags(CLASS_Native)))
 	{
-		Interfaces += TEXT("\nstruct FClingPeerSlot { void* Storage; void* Value; };\n");
-	}
-	if (bHasPeers)
-	{
-		// The dispatch callback has already recorded a failure if a value is
-		// missing. Unwind inside this cell, never through the host or another DLL.
-		Interfaces += TEXT("struct FClingMissingResult final {};\n")
-			TEXT("template<class T> struct TClingPeerResult final {\n")
-			TEXT("    alignas(T) unsigned char Storage[sizeof(T)];\n")
-			TEXT("    FClingPeerSlot Slot{Storage, nullptr};\n")
-			TEXT("    TClingPeerResult() = default;\n")
-			TEXT("    TClingPeerResult(const TClingPeerResult&) = delete;\n")
-			TEXT("    TClingPeerResult& operator=(const TClingPeerResult&) = delete;\n")
-			TEXT("    ~TClingPeerResult() { if (Slot.Value) static_cast<T*>(Slot.Value)->~T(); }\n")
-			TEXT("    T Take() {\n")
-			TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n")
-			TEXT("        if (!Slot.Value) throw FClingMissingResult{};\n")
-			TEXT("        return static_cast<T&&>(*static_cast<T*>(Slot.Value));\n")
-			TEXT("#else\n")
-			TEXT("        static_assert(sizeof(T) == 0, \"Cross-script native value returns require exception support in this cell. Use an output parameter.\");\n")
-			TEXT("#endif\n")
-			TEXT("    }\n")
-			TEXT("};\n");
-	}
-	FString Bases, ReadBase, WriteBase, ReadInit, WriteInit, ReadUsing, WriteUsing;
-	Interfaces += TEXT("\nstruct FClingPeer { UObject* Object; void** Fields; void* Context; void (*Dispatch)(void*, unsigned, void**, void*); };\n");
-	Types.Add(TEXT("FClingPeer"));
-	// Class queries are part of every method interface. An included template
-	// can call T::StaticClass() without mentioning it in the document. Resolve
-	// against the current call frame so cached code never owns a UClass pointer.
-	const FString Prefix = ParentClass ? FString(ParentClass->GetPrefixCPP()) : FString(TEXT("U"));
-	const FString Own = Prefix + GetName();
-	const FString Local = Prefix + TEXT("Script");
-	if (Program.Interfaces.Contains(Local + TEXT("*")))
-	{
-		Error = TEXT("A Script Blueprint import conflicts with the local class name: ") + Local;
+		Error = TEXT("Choose a native C++ base or a compiled Script Blueprint. This parent has no C++ declaration.");
 		return false;
 	}
-	Interfaces += TEXT(
-		"static thread_local const FClingPeer* UEClingClassContext = nullptr;\n"
-		"struct FClingClassScope final {\n"
-		"    const FClingPeer* Previous;\n"
-		"    explicit FClingClassScope(const FClingPeer* Current) : Previous(UEClingClassContext) { UEClingClassContext = Current; }\n"
-		"    ~FClingClassScope() { UEClingClassContext = Previous; }\n"
-		"};\n"
-		"static UClass* UEClingResolveClass(unsigned Slot, const TCHAR* Key = nullptr) {\n"
-		"    UClass* Result = nullptr;\n"
-		"    void* Arg = &Key;\n"
-		"    if (UEClingClassContext) UEClingClassContext->Dispatch(UEClingClassContext->Context, Slot, &Arg, &Result);\n"
-		"    return Result;\n"
-		"}\n"
-		"struct FClingMethodView;\nusing ") + Local + TEXT(" = FClingMethodView;\n");
-	// In a const body the writable view is still incomplete. Look up
-	// class-qualified calls in the current view, including in lambdas.
-	auto NameView = [&](const FString& Alias)
+	TArray<FString> Keys;
+	Program.Interfaces.GetKeys(Keys);
+	Keys.Sort();
+	TMap<FString, const FClingMethodInterface*> Interfaces;
+	TSet<FString> Declarations;
+	FString Headers;
+	auto AddClass = [&](const FClingCppClass& C)
 	{
-		ReadMembers += TEXT("    using ") + Alias + TEXT(" = FClingReadView;\n");
-		Members += TEXT("    using ") + Alias + TEXT(" = FClingMethodView;\n");
+		if (C.Type.IsEmpty() || C.Base.IsEmpty() || C.Type == C.Base) return false;
+		if (Declarations.Contains(C.Type))
+		{
+			const auto* Other = Output.Classes.FindByPredicate([&](const auto& A){ return A.Type == C.Type; });
+			return Other && C.Base == Other->Base && C.NativePath == Other->NativePath && C.AssetPath == Other->AssetPath;
+		}
+		if (!C.NativePath.IsEmpty() && !C.BaseHeader.IsEmpty())
+			Headers += TEXT("#include \"") + C.BaseHeader + TEXT("\"\n");
+		Declarations.Add(C.Type);
+		Output.Classes.Add(C);
+		for (const auto& Field : C.Fields) ClingScriptMethod::CollectType(Field.Type, Types);
+		return true;
 	};
-	NameView(Local);
-	const bool bAlias = Local != Own && Algo::AllOf(Own, [](TCHAR C) { return FChar::IsAlnum(C) || C == '_'; }) &&
-		!ConflictsWithNativeClassName();
-	if (bAlias)
+	auto Import = [&](const FClingMethodInterface& API)
 	{
-		Interfaces += TEXT("using ") + Own + TEXT(" = FClingMethodView;\n");
-		NameView(Own);
+		for (const auto& C : API.Classes)
+			if (!AddClass(C)) return false;
+		Headers += API.Includes + TEXT("\n");
+		Interfaces.Add(API.Type, &API);
+		return true;
+	};
+	if (bHasParent && !Import(Program.Parent))
+	{
+		Error = TEXT("Inconsistent or ambiguous C++ parent declaration.");
+		return false;
 	}
-	if (!bHasParent)
-		Interfaces += TEXT("struct FClingSuper { static UClass* StaticClass() { return ::UEClingResolveClass(~3u); } };\n");
-	if (bHasPeers)
+	for (const auto& Key : Keys)
 	{
-		TSet<FString> Forward;
-		for (const auto& Pair : Program.Interfaces) Forward.Add(Pair.Value.Type);
-		for (const auto& Type : Forward) Interfaces += TEXT("class ") + Type + TEXT(";\n");
-		// Use an alias only for the private method view in this translation
-		// unit. A reciprocal declaration can then take 'this' without a cast.
-		if (Program.Interfaces.Contains(Own + TEXT("*")))
+		if (!Import(Program.Interfaces[Key]))
 		{
-			Error = TEXT("A Script Blueprint import shares the name of the receiver: ") + Own;
+			Error = TEXT("Conflicting script type in ") + Key;
 			return false;
 		}
-		auto ForwardReceiver = [&](const FClingMethodInterface& API)
-		{
-			for (const auto& Method : API.Methods)
-			{
-				if (Method.Parameters.ContainsByPredicate([&](const auto& P) { return P.ScriptPath == GetPathName(); }))
-					Forward.Add(Own);
-			}
-		};
-		for (const auto& Pair : Program.Interfaces) ForwardReceiver(Pair.Value);
-		if (bHasParent) ForwardReceiver(Program.Parent);
-		if (Forward.Contains(Own) && Own != Local && !bAlias)
-		{
-			Error = TEXT("Cannot declare the reciprocal Script Blueprint type. Choose a unique C++ class name: ") + Own;
-			return false;
-		}
-		for (const auto& Type : Forward)
-		{
-			const FString Head = TEXT("[[maybe_unused]] static UObject* ClingPeerObject(") + Type + TEXT("* Peer)");
-			Interfaces += Head + TEXT(";\n");
-			Conversions += Head + TEXT(" { return Peer ? Peer->Self : nullptr; }\n");
-		}
-		for (const auto& Pair : Program.Interfaces)
-		{
-			Interfaces += Pair.Value.Header(false, FClingMethodInterface::EView::Peer);
-			for (const auto& Field : Pair.Value.Fields) ClingScriptMethod::CollectType(Field.Value, Types);
-			for (const auto& Exposed : Pair.Value.Methods) Collect(Exposed);
-		}
-		if (bHasParent)
-		{
-			// Both base views borrow the same UObject. The read-only view
-			// has no route to mutable fields or non-const parent methods.
-			using EView = FClingMethodInterface::EView;
-			Bases = Program.Parent.Header(false, EView::ReadBase) +
-				Program.Parent.Header(false, EView::WriteBase);
-			ReadBase = TEXT(" : FClingSuperRead");
-			WriteBase = TEXT(", FClingSuper");
-			ReadUsing = TEXT("    using Super = FClingSuperRead;\n");
-			WriteUsing = TEXT("    using Super = FClingSuper;\n");
-			ReadInit = WriteInit = TEXT("{ClingBase}, ");
-			for (const auto& Field : Program.Parent.Fields)
-			{
-				ClingScriptMethod::CollectType(Field.Value, Types);
-				WriteUsing += TEXT("    using FClingSuper::") + Field.Key + TEXT(";\n");
-			}
-			for (const auto& Method : Program.Parent.Methods)
-			{
-				Collect(Method);
-				if (Method.IsCppOnly()) WriteUsing += TEXT("    using FClingSuper::") + Method.Name + TEXT(";\n");
-			}
-		}
 	}
-	if (!bHasParent) ReadUsing += TEXT("    using Super = FClingSuper;\n");
-	ReadUsing += TEXT("    static UClass* StaticClass() { return ::UEClingResolveClass(~2u); }\n");
-	if (bHasParent) WriteUsing += TEXT("    using FClingReadView::StaticClass;\n");
-	FString& Code = Output.Code;
-	// The generated interface itself uses UObject and Core types. A bound PCM
-	// only makes a module available; the translation unit still has to import it.
-	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
+	if (Declarations.Contains(Own) || !AddClass(Program.Cpp))
+	{
+		Error = TEXT("Conflicting Script Blueprint type: ") + Own;
+		return false;
+	}
 	const bool bAssetAccess = Program.Methods.ContainsByPredicate([](const auto& Method)
 	{
 		return Method.Body.Contains(TEXT("ScriptAsset"), ESearchCase::CaseSensitive) ||
 			Method.Body.Contains(TEXT("ScriptClass"), ESearchCase::CaseSensitive);
 	});
-	if (bAssetAccess && !Program.Includes.Contains(TEXT("UObject/SoftObjectPtr.h")))
-		Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
-	Code += Program.Includes +
-		Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
-		ReadBase + TEXT(" {\n    const UObject* const Self;\n    const FClingPeer* UEClingCalls;\n") + ReadUsing + ReadMembers;
-	// The reserved high slot numbers cannot denote a method (TArray indices
-	// are signed). Keep the V3 call frame and existing source/cache keys for
-	// scripts that don't use asset bindings. No asset path or value is baked in.
+	auto& Code = Output.Code;
+	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
+	for (const auto& C : Output.Classes)
+		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Code += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
+	if (bAssetAccess) Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
+	Code += Headers + Program.Includes + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\n");
+	for (const auto& C : Output.Classes) Code += TEXT("class ") + C.Type + TEXT(";\n");
+	const FString Local = Own.Left(1) + TEXT("Script");
+	auto Alias = [&](const FString& Name)
+	{
+		if (Name.IsEmpty() || Name == Own) return true;
+		if (Declarations.Contains(Name))
+		{
+			Error = TEXT("The class alias conflicts with an imported class: ") + Name;
+			return false;
+		}
+		Code += TEXT("using ") + Name + TEXT(" = ") + Own + TEXT(";\n");
+		return true;
+	};
+	if (!Alias(Local) || (Program.DeclaredName != Local && !Alias(Program.DeclaredName))) return false;
+
+	Types.AddUnique(TEXT("FClingCall"));
+	Code += TEXT(R"cpp(
+struct FClingCall {
+    void* Context;
+    void (*Dispatch)(void*, UObject*, const TCHAR*, unsigned, void**, void*);
+};
+static thread_local const FClingCall* UEClingCurrent = nullptr;
+struct FClingClassScope {
+    const FClingCall* Previous;
+    explicit FClingClassScope(const FClingCall* Call) : Previous(UEClingCurrent) { UEClingCurrent = Call; }
+    ~FClingClassScope() { UEClingCurrent = Previous; }
+};
+static void UEClingDispatch(const UObject* Object, const TCHAR* Owner, unsigned Slot, void** Args, void* Out) {
+    if (UEClingCurrent)
+        UEClingCurrent->Dispatch(UEClingCurrent->Context, const_cast<UObject*>(Object), Owner, Slot, Args, Out);
+}
+static UClass* UEClingResolveClass(const TCHAR* Key) {
+    UClass* Result = nullptr;
+    UEClingDispatch(nullptr, Key, ~2u, nullptr, &Result);
+    return Result;
+}
+template<class T> static UObject* ClingPeerObject(T* Object) { return Object; }
+struct FClingPeerSlot { void* Storage; void* Value; };
+)cpp");
+	if (bHasPeers)
+	{
+		Code += TEXT(R"cpp(
+struct FClingMissingResult final {};
+template<class T> struct TClingPeerResult final {
+    alignas(T) unsigned char Storage[sizeof(T)];
+    FClingPeerSlot Slot{Storage, nullptr};
+    TClingPeerResult() = default;
+    TClingPeerResult(const TClingPeerResult&) = delete;
+    TClingPeerResult& operator=(const TClingPeerResult&) = delete;
+    ~TClingPeerResult() { if (Slot.Value) static_cast<T*>(Slot.Value)->~T(); }
+    T Take() {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        if (!Slot.Value) throw FClingMissingResult{};
+        return static_cast<T&&>(*static_cast<T*>(Slot.Value));
+#else
+        static_assert(sizeof(T) == 0, "Cross-script native value returns require exceptions. Use an output parameter.");
+#endif
+    }
+};
+)cpp");
+	}
+
+	TMap<FString, int32> Counts;
+	for (const auto& C : Output.Classes)
+	{
+		const int32 Inherited = Counts.FindRef(C.Base);
+		Counts.Add(C.Type, Inherited + C.Fields.Num());
+		Code += C.BeginClass(false, C.NativePath.IsEmpty(), Inherited);
+		if (C.Type == Own) break;
+		if (const auto* Found = Interfaces.Find(C.Type))
+		{
+			const auto& API = **Found;
+			for (int32 I = 0; I < API.Methods.Num(); ++I)
+			{
+				const auto& M = API.Methods[I];
+				Collect(M);
+				if (M.IsCppOnly() && M.HasReturn())
+					Code += TEXT("    template<class ClingReturnType = ") + M.Type + TEXT(">\n");
+				Code += TEXT("    ") + M.Declaration(true);
+				if (M.bPure && !M.bConst) Code += TEXT(" const");
+				Code += M.ForwardingBody(I, *(TEXT("TEXT(\"") + C.Type + TEXT("*\")")));
+			}
+		}
+		Code += TEXT("};\n");
+	}
 	if (bAssetAccess)
 	{
 		Types.AddUnique(TEXT("FSoftObjectPath"));
-		Code += TEXT(
-			"    FSoftObjectPath UEClingAssetPath(const TCHAR* Key, unsigned Slot) const {\n"
-			"        void* Arg = &Key;\n"
-			"        FSoftObjectPath Path;\n"
-			"        UEClingCalls->Dispatch(UEClingCalls->Context, Slot, &Arg, &Path);\n"
-			"        return Path;\n"
-			"    }\n"
-			"    template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR* Key) const {\n"
-			"        return TSoftObjectPtr<T>(UEClingAssetPath(Key, ~0u));\n"
-			"    }\n"
-			"    template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR* Key) const {\n"
-			"        return TSoftClassPtr<T>(UEClingAssetPath(Key, ~1u));\n"
-			"    }\n");
+		Code += TEXT(R"cpp(
+    FSoftObjectPath UEClingAssetPath(const TCHAR* Key, unsigned Slot) const {
+        void* Arg = &Key;
+        FSoftObjectPath Path;
+        ::UEClingDispatch(this, nullptr, Slot, &Arg, &Path);
+        return Path;
+    }
+    template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR* Key) const {
+        return TSoftObjectPtr<T>(UEClingAssetPath(Key, ~0u));
+    }
+    template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR* Key) const {
+        return TSoftClassPtr<T>(UEClingAssetPath(Key, ~1u));
+    }
+)cpp");
 	}
-	FString Writable = TEXT("};\nstruct FClingMethodView final : FClingReadView") + WriteBase +
-		TEXT(" {\n    UObject* const Self;\n") + WriteUsing + Members;
 	FString Exports;
 	auto PublicMethod = [&](const FClingMethodSignature& M)
 	{
-		const bool bRead = M.bConst || M.bPure;
-		FString& View = bRead ? Code : Writable;
-		View += TEXT("    ") + M.Declaration(true);
-		if (M.bPure && !M.bConst) View += TEXT(" const");
-		View += M.ForwardingBody(Output.DispatchNames.Add(FName(*M.Name)), TEXT("UEClingCalls"));
-		// Pick the dynamic wrapper over the homonymous writable Super base.
-		if (bRead && bHasParent) Writable += TEXT("    using FClingReadView::") + M.Name + TEXT(";\n");
+		Code += TEXT("    ") + M.Declaration(true);
+		if (M.bPure && !M.bConst) Code += TEXT(" const");
+		Code += M.ForwardingBody(Output.DispatchNames.Add(FName(*M.Name)), TEXT("nullptr"));
 	};
 	for (const auto& Inherited : Program.Parent.Methods)
-	{
 		if (!Inherited.IsCppOnly() && !Program.Methods.ContainsByPredicate(
 			[&](const auto& M) { return M.Name == Inherited.Name; })) PublicMethod(Inherited);
-	}
-	for (const auto& Field : Program.Fields) ClingScriptMethod::CollectType(Field.Value, Types);
 	for (const auto& Method : Program.Methods)
 	{
-		const bool bReadOnly = Method.bConst || Method.bPure;
-		FString& View = bReadOnly ? Code : Writable;
+		const FString File = GetName() + TEXT(".") + Method.Name + TEXT(".cpp");
 		if (Method.IsCppOnly())
 		{
-			const int32 SignatureLine = Method.DeclarationLine;
-			View += FString::Printf(TEXT("\n#line %d \"%s.%s.cpp\"\n%s {\n#line %d \"%s.%s.cpp\"\n"),
-				FMath::Max(1, SignatureLine), *GetName(), *Method.Name, *Method.CppSignature,
-				Method.Line, *GetName(), *Method.Name);
+			Code += FString::Printf(TEXT("\n#line %d \"%s\"\n    %s {\n"),
+				FMath::Max(1, Method.DeclarationLine), *File, *Method.CppSignature);
 		}
 		else
 		{
@@ -546,32 +468,19 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 			FClingMethodSignature Body = Method;
 			Body.Name = TEXT("UEClingBody_") + Method.Name;
 			for (auto& Param : Body.Parameters) Param.Default.Reset();
-			const FString Declaration = Body.Declaration(true) + (Method.bPure && !Method.bConst ? TEXT(" const") : TEXT(""));
-			View += FString::Printf(TEXT("    %s {\n#line %d \"%s.%s.cpp\"\n"),
-				*Declaration, Method.Line, *GetName(), *Method.Name);
+			Code += TEXT("    ") + Body.Declaration(true) + (Method.bPure && !Method.bConst ? TEXT(" const") : TEXT("")) + TEXT(" {\n");
 		}
-		Output.BodyOffsets.Add(Method.Name, View.Len());
-		View += Method.Body;
-		View += TEXT("\n    }\n");
+		if (Method.Body.Contains(TEXT("Self"), ESearchCase::CaseSensitive) && !Method.CppSignature.StartsWith(TEXT("static ")))
+			Code += TEXT("        [[maybe_unused]] auto* const Self = this;\n");
+		Code += FString::Printf(TEXT("#line %d \"%s\"\n"), Method.Line, *File);
+		Output.BodyOffsets.Add(Method.Name, Code.Len());
+		Code += Method.Body + TEXT("\n    }\n");
 		if (!Method.HasCallFrame()) continue;
 		Collect(Method);
-		const FString Symbol = TEXT("UEClingMethod_") + Method.Name;
-		Exports += FString::Printf(TEXT(
-			"extern \"C\" __declspec(dllexport) void %s(UObject* Object, void** Fields, void** Args, void* Result) {\n"
-			"%s%s    FClingMethodView View{{%sObject, static_cast<const FClingPeer*>(Args[%d])%s}, %sObject%s};\n    "), *Symbol,
-			bHasPeers ? TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    try {\n#endif\n") : TEXT(""),
-			bHasParent ? *FString::Printf(TEXT("    auto* ClingBase = static_cast<FClingPeer*>(Args[%d]);\n"), Method.Parameters.Num()) : TEXT(""),
-			*ReadInit, Method.Parameters.Num() + int32(bHasParent), *Init, *WriteInit, *Init);
-		Exports += TEXT("FClingClassScope ClassScope(View.UEClingCalls);\n    ");
-		for (int32 I = 0; I < Method.Parameters.Num(); ++I)
-		{
-			const auto& Param = Method.Parameters[I];
-			if (Param.ScriptPath.IsEmpty()) continue;
-			const FString Type = Param.Type.LeftChop(1);
-			Exports += FString::Printf(TEXT("auto* Peer%d = static_cast<FClingPeer*>(Args[%d]);\n")
-				TEXT("    TOptional<%s> View%d;\n    if (Peer%d) View%d.Emplace(Peer%d);\n    "),
-				I, I, *Type, I, I, I, I);
-		}
+		Exports += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethod_") + Method.Name +
+			TEXT("(UObject* Object, const FClingCall* Call, void** Args, void* Result) {\n");
+		if (bHasPeers) Exports += TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    try {\n#endif\n");
+		Exports += TEXT("    FClingClassScope ClassScope(Call);\n    auto* Instance = static_cast<") + Own + TEXT("*>(Object);\n    ");
 		const bool bNativeResult = Method.IsCppOnly() && Method.HasReturn();
 		if (bNativeResult)
 		{
@@ -580,13 +489,13 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 				TEXT("    Slot->Value = ::new (Slot->Storage) ClingReturnType(");
 		}
 		else if (Method.HasReturn()) Exports += TEXT("*static_cast<") + Method.Type + TEXT("*>(Result) = ");
-		Exports += FString(Method.IsCppOnly() ? TEXT("View.") : TEXT("View.UEClingBody_")) + Method.Name + TEXT("(");
+		Exports += FString(Method.IsCppOnly() ? TEXT("Instance->") : TEXT("Instance->UEClingBody_")) + Method.Name + TEXT("(");
 		for (int32 I = 0; I < Method.Parameters.Num(); ++I)
 		{
 			const auto& Param = Method.Parameters[I];
 			if (I) Exports += TEXT(", ");
 			if (!Param.ScriptPath.IsEmpty())
-				Exports += FString::Printf(TEXT("(Peer%d ? &View%d.GetValue() : nullptr)"), I, I);
+				Exports += FString::Printf(TEXT("static_cast<%s>(static_cast<UObject*>(Args[%d]))"), *Param.Type, I);
 			else if (Method.IsCppOnly() && Param.Mode == EClingParameterMode::Value)
 				Exports += FString::Printf(TEXT("MoveTempIfPossible(*static_cast<%s*>(Args[%d]))"), *Param.Type, I);
 			else Exports += FString::Printf(TEXT("*static_cast<%s*>(Args[%d])"), *Param.Type, I);
@@ -596,10 +505,20 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 			Exports += TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    } catch (const FClingMissingResult&) { return; }\n#endif\n");
 		Exports += TEXT("}\n");
 	}
-	for (const auto& Method : Program.Methods)
-		if (!Method.bConst && !Method.bPure) Output.BodyOffsets.FindChecked(Method.Name) += Code.Len();
-	Code += Writable + TEXT("};\n") + Conversions + Exports;
-	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethodLayout_V3(unsigned* P) {\n");
+	Code += TEXT("};\n") + Exports;
+	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingConstruct_V1(const FObjectInitializer& Init, const uint8* Zero) {\n")
+		TEXT("    ::new(static_cast<void*>(Init.GetObj())) ") + Own + TEXT("(Init, Zero);\n}\n");
+	Code += TEXT("#pragma clang diagnostic ignored \"-Winvalid-offsetof\"\n")
+		TEXT("extern \"C\" __declspec(dllexport) void UEClingClassLayout_V1(unsigned* P) {\n");
+	for (const auto& C : Output.Classes)
+	{
+		Code += FString::Printf(TEXT("    *P++ = sizeof(%s); *P++ = alignof(%s); *P++ = sizeof(%s); *P++ = alignof(%s);\n"),
+			*C.Type, *C.Type, *C.Base, *C.Base);
+		for (const auto& F : C.Fields)
+			Code += FString::Printf(TEXT("    *P++ = __builtin_offsetof(%s, %s);\n"), *C.Type, *F.Name);
+	}
+	Code += TEXT("}\n");
+	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethodLayout_V4(unsigned* P) {\n");
 	for (const FString& Type : Types)
 	{
 		Code += FString::Printf(TEXT("    *P++ = sizeof(%s); *P++ = alignof(%s);\n"), *Type, *Type);
@@ -647,16 +566,6 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	Candidate.DispatchNames = MoveTemp(Source.DispatchNames);
 	const auto& Types = Source.Types;
 	const auto& NativeTypes = Source.NativeTypes;
-	// Data-only classes don't need a worker or a DLL.
-	if (Program.Methods.IsEmpty() && !Prepared)
-	{
-		Candidate.CompilerLabel = TEXT("Data only");
-		Candidate.CompilerDetail = TEXT("No methods to compile. No external Worker, PCM or PCH needed.");
-		Candidate.bReady = true;
-		Trace->Step(TEXT("Data only (Worker skipped)"));
-		if (Local) Local->Finish(TEXT("prepared"));
-		return true;
-	}
 	FClingInterpreterSession Session;
 	if (Prepared)
 	{
@@ -679,7 +588,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	Trace->Step(TEXT("Check layouts and exports"));
 	// The external session keeps published DLLs mapped for the Editor lifetime.
 	using FQueryLayout = void (*)(uint32*);
-	const auto Query = reinterpret_cast<FQueryLayout>(Session.GetArtifactExport(TEXT("UEClingMethodLayout_V3")));
+	const auto Query = reinterpret_cast<FQueryLayout>(Session.GetArtifactExport(TEXT("UEClingMethodLayout_V4")));
 	if (!Query)
 	{
 		Error = TEXT("Missing Script Blueprint type layout information.");
@@ -712,10 +621,88 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		Error = TEXT("The Worker and Editor disagree on FSoftObjectPath layout.");
 		return false;
 	}
-	if (Candidate.Layouts.FindRef(TEXT("FClingPeer")) !=
-		FIntPoint(sizeof(ClingScriptMethod::FPeer), alignof(ClingScriptMethod::FPeer)))
+	if (Candidate.Layouts.FindRef(TEXT("FClingCall")) !=
+		FIntPoint(sizeof(FClingMethodCall), alignof(FClingMethodCall)))
 	{
 		Error = TEXT("The Worker and Editor disagree on the Script Blueprint call frame layout.");
+		return false;
+	}
+	const auto ClassQuery = reinterpret_cast<FQueryLayout>(Session.GetArtifactExport(TEXT("UEClingClassLayout_V1")));
+	const auto Construct = reinterpret_cast<FClingScriptClassLayout::FConstruct>(
+		Session.GetArtifactExport(TEXT("UEClingConstruct_V1")));
+	if (!ClassQuery || !Construct || Source.Classes.IsEmpty())
+	{
+		Error = TEXT("Missing native Script Blueprint constructor or class layout.");
+		return false;
+	}
+	TArray<uint32> Storage;
+	for (const auto& C : Source.Classes) Storage.AddZeroed(4 + C.Fields.Num());
+	ClassQuery(Storage.GetData());
+	int32 At = 0;
+	TMap<FString, TSharedPtr<const FClingScriptClassLayout>> Classes;
+	for (const auto& C : Source.Classes)
+	{
+		auto L = MakeShared<FClingScriptClassLayout>();
+		L->Type = C.Type;
+		L->ParentTail = C.ParentTail;
+		L->Size = Storage[At++];
+		L->Alignment = Storage[At++];
+		L->BaseSize = Storage[At++];
+		L->BaseAlignment = Storage[At++];
+		L->Parent = Classes.FindRef(C.Base);
+		if (!L->Parent && C.NativePath.IsEmpty())
+		{
+			Error = TEXT("Missing C++ script declaration for ") + C.Base;
+			return false;
+		}
+		if (L->Parent)
+		{
+			L->NativePath = L->Parent->NativePath;
+			L->NativeSize = L->Parent->NativeSize;
+			L->NativeAlignment = L->Parent->NativeAlignment;
+			L->InheritedCount = L->Parent->InheritedCount + L->Parent->Fields.Num();
+		}
+		else
+		{
+			L->NativePath = C.NativePath;
+			L->NativeSize = L->BaseSize;
+			L->NativeAlignment = L->BaseAlignment;
+		}
+		if (L->BaseSize <= 0 || L->ParentTail < 0 || L->Size - L->BaseSize < L->ParentTail || L->Alignment < L->BaseAlignment ||
+			L->Alignment > MAX_int16 || !FMath::IsPowerOfTwo(L->Alignment) || L->Size % L->Alignment)
+		{
+			Error = TEXT("Unsupported native layout for ") + C.Type;
+			return false;
+		}
+		int32 End = L->BaseSize + L->ParentTail;
+		for (const auto& F : C.Fields)
+		{
+			const int32 Offset = Storage[At++];
+			const auto Info = Candidate.Layouts.FindRef(F.Type);
+			if (Info.X <= 0 || Info.Y <= 0 || Offset < End || Offset > L->Size - Info.X ||
+				Offset % Info.Y || L->Alignment < Info.Y)
+			{
+				Error = FString::Printf(TEXT("Invalid C++ field %s::%s at %d (size %d, alignment %d, previous end %d, ")
+					TEXT("class %d/%d, base %d/%d, native UE %d/%d)."), *C.Type, *F.Name, Offset, Info.X, Info.Y, End,
+					L->Size, L->Alignment, L->BaseSize, L->BaseAlignment, Program.BaseClass->GetStructureSize(),
+					Program.BaseClass->GetMinAlignment());
+				return false;
+			}
+			L->Fields.Add({FName(*F.Name), F.Type, Offset, Info.X, Info.Y, F.bReflected, F.Initializer});
+			End = Offset + Info.X;
+		}
+		Classes.Add(C.Type, L);
+		if (C.Type == Program.Cpp.Type)
+		{
+			L->Construct = Construct;
+			if (!L->CheckBase(Program.BaseClass, Error)) return false;
+			Candidate.Layout = L;
+		}
+		else Candidate.ImportedLayouts.Add(C.Type + TEXT("*"), L);
+	}
+	if (!Candidate.Layout)
+	{
+		Error = TEXT("Missing C++ receiver layout.");
 		return false;
 	}
 	for (const auto& Method : Program.Methods)
@@ -746,12 +733,20 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 		Error = TEXT("The compiled method set does not match this Blueprint.");
 		return false;
 	}
+	const auto* Script = Cast<UClingScriptBlueprintGeneratedClass>(GeneratedClass);
+	if (!Script || !Candidate.Layout || !Script->UsesLayout(*Candidate.Layout))
+	{
+		Error = TEXT("The generated class could not install the compiled C++ layout for ") + GetPathName();
+		return false;
+	}
 	for (int32 Index = 0; Index < Candidate.Fields.Num(); ++Index)
 	{
 		const auto& Field = Candidate.Fields[Index];
 		FProperty* Property = FindFProperty<FProperty>(GeneratedClass, Field.Key);
-		const FString Actual = ClingScriptMethod::NativeField(Property, Candidate.Entries.IsEmpty() ? nullptr : &Candidate);
-		if (Actual.IsEmpty() || Field.Value != Actual || Field.Key != NewVariables[Index].VarName || Property->GetOwnerClass() != GeneratedClass)
+		const auto* Slot = Candidate.Layout->Fields.FindByPredicate([&](const auto& F) { return F.bReflected && F.Name == Field.Key; });
+		const FString Actual = ClingScriptMethod::NativeField(Property, &Candidate);
+		if (!Property || !Slot || Actual.IsEmpty() || Field.Value != Actual || Field.Key != NewVariables[Index].VarName ||
+			Property->GetOwnerClass() != GeneratedClass || Property->GetOffset_ForInternal() != Slot->Offset)
 		{
 			Error = TEXT("Incompatible Blueprint property: ") + Field.Key.ToString();
 			return false;
@@ -773,6 +768,15 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 			return false;
 		}
 	}
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		FString Additional;
+		for (FProperty* Field : TFieldRange<FProperty>(Script, EFieldIteratorFlags::ExcludeSuper))
+			if (!Candidate.Layout->Fields.ContainsByPredicate([&](const auto& F){ return F.Name == Field->GetFName(); }))
+				Additional += FString::Printf(TEXT(" %s@%d+%d"), *Field->GetName(), Field->GetOffset_ForInternal(), Field->GetSize());
+		UE_LOG(LogTemp, Display, TEXT("SBP storage %s C++=%d UE=%d inherited-tail=%d extra:%s"), *GetName(),
+			Candidate.Layout->Size, Script->GetStructureSize(), Candidate.Layout->ParentTail, *Additional);
+	}
 	// UE can restore serialized source through undo without recompiling. Keep
 	// the preceding entry set for one step, and reject any older revision.
 	if (Binding.Revision == MethodRevision && Candidate.Revision != MethodRevision)
@@ -793,30 +797,26 @@ bool UClingScriptBlueprint::InvokeNamedMethod(UObject* Instance, FName Name, int
 	if (!Active) return false;
 	const auto* Entry = Active->Entries.Find(Name);
 	if (!Entry || !Entry->Signature.IsLegacy()) return false;
-	ClingScriptMethod::FAddresses Addresses;
-	if (!ClingScriptMethod::GetFields(*this, *Active, Instance, Addresses)) return false;
 	void* Args[] = { &Value };
 	FString Error;
 	// The original Evaluate bridge may already be executing its own graph.
 	if (Instance->FindFunction(Name) != GeneratedClass->FindFunctionByName(Name))
 		return ClingScriptMethod::CallPublic(Instance, *this, *Active, Entry->Signature, Args, &Result, Error);
-	return InvokeNative(Instance, *Active, *Entry, Addresses.GetData(), Args, &Result, Error);
+	return InvokeNative(Instance, *Active, *Entry, Args, &Result, Error);
 }
 
 bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected,
-	const FClingMethodBinding& Caller, TArray<void*>& Fields, TArray<FResolvedMethod>& Functions, FString& Error) const
+	const FClingMethodBinding& Caller, TArray<FResolvedMethod>& Functions, FString& Error) const
 {
-	// A newly created, empty intermediate class can project inherited members
-	// without a DLL. Every field and method still requires its owner's live binding.
+	// Every inherited field and method requires its declaring asset's live binding.
 	if ((!ActiveBinding() && Expected.InheritedOwners.IsEmpty()) || !IsValid(Instance) || !GeneratedClass ||
 		!Instance->IsA(GeneratedClass) || GetPathName() != Expected.AssetPath)
 	{
 		Error = TEXT("Missing live Script Blueprint target. Compile ") + Expected.AssetPath;
 		return false;
 	}
-	// The caller compiled the *specific* types it projects. Compare those
-	// layouts with the live properties (including container element types).
-	// A data-only class deliberately owns no native DLL or layout table.
+	// Data-only classes also have a compiled layout and constructor. Check
+	// each referenced property against the declaring class and element type.
 	auto DeclaringAsset = [&](FName Name) -> const UClingScriptBlueprint*
 	{
 		const FString* Path = Expected.InheritedOwners.Find(Name);
@@ -828,7 +828,13 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 		}
 		return nullptr;
 	};
-	Fields.Reserve(Expected.Fields.Num());
+	const auto* ExpectedLayout = Caller.ImportedLayouts.Find(Expected.Type + TEXT("*"));
+	const auto* Type = Cast<UClingScriptBlueprintGeneratedClass>(GeneratedClass);
+	if (!Type || !ExpectedLayout || !*ExpectedLayout || !Type->UsesLayout(**ExpectedLayout))
+	{
+		Error = TEXT("Changed Script Blueprint layout. Recompile the caller of ") + Expected.Type;
+		return false;
+	}
 	for (const auto& Field : Expected.Fields)
 	{
 		const FName Name(*Field.Key);
@@ -843,7 +849,6 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 			Error = TEXT("Changed Script Blueprint property. Recompile the caller of ") + Expected.Type + TEXT("::") + Field.Key;
 			return false;
 		}
-		Fields.Add(Property->ContainerPtrToValuePtr<void>(Instance));
 	}
 	Functions.Reserve(Expected.Methods.Num());
 	for (const auto& Method : Expected.Methods)
@@ -895,7 +900,7 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 // values. The single exception is a borrowed script parameter: it is the
 // actual UObject, never a pointer to some other DLL's C++ adapter.
 bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBinding& Active,
-	const FClingMethodBinding::FEntry& Entry, void** Fields, void** Inputs, void* Result, FString& Error) const
+	const FClingMethodBinding::FEntry& Entry, void** Inputs, void* Result, FString& Error) const
 {
 	if (!IsInGameThread() || !IsValid(Instance) || !Entry.Invoke || !Error.IsEmpty()) return false;
 	// Explicit Super and native helper calls may not re-enter K2.
@@ -908,126 +913,146 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 	}
 	TGuardValue<int32> InCall(ClingScriptMethod::DispatchDepth, ClingScriptMethod::DispatchDepth + 1);
 	const auto& Params = Entry.Signature.Parameters;
-	const bool bParent = !Active.Parent.AssetPath.IsEmpty();
-	struct FResolved
+	if (!ClingScriptMethod::HasStorage(*this, Active, Instance))
 	{
-		ClingScriptMethod::FPeer View;
-		TArray<void*> Fields;
-		TArray<FResolvedMethod> Methods;
-		FString* Error;
-		bool bSuper;
-	};
-	TArray<FResolved, TInlineAllocator<2>> Resolved;
-	ClingScriptMethod::FAddresses Args;
-	// Addresses of resolved views are borrowed until this invocation ends.
-	Resolved.Reserve(Params.Num() + int32(bParent));
-	auto Bind = [&](UObject* Object, const FString& Path, const FClingMethodInterface* API, const FString& Label)
+		Error = TEXT("The live object no longer matches its C++ class. Compile ") + GetPathName();
+		return false;
+	}
+	// NewObject<T>(), Cast<T>() and an external template can obtain an
+	// imported object without passing a script parameter through the bridge.
+	// Reject stale offsets *before* entering user code, even on those paths.
+	for (const auto& Import : Active.ClassImports)
 	{
-		const UClingScriptBlueprint* Owner = nullptr;
-		for (UClass* Class = IsValid(Object) ? Object->GetClass() : nullptr; Class; Class = Class->GetSuperClass())
+		const auto* Target = Import.Value.Get();
+		const auto* Expected = Active.ImportedLayouts.Find(Import.Key);
+		const auto* Actual = IsValid(Target) ? Cast<UClingScriptBlueprintGeneratedClass>(Target->GeneratedClass) : nullptr;
+		if (!Expected || !*Expected || !Actual || !Actual->GetCppLayout() ||
+			!Actual->UsesLayout(*Actual->GetCppLayout()) || !Actual->GetCppLayout()->CanReadAs(**Expected))
 		{
-			auto* Script = Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy);
-			if (Script && Script->GeneratedClass == Class && Script->GetPathName() == Path) { Owner = Script; break; }
-		}
-		if (!Owner || !API || API->AssetPath != Path)
-		{
-			Error = TEXT("Cannot bind the script parameter ") + Entry.Signature.Name + TEXT(".") + Label;
+			Error = TEXT("Changed Script Blueprint layout. Recompile ") + GetPathName() + TEXT(" after updating ") + Import.Key;
 			return false;
 		}
-		FResolved& Peer = Resolved.AddDefaulted_GetRef();
-		if (!Owner->ResolveInterface(Object, *API, Active, Peer.Fields, Peer.Methods, Error)) return false;
-		Peer.Error = &Error;
-		Peer.bSuper = API == &Active.Parent;
-		Peer.View = { Object, Peer.Fields.GetData(), &Peer, [](void* Context, uint32 Index, void** Arguments, void* Out)
-		{
-			auto& Target = *static_cast<FResolved*>(Context);
-			if (!Target.Error->IsEmpty()) return;
-			if (Index >= uint32(Target.Methods.Num()) || !IsValid(Target.View.Object))
-			{
-				*Target.Error = TEXT("Invalidated Script Blueprint call target.");
-				return;
-			}
-			// A projected view can contain fields from multiple classes, and
-			// the owner may have added a field since the caller was compiled.
-			// Always assemble the callee's full current field list in its order.
-			const auto& Callee = Target.Methods[Index];
-			const auto* Current = Callee.Owner->ActiveBinding();
-			if (Current && !Target.bSuper && !Callee.Entry->Signature.IsCppOnly())
-			{
-				ClingScriptMethod::CallPublic(Target.View.Object, *Callee.Owner, *Current,
-					Callee.Entry->Signature, Arguments, Out, *Target.Error);
-				return;
-			}
-			ClingScriptMethod::FAddresses Storage;
-			if (!Current || !ClingScriptMethod::GetFields(*Callee.Owner, *Current, Target.View.Object, Storage))
-			{
-				*Target.Error = TEXT("Incompatible Script Blueprint method storage.");
-				return;
-			}
-			Callee.Owner->InvokeNative(Target.View.Object, *Current, *Callee.Entry, Storage.GetData(), Arguments, Out, *Target.Error);
-		} };
-		Args.Add(&Peer.View);
-		return true;
+	}
+	// Validate before even a direct field access. Native parameters and Super
+	// are actual class pointers. Resolved entries never escape this invocation.
+	struct FTarget
+	{
+		const UClingScriptBlueprint* Owner = nullptr;
+		UObject* Object = nullptr;
+		const FClingMethodInterface* API = nullptr;
+		TArray<FResolvedMethod> Methods;
 	};
+	struct FContext
+	{
+		const UClingScriptBlueprint* Owner;
+		const FClingMethodBinding& Binding;
+		UObject* Object;
+		FString& Error;
+		TArray<FTarget, TInlineAllocator<2>> Targets;
+
+		bool Bind(UObject* Target, const FClingMethodInterface* API)
+		{
+			if (!API || !IsValid(Target))
+			{
+				Error = TEXT("Invalid Script Blueprint argument.");
+				return false;
+			}
+			for (const auto& Item : Targets) if (Item.API == API && Item.Object == Target) return true;
+			for (UClass* Class = Target->GetClass(); Class; Class = Class->GetSuperClass())
+			{
+				auto* Script = Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy);
+				if (Script && Script->GeneratedClass == Class && Script->GetPathName() == API->AssetPath)
+				{
+					FTarget& Out = Targets.AddDefaulted_GetRef();
+					Out.Object = Target;
+					Out.Owner = Script;
+					Out.API = API;
+					return Script->ResolveInterface(Target, *API, Binding, Out.Methods, Error);
+				}
+			}
+			Error = TEXT("Cannot bind the script parameter ") + API->Type;
+			return false;
+		}
+	};
+	FContext Context{this, Active, Instance, Error, {}};
 	for (int32 I = 0; I < Params.Num(); ++I)
 	{
 		const auto& Param = Params[I];
-		if (Param.ScriptPath.IsEmpty() || !Inputs[I]) { Args.Add(Inputs[I]); continue; }
-		if (!Bind(static_cast<UObject*>(Inputs[I]), Param.ScriptPath, Active.Interfaces.Find(Param.Type), Param.Name)) return false;
+		if (!Param.ScriptPath.IsEmpty() && Inputs[I] &&
+			!Context.Bind(static_cast<UObject*>(Inputs[I]), Active.Interfaces.Find(Param.Type))) return false;
 	}
-	// The extra slot is internal to this Worker call. K2's signature and
-	// indices of explicit parameters stay unchanged.
-	if (bParent && !Bind(Instance, Active.Parent.AssetPath, &Active.Parent, TEXT("Super"))) return false;
-	struct FSelfCall
+	if (!Active.Parent.AssetPath.IsEmpty() && (!Active.Parent.Fields.IsEmpty() || !Active.Parent.Methods.IsEmpty()) &&
+		!Context.Bind(Instance, &Active.Parent)) return false;
+	FClingMethodCall Call{&Context, [](void* Raw, UObject* Object, const TCHAR* Key, uint32 Slot, void** Args, void* Out)
 	{
-		UObject* Object;
-		const UClingScriptBlueprint& Owner;
-		const FClingMethodBinding& Binding;
-		FString& Error;
-	} SelfCall{Instance, *this, Active, Error};
-	ClingScriptMethod::FPeer SelfView{Instance, Fields, &SelfCall, [](void* Context, uint32 Index, void** Arguments, void* Out)
-	{
-		auto& Self = *static_cast<FSelfCall*>(Context);
+		auto& Self = *static_cast<FContext*>(Raw);
 		if (!Self.Error.IsEmpty()) return;
-		if (Index == ~0u || Index == ~1u)
+		if (Slot == ~0u || Slot == ~1u)
 		{
-			// Resolve on the declaring script, even for an inherited method.
-			// A cleared picker is an empty soft pointer, never an implicit load.
-			const TCHAR* Key = *static_cast<const TCHAR* const*>(Arguments[0]);
-			const auto* Reference = Key ? Self.Owner.ScriptAssets.Find(FName(Key, FNAME_Find)) : nullptr;
-			if (Reference && Reference->bGeneratedClass == (Index == ~1u))
-				*static_cast<FSoftObjectPath*>(Out) = Reference->Target;
+			const TCHAR* Name = *static_cast<const TCHAR* const*>(Args[0]);
+			const auto* Ref = Name ? Self.Owner->ScriptAssets.Find(FName(Name, FNAME_Find)) : nullptr;
+			if (Ref && Ref->bGeneratedClass == (Slot == ~1u)) *static_cast<FSoftObjectPath*>(Out) = Ref->Target;
 			return;
 		}
-		if (Index == ~2u || Index == ~3u)
+		if (Slot == ~2u)
 		{
-			const TCHAR* Key = *static_cast<const TCHAR* const*>(Arguments[0]);
-			const auto* Import = Key ? Self.Binding.ClassImports.Find(Key) : nullptr;
-			const UClingScriptBlueprint* Owner = !Key ? &Self.Owner : (Import ? Import->Get() : nullptr);
-			UClass* Class = IsValid(Owner) ? (Index == ~3u ? Owner->ParentClass.Get() : Owner->GeneratedClass.Get()) : nullptr;
-			if (!IsValid(Class) || Class->HasAnyClassFlags(CLASS_NewerVersionExists) ||
-				(Index != ~3u && Class->ClassGeneratedBy != Owner))
+			auto Resolve = [&](const UClingScriptBlueprint* Asset) -> UClass*
 			{
-				Self.Error = TEXT("Invalidated Script Blueprint StaticClass target.");
-				return;
+				for (UClass* C = Asset ? Asset->GeneratedClass.Get() : nullptr; C; C = C->GetSuperClass())
+				{
+					const auto* BP = Cast<UClingScriptBlueprint>(C->ClassGeneratedBy);
+					if (!BP || BP->GeneratedClass != C || C->HasAnyClassFlags(CLASS_NewerVersionExists)) return nullptr;
+					const auto* ActiveClass = Cast<UClingScriptBlueprintGeneratedClass>(C);
+					if (ActiveClass && ActiveClass->GetCppLayout() && ActiveClass->GetCppLayout()->Type + TEXT("*") == Key) return C;
+					if (ClingScriptMethod::ClassName(C) + TEXT("*") == Key) return C;
+				}
+				return nullptr;
+			};
+			UClass* Class = Resolve(Self.Owner);
+			if (!Class)
+			{
+				for (const auto& Pair : Self.Binding.ClassImports)
+					if ((Class = Resolve(Pair.Value.Get()))) break;
 			}
+			if (!Class) Self.Error = TEXT("Invalidated Script Blueprint StaticClass target.");
 			*static_cast<UClass**>(Out) = Class;
 			return;
 		}
-		if (Index >= uint32(Self.Binding.DispatchNames.Num()))
+		if (!IsValid(Object)) { Self.Error = TEXT("Invalidated Script Blueprint call target."); return; }
+		if (Key)
+		{
+			const auto& Parent = Self.Binding.Parent;
+			const bool bSuper = Self.Object == Object && !Parent.AssetPath.IsEmpty() && Parent.Type + TEXT("*") == Key;
+			const auto* API = bSuper ? &Parent : Self.Binding.Interfaces.Find(Key);
+			if (!Self.Bind(Object, API)) return;
+			const auto* Target = Self.Targets.FindByPredicate([&](const auto& T) { return T.API == API && T.Object == Object; });
+			if (!Target || Slot >= uint32(Target->Methods.Num()))
+			{
+				Self.Error = TEXT("Invalid Script Blueprint method slot.");
+				return;
+			}
+			const auto Callee = Target->Methods[Slot];
+			const auto* Current = Callee.Owner->ActiveBinding();
+			if (!Current) { Self.Error = TEXT("The script target has changed."); return; }
+			if (!bSuper && !Callee.Entry->Signature.IsCppOnly())
+				ClingScriptMethod::CallPublic(Object, *Callee.Owner, *Current, Callee.Entry->Signature, Args, Out, Self.Error);
+			else
+				Callee.Owner->InvokeNative(Object, *Current, *Callee.Entry, Args, Out, Self.Error);
+			return;
+		}
+		if (Slot >= uint32(Self.Binding.DispatchNames.Num()))
 		{
 			Self.Error = TEXT("Invalid Script Blueprint method slot.");
 			return;
 		}
-		const FName Name = Self.Binding.DispatchNames[Index];
+		const FName Name = Self.Binding.DispatchNames[Slot];
 		const auto* Local = Self.Binding.Entries.Find(Name);
 		const auto* Method = Local ? &Local->Signature : Self.Binding.Parent.Methods.FindByPredicate(
 			[&](const auto& M) { return FName(*M.Name) == Name; });
 		if (!Method || Method->IsCppOnly()) { Self.Error = TEXT("Missing reflected method ") + Name.ToString(); return; }
-		ClingScriptMethod::CallPublic(Self.Object, Self.Owner, Self.Binding, *Method, Arguments, Out, Self.Error);
+		ClingScriptMethod::CallPublic(Object, *Self.Owner, Self.Binding, *Method, Args, Out, Self.Error);
 	}};
-	Args.Add(&SelfView);
-	Entry.Invoke(Instance, Fields, Args.GetData(), Result);
+	Entry.Invoke(Instance, &Call, Inputs, Result);
 	return Error.IsEmpty();
 }
 
@@ -1055,8 +1080,6 @@ bool UClingScriptBlueprint::InvokeMethodFrame(UObject* Instance, UFunction* Func
 
 	// K2 passes live input slots and initialized result temporaries. Do not
 	// assume the byte layout or the ordering of a ProcessEvent parameter blob.
-	ClingScriptMethod::FAddresses Fields;
-	if (!ClingScriptMethod::GetFields(*this, *Active, Instance, Fields)) return false;
 	TArray<UObject*, TInlineAllocator<8>> Objects;
 	for (int32 I = 0; I < Properties.Num(); ++I)
 	{
@@ -1089,7 +1112,7 @@ bool UClingScriptBlueprint::InvokeMethodFrame(UObject* Instance, UFunction* Func
 		else Args.Add((Param ? Param->Type : Signature.Type).EndsWith(TEXT("*")) ? &Objects[I] : Values[I]);
 	}
 	void* Result = Signature.HasReturn() ? Args.Last() : nullptr;
-	if (!InvokeNative(Instance, *Active, *Entry, Fields.GetData(), Args.GetData(), Result, Error)) return false;
+	if (!InvokeNative(Instance, *Active, *Entry, Args.GetData(), Result, Error)) return false;
 	for (int32 I = 0; I < Objects.Num(); ++I)
 	{
 		if (Args[I] != Values[I] && (I == Signature.Parameters.Num() || Signature.Parameters[I].IsMutable()))

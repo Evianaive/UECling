@@ -15,9 +15,6 @@ const signal = join(dirname(resolve(project)), 'Saved', 'Automation', 'UEClingMC
 const folder = '/Game/ClingMCP_' + token;
 const actor = folder + '/BP_Actor_' + token.slice(0, 10);
 const other = folder + '/BP_Consumer';
-const native = folder + '/BP_Native_' + token.slice(0, 10);
-const derived = native + '_Child';
-const withNative = process.argv.includes('--native');
 const bridge = fileURLToPath(new URL('./bridge.mjs', import.meta.url));
 const clients = [];
 const deadline = Date.now() + 155000;
@@ -81,23 +78,13 @@ async function exercise() {
   const initial = await ro('sbp_list', { folder });
   if (mode === 'reopen') {
     assert.ok(initial.assets.includes(other) && initial.assets.includes(actor));
-    if (withNative) {
-      assert.ok(initial.assets.includes(native) && initial.assets.includes(derived));
-      const subtype = await ro('sbp_read', { asset: derived });
-      assert.ok(subtype.has_live_binding && !subtype.dirty);
-      const files = await ro('sbp_read', { asset: native });
-      assert.equal(files.format, 'native');
-      assert.equal(subtype.base_class, files.parent_class);
-      assert.ok(!files.has_draft && !files.dirty && files.has_live_binding && files.implementation.includes('return 43;'));
-      await call('sbp_compile', { ...at(files), publish_files: true }, 'read_only');
-    }
     const doc = await ro('sbp_read', { asset: other });
     assert.ok(!doc.has_draft && !doc.dirty && doc.source.includes('Value + 2'));
     await call('sbp_write_draft', { ...at(doc), source: '' }, 'read_only');
     return;
   }
   assert.equal(initial.assets.length, 0);
-  await call('sbp_read', { asset: folder + '/Missing' }, 'not_script_blueprint');
+  await call('sbp_read', { asset: folder + '/Missing' }, 'not_inline_script');
   await call('sbp_create', { asset: other, parent: '/Script/Engine.NotARealClass' }, 'invalid_parent');
   const compile = async (doc, state = 'succeeded') => {
     let job = await call('sbp_compile', at(doc));
@@ -110,37 +97,8 @@ async function exercise() {
     assert.equal(job.state, state, job.diagnostics);
     return job;
   };
-  if (withNative) {
-    const files = await call('sbp_create', { asset: native, parent: '/Script/CoreUObject.Object' });
-    assert.equal(files.format, 'native');
-    assert.equal(files.type, 'U' + native.split('/').at(-1));
-    assert.ok(files.source.includes('class ' + files.type + ' : public UObject'));
-    assert.ok(files.parent_class.startsWith('/Script/') && files.class_path.endsWith('_C'));
-    assert.ok(files.header_file.endsWith('.h') && files.implementation_file.endsWith('.cpp'));
-    const edit = { source: files.source.replace('};', '    UFUNCTION(BlueprintCallable, Category="Test")\n    int32 Probe() const;\n};'),
-      implementation: files.implementation + '\nint32 ' + files.type + '::Probe() const { return 43; }\n' };
-    const staged = await call('sbp_write_draft', { ...at(files), ...edit });
-    assert.ok(staged.has_draft && staged.disk_implementation === files.implementation);
-    await call('sbp_compile', at(staged), 'publish_files_required');
-    await call('sbp_write_draft', { ...at(files), ...edit }, 'stale_revision');
-    const reset = await call('sbp_discard_draft', at(staged));
-    assert.equal(reset.source, files.source);
-    const draft = await call('sbp_write_draft', { ...at(reset), ...edit });
-    const compiled = await call('sbp_compile', { ...at(draft), publish_files: true });
-    assert.equal(compiled.state, 'succeeded', compiled.diagnostics);
-    assert.ok(compiled.files_written && compiled.document.has_live_binding);
-    assert.equal((await ro('sbp_job', { job_id: compiled.job_id })).state, 'succeeded');
-    const result = await ro('sbp_read', { asset: native });
-    assert.ok(result.source.includes('int32 Probe()') && result.implementation.includes('return 43;'));
-    assert.ok(!(await call('sbp_save', at(result))).dirty);
-    await call('sbp_create', { asset: derived, parent: files.parent_class, derive_native: true, legacy_inline: true }, 'invalid_parent');
-    const subtype = await call('sbp_create', { asset: derived, parent: files.parent_class, derive_native: true });
-    assert.equal(subtype.base_class, files.parent_class);
-    assert.ok(subtype.source.includes(' : public ' + files.type) && subtype.header_file !== files.header_file);
-    assert.ok(!(await call('sbp_save', at(subtype))).dirty);
-  }
-  let a = await call('sbp_create', { asset: actor, parent: '/Script/Engine.Actor', legacy_inline: true });
-  assert.ok(a.source.includes('class AScript') && a.type.startsWith('ABP_Actor'));
+  let a = await call('sbp_create', { asset: actor, parent: '/Script/Engine.Actor' });
+  assert.ok(a.type.startsWith('ABP_Actor') && a.source.includes('class ' + a.type + ' : public AActor'));
   await call('sbp_create', { asset: actor, parent: '/Script/Engine.Actor' }, 'already_exists');
   a = await call('sbp_write_draft', { ...at(a), source: a.source.replace('UCLASS()', 'UCLASS(Blueprintable)') });
   a = (await compile(a)).document;
@@ -150,10 +108,11 @@ async function exercise() {
   assert.equal(child.parent_class, a.class_path);
   child = (await compile(child)).document;
   await call('sbp_save', at(child));
-  let b = await call('sbp_create', { asset: other, parent: '/Script/CoreUObject.Object', legacy_inline: true });
+  let b = await call('sbp_create', { asset: other, parent: '/Script/CoreUObject.Object' });
+  assert.ok(b.source.includes('class ' + b.type + ' : public UObject'));
   const before = b;
   const source = b.source.replace('};',
-    '// 测试真实类引用\nUFUNCTION(BlueprintCallable)\nint32 Evaluate(int32 Value)\n{\n    UClass* Target = ' +
+    '// 测试真实类引用\nUFUNCTION(BlueprintCallable)\nint32 Evaluate(int32 Value)\n{\n    static_assert(std::is_same_v<decltype(this), ' + b.type + '*>);\n    UClass* Target = ' +
     a.type + '::StaticClass();\n    return Target && Target != StaticClass() ? Value + 1 : -10;\n}\n};');
   b = await call('sbp_write_draft', { ...at(b), source, auto_include: true });
   assert.ok(b.has_draft && b.inserted_includes.includes(a.include) && b.source.includes('测试真实类引用'));
@@ -190,7 +149,7 @@ async function exercise() {
   const saved = await call('sbp_save', at(updated));
   assert.ok(!saved.dirty && !saved.has_draft);
   const assets = (await ro('sbp_list', { folder })).assets;
-  assert.equal(assets.length, withNative ? 5 : 3);
+  assert.equal(assets.length, 3);
   assert.ok(assets.includes(other) && assets.includes(actor));
 }
 

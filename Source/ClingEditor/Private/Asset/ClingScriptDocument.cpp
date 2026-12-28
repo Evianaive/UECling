@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptInstanceState.h"
 #include "Asset/ClingScriptCatalog.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/ClingScriptMethodEditor.h"
@@ -105,6 +106,7 @@ static FClingMethodInterface LocalInterface(const FClingScriptDocument& Doc, con
 	API.Type = FString(Asset.ParentClass->GetPrefixCPP()) + Asset.GetName();
 	API.AssetPath = Asset.GetPathName();
 	API.Includes = Doc.Includes;
+	API.Classes.Add(FClingScriptDocument::CppClass(Asset, Doc, Asset.ParentClass));
 	for (const auto& Variable : Asset.NewVariables)
 	{
 		const auto* Field = Doc.Find(Variable.VarName.ToString());
@@ -130,6 +132,7 @@ static void AppendBase(FClingMethodInterface& API, const FClingMethodInterface& 
 	};
 	for (const auto& Field : Base.Fields) AddOwner(Field.Key);
 	API.Fields.Append(Base.Fields);
+	API.Classes.Insert(Base.Classes, 0);
 	for (const auto& Method : Base.Methods)
 	{
 		// The most derived declaration owns the one public slot for this name.
@@ -229,6 +232,10 @@ static bool ImportedInterface(const FString& Path, FClingMethodInterface& Out, F
 static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset, FClingMethodProgram& Program,
 	TArray<FClingMethodSignature>& Functions, FString& Error, const UClass* NewParent = nullptr, bool bExportHeaders = true)
 {
+	Program.BaseClass = NewParent ? NewParent : Asset.ParentClass.Get();
+	if (!Program.BaseClass) { Error = TEXT("Missing C++ parent."); return false; }
+	Program.Cpp = FClingScriptDocument::CppClass(Asset, Doc, Program.BaseClass);
+	Program.DeclaredName = Doc.DeclaredName;
 	// Only expose signatures whose script arguments are known to this TU.
 	auto Restrict = [&](FClingMethodInterface& API)
 	{
@@ -282,7 +289,6 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 			}
 		}
 		Restrict(Program.Parent);
-		if (Program.Parent.Fields.IsEmpty() && Program.Parent.Methods.IsEmpty()) Program.Parent = {};
 	}
 	for (const auto& Import : Doc.Imports)
 	{
@@ -318,7 +324,7 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 			}
 			if (!Method.IsCppOnly()) Functions.Add(Method);
 		}
-		else if (!Program.Fields.ContainsByPredicate([&](const auto& Pair) { return Pair.Key == Member.Name; }))
+		else if (!Member.bCppField && !Program.Fields.ContainsByPredicate([&](const auto& Pair) { return Pair.Key == Member.Name; }))
 		{
 			Program.Fields.Emplace(Member.Name, Member.Type);
 		}
@@ -373,17 +379,51 @@ static bool CanReparent(const UClingScriptBlueprint& Asset, UClass* Parent)
 #endif
 }
 
-static void RestoreParent(const UClingScriptBlueprint& Asset)
+static bool Linked(const UClingScriptBlueprint& Asset)
 {
-	// An empty intermediate Blueprint may never have published a method. It
-	// needs no binding of its own, but its ancestors can still own methods.
-	for (auto* Parent = UClingScriptBlueprintFactory::InlineParent(Asset.ParentClass); Parent;
-		Parent = UClingScriptBlueprintFactory::InlineParent(Parent->ParentClass))
+	auto* Class = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
+	const auto Layout = Asset.CompilationLayout();
+	return Layout && Class && Class->UsesLayout(*Layout);
+}
+
+static bool EnsureParent(const UClass* Type, FString& Error)
+{
+	auto* BP = UClingScriptBlueprintFactory::InlineParent(Type);
+	if (!BP || Linked(*BP)) return true;
+	if (FClingScriptDocument::RestoreAccepted(*BP, Error)) return true;
+	// An empty, freshly created middle class has no receipt yet. It can
+	// contribute a real C++ base without executing any draft or user code.
+	FClingScriptDocument Empty;
+	FString Detail;
+	if (!BP->bHasMethodDraft && BP->MethodDocument == FClingScriptDocument::EmptyClass(*BP) &&
+		FClingScriptDocument::Parse(*BP, BP->MethodDocument, Empty, Detail) && Empty.Members.IsEmpty())
+		return FClingScriptDocument::Compile(*BP, Error);
+	if (Error.IsEmpty()) Error = TEXT("Compile the Script Blueprint parent first: ") + BP->GetPathName();
+	return false;
+}
+
+// Only traverse the already loaded, previously compiled script descendants.
+// RestoreAccepted reads their accepted documents and never publishes a draft.
+static void RefreshChildren(UClingScriptBlueprint& Asset)
+{
+	if (!Asset.GeneratedClass) return;
+	TArray<UClass*> Classes;
+	GetDerivedClasses(Asset.GeneratedClass, Classes, false);
+	TArray<TStrongObjectPtr<UClingScriptBlueprint>> Children;
+	for (const auto* Child : Classes)
 	{
-		if (Parent->HasCompiledMethod()) return;
+		auto* BP = UClingScriptBlueprintFactory::InlineParent(Child);
+		if (BP && BP->HasCompiledMethod() && !BP->bBeingCompiled && !Linked(*BP)) Children.Emplace(BP);
+	}
+	for (const auto& Child : Children)
+	{
 		FString Detail;
-		if (FClingScriptDocument::RestoreAccepted(*Parent, Detail)) return;
-		if (!Detail.IsEmpty()) UE_LOG(LogTemp, Warning, TEXT("Script Blueprint parent %s: %s"), *Parent->GetPathName(), *Detail);
+		if (!FClingScriptDocument::RestoreAccepted(*Child, Detail))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("Script Blueprint %s requires recompilation after a parent change. %s"),
+				*Child->GetPathName(), *Detail);
+		}
+		else RefreshChildren(*Child);
 	}
 }
 
@@ -534,14 +574,20 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 {
 	check(IsInGameThread());
 	Error.Reset();
-	if (Asset.HasCompiledMethod()) return true;
+	if (ClingScriptDocument::Linked(Asset)) return true;
+	static TSet<const UClingScriptBlueprint*> Restoring;
+	if (Restoring.Contains(&Asset)) return false;
+	Restoring.Add(&Asset);
+	ON_SCOPE_EXIT { Restoring.Remove(&Asset); };
 	if (!Asset.bNativeMethod || !Asset.GeneratedClass || Asset.Status == BS_Error ||
 		FParse::Param(FCommandLine::Get(), TEXT("NoClingMethodRestore"))) return false;
 	const FString Path = ClingScriptDocument::Receipt(Asset);
 	FString Accepted;
-	if (Path.IsEmpty() || !FFileHelper::LoadFileToString(Accepted, *Path) || Accepted != Asset.GetPathName()) return false;
-	// Never call Compile here: there can be an unfinished draft on disk. Do
-	// not touch K2 graphs, variables, defaults, undo state or package dirtiness.
+	if (!Asset.HasCompiledMethod() && (Path.IsEmpty() ||
+		!FFileHelper::LoadFileToString(Accepted, *Path) || Accepted != Asset.GetPathName())) return false;
+	if (!ClingScriptDocument::EnsureParent(Asset.ParentClass, Error)) return false;
+	// Restore only accepted text. Re-link Kismet without saving if the
+	// constructor has not been installed in this process yet.
 	FClingScriptDocument Doc;
 	if (!Parse(Asset, Asset.MethodDocument, Doc, Error)) return false;
 	FClingMethodProgram Program;
@@ -550,12 +596,18 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 	FClingMethodBinding Candidate;
 	if (!Asset.PrepareMethods(Program, Candidate, Error)) return false;
 	Candidate.Revision = Asset.MethodRevision;
+	TGuardValue<TSharedPtr<const FClingScriptClassLayout>> Stage(Asset.PendingLayout, Candidate.Layout);
+	const auto* Generated = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
+	if (Candidate.Layout && (!Generated || !Generated->UsesLayout(*Candidate.Layout)))
+	{
+		FKismetEditorUtilities::CompileBlueprint(&Asset, EBlueprintCompileOptions::SkipSave);
+	}
 	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
 	ClingScriptDocument::ExportInterface(Doc, Asset);
 	UE_LOG(LogTemp, Display, TEXT("Restored Script Blueprint methods for %s"), *Asset.GetPathName());
 	// Bind this class before walking its imports. A -> B -> A therefore
 	// terminates at the already published A. Never compile an imported draft.
-	ClingScriptDocument::RestoreParent(Asset);
+
 	for (const auto& Pair : Doc.Imports)
 	{
 		TStrongObjectPtr<UClingScriptBlueprint> Peer(FindObject<UClingScriptBlueprint>(nullptr, *Pair.Value));
@@ -662,8 +714,8 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 	// Rebind against the proposed public API before touching the live Blueprint.
 	// Extract bodies from the original text so a change in base name length
 	// cannot shift any source ranges. Unpublished drafts stay unpublished.
-	const bool bRebind = bInline && !Asset.MethodDocument.IsEmpty() &&
-		(UClingScriptBlueprintFactory::InlineParent(Previous) || UClingScriptBlueprintFactory::InlineParent(Parent));
+	if (bInline && !ClingScriptDocument::EnsureParent(Parent, Error)) return false;
+	const bool bRebind = bInline && !Asset.MethodDocument.IsEmpty();
 	FClingMethodBinding Candidate;
 	if (bRebind)
 	{
@@ -698,6 +750,8 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 		if (Asset.bHasMethodDraft) Asset.MethodDraft = Draft.Text;
 	}
 	else Asset.NativeScriptHeader = Header;
+	TGuardValue<TSharedPtr<const FClingScriptClassLayout>> Stage(Asset.PendingLayout, Candidate.Layout);
+	FClingScriptInstanceState Preserve(bRebind ? Asset.GeneratedClass.Get() : nullptr);
 	UBlueprintEditorLibrary::ReparentBlueprint(&Asset, Parent);
 	// UE builds two parallel class hierarchies. A derived SKEL class extends
 	// the parent's SKEL class when it exists, not its runtime generated class.
@@ -707,6 +761,7 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 		Asset.SkeletonGeneratedClass->GetSuperClass() != (ParentSkeleton ? ParentSkeleton : Parent) ||
 		(bRebind && !Asset.PublishMethods(MoveTemp(Candidate), Error)))
 	{
+		Asset.PendingLayout.Reset();
 		Asset.MethodDocument = OldDocument;
 		Asset.MethodDraft = OldDraft;
 		Asset.NativeScriptHeader = OldHeader;
@@ -720,7 +775,7 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 		Asset.MethodRevision = NewRevision;
 		Asset.PublishedScriptAPI = FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Accepted, Asset));
 		FClingScriptCatalog::Invalidate();
-		ClingScriptDocument::RestoreParent(Asset);
+		ClingScriptDocument::RefreshChildren(Asset);
 	}
 	if (bInline && !OldDocument.IsEmpty() && Asset.HasCompiledMethod())
 	{
@@ -747,11 +802,6 @@ bool FClingScriptDocument::PreviewWorker(const UClingScriptBlueprint& Asset, FCl
 	FClingMethodProgram Program;
 	TArray<FClingMethodSignature> Functions;
 	if (!ClingScriptDocument::MakeProgram(*this, Asset, Program, Functions, Error, nullptr, false)) return false;
-	if (Program.Methods.IsEmpty())
-	{
-		Error = TEXT("This asset has only data. No C++ is sent to the Worker.");
-		return false;
-	}
 	return Asset.GenerateMethodSource(Program, Out, Error);
 }
 
@@ -763,7 +813,8 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	Trace.Step(Build && Build->HasStarted() ? TEXT("Revalidate inputs") : TEXT("Parse and validate"));
 	if (!Asset.CanCompileMethods(Error)) return false;
 	FClingScriptDocument Doc;
-	if (!Asset.bNativeMethod || !Parse(Asset, Read(Asset), Doc, Error)) return false;
+	if (!Asset.bNativeMethod || !Parse(Asset, Read(Asset), Doc, Error) ||
+		!ClingScriptDocument::EnsureParent(Asset.ParentClass, Error)) return false;
 
 	FClingMethodProgram Program;
 	TArray<FClingMethodSignature> Functions;
@@ -775,7 +826,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error, &bChangesGraphs)) return false;
 
 	// No graph, GUID, CDO or entry changes if C++ compilation/linking fails.
-	if (Build && !Build->HasStarted() && !Program.Methods.IsEmpty())
+	if (Build && !Build->HasStarted())
 	{
 		Trace.Step(TEXT("Generate Worker source"));
 		FClingMethodSource Source;
@@ -787,6 +838,9 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	if (!Asset.PrepareMethods(Program, Candidate, Error, &Trace, Build && Build->HasStarted() ? Build : nullptr)) return false;
 	Trace.Step(TEXT("Apply class and fields"));
 
+	const auto* ExistingClass = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
+	const bool bLayoutChange = Candidate.Layout && (!ExistingClass || !ExistingClass->UsesLayout(*Candidate.Layout));
+	TGuardValue<TSharedPtr<const FClingScriptClassLayout>> Stage(Asset.PendingLayout, Candidate.Layout);
 	const bool bWasAbstract = Asset.bGenerateAbstractClass;
 	const bool bWasBlueprintable = Asset.bScriptBlueprintable;
 	const FName OldPlacement = Asset.ScriptPlacement;
@@ -807,7 +861,9 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	const bool bChangesClass = bWasAbstract != Doc.bAbstract || bWasBlueprintable != Doc.bBlueprintable ||
 		OldPlacement != Doc.Placement || !OldDisplayName.Equals(Doc.DisplayName, ESearchCase::CaseSensitive) ||
 		!OldToolTip.Equals(Doc.ToolTip, ESearchCase::CaseSensitive);
-	FScopedTransaction Edit(ClingScriptDocument::EditContext(bChangesClass || bChangesGraphs || ExistingCount != Program.Fields.Num()),
+	const bool bStructural = bLayoutChange || bChangesClass || bChangesGraphs || ExistingCount != Program.Fields.Num();
+	FClingScriptInstanceState Preserve(bStructural ? ExistingClass : nullptr);
+	FScopedTransaction Edit(ClingScriptDocument::EditContext(bStructural),
 		INVTEXT("Compile Script Blueprint"), &Asset, Asset.bHasMethodDraft);
 	TArray<FName> Added;
 	ClingScriptMethodEditor::FGraphEdits GraphEdits;
@@ -818,6 +874,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	{
 		if (!bPublished)
 		{
+			Asset.PendingLayout.Reset();
 			if (bChangesClass)
 			{
 				Asset.bGenerateAbstractClass = bWasAbstract;
@@ -828,7 +885,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 			}
 			GraphEdits.Restore(Asset);
 			if (!Added.IsEmpty()) FBlueprintEditorUtils::BulkRemoveMemberVariables(&Asset, Added);
-			if (bChangesClass || GraphEdits.Changed() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
+			if (bLayoutChange || bChangesClass || GraphEdits.Changed() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
 			for (const auto& Pair : Previous)
 				Pair.Value.Write(Asset, Pair.Key, Doc.Find(Pair.Key.ToString())->Type);
 			Edit.Cancel();
@@ -855,9 +912,19 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	}
 	Trace.Step(TEXT("K2 graphs"));
 	if (!ClingScriptMethodEditor::EnsureGraphs(Asset, Functions, GraphEdits, Error)) return false;
+	if (bLayoutChange)
+	{
+		auto* Generated = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
+		if (!Generated || !Generated->UsesLayout(*Candidate.Layout))
+		{
+			// Plain fields change the native size even when K2 sees no edit.
+			FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+			FKismetEditorUtilities::CompileBlueprint(&Asset, EBlueprintCompileOptions::SkipSave);
+		}
+	}
 	for (const FMember& Member : Doc.Members)
 	{
-		if (Member.bMethod || !FClingScriptDefault::HasLiteral(Member.Type)) continue;
+		if (Member.bMethod || Member.bCppField || !FClingScriptDefault::HasLiteral(Member.Type)) continue;
 		const FName Name(*Member.Name);
 		FClingScriptDefault Initial, Old;
 		if ((Member.bHasInitializer && !Initial.Parse(Member.Type, Doc.Content(Member))) || !Old.Read(Asset, Name, Member.Type))
@@ -900,7 +967,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	}
 	ClingScriptDocument::ExportInterface(Doc, Asset);
 	ClingScriptDocument::Remember(Asset);
-	ClingScriptDocument::RestoreParent(Asset);
+	if (bLayoutChange) ClingScriptDocument::RefreshChildren(Asset);
 	FClingScriptCatalog::Invalidate();
 	Trace.Finish();
 	return true;
