@@ -198,6 +198,26 @@ def select_textual_modules(target, entries, includes):
         # textually, possibly connecting two remaining modules.
 
 
+def windows_preamble(project, source=MSVC_WINDOWS):
+    """Use the project's stable spelling only for byte-identical compatibility headers."""
+    installed = project / "Plugins/UECling/Tools/ScriptCompiler/Preambles" / source.name
+    if installed == source or not installed.is_file():
+        return source
+    installed = installed.resolve(strict=True)
+    if installed == source:
+        return source
+    data = source.read_bytes()
+    if installed.read_bytes() != data:
+        return source
+    # Quoted includes search the preamble's own directory before -I paths.
+    # Do not redirect even identical bytes if the local lookup can diverge.
+    for spelling in re.findall(rb'^\s*#\s*include\s*"([^"]+)"', data, re.M):
+        name = spelling.decode("utf-8")
+        if any((path.parent / name).exists() for path in (source, installed)):
+            return source
+    return installed
+
+
 def render_map(entries, deps, *, header_sizes):
     lines = []
     for name, headers in entries.items():
@@ -213,7 +233,7 @@ def render_map(entries, deps, *, header_sizes):
 
 
 def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None,
-             automatic=False, header_sizes=True):
+             automatic=False, header_sizes=True, preamble=MSVC_WINDOWS):
     """Use Clang -H -fshow-skipped-includes from a textual compile, without PCH."""
     selected = {}
     roots = {}
@@ -277,7 +297,7 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
         # very same declarations instead of parsing them again as text.
         original = public / "Microsoft/MinimalWindowsApi.h"
         redirect = public / "Windows/MinimalWindowsApi.h"
-        ordered = [MSVC_WINDOWS, original]
+        ordered = [preamble, original]
         if redirect.is_file():
             ordered.append(redirect)
         first = {path: {"<Win64 Core>"} for path in ordered}

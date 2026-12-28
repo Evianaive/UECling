@@ -12,7 +12,7 @@ from pathlib import Path
 
 import DiscoveryProof
 from EditorTargetPaths import localize, read_manifest
-from GenerateHeaderModules import (MSVC_WINDOWS, generate, import_library_path, parse_includes,
+from GenerateHeaderModules import (MSVC_WINDOWS, windows_preamble, generate, import_library_path, parse_includes,
                                    public_dependencies, textual_reason, trace_includes, uses_win32_imports)
 
 
@@ -832,8 +832,9 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
     if managed:
         tools.extend((build.scan_executable, Path(__file__).with_name("ScanService.py").resolve()))
     win32_imports = uses_win32_imports(index.target, build)
+    preamble = windows_preamble(build.directory) if win32_imports else MSVC_WINDOWS
     if win32_imports:
-        tools.append(MSVC_WINDOWS)
+        tools.append(preamble)
         windows_header = Path(index.modules["Core"]["Directory"]) / "Public/Microsoft/MinimalWindowsApi.h"
     inputs = [*build.global_inputs, *tools, build.path(config["ubt"]), build.path(config["uht"])]
     generated_root = getattr(build, "script_header_root", None)
@@ -858,7 +859,7 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         # Generated compatibility wrappers are selected by absolute path.
         # Track their sibling names without appending a new -I search path.
         if win32_imports:
-            roots.append(MSVC_WINDOWS.parent)
+            roots.append(preamble.parent)
         key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
                    args=args, directory=str(build.directory),
                    inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
@@ -903,7 +904,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             if win32_imports and windows_header in dependencies and "Core" not in modules:
                 modules.insert(0, "Core")
             mapping, owners = generate(index.target, modules, [trace], transitive=True,
-                                       win32_imports=win32_imports, automatic=True, header_sizes=header_sizes)
+                                       win32_imports=win32_imports, automatic=True, header_sizes=header_sizes,
+                                       preamble=preamble)
             # Extra reflection and compatibility headers may not occur in the
             # sampled trace. Recreate the map if any of its header inputs change.
             dependencies.update(Path(path) for entries in owners["entries"].values() for path in entries)
@@ -986,7 +988,7 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
             build.generated_map_declarations[str(result["map"])] = owners["declarations_sha256"]
             if win32_imports and "Core" in owners["entries"]:
-                build.module_header_roots[build.path(result["map"])] = (MSVC_WINDOWS.parent,)
+                build.module_header_roots[build.path(result["map"])] = (preamble.parent,)
             if generated_root:
                 module_map = build.path(result["map"])
                 # A shared map is eligible only if every probe agrees.

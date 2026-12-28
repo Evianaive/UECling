@@ -52,6 +52,30 @@ class Win64ApiTests(unittest.TestCase):
                                                   PublicIncludePaths=[str(public)], PublicDependencyModules=[],
                                                   PublicDefinitions=[])))
 
+    def test_compatible_external_driver_uses_installed_preamble_without_shadowing(self):
+        from GenerateHeaderModules import windows_preamble
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            private = root / "checkout" / MSVC_WINDOWS.name
+            private.parent.mkdir()
+            private.write_bytes(MSVC_WINDOWS.read_bytes())
+            installed = root / "Plugins/UECling/Tools/ScriptCompiler/Preambles" / private.name
+            self.assertEqual(windows_preamble(root, private), private)
+            installed.parent.mkdir(parents=True)
+            installed.write_bytes(private.read_bytes())
+            self.assertEqual(windows_preamble(root, private), installed)
+            mapping, _ = generate(self.target, ["Core"], [self.trace], win32_imports=True, preamble=installed)
+            self.assertIn(installed.as_posix(), mapping)
+            self.assertNotIn(private.as_posix(), mapping)
+            installed.write_bytes(private.read_bytes() + b"// changed\n")
+            self.assertEqual(windows_preamble(root, private), private)
+            installed.write_bytes(private.read_bytes())
+            for path in (installed, private):
+                shadow = path.parent / "CoreTypes.h"
+                shadow.touch()
+                self.assertEqual(windows_preamble(root, private), private)
+                shadow.unlink()
+
     def test_core_library_content_selects_the_abi(self):
         build = SimpleNamespace(binary_paths=set(), file_hash=digest)
         original = self.lib.stat()
