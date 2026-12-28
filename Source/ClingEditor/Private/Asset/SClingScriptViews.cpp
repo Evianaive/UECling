@@ -1,4 +1,5 @@
 #include "Asset/SClingScriptViews.h"
+#include "Asset/ClingScriptMCP.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/SClingMethodForm.h"
 #include "Asset/ClingScriptMethodEditor.h"
@@ -44,9 +45,38 @@
 
 #define LOCTEXT_NAMESPACE "ClingScriptViews"
 
+namespace
+{
+TArray<TWeakPtr<SClingScriptViews>> OpenScriptViews;
+}
+
+bool SClingScriptViews::CanApplyExternalEdit(const UClingScriptBlueprint& BP)
+{
+	for (const auto& Weak : OpenScriptViews)
+	{
+		if (const auto View = Weak.Pin(); View && View->Asset.Get() == &BP &&
+			(View->HasOpenMemberForm() || View->PendingCompile || !View->CanEdit())) return false;
+	}
+	return true;
+}
+
+void SClingScriptViews::NotifyExternalEdit(const UClingScriptBlueprint& BP, bool bCompiled, const FString& Error)
+{
+	const auto Snapshot = OpenScriptViews;
+	for (const auto& Weak : Snapshot)
+	{
+		if (const auto View = Weak.Pin(); View && View->Asset.Get() == &BP)
+		{
+			View->OpenDocument();
+			if (bCompiled) View->ShowCompileResult(Error.IsEmpty(), Error);
+		}
+	}
+}
+
 void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAsset)
 {
 	Asset = InAsset;
+	OpenScriptViews.Add(SharedThis(this));
 	FString RestoreError;
 	if (InAsset && CanEdit()) FClingScriptDocument::RestoreAccepted(*InAsset, RestoreError);
 	RefreshCompilerHint();
@@ -258,6 +288,7 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 
 SClingScriptViews::~SClingScriptViews()
 {
+	OpenScriptViews.RemoveAll([](const auto& View) { return !View.IsValid(); });
 	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
 	if (GEditor) GEditor->UnregisterForUndo(this);
 }
@@ -339,7 +370,9 @@ void SClingScriptViews::OpenDocument()
 	SetStatus(Asset->bHasMethodDraft ? LOCTEXT("Restored", "Draft restored. Compile to apply changes.")
 		: Asset->HasCompiledMethod() ? LOCTEXT("Live", "Compiled in this Editor session.")
 		: LOCTEXT("Session", "Compile once in this Editor session to run the methods."));
-	if (!ReadDraft() || View == EView::Text) ShowText();
+	const bool bParsed = ReadDraft();
+	if (bParsed) Doc.RefreshEditorImports();
+	if (!bParsed || View == EView::Text) ShowText();
 	else ShowMembers();
 }
 
@@ -1214,6 +1247,11 @@ bool SClingScriptViews::CompileDocument()
 bool SClingScriptViews::StartDocumentCompile(bool bInteractive)
 {
 	if (PendingCompile) return false;
+	if (Asset.IsValid() && ClingScriptMCP::IsCompiling(*Asset))
+	{
+		SetStatus(LOCTEXT("CompilingFromMCP", "MCP is compiling this script. Editing will discard its pending result."));
+		return false;
+	}
 	if (Level != ELevel::Source) SetLevel(ELevel::Source);
 	DismissSuggestions();
 	if (HasOpenMemberForm())

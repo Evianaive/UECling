@@ -212,6 +212,20 @@ static void ExportInterface(const FClingScriptDocument& Doc, const UClingScriptB
 	if (!Asset.HasAnyFlags(RF_Transient)) ExportHeader(Interface(Doc, Asset), Asset);
 }
 
+static bool ImportedInterface(const FString& Path, FClingMethodInterface& Out, FString& Error, bool bExportHeader)
+{
+	const auto* Peer = FindObject<UClingScriptBlueprint>(nullptr, *Path);
+	FClingScriptDocument Accepted;
+	if (!Peer || !Peer->ParentClass || !FClingScriptDocument::Parse(*Peer, Peer->MethodDocument, Accepted, Error))
+	{
+		Error = TEXT("Cannot import the accepted interface of ") + Path + TEXT(". ") + Error;
+		return false;
+	}
+	Out = Interface(Accepted, *Peer);
+	if (bExportHeader) ExportHeader(Out, *Peer);
+	return true;
+}
+
 static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBlueprint& Asset, FClingMethodProgram& Program,
 	TArray<FClingMethodSignature>& Functions, FString& Error, const UClass* NewParent = nullptr, bool bExportHeaders = true)
 {
@@ -272,15 +286,8 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 	}
 	for (const auto& Import : Doc.Imports)
 	{
-		const auto* Peer = FindObject<UClingScriptBlueprint>(nullptr, *Import.Value);
-		FClingScriptDocument Other;
-		if (!Peer || !Peer->ParentClass || !FClingScriptDocument::Parse(*Peer, Peer->MethodDocument, Other, Error))
-		{
-			Error = TEXT("Cannot import the accepted interface of ") + Import.Value + TEXT(". ") + Error;
-			return false;
-		}
-		if (bExportHeaders) ExportInterface(Other, *Peer);
-		FClingMethodInterface API = Interface(Other, *Peer);
+		FClingMethodInterface API;
+		if (!ImportedInterface(Import.Value, API, Error, bExportHeaders)) return false;
 		Restrict(API);
 		Program.Interfaces.Add(Import.Key, MoveTemp(API));
 	}
@@ -495,6 +502,18 @@ static void ApplyInheritedDefaults(UClass* Base, const FInheritedDefaults& Chang
 		}
 	}
 }
+}
+
+void FClingScriptDocument::RefreshEditorImports() const
+{
+	// A new workstation can have just the assets, or a previous editor's
+	// completion headers. Only refresh the peers already resolved by Parse.
+	for (const auto& Import : Imports)
+	{
+		FClingMethodInterface API;
+		FString Ignored;
+		ClingScriptDocument::ImportedInterface(Import.Value, API, Ignored, true);
+	}
 }
 
 FString FClingScriptDocument::EditorParent(const UClass* Parent)

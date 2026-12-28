@@ -5,6 +5,7 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptCatalog.h"
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/SClingScriptViews.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ClingScriptBlueprint.h"
 #include "GameFramework/Actor.h"
@@ -116,10 +117,21 @@ bool FClingScriptClassLookupTest::RunTest(const FString&)
 	TestFalse(TEXT("Never include the physical mirror"), FClingScriptDocument::Parse(*Other,
 		Source.Replace(*Header, *Mirror), Doc, Error));
 	TestTrue(TEXT("Physical include gives a usable correction"), Error.Contains(Header));
+	const FString ThirdParty = TEXT("#include \"Vendor/ScriptBlueprint/Native.h\"\n") + Source;
+	TestTrue(TEXT("A third-party native include remains ordinary C++"),
+		FClingScriptDocument::Parse(*Other, ThirdParty, Doc, Error) && Doc.Includes.Contains(TEXT("Vendor/ScriptBlueprint/Native.h")));
 	if (!Build(*Other, Source)) return false;
+	const FString DiskHeader = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Header;
+	if (!TestTrue(TEXT("Simulate an old project mirror"), FFileHelper::SaveStringToFile(
+		TEXT("struct ") + Type + TEXT(" {};\n"), *DiskHeader))) return false;
+	{
+		const FGuid BeforeOpen = Other->MethodRevision;
+		const auto View = SNew(SClingScriptViews, Other.Get());
+		TestTrue(TEXT("Opening the caller does not publish new code"), View->IsEnabled() && BeforeOpen == Other->MethodRevision);
+	}
 	FString Interface;
 	TestTrue(TEXT("Completion mirror agrees with the public class tag"),
-		FFileHelper::LoadFileToString(Interface, *(FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Header)) &&
+		FFileHelper::LoadFileToString(Interface, *DiskHeader) &&
 		Interface.Contains(TEXT("class ") + Type + TEXT(" {")) && Interface.Contains(TEXT("static UClass* StaticClass();")));
 	TStrongObjectPtr<UObject> Caller(NewObject<UObject>(GetTransientPackage(), Other->GeneratedClass));
 	TestEqual(TEXT("No parameter or instance needed to resolve a peer"), FromEvent(Caller.Get(), TEXT("PeerClass")), Base->GeneratedClass.Get());

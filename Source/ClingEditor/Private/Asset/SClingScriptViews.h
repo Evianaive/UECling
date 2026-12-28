@@ -37,6 +37,8 @@ public:
 	virtual FReply OnKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
 	bool CompileDocument();
+	static bool CanApplyExternalEdit(const UClingScriptBlueprint& BP);
+	static void NotifyExternalEdit(const UClingScriptBlueprint& BP, bool bCompiled = false, const FString& Error = {});
 	bool HasOpenMemberForm() const { return MethodForm.IsValid() || Adding != 0; }
 
 private:
@@ -54,6 +56,7 @@ private:
 	friend class FClingScriptInputTest;
 	friend class FClingScriptCodeViewsTest;
 	friend class FClingScriptAssetReferenceTest;
+	friend class FClingScriptMCPTest;
 	TMap<FName, FClingScriptAssetReference> FormAssets;
 	bool CanInsertAsset() const;
 	bool CanChangeAsset() const;

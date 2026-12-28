@@ -169,15 +169,22 @@ struct FReader : FClingMethodDeclarationReader
 			++At;
 			// The mirror is never a C++ dependency. A physical include bypasses
 			// asset identity, accepted declarations and the call-frame checks.
-			FString Logical = Include;
-			Logical.ReplaceInline(TEXT("\\"), TEXT("/"));
-			const int32 Mirror = Logical.Find(TEXT("ScriptBlueprint/"), ESearchCase::IgnoreCase);
-			if (Mirror >= 0 && (Mirror == 0 || Logical[Mirror - 1] == '/') &&
-				!Include.StartsWith(TEXT("ScriptBlueprint/"), ESearchCase::CaseSensitive))
-				return Fail(TEXT("Use the Script Blueprint asset import, not an editor mirror: ScriptBlueprint/") + Logical.Mid(Mirror + 16));
-			if (Include.StartsWith(TEXT("ScriptBlueprint/"), ESearchCase::CaseSensitive))
+			const FString ScriptRoot(TEXT("ScriptBlueprint/"));
+			const bool bScriptImport = Include.StartsWith(ScriptRoot, ESearchCase::CaseSensitive);
+			if (!bScriptImport)
 			{
-				FString Package = Include.Mid(15);
+				const FString Logical = Include.Replace(TEXT("\\"), TEXT("/"));
+				const int32 Mirror = Logical.Find(ScriptRoot, ESearchCase::IgnoreCase, ESearchDir::FromEnd);
+				if (Mirror >= 0 && (Mirror == 0 || Logical[Mirror - 1] == '/'))
+				{
+					const FString Tail = Logical.Mid(Mirror + ScriptRoot.Len());
+					if (!Mirror || Logical.Left(Mirror).EndsWith(TEXT("EditorDocuments/")) || Tail.StartsWith(TEXT("Game/")))
+						return Fail(TEXT("Use the Script Blueprint asset import, not an editor mirror: ") + ScriptRoot + Tail);
+				}
+			}
+			if (bScriptImport)
+			{
+				FString Package = Include.Mid(ScriptRoot.Len() - 1);
 				if (!Package.RemoveFromEnd(TEXT(".h"), ESearchCase::CaseSensitive) || !FPackageName::IsValidLongPackageName(Package))
 					return Fail(TEXT("Use a Script Blueprint include such as \"ScriptBlueprint/Game/Combat/BP_Weapon.h\"."));
 				const FString Base = FPackageName::GetShortName(Package);

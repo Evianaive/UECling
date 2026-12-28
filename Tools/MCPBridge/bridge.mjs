@@ -4,7 +4,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const root = findWorkspaceRoot(dirname(fileURLToPath(import.meta.url)));
+// Live tools are project-scoped and work in an ordinary installed plugin.
+// With no arguments, preserve the original read-only research diagnostics.
+const options = process.argv.slice(2);
+const live = options[0] === '--project' && options[1] &&
+  (options.length === 2 || (options.length === 3 && options[2] === '--write'));
+if (options.length && !live) throw new Error('Usage: node bridge.mjs [--project <absolute .uproject> [--write]]');
+const root = live ? '' : findWorkspaceRoot(dirname(fileURLToPath(import.meta.url)));
 const projectsRoot = join(root, 'projects');
 const runsRoot = join(root, 'runs');
 const artifactsRoot = join(root, 'artifacts');
@@ -366,7 +372,8 @@ function getBuild({ project_id, run_id, build_id }) {
 const idField = { type: 'string', pattern: idPattern.source };
 const projectFields = { project_id: idField };
 const runFields = { ...projectFields, run_id: idField };
-const tools = [
+const tools = live ? (await import('./script-blueprints.mjs')).scriptBlueprintTools(
+  options[1], options[2] === '--write', DiagnosticError) : [
   ['list_projects', 'List registered UE test projects and current case metadata.', {}, [], listProjects],
   ['list_editor_instances', 'Observe Editor processes for the exact project, optionally filtering by instance ID.',
     { ...projectFields, instance_id: { type: 'string', pattern: instancePattern.source } }, ['project_id'], getEditors],
@@ -402,24 +409,28 @@ function toolResult(id, value, isError = false) {
   send({ id, result });
 }
 
-function callTool(id, params) {
+async function callTool(id, params) {
   const tool = tools.find(tool => tool.definition.name === params?.name);
   const args = params?.arguments ?? {};
   if (!tool) return rpcError(id, -32602, 'Unknown tool');
   const { properties, required } = tool.definition.inputSchema;
   if (!isObject(args) || required.some(key => !Object.hasOwn(args, key)) ||
     Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key) ||
-      typeof value !== 'string' || !new RegExp(properties[key].pattern).test(value))) {
+      typeof value !== properties[key].type ||
+      (typeof value === 'string' && (value.includes('\0') || value.length > (properties[key].maxLength ?? 4096) ||
+        (properties[key].pattern && !new RegExp(properties[key].pattern).test(value)))))) {
     return rpcError(id, -32602, 'Invalid tool arguments');
   }
   try {
-    toolResult(id, tool.handler(args));
+    const result = await tool.handler(args);
+    toolResult(id, result, live && Boolean(result.code));
   } catch (error) {
     if (error instanceof DiagnosticError) {
       toolResult(id, { code: error.code, message: error.message }, true);
     } else {
       console.error(error.message);
-      toolResult(id, { code: 'evidence_unavailable', message: 'Unable to read the requested local evidence' }, true);
+      toolResult(id, live ? { code: 'bridge_error', message: 'Unable to contact the selected Script Blueprint editor.' }
+        : { code: 'evidence_unavailable', message: 'Unable to read the requested local evidence' }, true);
     }
   }
 }
@@ -449,7 +460,8 @@ function onLine(line) {
     return send({
       id,
       result: { protocolVersion, capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'uecling-diagnostics', version: '0.1.0' } },
+        serverInfo: live ? { name: 'uecling-script-blueprints', version: '1.0.0' }
+          : { name: 'uecling-diagnostics', version: '0.1.0' } },
     });
   }
   if (!initialized) return rpcError(id, -32002, 'Server not initialized');

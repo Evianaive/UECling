@@ -425,6 +425,10 @@ TSubclassOf<AActor> WeaponClass() const
 
 这项功能覆盖 Win64 编辑器内的同步方法。未提供 RPC、潜伏节点、任意 UHT 宏、全局状态迁移、Cook 或 Shipping 运行支持。自动恢复仅覆盖打开资产和进入 PIE 时已加载的相关类，不承诺早期地图加载或任意运行时动态加载。编译在外部进程进行，已编译的 C++ 方法仍能影响 UE 进程。
 
+## 让 Agent 编辑脚本
+
+[Script Blueprint MCP 配置和工具说明](../MCPBridge/README.md) 给出了只读和写入配置。可指定已打开的 Editor 和资产包，让 Agent 读取当前草稿，编辑并编译后再显式保存。编译过程中如果本地用户继续输入，旧任务的结果会被丢弃。
+
 ## 复测
 
 在隔离工程使用匹配版本的 UECling 和 Worker。运行 `UnrealEditor-Cmd.exe <项目.uproject> -Unattended -NullRHI -NoSound -CoreLimit=4 -ClingScriptMethodTest -ClingViewTestUndo -ExecCmds="Automation RunTests UECling.ScriptBlueprint." -TestExit="Automation Test Queue Empty"`。集成测试必须传 `-ClingScriptMethodTest`。

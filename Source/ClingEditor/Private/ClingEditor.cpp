@@ -15,6 +15,7 @@
 
 #include "Asset/ClingNotebookAssetTypeActions.h"
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
+#include "Asset/ClingScriptMCP.h"
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingStructEditor.h"
@@ -593,6 +594,7 @@ void FClingEditorModule::StartupModule()
 	PropertyModule.RegisterCustomPropertyTypeLayout("ClingFunctionSignature", FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FClingFunctionSignatureCustomization::MakeInstance));
 
 	RegisterAssetActions();
+	ClingScriptMCP::Startup();
 	ClingScriptWorkspaceMenu::Startup();
 	ClingScriptClassBrowser::Startup();
 	ScriptClassesChanged = ClingFileScripts::OnPackageLifecycle().AddStatic(&OnScriptPackagePhase);
@@ -604,6 +606,7 @@ void FClingEditorModule::StartupModule()
 
 void FClingEditorModule::ShutdownModule()
 {
+	ClingScriptMCP::Shutdown();
 	ClingFileScripts::OnPackageLifecycle().Remove(ScriptClassesChanged);
 	ScriptClassesChanged.Reset();
 	FTSTicker::RemoveTicker(PendingSubsystemActivation);

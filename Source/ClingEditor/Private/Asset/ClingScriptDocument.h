@@ -65,6 +65,7 @@ struct FClingScriptDocument
 	static bool CanOverride(const UClass* Parent, FName Name);
 	static bool ParentInterface(const UClass* Parent, FClingMethodInterface& Out, FString& Error);
 	static FString EditorParent(const UClass* Parent);
+	void RefreshEditorImports() const;
 	static FString Read(const UClingScriptBlueprint& Asset);
 	static void SetDraft(UClingScriptBlueprint& Asset, const FString& Text);
 	static void DiscardDraft(UClingScriptBlueprint& Asset);

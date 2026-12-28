@@ -135,6 +135,10 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
 
+在同步脚本方法中，`StaticClass()` 返回声明类，`Super::StaticClass()` 返回直接父类，`Self->GetClass()` 返回实例类型。导入脚本资产后可直接用 `ABP_ScriptWeapon::StaticClass()` 获得它当前的生成类。`Saved` 下的镜像供代码提示使用，脚本源码只需要逻辑导入路径。
+
+可通过 [Script Blueprint MCP](Tools/MCPBridge/README.md) 让本地 Agent 查找脚本、读取源码、建立派生脚本、修改草稿、编译和保存。默认关闭，在 UE 控制台输入 `UECling.MCP read` 或 `UECling.MCP write` 开启，客户端按 `.uproject` 与实例 ID 选择目标。
+
 ## 可选的 UECppEditor
 
 UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingCodeEditor.cpp) 统一创建 C++ 编辑区。文件脚本沿用已发布的文件接口。双视图中的函数体和全文、旧版脚本类、结构体源码、Notebook 行内与详情、蓝图执行节点的头文件和代码都通过片段接口接入。左侧成员列表、属性表和编译按钮仍归 UECling 管理。
