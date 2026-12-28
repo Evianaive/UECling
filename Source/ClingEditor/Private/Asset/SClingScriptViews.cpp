@@ -456,9 +456,9 @@ namespace
 		if (Include.IsEmpty()) Include = TEXT("GameFramework/Actor.h");
 		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n#include \"UObject/SoftObjectPtr.h\"\n"), *Include) + ParentPrelude;
 		Prelude += TEXT("#undef UCLASS\n#define UCLASS(...)\n#undef GENERATED_BODY\n#define GENERATED_BODY(...) ");
-		if (ParentPrelude.IsEmpty()) Prelude += TEXT("UObject* Self;");
+		if (ParentPrelude.IsEmpty()) Prelude += TEXT("UObject* Self; using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
 		else Prelude += TEXT("using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
-		Prelude += TEXT(" template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR*) const;"
+		Prelude += TEXT(" static UClass* StaticClass(); template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR*) const;"
 			" template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR*) const;\n");
 		// Match the forward-declared receiver type in other scripts' headers.
 		if (Asset.ParentClass && ClingScriptMethodEditor::IsMemberName(Asset.GetName()))

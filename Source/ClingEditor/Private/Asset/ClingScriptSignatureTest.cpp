@@ -2101,7 +2101,7 @@ bool FClingScriptParentLoadTest::RunTest(const FString&)
 	TestTrue(TEXT("Hosted editor sees the updated base and Super outside the user's document"),
 		Before.Contains(Include) && Before.Contains(TEXT("using Super = UBP_Base;")) && !Child->MethodDocument.Contains(Include) &&
 		FFileHelper::LoadFileToString(Header, *(FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include)) &&
-		Header.Contains(TEXT("struct UBP_Base {")) && Header.Contains(TEXT("int32& Extra;")) && Header.Contains(TEXT("int32 Gain(")));
+		Header.Contains(TEXT("class UBP_Base {")) && Header.Contains(TEXT("static UClass* StaticClass();")) && Header.Contains(TEXT("int32& Extra;")) && Header.Contains(TEXT("int32 Gain(")));
 	UE_LOG(LogTemp, Display, TEXT("ClingScriptParentPersistence reload=%d root=%s result=20"), bReload, *Root);
 	return true;
 }

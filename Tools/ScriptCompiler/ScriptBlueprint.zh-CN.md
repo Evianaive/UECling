@@ -398,7 +398,19 @@ int32 Attack(ABP_ScriptWeapon* Weapon, int32 Bonus = 0)
 普通蓝图给 `Attack` 的 Weapon 引脚连接武器实例。第一次默认返回 `27`。武器的 `Power` 已变为 `21`，它再调用 `DamageFor(Player)` 也得到 `27`。当武器已经发布 `DamageFor`，可以直接将玩家最后一行换成 `return Weapon->DamageFor(this) + Bonus;`，让一次攻击经过玩家、武器再回到玩家。
 
 - 资产 `/Game/Combat/BP_ScriptWeapon` 对应 `ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h`，类型名为父类前缀加资产名。请使用可作为 C++ 标识符的资产名。同一编译单元中不能导入两个同名脚本类型。移动或重命名资产后，更新引用方的显式 include 并重新编译。
-- `Saved/UECling/EditorDocuments/ScriptBlueprint/` 下的镜像头供代码分析使用。Worker 根据引用资产的已接受声明构造接口。修改生成文件不会改变实际执行的代码。
+- `Saved/UECling/EditorDocuments/ScriptBlueprint/` 下的镜像头供代码分析使用。Worker 根据引用资产的已接受声明构造接口。修改生成文件不会改变实际执行的代码。自动 include 只写逻辑路径。继承声明已有父类上下文，不需要为这一行再加入头文件。
+- 在脚本同步方法中，`StaticClass()`、`UScript::StaticClass()`（Actor 用 `AScript`）返回声明该方法的生成类，`Super::StaticClass()` 返回它的直接父类，`Self->GetClass()` 返回实例实际类型。通过脚本类型名可以直接取另一个 SBP 当前的生成类，无需创建实例。例如在上面玩家的头部保留 `#include "ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h"`，在类内加入下面的方法。普通蓝图可以从它的返回引脚获得类引用。
+
+```cpp
+UFUNCTION(BlueprintPure)
+TSubclassOf<AActor> WeaponClass() const
+{
+    UClass* Weapon = ABP_ScriptWeapon::StaticClass();
+    return Weapon;
+}
+```
+
+类查询使用本次方法调用的上下文。离开方法后再执行的回调不应依赖该上下文。声明类的镜像没有原生 UObject 子类的对象布局，创建对象或生成 Actor 应使用受支持的原生基类与实际 `UClass*`。需要在后续调用中看到新版类时，请重新查询。
 - `Self` 为当前真实的 `UObject*`，只读方法中是 `const UObject*`。需要引擎父类方法时先包含对应头，再使用 `Cast<AActor>(Self)` 等原生写法。`this` 和脚本类型参数是此调用内的 C++ 视图，字段引用指向真实实例。传给另一个脚本时，接收方根据真实 UObject 重新核对接口。
 - 不要把视图或字段引用保存到全局、异步任务、计时器、委托或下一帧。跨帧引用应由 UE 属性、弱引用或实际对象的生命周期机制管理。不要把视图强转为 UObject。不能通过视图返回或存储另一个脚本类指针。
 - 普通蓝图可继承脚本并调用公开函数。脚本间的直接方法调用使用本机函数表，不经过蓝图事件派发。对普通蓝图覆写、事件和其他纯蓝图接口，请用 UE 自身的反射调用。跨脚本同步调用沿用引擎的 `bp.ScriptRecurseLimit`。同一方法体里的原生 C++ 代码仍由作者保证安全。

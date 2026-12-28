@@ -53,6 +53,8 @@ private:
 	};
 	TMap<FName, FEntry> Entries;
 	TArray<FName> DispatchNames;
+	// Keep class-only imports alive through GC, including cycles and one-step undo.
+	TMap<FString, TObjectPtr<class UClingScriptBlueprint>> ClassImports;
 
 public:
 	// Size and alignment from the actual C++ compiler for every transmitted type.
@@ -135,6 +137,7 @@ public:
 #endif
 
 #if WITH_EDITOR
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
 	// A Worker result must not replace code or property storage still borrowed by an active native call.
 	static bool CanCompileMethods(FString& Error);

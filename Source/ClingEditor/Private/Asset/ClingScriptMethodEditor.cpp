@@ -93,7 +93,7 @@ bool IsMemberName(const FString& Name)
 	}
 	return bIdentifier && Name.Len() < FKismetNameValidator::GetMaximumNameLength() &&
 		!ClingScriptSyntax::IsKeyword(Name) &&
-		!Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) &&
+		!Name.Equals(TEXT("Self"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("StaticClass"), ESearchCase::IgnoreCase) &&
 		!Name.Equals(TEXT("None"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("FClingMethodView"), ESearchCase::IgnoreCase) &&
 		!Name.Equals(TEXT("FClingReadView"), ESearchCase::IgnoreCase) && Name != TEXT("ClingTarget") &&
 		Name != TEXT("UEClingCalls") && !Name.StartsWith(TEXT("UEClingBody_")) && !LegacyFieldTypes().Contains(Name);

@@ -4,6 +4,16 @@
 #if WITH_EDITOR
 #include "UObject/AssetRegistryTagsContext.h"
 
+void UClingScriptBlueprint::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	auto* Script = CastChecked<UClingScriptBlueprint>(InThis);
+	for (auto* Active : {&Script->Binding, &Script->PreviousBinding})
+	{
+		for (auto& Import : Active->ClassImports) Collector.AddReferencedObject(Import.Value, Script);
+	}
+	Super::AddReferencedObjects(InThis, Collector);
+}
+
 void UClingScriptBlueprint::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
 {
 	Super::GetAssetRegistryTags(Context);

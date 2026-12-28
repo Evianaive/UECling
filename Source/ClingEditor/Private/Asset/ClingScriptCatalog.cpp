@@ -283,6 +283,11 @@ void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForc
 	Headers.Reset();
 	LegacyAssets.Reset();
 	LocalHeader = TEXT("ScriptBlueprint") + Asset.GetOutermost()->GetName() + TEXT(".h");
+	LocalAlias = Asset.ParentClass ? FString(Asset.ParentClass->GetPrefixCPP()) : FString(TEXT("U"));
+	LocalName = LocalAlias + Asset.GetName();
+	LocalAlias += TEXT("Script");
+	ScriptParent = UClingScriptBlueprintFactory::InlineParent(Asset.ParentClass) ?
+		FClingScriptDocument::BaseName(Asset.ParentClass) : FString();
 	// The parent class chain is already loaded. Read each declaration from its
 	// owner so a parent edit also refreshes grandchildren without opening peers.
 	for (auto* BP = UClingScriptBlueprintFactory::InlineParent(Asset.ParentClass); BP;
@@ -367,7 +372,7 @@ void FClingScriptCatalog::ReadLegacyAssets(const UClingScriptBlueprint& Asset)
 
 ClingTypedScriptAssets::FIncludeEdit FClingScriptCatalog::Includes(const FString& Old, const FString& Updated) const
 {
-	return ClingTypedScriptAssets::FindBlueprintIncludes(Headers, Old, Updated);
+	return ClingTypedScriptAssets::FindBlueprintIncludes(Headers, Old, Updated, ScriptParent);
 }
 
 // Read a plain project header only on the first built-in completion for that
@@ -627,6 +632,29 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 		if (Result->Hint.IsEmpty()) Result->Hint = Entry.Header;
 		Matches.Add(MoveTemp(Result));
 	};
+	// Don't offer hundreds of unqualified StaticClass entries. A qualified
+	// receiver can only acquire the selected script's logical import.
+	if (!LocalAlias.IsEmpty() && (bThis || Access.IsEmpty() || Access == TEXT("::")))
+	{
+		FClingScriptSymbol Class;
+		Class.Name = TEXT("StaticClass");
+		Class.Declaration = TEXT("static UClass* StaticClass()");
+		Class.Kind = EKind::Method;
+		Class.bStatic = true;
+		const bool bUnqualified = bThis || Access.IsEmpty();
+		Class.Owner = bUnqualified ? FString(TEXT("this")) : Target;
+		if (bUnqualified || bSuper || Target == LocalAlias || Target == LocalName)
+			Consider(Class, bUnqualified || bSuper);
+		else
+		{
+			for (auto It = Headers.CreateConstKeyIterator(Target); It; ++It)
+			{
+				if (!It.Key().Equals(Target, ESearchCase::CaseSensitive) || !It.Value().StartsWith(TEXT("ScriptBlueprint/"))) continue;
+				Class.Header = It.Value();
+				Consider(Class, false);
+			}
+		}
+	}
 	for (const auto& Field : Local.Members)
 	{
 		FClingScriptSymbol Entry;

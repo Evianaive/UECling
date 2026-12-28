@@ -11,6 +11,7 @@ struct FClingMethodSource
 	TArray<FString> Types, NativeTypes;
 	TMap<FString, int32> BodyOffsets;
 	TArray<FName> DispatchNames;
+	bool bClassLookup = false;
 };
 
 // The same declaration is consumed by the document editor, K2 graph builder,
@@ -91,7 +92,7 @@ struct CLINGRUNTIME_API FClingMethodInterface
 	// function implementations into a child. Own members use AssetPath.
 	TMap<FName, FString> InheritedOwners;
 	enum class EView : uint8 { Peer, ReadBase, WriteBase, EditorBase };
-	FString Header(bool bForEditor, EView View = EView::Peer) const;
+	FString Header(bool bForEditor, EView View = EView::Peer, bool bClassLookup = false) const;
 };
 
 #endif

@@ -167,6 +167,14 @@ struct FReader : FClingMethodDeclarationReader
 			if (Peek() != End) return Fail(TEXT("Unclosed include path."));
 			const FString Include = Source.Mid(IncludeStart, At - IncludeStart);
 			++At;
+			// The mirror is never a C++ dependency. A physical include bypasses
+			// asset identity, accepted declarations and the call-frame checks.
+			FString Logical = Include;
+			Logical.ReplaceInline(TEXT("\\"), TEXT("/"));
+			const int32 Mirror = Logical.Find(TEXT("ScriptBlueprint/"), ESearchCase::IgnoreCase);
+			if (Mirror >= 0 && (Mirror == 0 || Logical[Mirror - 1] == '/') &&
+				!Include.StartsWith(TEXT("ScriptBlueprint/"), ESearchCase::CaseSensitive))
+				return Fail(TEXT("Use the Script Blueprint asset import, not an editor mirror: ScriptBlueprint/") + Logical.Mid(Mirror + 16));
 			if (Include.StartsWith(TEXT("ScriptBlueprint/"), ESearchCase::CaseSensitive))
 			{
 				FString Package = Include.Mid(15);

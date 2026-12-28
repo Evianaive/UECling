@@ -52,7 +52,8 @@ FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FSt
 FIncludeEdit FindConsoleIncludes(const FString& Input);
 
 /** Script Blueprint sources see native public types and an editor-only set of declared script interfaces. */
-FIncludeEdit FindBlueprintIncludes(const TMultiMap<FString, FString>& Interfaces, const FString& Before, const FString& Now);
+FIncludeEdit FindBlueprintIncludes(const TMultiMap<FString, FString>& Interfaces, const FString& Before, const FString& Now,
+	const FString& ScriptParent = {});
 
 // Reuse the include lexer's comment, literal, macro and conditional handling for completion.
 bool TokensBeforeCaret(const FString& BeforeCaret, TArray<FString>& Tokens);

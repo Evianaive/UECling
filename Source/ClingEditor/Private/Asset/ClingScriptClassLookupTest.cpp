@@ -1,0 +1,158 @@
+// Copyright 2026 Evianaive
+// SPDX-License-Identifier: Apache-2.0
+
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
+#include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptCatalog.h"
+#include "Asset/ClingScriptDocument.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "ClingScriptBlueprint.h"
+#include "GameFramework/Actor.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/UnrealType.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptClassLookupTest, "UECling.ScriptBlueprint.ClassLookup",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FClingScriptClassLookupTest::RunTest(const FString&)
+{
+	if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		AddInfo(TEXT("Run unattended with -ClingScriptMethodTest."));
+		return true;
+	}
+	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(10);
+	const FString Root = TEXT("/Game/ClingClassLookup_") + Id;
+	auto Create = [&](UClass* Parent, const FString& Name) -> UClingScriptBlueprint*
+	{
+		const FString Path = Root / Name;
+		if (FindPackage(nullptr, *Path) || FPackageName::DoesPackageExist(Path)) return nullptr;
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Factory->ParentClass = Parent;
+		auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			CreatePackage(*Path), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
+		if (BP) FAssetRegistryModule::AssetCreated(BP);
+		return BP;
+	};
+	auto Build = [&](UClingScriptBlueprint& Asset, const FString& Source)
+	{
+		FString Error;
+		FClingScriptDocument::SetDraft(Asset, Source);
+		if (FClingScriptDocument::Compile(Asset, Error)) return true;
+		AddError(Asset.GetName() + TEXT(" ") + Error);
+		return false;
+	};
+	auto FromEvent = [&](UObject* Object, const TCHAR* Name) -> UClass*
+	{
+		auto* Function = Object->FindFunction(Name);
+		if (!Function) return nullptr;
+		auto* Return = CastField<FClassProperty>(Function->GetReturnProperty());
+		if (!Return) return nullptr;
+		FStructOnScope Params(Function);
+		Object->ProcessEvent(Function, Params.GetStructMemory());
+		return Cast<UClass>(Return->GetObjectPropertyValue_InContainer(Params.GetStructMemory()));
+	};
+	const FString Name = TEXT("BP_Declaring_") + Id;
+	const FString Type = TEXT("U") + Name;
+	const FString Header = TEXT("ScriptBlueprint") + Root + TEXT("/") + Name + TEXT(".h");
+	TStrongObjectPtr<UClingScriptBlueprint> Base(Create(UObject::StaticClass(), Name));
+	if (!Base) return false;
+	const FString BaseText = Base->MethodDocument.Replace(TEXT("UCLASS()"), TEXT("UCLASS(Blueprintable)"))
+		.Replace(TEXT("};"), TEXT(
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> DeclaredBy() const { return UScript::StaticClass(); }\n"
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> ActualType() const { return Self->GetClass(); }\n"
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> NativeBase() const { return Super::StaticClass(); }\n};"));
+	if (!Build(*Base, BaseText)) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Child(Create(Base->GeneratedClass, TEXT("BP_Child_") + Id));
+	TStrongObjectPtr<UClingScriptBlueprint> Other(Create(UObject::StaticClass(), TEXT("BP_Using_") + Id));
+	if (!Child || !Other) return false;
+	FClingScriptCatalog Catalog;
+	Catalog.Refresh(*Child, true);
+	TestFalse(TEXT("A base declaration does not add a second import"),
+		Catalog.Includes({}, Child->MethodDocument).Insert.Contains(Header));
+	const FString ChildText = Child->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> ChildType() const { return StaticClass(); }\n"
+		"UFUNCTION(BlueprintCallable)\nTSubclassOf<UObject> BaseType() { return Super::StaticClass(); }\n"
+		"UFUNCTION(BlueprintCallable)\nint32 Evaluate(int32 Value) { return (DeclaredBy() == Super::StaticClass() && "
+		"StaticClass() == Self->GetClass()) ? Value + 1 : -1; }\n};"));
+	if (!Build(*Child, ChildText)) return false;
+	{
+		TStrongObjectPtr<UObject> Instance(NewObject<UObject>(GetTransientPackage(), Child->GeneratedClass));
+		TestEqual(TEXT("Inherited function sees its declaring class"), FromEvent(Instance.Get(), TEXT("DeclaredBy")), Base->GeneratedClass.Get());
+		TestEqual(TEXT("Self still sees the concrete class"), FromEvent(Instance.Get(), TEXT("ActualType")), Child->GeneratedClass.Get());
+		TestEqual(TEXT("Native parent class"), FromEvent(Instance.Get(), TEXT("NativeBase")), UObject::StaticClass());
+		TestEqual(TEXT("Read-only child"), FromEvent(Instance.Get(), TEXT("ChildType")), Child->GeneratedClass.Get());
+		TestEqual(TEXT("Writable Super"), FromEvent(Instance.Get(), TEXT("BaseType")), Base->GeneratedClass.Get());
+		int32 Out = 0;
+		TestTrue(TEXT("Restore the caller after nested dispatch"), Child->InvokeMethod(Instance.Get(), 40, Out) && Out == 41);
+	}
+	Catalog.Refresh(*Other, true);
+	const FString Body = TEXT("UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> PeerClass() const { return ") + Type +
+		TEXT("::StaticClass(); }\n};");
+	const FString Before = Other->MethodDocument;
+	const FString After = Before.Replace(TEXT("};"), *Body);
+	const auto Edit = Catalog.Includes(Before, After);
+	if (!TestTrue(TEXT("Unique peer inserts only a logical include"), Edit.Insert.Contains(Header) &&
+		!Edit.Insert.Contains(TEXT("EditorDocuments")))) return false;
+	FClingScriptDocument Doc;
+	FString Error;
+	TMultiMap<FString, FString> Ambiguous;
+	Ambiguous.Add(Type, Header);
+	Ambiguous.Add(Type, TEXT("ScriptBlueprint/Game/Other/") + Name + TEXT(".h"));
+	const auto Collision = ClingTypedScriptAssets::FindBlueprintIncludes(Ambiguous, Before, After);
+	TestTrue(TEXT("Never guess a folder for two script classes with the same name"),
+		!Collision.Insert.Contains(TEXT("ScriptBlueprint/")) && Collision.Insert.Contains(TEXT("Templates/SubclassOf.h")) &&
+		Collision.Ambiguous == Type);
+	const FString Source = Edit.Insert + After;
+	if (!TestTrue(TEXT("Accepted logical import"), FClingScriptDocument::Parse(*Other, Source, Doc, Error))) return false;
+	const auto Choices = Catalog.Suggest(Type + TEXT("::Stat"), Source, Doc, false, {});
+	TestTrue(TEXT("Receiver-specific StaticClass completion"), Choices.ContainsByPredicate([&](const auto& Choice)
+		{ return Choice->Insert == TEXT("StaticClass()") && Choice->Symbol.Header == Header; }));
+	const FString Mirror = TEXT("Saved/UECling/EditorDocuments/") + Header;
+	TestFalse(TEXT("Never include the physical mirror"), FClingScriptDocument::Parse(*Other,
+		Source.Replace(*Header, *Mirror), Doc, Error));
+	TestTrue(TEXT("Physical include gives a usable correction"), Error.Contains(Header));
+	if (!Build(*Other, Source)) return false;
+	FString Interface;
+	TestTrue(TEXT("Completion mirror agrees with the public class tag"),
+		FFileHelper::LoadFileToString(Interface, *(FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Header)) &&
+		Interface.Contains(TEXT("class ") + Type + TEXT(" {")) && Interface.Contains(TEXT("static UClass* StaticClass();")));
+	TStrongObjectPtr<UObject> Caller(NewObject<UObject>(GetTransientPackage(), Other->GeneratedClass));
+	TestEqual(TEXT("No parameter or instance needed to resolve a peer"), FromEvent(Caller.Get(), TEXT("PeerClass")), Base->GeneratedClass.Get());
+	const FGuid CallerRevision = Other->MethodRevision;
+	// A class-only dependency must follow a real structural change without
+	// republishing the caller. It must also survive GC without a peer instance.
+	const FString Changed = BaseText.Replace(TEXT("};"), TEXT("UPROPERTY(EditAnywhere, BlueprintReadWrite)\nint32 Ammo = 17;\n};"));
+	if (!Build(*Base, Changed)) return false;
+	TWeakObjectPtr<UClingScriptBlueprint> Target(Base.Get());
+	Base->ClearFlags(RF_Standalone);
+	Base.Reset();
+	Child.Reset();
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	auto* Current = FromEvent(Caller.Get(), TEXT("PeerClass"));
+	TestTrue(TEXT("Current class after GC, no caller rebuild"), Target.IsValid() && Current &&
+		Current == Target->GeneratedClass && Current->FindPropertyByName(TEXT("Ammo")) && CallerRevision == Other->MethodRevision);
+	TestFalse(TEXT("StaticClass belongs to the generated interface"), FClingScriptDocument::Parse(*Other,
+		Source.Replace(TEXT("PeerClass()"), TEXT("StaticClass()")), Doc, Error));
+	UE_LOG(LogTemp, Display, TEXT("ClingClassLookup target=%s caller=%s unchanged=%d"), *GetPathNameSafe(Current),
+		*Other->GetPathName(), CallerRevision == Other->MethodRevision);
+	const FString ActorName = TEXT("BP_Pickup_") + Id;
+	TStrongObjectPtr<UClingScriptBlueprint> Actor(Create(AActor::StaticClass(), ActorName));
+	if (!Actor || !Build(*Actor, Actor->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> ActorType() const { return AScript::StaticClass(); }\n};")))) return false;
+	const FString ActorSource = TEXT("#include \"GameFramework/Actor.h\"\n#include \"ScriptBlueprint") + Root +
+		TEXT("/") + ActorName + TEXT(".h\"\n") + Before.Replace(TEXT("};"),
+		*(TEXT("UFUNCTION(BlueprintPure)\nTSubclassOf<AActor> WeaponClass() const { UClass* Weapon = A") +
+			ActorName + TEXT("::StaticClass(); return Weapon; }\n};")));
+	if (!Build(*Other, ActorSource)) return false;
+	TStrongObjectPtr<UObject> Fresh(NewObject<UObject>(GetTransientPackage(), Other->GeneratedClass));
+	TestEqual(TEXT("An Actor class can feed a real class pin without spawning it"),
+		FromEvent(Fresh.Get(), TEXT("WeaponClass")), Actor->GeneratedClass.Get());
+	UE_LOG(LogTemp, Display, TEXT("ClingClassLookup actor=%s caller=%s"), *GetPathNameSafe(Actor->GeneratedClass.Get()), *Other->GetPathName());
+	return true;
+}
+#endif

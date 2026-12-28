@@ -60,6 +60,7 @@ private:
 	ClingTypedScriptAssets::FScriptHeaderIndex FileHeaders;
 	FString Generation;
 	FString LocalHeader;
+	FString LocalName, LocalAlias, ScriptParent;
 	uint64 Revision = 0;
 
 	static FClingScriptCatalog ForConsole();

@@ -94,7 +94,7 @@ struct FReferences
 
 // Only consider unqualified type uses in ordinary C++ text. Leave macro
 // bodies, conditional code, declarations, comments and strings to the author.
-FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr)
+FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, const FString& ScriptParent = {})
 {
 	FReferences Result;
 	const int32 End = Text.Len();
@@ -189,7 +189,10 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr)
 				(Next < End && (IsIdent(Text[Next]) ||
 				FCString::Strchr(TEXT("*&<>{("), Text[Next]))) ||
 				Last == TEXT("public") || Last == TEXT("<");
-			if (bType && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Add(Word);
+			// The editor supplies the base header for the class declaration.
+			// Other uses still require a logical import, even in the same file.
+			const bool bImplicitBase = Last == TEXT("public") && Word == ScriptParent;
+			if (bType && !bImplicitBase && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Add(Word);
 		}
 		bTypeOperand = false;
 		Last = Word;
@@ -337,7 +340,7 @@ void FindPublicTypes(const FString& Prefix, TArray<TPair<FString, FString>>& Nam
 }
 
 static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource* Current, const FString& Before, const FString& Now,
-	const FScriptHeaderIndex* Index, const TMultiMap<FString, FString>* Interfaces = nullptr)
+	const FScriptHeaderIndex* Index, const TMultiMap<FString, FString>* Interfaces = nullptr, const FString& ScriptParent = {})
 {
 	FIncludeEdit Edit;
 	if (Before.Equals(Now, ESearchCase::CaseSensitive)) return Edit;
@@ -345,8 +348,8 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	if (Current && Current->IsInlineFragment()) return Edit;
 	const FIncludeBlock Block = ReadIncludes(Now);
 	if (!Block.bSafe) return Edit;
-	const FReferences After = References(Now);
-	const FReferences Old = References(Before);
+	const FReferences After = References(Now, nullptr, ScriptParent);
+	const FReferences Old = References(Before, nullptr, ScriptParent);
 	TSet<FString> Added = After.Types.Difference(Old.Types).Difference(After.Declared);
 	if (Added.IsEmpty()) return Edit;
 	const auto& Public = PublicTypes();
@@ -419,9 +422,10 @@ FIncludeEdit FindIncludes(const TArray<FSource>& Files, int32 Current, const FSt
 	return FindIncludesImpl(Files, &Files[Current], Before, Now, Index);
 }
 
-FIncludeEdit FindBlueprintIncludes(const TMultiMap<FString, FString>& Interfaces, const FString& Before, const FString& Now)
+FIncludeEdit FindBlueprintIncludes(const TMultiMap<FString, FString>& Interfaces, const FString& Before, const FString& Now,
+	const FString& ScriptParent)
 {
-	return FindIncludesImpl({}, nullptr, Before, Now, nullptr, &Interfaces);
+	return FindIncludesImpl({}, nullptr, Before, Now, nullptr, &Interfaces, ScriptParent);
 }
 
 FIncludeEdit FindConsoleIncludes(const FString& Input)
