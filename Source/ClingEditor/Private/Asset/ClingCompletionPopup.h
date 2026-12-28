@@ -115,15 +115,26 @@ inline FMargin Place(const FGeometry& Overlay, const SMultiLineEditableText& Inp
         return FMargin(Left, Bottom - H, BoxWidth, H);
     }
     const float Scale = Layout->GetScale();
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+    const int32 Index = Layout->GetLineViewIndexForTextLocation(Layout->GetLineViews(), Caret, true);
+#else
     const int32 Index = Layout->GetLineViewIndexForTextLocation(Caret, true);
+#endif
     if (Scale <= 0.f || !Layout->GetLineViews().IsValidIndex(Index)) return {};
     const auto& Line = Layout->GetLineViews()[Index];
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+    // 5.8 applies the scaled margin and scroll to each line view in place.
+    const double Y = Line.Offset.Y / Scale;
+    const double StartX = Line.Offset.X / Scale;
+#else
     const double Y = (Line.OffsetY + Layout->GetVerticalDisplayOffset()) / Scale;
+    const double StartX = Layout->GetMargin().Left - Layout->GetScaledScrollOffset().X / Scale;
+#endif
     const double Base = Y + Line.Size.Y / Scale;
     auto Column = [&](int32 Offset) -> double
     {
         return Offset > 0 ? FVector2D(Layout->GetLocationAt(FTextLocation(Caret.GetLineIndex(), Offset), true)).X / Scale
-            : Layout->GetMargin().Left - Layout->GetScaledScrollOffset().X / Scale;
+            : StartX;
     };
     const double X = Column(Caret.GetOffset());
     if (X < -1. || X > Size.X + 1. || Base <= 0. || Y >= Size.Y) return {};

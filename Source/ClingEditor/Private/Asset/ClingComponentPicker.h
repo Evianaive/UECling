@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Widgets/SCompoundWidget.h"
 
+class IDetailCustomization;
 class IDetailsView;
 class IPropertyHandle;
 class UClingScriptBlueprint;
@@ -14,6 +15,7 @@ public:
 	SLATE_BEGIN_ARGS(SClingComponentPicker) {}
 	SLATE_END_ARGS()
 
+	static TSharedRef<IDetailCustomization> MakeCustomization();
 	static void Install(const TSharedRef<IDetailsView>& View, UClass* ScriptParent);
 	void Construct(const FArguments&, TSharedRef<IPropertyHandle> InName);
 

@@ -16,6 +16,9 @@
 #include "EdGraphSchema_K2.h"
 #include "IDetailsView.h"
 #include "IDetailTreeNode.h"
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+#include "IPropertyRowGenerator.h"
+#endif
 #include "K2Node_ExecuteCppScript.h"
 #include "Layout/Children.h"
 #include "Misc/AutomationTest.h"
@@ -205,7 +208,16 @@ bool FClingSnippetCodeTest::RunTest(const FString&)
 	Slate.ForceRedrawWindow(Window);
 	Slate.ForceRedrawWindow(Window);
 	TArray<TSharedPtr<SClingCodeEditor>> Editors;
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+	// 5.8 doesn't expose the live detail tree. Build the same custom rows
+	// against the actual node, keeping their property handles alive.
+	auto Rows = FModuleManager::GetModuleChecked<FPropertyEditorModule>("PropertyEditor")
+		.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs{});
+	Rows->SetObjects({Node});
+	CollectProperties(Rows->GetRootTreeNodes(), Editors);
+#else
 	CollectProperties(Details->GetRootTreeNodes(), Editors);
+#endif
 	if (!TestEqual(TEXT("One include editor and one snippet editor"), Editors.Num(), 2)) return false;
 	if (Editors[0]->GetText().ToString() == Node->Snippet) Editors.Swap(0, 1);
 	for (const auto& Editor : Editors) TestEqual(TEXT("Node editor provider"), Hosted(Editor), Expected == TEXT("hosted"));

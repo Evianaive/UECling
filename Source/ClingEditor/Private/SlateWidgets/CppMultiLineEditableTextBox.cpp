@@ -17,7 +17,7 @@ BEGIN_SLATE_FUNCTION_BUILD_OPTIMIZATION
 
 #include "CoreMinimal.h"
 #include "Framework/Text/SlateTextLayout.h"
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
 #include "Framework/Text/SlateAsyncFontLoadingTypes.h"
 #endif
 #include "Styling/SlateTypes.h"
@@ -78,7 +78,7 @@ public:
     const FTextBlockStyle& GetLineNumberStyle() const { return LineNumberStyle; }
 
 protected:
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
     // The installed Slate DLL does not export the base virtual implementation.
     void HandleAllFontFacesFinishLoading() override
     {
@@ -201,7 +201,11 @@ int32 FLineNumberTextLayout::OnPaint(
         const FString LineNumberText = FString::FromInt(LineNumber);
         const FVector2D TextSize = FontMeasure->Measure(LineNumberText, LineNumberStyle.Font);
 
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+        float LineNumberY = LineView.Offset.Y;
+#else
         float LineNumberY = LineView.OffsetY;
+#endif
         // Vertical centering
         LineNumberY += (LineView.Size.Y - TextSize.Y) * 0.5f;
         

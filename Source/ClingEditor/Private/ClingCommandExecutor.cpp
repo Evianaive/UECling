@@ -274,7 +274,7 @@ FText FClingCommandExecutor::GetHintText() const
 		: LOCTEXT("ClingCommandHint", "C++  |  Tab to complete  |  .r to reset");
 }
 
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 8
 void FClingCommandExecutor::GetAutoCompleteSuggestions(const TCHAR* Input, TArray<FString>& Out)
 {
 #if ENGINE_MINOR_VERSION >= 5

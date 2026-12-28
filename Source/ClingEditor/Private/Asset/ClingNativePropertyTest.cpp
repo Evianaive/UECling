@@ -20,6 +20,9 @@
 #include "GameFramework/Actor.h"
 #include "IDetailsView.h"
 #include "IDetailTreeNode.h"
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+#include "IPropertyRowGenerator.h"
+#endif
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Misc/App.h"
 #include "Misc/AutomationTest.h"
@@ -115,16 +118,44 @@ TSharedPtr<IDetailTreeNode> FindNode(const TArray<TSharedRef<IDetailTreeNode>>& 
 	return nullptr;
 }
 
-TSharedPtr<SClingComponentPicker> Picker(FClingActorScriptEditor& Ed, FName Property = TEXT("HitZone"))
+struct FDefaultRows
 {
-	auto Inspector = Ed.GetDefaultEditor();
-	Ed.GetTabManager()->TryInvokeTab(FBlueprintEditorTabs::DefaultEditorID);
-	Inspector->Tick(Inspector->GetCachedGeometry(), FSlateApplication::Get().GetCurrentTime(), 0.f);
-	const auto View = Inspector->GetPropertyView();
-	const auto Node = FindNode(View->GetRootTreeNodes(), Property);
-	return Node ? StaticCastSharedPtr<SClingComponentPicker>(
-		FindWidget(Node->CreateNodeWidgets().ValueWidget, TEXT("SClingComponentPicker"))) : nullptr;
-}
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+	TSharedPtr<IPropertyRowGenerator> Generator;
+#endif
+	TArray<TSharedRef<IDetailTreeNode>> Roots;
+
+	explicit FDefaultRows(FClingActorScriptEditor& Ed)
+	{
+		auto Inspector = Ed.GetDefaultEditor();
+		Ed.GetTabManager()->TryInvokeTab(FBlueprintEditorTabs::DefaultEditorID);
+		Inspector->Tick(Inspector->GetCachedGeometry(), FSlateApplication::Get().GetCurrentTime(), 0.f);
+		const auto View = Inspector->GetPropertyView();
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+		// IDetailsView did not expose its root nodes until 5.9. Use the
+		// inspector's actual selection and the production row customization.
+		if (View->GetSelectedObjects().Num() != 1) return;
+		UObject* CDO = View->GetSelectedObjects()[0].Get();
+		auto* BP = CDO ? Cast<UClingScriptBlueprint>(CDO->GetClass()->ClassGeneratedBy) : nullptr;
+		if (!BP || !BP->ParentClass) return;
+		Generator = FModuleManager::GetModuleChecked<FPropertyEditorModule>("PropertyEditor")
+			.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs{});
+		Generator->RegisterInstancedCustomPropertyLayout(BP->ParentClass,
+			FOnGetDetailCustomizationInstance::CreateStatic(&SClingComponentPicker::MakeCustomization));
+		Generator->SetObjects({CDO});
+		Roots = Generator->GetRootTreeNodes();
+#else
+		Roots = View->GetRootTreeNodes();
+#endif
+	}
+
+	TSharedPtr<SClingComponentPicker> Picker(FName Property = TEXT("HitZone")) const
+	{
+		const auto Node = FindNode(Roots, Property);
+		return Node ? StaticCastSharedPtr<SClingComponentPicker>(
+			FindWidget(Node->CreateNodeWidgets().ValueWidget, TEXT("SClingComponentPicker"))) : nullptr;
+	}
+};
 
 TSharedPtr<SClingNativePropertyPanel> Panel(FAssetEditorToolkit& Ed)
 {
@@ -315,7 +346,8 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 		auto* Ed = static_cast<FClingActorScriptEditor*>(Instance);
 		if (!I) First = Ed;
 		if (bCreate) Ed->Compile();
-		auto Pick = Picker(*Ed);
+		const FDefaultRows Rows(*Ed);
+		auto Pick = Rows.Picker();
 		if (!TestTrue(TEXT("Native Asset Defaults picker contains both SCS variables"), Pick && Pick->Owner() == BP &&
 			Pick->Choices().Contains(TEXT("Decoy")) && Pick->Choices().Contains(Key))) return false;
 		if (bCreate)
@@ -417,7 +449,8 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 		{
 			Other->Select(0);
 			Other->Jump();
-			const auto Chosen = Picker(*Boss);
+			const FDefaultRows Rows(*Boss);
+			const auto Chosen = Rows.Picker();
 			auto OtherWindow = FSlateApplication::Get().FindWidgetWindow(Other.ToSharedRef());
 			TestTrue(TEXT("Inherited C++ and overridden asset defaults visible together"), Chosen && OtherWindow &&
 				ClingViewTest::Capture(OtherWindow->GetContent(), Screens, TEXT("fields-boss.png")));
@@ -654,11 +687,12 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 			const auto View = Panel(*Ed);
 			TestTrue(TEXT("Both editors show the new field"), View && View->Refresh() && View->Doc.Fields.Num() == (bSlot ? 4 : 3) &&
 				View->Doc.Fields[2].Value.Name == TEXT("Bonus") && !Ed->GetSourcePane().HasSourceEdits());
-			const auto Pick = Picker(*Ed);
+			const FDefaultRows Rows(*Ed);
+			const auto Pick = Rows.Picker();
 			const FName Key = I ? FName(TEXT("BossZone")) : FName(TEXT("ScoutZone"));
 			const auto Details = Ed->GetDefaultEditor()->GetPropertyView();
 			const bool bCorrectCDO = Details->GetSelectedObjects().Contains(BP->GeneratedClass->GetDefaultObject());
-			const bool bBonus = FindNode(Details->GetRootTreeNodes(), TEXT("Bonus")).IsValid();
+			const bool bBonus = FindNode(Rows.Roots, TEXT("Bonus")).IsValid();
 			AddInfo(FString::Printf(TEXT("PROPERTY_INSPECTOR asset=%s picker=%d current=%s selected_cdo=%d has_bonus=%d"),
 				*BP->GetName(), Pick.IsValid(), Pick ? *Pick->Current().ToString() : TEXT("-"), bCorrectCDO, bBonus));
 			TestTrue(TEXT("Defaults view rebound to new CDO"), bCorrectCDO && bBonus && Pick &&
@@ -667,7 +701,7 @@ bool FClingNativePropertyTest::RunTest(const FString&)
 				Verify(*this, BP, Key, I ? 83 : 37, I ? 75 : 12, 7));
 			if (bSlot)
 			{
-				const auto Added = Picker(*Ed, TEXT("SecondaryZone"));
+				const auto Added = Rows.Picker(TEXT("SecondaryZone"));
 				auto* Field = FindFProperty<FStructProperty>(BP->GeneratedClass, TEXT("SecondaryZone"));
 				if (!TestTrue(TEXT("New slot available without reopening"), Added && Added->Owner() == BP &&
 					Field && Field->Struct == FComponentReference::StaticStruct())) continue;

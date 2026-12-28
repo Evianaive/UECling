@@ -496,6 +496,28 @@ void OnFileScriptImport(FName Package)
 	}
 }
 
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+// 5.8 has no linker notification for a missing /Script import. Before a
+// synchronous load, check only this package's indexed hard dependencies.
+// Never force a rescan or load another asset here. Maps have their own
+// transitive check, and the end-load save guard still covers missed imports.
+void OnFileScriptSyncLoad(const FString& PackageName)
+{
+	using namespace UE::AssetRegistry;
+	const FName Script = ClingFileScripts::GetStartupPackage();
+	if (Script.IsNone() || ClingFileScripts::HasCanonicalTypes()) return;
+	const FName Package(*PackageName);
+	if (Package != Script)
+	{
+		IAssetRegistry* Registry = IAssetRegistry::Get();
+		TArray<FName> Imports;
+		if (!Registry || !Registry->GetDependencies(Package, Imports, EDependencyCategory::Package, EDependencyQuery::Hard) ||
+			!Imports.Contains(Script)) return;
+	}
+	OnFileScriptImport(Script);
+}
+#endif
+
 // An ordinary LoadPackage has no veto like OnMapLoad. Protect only packages
 // which actually imported the missing module, using the editor's existing
 // save filter. A successful build alone cannot repair a deserialized object.
@@ -556,7 +578,11 @@ void FClingEditorModule::StartupModule()
 	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddStatic(&FClingScriptDocument::BeforePlay);
 	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
 	FileScriptMapHandle = FEditorDelegates::OnMapLoad.AddStatic(&GuardFileScriptMap);
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+	FileScriptImportHandle = FCoreDelegates::OnSyncLoadPackage.AddStatic(&OnFileScriptSyncLoad);
+#else
 	FileScriptImportHandle = FCoreUObjectDelegates::OnImportScriptPackage.AddStatic(&OnFileScriptImport);
+#endif
 	FileScriptPackageHandle = FCoreUObjectDelegates::OnEndLoadPackage.AddStatic(&GuardIncompleteScriptPackages);
 	FClingCodeEditorStyle::Initialize();
 	
@@ -593,7 +619,11 @@ void FClingEditorModule::ShutdownModule()
 	FEditorDelegates::OnEditorLoadDefaultStartupMap.Remove(StartupMapLoadHandle);
 	StartupMapLoadHandle.Reset();
 	FEditorDelegates::OnMapLoad.Remove(FileScriptMapHandle);
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+	FCoreDelegates::OnSyncLoadPackage.Remove(FileScriptImportHandle);
+#else
 	FCoreUObjectDelegates::OnImportScriptPackage.Remove(FileScriptImportHandle);
+#endif
 	FCoreUObjectDelegates::OnEndLoadPackage.Remove(FileScriptPackageHandle);
 	if (auto* Tools = FModuleManager::GetModulePtr<FAssetToolsModule>(TEXT("AssetTools")))
 	{

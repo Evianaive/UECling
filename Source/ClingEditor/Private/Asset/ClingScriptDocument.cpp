@@ -5,6 +5,10 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "AssetRegistry/AssetData.h"
 #include "BlueprintEditorLibrary.h"
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+#include "Engine/LevelScriptActor.h"
+#include "KismetCompilerModule.h"
+#endif
 #include "ClingScriptBlueprint.h"
 #include "ClingCompileTrace.h"
 #include "ClingMethodBuild.h"
@@ -322,6 +326,31 @@ static void Remember(const UClingScriptBlueprint& Asset)
 	}
 }
 
+static bool CanReparent(const UClingScriptBlueprint& Asset, UClass* Parent)
+{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+	// 5.8 exposes ReparentBlueprint but not its preflight. Keep the same
+	// class-family restrictions as the Blueprint reparent picker, including
+	// rules supplied by the asset and registered specialized compilers.
+	if (Parent->GetPackage() == GetTransientPackage() ||
+		(Parent->HasAnyFlags(RF_Transient) && !Parent->IsNative()) ||
+		Parent->IsChildOf<AActor>() != Asset.ParentClass->IsChildOf<AActor>() ||
+		Parent->IsChildOf<ALevelScriptActor>() != Asset.ParentClass->IsChildOf<ALevelScriptActor>() ||
+		(Parent->IsChildOf<ALevelScriptActor>() && !Parent->IsNative())) return false;
+	TSet<const UClass*> Allowed, Denied;
+	Asset.GetReparentingRules(Allowed, Denied);
+	FModuleManager::LoadModuleChecked<IKismetCompilerInterface>(TEXT("KismetCompiler"))
+		.GetSubclassesWithDifferingBlueprintTypes(Asset.ParentClass, Denied);
+	for (const UClass* Type : Denied)
+		if (Type && Parent->IsChildOf(Type)) return false;
+	for (const UClass* Type : Allowed)
+		if (Type && Parent->IsChildOf(Type)) return true;
+	return Allowed.IsEmpty();
+#else
+	return UBlueprintEditorLibrary::CanReparentBlueprint(&Asset, Parent);
+#endif
+}
+
 static void RestoreParent(const UClingScriptBlueprint& Asset)
 {
 	// An empty intermediate Blueprint may never have published a method. It
@@ -518,7 +547,7 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 	if (!UClingScriptBlueprintFactory::IsSupportedParent(Parent) ||
 		FCString::Strcmp(Previous->GetPrefixCPP(), Parent->GetPrefixCPP()) ||
 		Previous->IsChildOf<UActorComponent>() != Parent->IsChildOf<UActorComponent>() ||
-		!UBlueprintEditorLibrary::CanReparentBlueprint(&Asset, Parent) ||
+		!ClingScriptDocument::CanReparent(Asset, Parent) ||
 		!UClingScriptBlueprintFactory::ResolveNativeHeader(*Parent, Header) || bInline != Header.IsEmpty())
 	{
 		Error = bInline ? TEXT("Choose a compatible native base or an inline Script Blueprint of the same kind.")

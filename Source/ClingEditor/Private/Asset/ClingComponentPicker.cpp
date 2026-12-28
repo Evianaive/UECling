@@ -57,11 +57,15 @@ public:
 };
 }
 
+TSharedRef<IDetailCustomization> SClingComponentPicker::MakeCustomization()
+{
+	return MakeShared<FClingComponentDefaults>();
+}
+
 void SClingComponentPicker::Install(const TSharedRef<IDetailsView>& View, UClass* ScriptParent)
 {
 	if (!ScriptParent) return;
-	View->RegisterInstancedCustomPropertyLayout(ScriptParent, FOnGetDetailCustomizationInstance::CreateLambda(
-		[] { return MakeShared<FClingComponentDefaults>(); }));
+	View->RegisterInstancedCustomPropertyLayout(ScriptParent, FOnGetDetailCustomizationInstance::CreateStatic(&MakeCustomization));
 }
 
 void SClingComponentPicker::Construct(const FArguments&, TSharedRef<IPropertyHandle> InName)
