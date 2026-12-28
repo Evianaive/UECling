@@ -214,6 +214,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
                              *(Path(n["source"]).parent for n in objects if project / n["source"] != anchor)])
     return dict(
         **plan,
+        **({"win64_editor_pcm_cache": "Saved/UECling/NativeEditor/Win64_Editor/cache"} if automatic else {}),
         **({"script_root": script_root.as_posix()} if script_root.as_posix() != "Scripts" else {}),
         cache=f"Saved/UECling/TypedActions-{module}", watch=True, source_roots=[v.as_posix() for v in watched],
         objects=objects,

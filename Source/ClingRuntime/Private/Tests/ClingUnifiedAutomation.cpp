@@ -66,9 +66,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingNativeEditorPcmTest, "UECling.Integration
 
 bool FClingNativeEditorPcmTest::RunTest(const FString&)
 {
-	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingNativeEditorPCM")))
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingNativePcmTest")) &&
+		!FParse::Param(FCommandLine::Get(), TEXT("UEClingNativeEditorPCM")))
 	{
-		AddInfo(TEXT("Run with -UEClingNativeEditorPCM in a disposable project with no file scripts."));
+		AddInfo(TEXT("Run with -ClingNativePcmTest in a disposable project with no file scripts."));
 		return true;
 	}
 	ClingFileScripts::FNotebookEnvironment Environment;
@@ -76,6 +77,12 @@ bool FClingNativeEditorPcmTest::RunTest(const FString&)
 	const FString Root = FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor/Win64_Editor");
 	const bool bHadCache = IFileManager::Get().DirectoryExists(*Root);
 	const FString Preview = FClingInterpreterSession::PreviewMethodCompiler();
+	if (FParse::Param(FCommandLine::Get(), TEXT("UEClingLegacyPCH")))
+	{
+		TestFalse(TEXT("Explicit legacy selection bypasses independent PCM"), Preview.StartsWith(TEXT("PCM")));
+		TestEqual(TEXT("Legacy preview creates no cache"), IFileManager::Get().DirectoryExists(*Root), bHadCache);
+		return true;
+	}
 	if (!TestTrue(TEXT("Preview selects the native PCM path"), Preview.StartsWith(TEXT("PCM")))
 		|| !TestEqual(TEXT("Preview creates no cache"), IFileManager::Get().DirectoryExists(*Root), bHadCache)) return false;
 	FString Error;

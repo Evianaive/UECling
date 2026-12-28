@@ -28,10 +28,11 @@ from BuildIncremental import (
     initialize_caches,
     locked_cache,
     module_flags,
-    notebook_context,
+    pcm_root as module_root,
     prepare_file_inputs,
     read_dependencies,
     readonly_module_args,
+    notebook_context,
     replace_file,
     save_caches,
     untracked_file_arguments,
@@ -198,7 +199,7 @@ class TypedBuild(Build):
                 if not inputs:
                     option, = (a for a in options if a.startswith("-fmodules-cache-path="))
                     folder = Path(option.split("=", 1)[1])
-                    if folder.parent.parent != self.cache / "pcm" or not re.fullmatch("[0-9a-f]{32}", folder.name):
+                    if folder.parent.parent != module_root(self) or not re.fullmatch("[0-9a-f]{32}", folder.name):
                         raise ValueError("Unexpected path for the native PCM generation")
                     folder.mkdir()
                     source = folder / "native.cpp"
@@ -503,7 +504,7 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
                 raise ValueError(f"Missing UHT part dependency: {owner_header}")
             dependencies.update(inputs_for_part)
             output_maps.add(part.get("header_module_map"))
-    pcm_root = build.cache / "pcm"
+    pcm_root = module_root(build)
     modules = set()
     for path in dependencies:
         if path in outputs or path in output_maps:
@@ -715,7 +716,7 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
                 continue
             if path.endswith(".pcm"):
                 p = Path(path)
-                if p.suffix == ".pcm" and p.is_relative_to(build.cache / "pcm"):
+                if p.suffix == ".pcm" and p.is_relative_to(module_root(build)):
                     modules.add(p.stem.split("-", 1)[0])
                     continue
             if path not in build.generated_map_declarations:

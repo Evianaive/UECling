@@ -16,7 +16,7 @@ import time
 import traceback
 
 import PcmCompanions
-from BuildIncremental import Build, MissingReadOnlyModule, digest, validate_names, write_json
+from BuildIncremental import Build, MissingReadOnlyModule, digest, pcm_root, validate_names, write_json
 from BuildTypedScripts import TypedBuild, build_candidate, collect_diagnostics, replace_json
 from CompileDiscovery import CompileDiscovery, RetryDiscovery
 from CreateTypedProfile import create, discover_package
@@ -328,7 +328,7 @@ class EditorBuild(TypedBuild):
             names = [key for key in previous if key.endswith(".pcm") and key not in self.hashes]
             if len(names) > 1:
                 start = time.perf_counter()
-                paths = [path for name in names if (path := Path(name)).is_relative_to(self.cache / "pcm")
+                paths = [path for name in names if (path := Path(name)).is_relative_to(pcm_root(self))
                          and ".." not in path.parts]
                 try:
                     self._prime_binaries(paths, slots)

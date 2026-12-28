@@ -103,7 +103,7 @@ class EditorEnvironment(unittest.TestCase):
 
     def test_fixed_surface_needs_no_scripts_directory(self):
         row = resolve_surface(self.build, self.node, self.index)["EditorSurface"]
-        self.assertEqual(row["modules"], [owner for owner, _ in SURFACE])
+        self.assertEqual(row["modules"], list(dict.fromkeys(owner for owner, _ in SURFACE)))
         self.assertEqual(row["matches"], list(self.headers.values()))
         self.assertFalse((self.root / "Scripts").exists())
 

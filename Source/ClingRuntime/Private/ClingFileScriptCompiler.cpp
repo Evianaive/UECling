@@ -396,32 +396,7 @@ bool ReadProfile(FProfile& Result, FString& Error)
 	return true;
 }
 
-FString FindPython(const FString& Configured)
-{
-	if (!Configured.IsEmpty())
-	{
-		return FPaths::FileExists(Configured) ? Configured : FString();
-	}
-	const FString Bundled = FPaths::ConvertRelativePathToFull(FPaths::EngineDir() /
-		TEXT("Binaries/ThirdParty/Python3/3.13/Win64/python.exe"));
-	if (FPaths::FileExists(Bundled))
-	{
-		return Bundled;
-	}
-	TArray<FString> Entries;
-	FPlatformMisc::GetEnvironmentVariable(TEXT("PATH")).ParseIntoArray(Entries, TEXT(";"), true);
-	for (FString& Directory : Entries)
-	{
-		Directory.TrimStartAndEndInline();
-		Directory.TrimQuotesInline();
-		const FString Path = Directory / TEXT("python.exe");
-		if (!FPaths::IsRelative(Path) && FPaths::FileExists(Path))
-		{
-			return Path;
-		}
-	}
-	return {};
-}
+using ClingNativePcm::FindPython;
 
 bool Tick(float);
 
@@ -633,13 +608,7 @@ FString BuildDriver()
 	return Plugin ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/ScriptCompiler/TypedBuildService.py")) : FString();
 }
 
-bool UseFastDebugInfo()
-{
-	// Changing the debug format invalidates the PCM configuration. Keep it stable for this session.
-	static const bool bFast = !FParse::Param(FCommandLine::Get(), TEXT("UEClingFullDebug")) &&
-		(FParse::Param(FCommandLine::Get(), TEXT("UEClingFastDebug")) || GetDefault<UClingSetting>()->bFastScriptDebugInfo);
-	return bFast;
-}
+using ClingNativePcm::UseFastDebugInfo;
 
 bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 {
@@ -2060,7 +2029,7 @@ bool PrepareWorkspace(FString& OutPath, FString& OutError)
 	return true;
 }
 
-bool PrepareNativeEditorEnvironment(FNotebookEnvironment& InOut, FString& OutError)
+bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError)
 {
 	// Do not hold EnvironmentLock during compilation. The active file package
 	// remains independent of this on-demand, native-only environment.
@@ -2107,16 +2076,12 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& InOut, FString& OutErr
 		UE_LOG(LogTemp, Display, TEXT("UECling native Editor PCM %s"), *Diagnostics);
 	FNotebookEnvironment Next;
 	FString Missing;
-	if (!ReadEnvironment(*Result, Next) || Next.Libraries.IsEmpty()
-		|| !Next.Arguments.Contains(TEXT("-fno-implicit-modules"))
-		|| FClingInterpreterWorker::MissingEditorModule(Next.Arguments, &Missing))
+	if (!ReadEnvironment(*Result, Next) || !ClingNativePcm::IsUsable(Next, Missing, true))
 	{
 		OutError = TEXT("Invalid native Editor PCM environment. ") + Missing;
 		return false;
 	}
-	Next.ScriptHeaderArguments = MoveTemp(InOut.ScriptHeaderArguments);
-	Next.Arguments.Append(Next.ScriptHeaderArguments);
-	InOut = MoveTemp(Next);
+	Out = MoveTemp(Next);
 	return true;
 }
 

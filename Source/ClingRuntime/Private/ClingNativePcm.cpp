@@ -1,0 +1,142 @@
+#include "ClingNativePcm.h"
+
+#if WITH_EDITOR && PLATFORM_WINDOWS
+#include "ClingInterpreterWorker.h"
+#include "ClingSetting.h"
+#include "HAL/PlatformMisc.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Misc/Paths.h"
+
+namespace ClingNativePcm
+{
+namespace
+{
+FString PluginPath(const TCHAR* Relative)
+{
+	const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
+	return Plugin ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / Relative) : FString();
+}
+
+}
+
+FString FindPython(const FString& Configured)
+{
+	if (!Configured.IsEmpty())
+	{
+		return FPaths::FileExists(Configured) ? Configured : FString();
+	}
+	const FString Bundled = FPaths::ConvertRelativePathToFull(FPaths::EngineDir() /
+		TEXT("Binaries/ThirdParty/Python3/3.13/Win64/python.exe"));
+	if (FPaths::FileExists(Bundled))
+	{
+		return Bundled;
+	}
+	TArray<FString> Entries;
+	FPlatformMisc::GetEnvironmentVariable(TEXT("PATH")).ParseIntoArray(Entries, TEXT(";"), true);
+	for (FString& Directory : Entries)
+	{
+		Directory.TrimStartAndEndInline();
+		Directory.TrimQuotesInline();
+		const FString Path = Directory / TEXT("python.exe");
+		if (!FPaths::IsRelative(Path) && FPaths::FileExists(Path))
+		{
+			return Path;
+		}
+	}
+	return {};
+}
+
+bool UseFastDebugInfo()
+{
+	// Changing the debug format invalidates the PCM configuration. Keep it stable for this session.
+	static const bool bFast = !FParse::Param(FCommandLine::Get(), TEXT("UEClingFullDebug")) &&
+		(FParse::Param(FCommandLine::Get(), TEXT("UEClingFastDebug")) || GetDefault<UClingSetting>()->bFastScriptDebugInfo);
+	return bFast;
+}
+
+bool CanBuild(FString& Reason)
+{
+	if (FParse::Param(FCommandLine::Get(), TEXT("UEClingLegacyPCH")))
+	{
+		Reason = TEXT("Native Editor PCM disabled by -UEClingLegacyPCH.");
+		return false;
+	}
+	if (!FPaths::IsProjectFilePathSet() || !FPaths::FileExists(PluginPath(TEXT("ModuleBuildInfos.json"))))
+	{
+		Reason = TEXT("No built project Editor target export. Build the C++ Editor target to enable native PCM.");
+		return false;
+	}
+	Reason = TEXT("Native Editor PCM will be validated or built on demand. No file scripts required.");
+	return true;
+}
+
+bool IsUsable(const FEnvironment& Environment, FString& Reason, bool bNative)
+{
+	const TArray<FString>& Args = Environment.Arguments;
+	if (Environment.Identity.IsEmpty() || Environment.Modules.IsEmpty() ||
+		!Args.Contains(TEXT("-fno-implicit-modules")) || !Args.Contains(TEXT("-fno-implicit-module-maps")))
+	{
+		Reason = TEXT("Missing read-only module inputs.");
+		return false;
+	}
+	if (FClingInterpreterWorker::MissingEditorModule(Args, &Reason)) return false;
+	TSet<FString> Pins;
+	TSet<FString> Names;
+	for (const FString& Path : Environment.Modules)
+	{
+		FString Name = FPaths::GetBaseFilename(Path);
+		int32 Dash;
+		if (Name.FindChar(TEXT('-'), Dash)) Name.LeftInline(Dash);
+		if (Name.IsEmpty() || Names.Contains(Name) || FPaths::IsRelative(Path) || !Path.EndsWith(TEXT(".pcm")) || !FPaths::FileExists(Path))
+		{
+			Reason = TEXT("Missing or invalid PCM file ") + Path;
+			return false;
+		}
+		Names.Add(Name);
+		Pins.Add(TEXT("-fmodule-file=") + Name + TEXT("=") + Path);
+	}
+	for (const FString& Arg : Args)
+	{
+		if (Arg.StartsWith(TEXT("-fimplicit-")) || Arg.StartsWith(TEXT("-fmodules-cache-path")) ||
+			Arg.StartsWith(TEXT("-include-pch")) ||
+			(Arg.StartsWith(TEXT("-fmodule-file")) && !Pins.Remove(Arg)))
+		{
+			Reason = TEXT("Unexpected PCM argument ") + Arg;
+			return false;
+		}
+	}
+	if (!Pins.IsEmpty())
+	{
+		Reason = TEXT("Unbound native modules.");
+		return false;
+	}
+	TSet<FString> Libraries;
+	for (const FString& File : Environment.Libraries)
+	{
+		if (FPaths::IsRelative(File) || !FPaths::FileExists(File))
+		{
+			Reason = TEXT("Missing Editor import library ") + File;
+			return false;
+		}
+		Libraries.Add(FPaths::GetCleanFilename(File).ToLower());
+	}
+	// File environments may rely on the Worker's standard Editor imports.
+	// The native service must explicitly resolve the complete surface itself.
+	if (bNative)
+	{
+		for (const TCHAR* Module : FClingInterpreterWorker::GetEditorImports())
+		{
+			const FString File = FString::Printf(TEXT("UnrealEditor-%s.lib"), Module);
+			if (!Libraries.Contains(File.ToLower()))
+			{
+				Reason = TEXT("Missing Editor import library ") + File;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+}
+#endif

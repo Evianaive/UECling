@@ -1,5 +1,7 @@
 # UECling Win64 script compiler
 
+Script Blueprint methods and external Notebook sessions on the default profile can request native Editor PCMs without an authored script package. Build the Win64 Development Editor target first. A compatible, adopted file environment takes priority. Otherwise the first request prepares an Editor surface and the next Editor process validates it from disk. The automatic TypedScript service shares the project's native map and PCM store for identical inputs. See [the environment indicators and fallback options](ScriptBlueprint.zh-CN.md).
+
 Open **Tools → UECling → Compile Timeline** in the Editor to follow a build or inspect a previous run. See [编译时间线](CompileTimeline.zh-CN.md) for the timing conventions and on-disk format.
 
 The automatic Win64 Editor workflow supports header-only USTRUCTs. It reports successful type registration separately from migration of existing objects. See [accessing the latest types](TypedProfile.md#scope-and-maintenance) and [the Chinese authoring guide](ScriptClasses.zh-CN.md#取得刚编译的类和结构体) for the lookup API, lifetime rules and session-only paths.
@@ -212,11 +214,11 @@ For the Win64 file Worker used in the [native reload workflow](NativeReload.zh-C
 
 Set `UECLING_TEST_RELOAD_WORKER` and `UECLING_TEST_PCM_WORKER` to that file Worker and `UECLING_TEST_FILE_PREFIX=1` to exercise the optional native tests. Keep a separate writable cache on an NTFS volume with a working journal for the prefix test. Check the test log for skipped cases.
 
-## Native Editor PCM for interactive sessions (experimental)
+## Native Editor PCM for interactive sessions
 
-Pass `-UEClingNativeEditorPCM` to a Win64 Editor with a built project, current UBT module metadata, Python and a matching UECling SDK. A Default or unnamed external Worker session for Notebook or a Script Blueprint method first tries the published file-script environment. If it is absent or incomplete, an independent service prepares a read-only set of UE header modules on demand. A project without scripts needs no placeholder files. Opening an empty project or previewing the selected compiler does not warm the cache.
+The default on Win64 requires a built Editor target with current UBT module metadata, Python and a matching UECling SDK. A Default or unnamed external Worker session for Notebook or a Script Blueprint method first tries the published file-script environment. If it is absent or incomplete, an independent service prepares a read-only set of UE header modules on demand. A project without scripts needs no placeholder files. Opening an empty project or previewing the selected compiler does not warm the cache.
 
-The service caches inputs under `Saved/UECling/NativeEditor/Win64_Editor`. The first compile may wait for a cold build. Later requests validate the target, toolchain, search paths and inputs. A rejected request reports the error and can be retried. This opt-in mode does not change named PCH profiles, the embedded interpreter, standalone build plans or UBT's own compile settings.
+The service caches inputs under `Saved/UECling/NativeEditor/Win64_Editor`. The first compile may wait for a cold build. Later requests validate the target, toolchain, search paths and inputs. A rejected request reports the error and can be retried. Missing target exports and the explicit `-UEClingLegacyPCH` switch keep the previous fallback. Once native preparation starts, failures are reported without silently rebuilding a PCH. Named PCH profiles, embedded sessions, standalone plans and UBT's own compile settings are unchanged.
 
 For a standalone check, use `python NativeEditorEnvironment.py --project PATH_TO_UPROJECT --engine-dir PATH_TO_ENGINE --worker PATH_TO_UECLINGSCRIPTCOMPILER_EXE --lazy-headers`. Match the project's debug and header lookup settings. The command prints the compiler inputs and module bindings as JSON. Keep the source includes explicit. A module binding alone does not import its declarations.
 

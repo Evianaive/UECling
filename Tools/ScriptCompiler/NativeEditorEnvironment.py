@@ -7,10 +7,11 @@ import sys
 import time
 
 from BuildIncremental import (
-    Build, configure_dynamic_crt, configure_ue_layout, digest, initialize_caches, locked_cache,
+    configure_dynamic_crt, configure_ue_layout, initialize_caches, locked_cache,
     notebook_context, prepare_resolved_inputs, save_caches, write_json,
 )
 from CreateTypedProfile import editor_inputs
+from NativeEditorPCM import HEADERS as SURFACE, EditorSurfaceBuild, editor_headers, validate_environment, verify_target
 from NativeSearch import NativeSearch
 from ResolveUeModules import check_ufunction_layout
 import SearchSnapshot
@@ -22,13 +23,6 @@ EDITOR_IMPORTS = (
     "Core", "CoreUObject", "Engine", "SlateCore", "Slate", "UMG", "ApplicationCore",
     "InputCore", "RenderCore", "RHI", "UnrealEd", "Projects", "DeveloperSettings", "Json",
 )
-SURFACE = (
-    ("Core", "CoreMinimal.h"),
-    ("CoreUObject", "UObject/Object.h"),
-    ("Engine", "Engine/World.h"),
-    ("SlateCore", "Widgets/SWidget.h"),
-    ("UMG", "Blueprint/UserWidget.h"),
-)
 SOURCE = "".join(f'#include "{name}"\n' for _, name in SURFACE).encode("ascii")
 
 
@@ -37,40 +31,20 @@ def resolve_surface(build, node, index):
     source = build.path(node["source"])
     if source.read_bytes() != SOURCE:
         raise ValueError("Editor PCM surface changed during preparation")
-    roots = [source.parent, *(build.path(value) for key in ("include_dirs", "system_include_dirs")
-                             for value in node[key])]
-    found = []
-    for owner, spelling in SURFACE:
-        path = next((root / spelling for root in roots if (root / spelling).is_file()), None)
-        path = path.resolve(strict=True) if path else None
-        entry = index.native_header(path) if path else None
-        if (not entry or entry["module"] != owner or entry["include"] != spelling
-                or not path.is_relative_to(build.path(index.modules[owner]["Directory"]))):
-            raise ValueError(f"Missing or shadowed Editor header: {spelling} ({owner})")
-        found.append(entry)
-    owners = [entry["module"] for entry in found]
+    found = editor_headers(index, node, source)
+    owners = list(dict.fromkeys(entry["module"] for entry in found))
     return {node["id"]: dict(matches=found, modules=owners, libraries=[index.library(m) for m in owners])}
 
 
 def validate_context(context):
     if not context or not context.get("identity") or not context.get("pcm"):
         raise ValueError("No native Editor PCM was produced")
+    validate_environment(context, EDITOR_IMPORTS)
     args = context["arguments"]
-    if ("-fno-implicit-modules" not in args or "-fno-implicit-module-maps" not in args
-            or any(a.startswith(("-include-pch", "-fmodules-cache-path=", "-fimplicit-modules")) for a in args)):
-        raise ValueError("Editor PCM arguments must be read-only and independent of PCH")
     public = {Path(v).parent.name for k, v in zip(args, args[1:]) if k == "-I" and Path(v).name == "Public"}
-    libraries = {Path(lib).name.casefold() for lib in context["libraries"] if Path(lib).is_file()}
     for module in EDITOR_IMPORTS:
-        if (module not in public or f"-D{module.upper()}_API=DLLIMPORT" not in args
-                or f"unrealeditor-{module}.lib".casefold() not in libraries):
+        if module not in public or f"-D{module.upper()}_API=DLLIMPORT" not in args:
             raise ValueError(f"Incomplete Editor inputs for {module}")
-    for file in context["pcm"]:
-        path = Path(file)
-        name = path.stem.split("-")[0]
-        if (path.suffix != ".pcm" or not path.is_file()
-                or f"-fmodule-file={name}={path}" not in args):
-            raise ValueError(f"Unbound or missing native PCM: {file}")
 
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
@@ -81,18 +55,19 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
     if fast_debug:
         node["arguments"].append("-gmodules")
     index.expand(node, EDITOR_IMPORTS)
-    source = directory / "EditorSurface.cpp"
+    source = directory / "input" / "EditorSurface.cpp"
     node.update(id="EditorSurface", source=str(source))
     plan.update(directory=str(project.parent), cache=str(directory / "cache"), objects=[node], links=[])
     configure_dynamic_crt(plan)
-    build = Build(directory / "profile.json", plan, None, report)
+    build = EditorSurfaceBuild(directory / "profile.json", plan, None, report)
     build.binary_session = binaries
     build.track_resolved_native_headers = True
     build.pcm_target = "Win64_Editor"
     build.use_header_sizes = lazy_headers
     configure_ue_layout(build, plan)
 
-    with locked_cache(build.cache):
+    with locked_cache(build.cache, wait_seconds=180):
+        source.parent.mkdir(parents=True, exist_ok=True)
         if not source.exists():
             with source.open("xb") as stream:
                 stream.write(SOURCE)
@@ -109,15 +84,21 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         index.add_engine_source(node)
         summary = resolve_surface(build, node, index)
         prepare_resolved_inputs(build, plan, summary, index)
+        # Use the very same native key as an isolated file build, including
+        # module order, flags, headers and lookup evidence. Never splice maps.
+        names = tuple("UE" + name for name in summary[node["id"]]["pcm_candidates"])
+        if not names:
+            raise ValueError("No Editor PCM candidates")
+        build.native_module_sets[build.path(node["header_module_map"])] = names
         build.objects([node], {})
         libs = [index.library(name) for name in EDITOR_IMPORTS] + summary[node["id"]]["libraries"]
         context = notebook_context(build, [node], dict(libraries=list(dict.fromkeys(libs))))
         validate_context(context)
         # Never hand out a result for a target that was rebuilt while its PCMs
         # were being generated. Re-read the inputs, bypassing the per-build memo.
-        for name, expected in plan["target_inputs"].items():
-            if digest(Path(name)) != expected:
-                raise ValueError(f"Editor target changed during PCM preparation: {name}")
+        verify_target(plan)
+        if sorted(Path(p).stem.split("-")[0] for p in context["pcm"]) != sorted(names):
+            raise ValueError("Incomplete native Editor module set")
         if source.read_bytes() != SOURCE:
             raise ValueError("Editor PCM surface changed during preparation")
         save_caches(build)

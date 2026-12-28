@@ -47,17 +47,17 @@ ScriptSourceDirectory=Gameplay/Abilities
 
 ## 控制台、Notebook 与编辑器
 
-### 独立的 UE 原生 PCM 环境（试验）
+### 独立的 UE 原生 PCM 环境
 
-Win64 Editor 加启动参数 `-UEClingNativeEditorPCM`，无需创建文件脚本。Script Blueprint 方法和 Notebook 的外部 Worker 使用 `Default` 或空配置时，优先复用已发布且完整的文件脚本 PCM 环境。没有可用环境时，首次编译会请求独立的 UE 原生 PCM。打开空工程或预览编译方式不会生成缓存。冷构建可能需要数十秒，同步调用会等待。
+已经构建 Win64 Editor 目标的工程无需先创建文件脚本。Script Blueprint 方法和 Notebook 的外部 Worker 使用 `Default` 或空配置时，优先复用已发布且完整的文件脚本 PCM 环境。没有可用环境时，首次编译会请求独立的 UE 原生 PCM。打开空工程或预览编译方式不会生成缓存。冷构建可能需要数十秒，同步调用会等待。
 
 需要当前工程的 Win64 Editor 构建信息、模块导入库、可用的 Python、插件脚本和配套 Worker。插件使用已有 UBT 数据，按当前工具链和调试选项校验 `Saved/UECling/NativeEditor/Win64_Editor`。它只对固定的基础头集合跳过额外的预扫描，用户代码仍需正常包含所用头文件。该服务不创建用户源码或运行文件脚本 UHT。
 
-会话收到一套只读的模块绑定。日志中 `using native Editor environment` 表示使用独立环境，`using adopted file environment` 表示使用文件脚本环境。`prepare_ms` 只计服务内准备，`bytes_reused` 是本次免于重复读取的字节数。准备失败时会报告错误，修复输入后可重试。移除启动参数可恢复原选择逻辑。自定义的命名 PCH、嵌入式解释器和 UBT 自身的 PCH 不受此开关影响。
+会话收到一套只读的模块绑定。日志中 `using native Editor environment` 表示使用独立环境，`using adopted file environment` 表示使用文件脚本环境。`prepare_ms` 只计服务内准备，`bytes_reused` 是本次免于重复读取的字节数。准备失败时会报告错误，修复输入后可重试。没有 Editor 目标导出时仍使用原配置。启动参数 `-UEClingLegacyPCH` 可关闭独立准备，已接收的兼容文件环境仍优先。自定义的命名 PCH、嵌入式解释器和 UBT 自身的 PCH 不受此开关影响。
 
 ### 预编译头配置
 
-**Project Settings → Plugins → Cling → PCH** 管理预编译头配置。它和文件脚本的 PCM 缓存分别管理。
+**Project Settings → Plugins → Cling → PCH** 管理预编译头配置。它与文件脚本和交互会话共享的原生 PCM 缓存分开管理。详见[编译环境说明](ScriptBlueprint.zh-CN.md)。
 
 | 配置项 | 默认配置 | 新增配置的初始值 |
 | --- | --- | --- |
