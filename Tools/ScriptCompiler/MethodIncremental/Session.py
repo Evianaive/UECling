@@ -93,6 +93,10 @@ class Revision:
     cached: tuple
 
 
+class InputsChanged(Fallback):
+    """The old dependency or snapshot proof is no longer valid."""
+
+
 class Session:
     """The owning build service supplies a validated, read-only environment.
 
@@ -246,7 +250,7 @@ class Session:
             for obj in revision.objects:
                 require(digest(obj.path) == obj.sha256, f"changed method object {obj.path}")
         except (OSError, ValueError) as exc:
-            raise Fallback(str(exc)) from exc
+            raise InputsChanged(str(exc)) from exc
 
     def update(self):
         require(not self.closed, "session closed")

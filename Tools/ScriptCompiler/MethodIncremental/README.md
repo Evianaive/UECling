@@ -40,6 +40,24 @@ python -B -m MethodIncremental --compiler "$env:UECLING_TEST_METHOD_COMPILER" `
 
 先收到一行 JSON，包含基线 OBJ 和每个方法的槽位 ID。在原路径修改 First 的返回值，保存后从标准输入发送一行 `build`。再改 Second 并发送 `build`，查看 `compiled`、`cached` 和 `objects`。发送 `quit` 结束。每次新会话使用独立的空输出路径。默认一个编译任务，调用者按 CPU、内存及同时执行的其他构建设置预算。
 
+## 从已构建的 UE 项目获取 PCM
+
+在已安装 UECling、已完成 Win64 Development Editor 编译的工程中，可以用项目入口代替手工编写的参数文件。下面的路径按本机安装调整。需要同代的独立方法编译器、插件 Worker 和配套 Clang 库。该入口不启动 UE 或 UHT。
+
+```powershell
+python -B -m MethodIncremental --compiler "$env:UECLING_TEST_METHOD_COMPILER" `
+    --project D:/Demo/Demo.uproject --engine-dir D:/UE_5.9/Engine `
+    --worker D:/Demo/Plugins/UECling/Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe `
+    --source D:/Demo/Scripts/Panel.cpp --output D:/Demo/Intermediate/PanelSession01
+```
+
+通过与 Notebook 和 Script Blueprint 共用的 `NativeEditorEnvironment.prepare` 读取 UBT/UHT 导出，按需准备固定的编辑器基础头。默认使用精简的模块调试信息，可传 `--full-debug`。方法入口要求关闭 C++ 异常。常规编译启用异常时，两者使用同一个缓存目录中的不同代次。额外的引擎模块、脚本生成头和任意链接依赖仍需由调用方提供合适的环境，可以继续用 `--flags`。
+
+- 输出中的 `kind=base` 表示整份新基线，不能将它当成旧类的补丁。环境变动、外部声明、重载、显式特化或被依赖头改变时会重新准备。旧基线仍由宿主保管到安全切换。
+- `kind=methods` 与前述手工模式一致。相同 `generation` 内复用已验证的作用域和已编方法。切换代次时不转移旧实例化，即使模板与参数的定义都在引擎 PCM 中，脚本也能改变重载查找结果。
+- 仅获取 OBJ 时使用 `from MethodIncremental.Project import ProjectSession` 和 `project.build()`。稳定编辑时在已有的只读环境中编译，返回前重新解析项目并复核输入。需要在中间进行链接时，使用 `candidate = project.stage()`，链接完成后再调用 `project.accept(candidate, publish=callback)`。回调在验证成功后执行，返回真表示宿主成功采用该版本。链接失败则调用 `project.discard(candidate)`。两个接口都应使用单一所有者和上下文管理器。
+- 失败或无法证明兼容性时不交付候选。错误信息、旧代保留和版本切换由宿主展示。输出 `libraries` 只列基础环境的库，额外符号由宿主正常解析。
+
 ## 宿主集成边界
 
 - 使用前由上层正常验证编译器、目标、宏、头文件搜索顺序及完整 PCM 代次。传入固定参数、只读的显式 PCM 和原编译工作目录。通过 `--watch` 或 `watch` 加入额外的配置文件。禁止把仍在生成的 PCM 当成只读输入。

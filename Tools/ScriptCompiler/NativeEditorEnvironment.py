@@ -48,10 +48,15 @@ def validate_context(context):
 
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
-            report=lambda message: None, search=None, binaries=None):
+            report=lambda message: None, search=None, binaries=None, method_codegen=False):
     project = project.resolve(strict=True)
     directory = (cache_root or project.parent / "Saved/UECling/NativeEditor/Win64_Editor").resolve()
     plan, node, index, _ = editor_inputs(project, worker, engine_dir=engine_dir)
+    if method_codegen:
+        # The stable-entry compiler cannot unwind through an active version
+        # gate. Request its own compatible generation, never retag normal PCMs.
+        plan["win64_editor_pcm_cache"] = str(directory / "cache")
+        directory = directory / "Methods"
     if fast_debug:
         node["arguments"].append("-gmodules")
     index.expand(node, EDITOR_IMPORTS)
@@ -59,6 +64,10 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
     node.update(id="EditorSurface", source=str(source))
     plan.update(directory=str(project.parent), cache=str(directory / "cache"), objects=[node], links=[])
     configure_dynamic_crt(plan)
+    if method_codegen:
+        if set(node["arguments"]) & {"-fexceptions", "-fcxx-exceptions"}:
+            raise ValueError("Method compilation requires a no-exceptions profile")
+        node["arguments"].append("-fno-exceptions")
     build = EditorSurfaceBuild(directory / "profile.json", plan, None, report)
     build.binary_session = binaries
     build.track_resolved_native_headers = True
@@ -97,6 +106,8 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         # Never hand out a result for a target that was rebuilt while its PCMs
         # were being generated. Re-read the inputs, bypassing the per-build memo.
         verify_target(plan)
+        if method_codegen:
+            context["method_inputs"] = list(dict.fromkeys([*plan["target_inputs"], *map(str, build.global_inputs)]))
         if sorted(Path(p).stem.split("-")[0] for p in context["pcm"]) != sorted(names):
             raise ValueError("Incomplete native Editor module set")
         if source.read_bytes() != SOURCE:
