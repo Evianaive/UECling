@@ -1,6 +1,6 @@
 # 在 UECling 里写 C++ 脚本类
 
-本文适用于 UE 5.9 Win64 Development Editor 集成版。需要可构建的 C++ 工程、Visual Studio C++ 工具链、Windows SDK、引擎配套的 .NET SDK 和 Python 3.12 以上版本。测试用的是 CL 61469031 和引擎自带的 Python 3.13。
+本文适用于 UE 5.9 Win64 Development Editor 集成版。需要可构建的 C++ 工程、Visual Studio C++ 工具链、Windows SDK、引擎配套的 .NET SDK 和 Python 3.11 或更新版本。测试用的是 CL 61469031 和引擎自带的 Python 3.13。
 
 ## 编辑同一份源码
 

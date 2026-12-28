@@ -7,7 +7,7 @@
 namespace ClingPcm
 {
 enum class EQueue : uint8 { Editor, Scripts };
-enum class EOffer : uint8 { None, Prebuild, BuildTarget };
+enum class EOffer : uint8 { None, Prebuild, BuildTarget, Python };
 enum class EPhase : uint8 { Idle, Checking, Building, Verifying, Ready, Failed, Cancelled };
 
 struct CLINGRUNTIME_API FActivity

@@ -7,7 +7,11 @@
 3. Create **Miscellaneous → UECling Typed Script** in the Content Browser. Open the asset. Existing project scripts are discovered automatically. If there are none, choose **Create UObject Draft** or **Create Actor Draft**, review the two tabs and choose **Save and Build**. Draft creation alone leaves the source directory unchanged. The [counter example](AuthoringTypedScript.md) illustrates the supported declarations.
 4. Check the status and diagnostics below the editor. A failed compile leaves the previous compatible generation active. Click a diagnostic to jump to the line. **Build Log** opens the per-job log. External saves in the watched source directories also request builds.
 
-The plugin uses the Engine's Python 3.13 on Win64 when available, then searches for Python on PATH. Python 3.12 or later is required. The Editor owns the build service. It derives the automatic profile from current project inputs and writes it to `Saved/UECling/FileScripts/UEClingTypedScripts.json`. Script authors only maintain their sources and assets. No script Build.cs, manually listed import libraries or standalone setup command is needed.
+The plugin needs Python 3.11 or later. It checks versioned and unversioned Win64 Python directories in the engine, then PATH, skipping Microsoft Store app-execution aliases. Set `UECLING_PYTHON` to the absolute path of an interpreter before starting the Editor to override discovery. A custom file profile's `python` field has priority. Explicit paths never silently switch interpreters.
+
+A new service has about five seconds to accept its first job, with a ten-second search budget across automatic candidates. The Editor can withdraw an unclaimed request to try another candidate. Once the driver claims the job, only the normal compilation timeout applies. Check `UECling Python` in the Output Log for the selected executable or a startup failure.
+
+The Editor owns the build service. It derives the automatic profile from current project inputs and writes it to `Saved/UECling/FileScripts/UEClingTypedScripts.json`. Script authors only maintain their sources and assets. No script Build.cs, manually listed import libraries or standalone setup command is needed.
 
 ## Editing and language service
 

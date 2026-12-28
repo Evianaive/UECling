@@ -36,7 +36,7 @@ For Win64 UE module plans, the driver checks explicit `WITH_LIVE_CODING` flags w
 
 ## Standalone build plans
 
-The lower-level API also supports `UEClingScriptCompiler --compile <response> [...] --link <response>`. To test explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.12 or newer and a worker built from this directory.
+The lower-level API also supports `UEClingScriptCompiler --compile <response> [...] --link <response>`. To test explicitly partitioned headers, run `python Tools/ScriptCompiler/BuildIncremental.py D:/Path/To/BuildPlan.json` with Python 3.11 or newer and a worker built from this directory.
 
 The plan supplies the same Win64 target flags for all layers in a chain. Use separate directories for engine, shared template and project headers so that their include search paths can be scoped independently.
 
@@ -236,7 +236,7 @@ For a standalone check, use `python NativeEditorEnvironment.py --project PATH_TO
 
 On a Win64 Editor project, enable **Standalone Worker** on a Notebook cell and select **Build and Run**. The cell is a complete C++ translation unit. Its DLL must export a synchronous `extern "C" int UEClingNotebookRun()` entry point. The Notebook calls it on the game thread and shows the return value and the build log. The DLL is unloaded when the call returns, so the entry point must release its objects and callbacks before returning.
 
-Create `Config/UEClingNotebookWorker.json`. Set `engine_changelist` to the current UE build, `python` to the absolute path of Python 3.12 or newer, and `plan` to the project-relative or absolute build plan path.
+Create `Config/UEClingNotebookWorker.json`. Set `engine_changelist` to the current UE build, `python` to the absolute path of Python 3.11 or newer, and `plan` to the project-relative or absolute build plan path.
 
 ```json
 {

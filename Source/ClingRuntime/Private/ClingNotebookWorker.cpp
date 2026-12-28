@@ -3,6 +3,7 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingAllocationProvider.h"
+#include "ClingPythonRuntime.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -51,9 +52,10 @@ public:
 		{
 			return {{}, TEXT("The Notebook Worker session is shutting down.")};
 		}
-		if (!Open(Python, Driver, Directory))
+		FString Error;
+		if (!Open(Python, Driver, Directory, Error))
 		{
-			return {{}, TEXT("Could not start the Notebook Worker build driver.")};
+			return {{}, Error.IsEmpty() ? ClingPython::Failure(Python, false) : MoveTemp(Error)};
 		}
 
 		FString AllocationLibrary, AllocationError;
@@ -122,9 +124,9 @@ public:
 	}
 
 private:
-	bool Open(const FString& Python, const FString& Driver, const FString& Directory)
+	bool Open(const FString& Python, const FString& Driver, const FString& Directory, FString& Error)
 	{
-		const FString Args = FString::Printf(TEXT("-X utf8 \"%s\" --notebook-server"), *Driver);
+		const FString Args = FString::Printf(TEXT("-E -S -B -u -X utf8 \"%s\" --notebook-server --announce-ready"), *Driver);
 		if (Process.IsValid() && Python == RunningPython && Args == RunningArguments && Directory == RunningDirectory
 			&& FPlatformProcess::IsProcRunning(Process))
 		{
@@ -147,20 +149,36 @@ private:
 			Close();
 			return false;
 		}
+		// Explicit legacy plans use a pipe rather than the automatic PCM queue.
+		// Do not send a potentially large cell to a process that never reads stdin.
+		const double Deadline = FPlatformTime::Seconds() + ClingPython::StartupSeconds;
+		FString Banner;
+		while (!bStopping.Load() && FPlatformTime::Seconds() < Deadline && FPlatformProcess::IsProcRunning(Process))
+		{
+			Banner += FPlatformProcess::ReadPipe(ResultPipe);
+			if (Banner.Contains(TEXT("\n")) || Banner.Len() > 1024) break;
+			FPlatformProcess::SleepNoStats(0.005f);
+		}
+		if (Banner.TrimStartAndEnd() != TEXT("UECLING_NOTEBOOK_READY") || bStopping.Load())
+		{
+			Error = ClingPython::Failure(Python, FPlatformTime::Seconds() >= Deadline);
+			Close(false);
+			return false;
+		}
 		RunningPython = Python;
 		RunningArguments = Args;
 		RunningDirectory = Directory;
 		return true;
 	}
 
-	void Close()
+	void Close(bool bGraceful = true)
 	{
 		// EOF lets the driver release its warm compiler before the pipe handles close.
 		FPlatformProcess::ClosePipe(nullptr, CommandPipe);
 		CommandPipe = nullptr;
 		if (Process.IsValid())
 		{
-			const double Deadline = FPlatformTime::Seconds() + 3.0;
+			const double Deadline = FPlatformTime::Seconds() + (bGraceful ? 3.0 : 0.0);
 			while (FPlatformProcess::IsProcRunning(Process) && FPlatformTime::Seconds() < Deadline)
 			{
 				FPlatformProcess::ReadPipe(ResultPipe);
@@ -243,9 +261,10 @@ FBuildResult Build(const FString& Driver, const FString& AssetPath, FGuid CellId
 	}
 	const FString ProjectDirectory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
 	Plan = FPaths::ConvertRelativePathToFull(ProjectDirectory, Plan);
-	if (!FPaths::FileExists(Python) || !FPaths::FileExists(Plan) || !FPaths::FileExists(Driver))
+	if (!ClingPython::IsExecutable(Python)) return {{}, ClingPython::Failure(Python, false)};
+	if (!FPaths::FileExists(Plan) || !FPaths::FileExists(Driver))
 	{
-		return {{}, TEXT("Notebook Worker could not find the configured Python, build plan, or BuildIncremental.py.")};
+		return {{}, TEXT("Notebook Worker could not find the configured build plan or BuildIncremental.py.")};
 	}
 
 	const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NotebookWorker"));

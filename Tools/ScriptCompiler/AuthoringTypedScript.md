@@ -67,7 +67,7 @@ For maintainers inspecting a legacy [incremental build plan](README.md), the fra
 }
 ```
 
-This fragment adds to the build plan. The plan provides the Worker, Clang flags, include roots and link libraries for the project's UE build. The Python field can use a project-relative path or an absolute executable path. Set it to Python 3.12 or newer if the first Python on `PATH` is older. Keep the authored and cache directories separate.
+This fragment adds to the build plan. The plan provides the Worker, Clang flags, include roots and link libraries for the project's UE build. The Python field can use a project-relative path or an absolute executable path. Use Python 3.11 or newer. Setting this field overrides `UECLING_PYTHON` and the automatic engine and PATH search for file scripts. Keep the authored and cache directories separate.
 
 Use `Scripts/` as a project source directory or choose another directory through the profile. The profile explicitly selects the header and implementations. The asset stores its configured project-relative paths, so its location under `/Game` can be organized independently. `typed_headers[].module` is a project-unique identifier. It defines the `/Script/<Module>` package and should stay stable once classes are referenced. For example, `UScoreCounter` and `UScoreRules` in the same header register as `/Script/UEClingScore.ScoreCounter` and `/Script/UEClingScore.ScoreRules`. Moving a source file requires updating the source paths while keeping the module identifier and reflected class names.
 

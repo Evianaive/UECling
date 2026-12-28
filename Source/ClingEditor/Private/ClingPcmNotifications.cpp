@@ -15,6 +15,7 @@
 #include "Widgets/Notifications/SNotificationList.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "HAL/PlatformMisc.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Paths.h"
 #endif
@@ -78,6 +79,8 @@ FText Details(const FActivity& Activity, EQueue Queue)
 
 FTSTicker::FDelegateHandle Ticker;
 FDelegateHandle BuildStatusChanged;
+FString PendingServiceIssue;
+bool bFileServiceIssue = false;
 TWeakPtr<SNotificationItem> Offer;
 bool bChecked = false;
 double OfferAfter = 0;
@@ -85,13 +88,18 @@ double OfferAfter = 0;
 void DismissOffer()
 {
 	bChecked = true;
+	bFileServiceIssue = false;
 	if (const auto Item = Offer.Pin()) Item->Fadeout();
 	Offer.Reset();
 }
 
-void DismissIfCovered()
+void ObserveFileStatus()
 {
-	if (Offer.IsValid() && ClingFileScripts::GetStatus().Phase == TEXT("active") &&
+	const auto Status = ClingFileScripts::GetStatus();
+	PendingServiceIssue = (Status.Phase == TEXT("configuration_required") && Status.BuildStage == TEXT("service"))
+		? Status.Message : FString();
+	if (bFileServiceIssue && PendingServiceIssue.IsEmpty()) DismissOffer();
+	if (Offer.IsValid() && Status.Phase == TEXT("active") &&
 		ClingPcm::StartupOffer() == EOffer::None) DismissOffer();
 }
 
@@ -101,20 +109,32 @@ void StartPrebuild()
 	ClingPcm::Prebuild();
 }
 
-void ShowOffer(EOffer Action)
+void ShowOffer(EOffer Action, const FString& ServiceIssue = {})
 {
 	if (Action == EOffer::None) return;
 	const bool Zh = Chinese();
 	const bool bBuildable = Action == EOffer::Prebuild;
-	FNotificationInfo Info(bBuildable
-		? (Zh ? INVTEXT("UECling  ·  尚未找到编辑器 PCM") : LOCTEXT("Missing", "UECling  ·  Editor PCM cache not found"))
-		: (Zh ? INVTEXT("UECling  ·  缺少编辑器目标编译信息") : LOCTEXT("NoTarget", "UECling  ·  Editor target information missing")));
+	FText Title;
+	if (bBuildable)
+		Title = Zh ? INVTEXT("UECling  ·  尚未找到编辑器 PCM") : LOCTEXT("Missing", "UECling  ·  Editor PCM cache not found");
+	else if (Action == EOffer::Python)
+		Title = Zh ? INVTEXT("UECling  ·  脚本编译服务不可用") : LOCTEXT("NoPython", "UECling  ·  Script build service unavailable");
+	else
+		Title = Zh ? INVTEXT("UECling  ·  缺少编辑器目标编译信息") : LOCTEXT("NoTarget", "UECling  ·  Editor target information missing");
+	FNotificationInfo Info(Title);
 	if (bBuildable)
 	{
 		Info.SubText = Zh
 			? INVTEXT("建议先在后台构建常用 UE 模块，减少首次编译的等待。也可稍后通过「工具 → UECling」启动。")
 			: LOCTEXT("MissingInfo", "Prepare common UE modules in the background to shorten your first compile. You can also do this later from Tools → UECling.");
 		Info.ButtonDetails.Emplace(Zh ? INVTEXT("立即预构建") : LOCTEXT("Now", "Prebuild now"), PrebuildTip(), FSimpleDelegate::CreateStatic(&StartPrebuild));
+	}
+	else if (Action == EOffer::Python)
+	{
+		Info.SubText = ServiceIssue.IsEmpty()
+			? (Zh ? INVTEXT("未找到 Python 3.11 或更新版本。请检查引擎自带的 Python，或将 UECLING_PYTHON 设为 python.exe 的完整路径并重新启动编辑器。") :
+				LOCTEXT("MissingPython", "Python 3.11+ not found. Check the engine Python or set UECLING_PYTHON to the full path of python.exe and restart the Editor."))
+			: FText::FromString(ServiceIssue.Left(280));
 	}
 	else
 	{
@@ -131,6 +151,7 @@ void ShowOffer(EOffer Action)
 	const FText CloseLabel = bBuildable ? (Zh ? INVTEXT("稍后") : LOCTEXT("Later", "Later")) :
 		(Zh ? INVTEXT("知道了") : LOCTEXT("OK", "OK"));
 	Info.ButtonDetails.Emplace(CloseLabel, FText::GetEmpty(), FSimpleDelegate::CreateStatic(&DismissOffer));
+	bFileServiceIssue = !ServiceIssue.IsEmpty();
 	Offer = FSlateNotificationManager::Get().AddNotification(Info);
 }
 
@@ -193,11 +214,17 @@ bool Tick(float)
 	if (IsEngineExitRequested()) return false;
 	if (!GIsRunning || GIsInitialLoad || !FSlateApplication::IsInitialized() || GIsSlowTask) return true;
 	const double Now = FPlatformTime::Seconds();
+	if (!PendingServiceIssue.IsEmpty())
+	{
+		DismissOffer();
+		ShowOffer(EOffer::Python, PendingServiceIssue);
+		PendingServiceIssue.Reset();
+	}
 	const auto Native = ClingPcm::PollNotification(EQueue::Editor);
 	const auto Files = ClingPcm::PollNotification(EQueue::Scripts);
 	if (Native.Phase != EPhase::Idle || Files.IsActive())
 	{
-		if (!bChecked || Offer.IsValid()) DismissOffer();
+		if (!bFileServiceIssue && (!bChecked || Offer.IsValid())) DismissOffer();
 	}
 	else if (!bChecked && Now >= OfferAfter)
 	{
@@ -225,7 +252,8 @@ void Startup()
 	bChecked = false;
 	OfferAfter = FPlatformTime::Seconds() + 3;
 	// A package restored without a writer can satisfy a still-open offer.
-	BuildStatusChanged = ClingFileScripts::OnBuildStatusChanged().AddStatic(&DismissIfCovered);
+	BuildStatusChanged = ClingFileScripts::OnBuildStatusChanged().AddStatic(&ObserveFileStatus);
+	ObserveFileStatus();
 	Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&Tick), .25f);
 }
 
@@ -303,10 +331,82 @@ bool FClingPcmFileOfferTest::RunTest(const FString&)
 		if (Status.Phase != TEXT("active") && FPlatformTime::Seconds() < Deadline &&
 			(Status.Phase == TEXT("queued") || Status.Phase == TEXT("building"))) return false;
 		TestTrue(TEXT("Compatible file package active"), Status.Phase == TEXT("active"));
-		DismissIfCovered();
+		ObserveFileStatus();
 		TestFalse(TEXT("Adopted file modules dismiss a stale offer"), Offer.IsValid());
 		TestTrue(TEXT("No independent request"), ClingPcm::GetActivity(EQueue::Editor).Phase == EPhase::Idle);
 		DismissOffer();
+		return true;
+	}));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingPythonFailureTest, "UECling.Compile.PythonUnavailable",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingPythonFailureTest::RunTest(const FString&)
+{
+	// Opt-in only. Set an unusable UECLING_PYTHON in the disposable Editor process.
+	if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(), TEXT("ClingPythonFailureTest"))) return true;
+	const FString Override = FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_PYTHON"));
+	if (!TestTrue(TEXT("Use a disposable test override"), !Override.IsEmpty()) ||
+		!TestTrue(TEXT("Skip automatic file activation"), FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))))
+		return false;
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingExpectMissingPython")))
+	{
+		TestTrue(TEXT("Missing interpreter is distinct from missing PCM"), ClingPcm::StartupOffer() == EOffer::Python);
+		ShowOffer(ClingPcm::StartupOffer());
+		TestTrue(TEXT("Python reminder visible"), Offer.IsValid());
+		DismissOffer();
+	}
+
+	// Exercise the synchronous asset-import path with file scripts as well.
+	const double Started = FPlatformTime::Seconds();
+	ClingFileScripts::RequestBuild();
+	TestFalse(TEXT("No new script types installed"), ClingFileScripts::EnsureStartupTypes());
+	const auto Status = ClingFileScripts::GetStatus();
+	const double Seconds = FPlatformTime::Seconds() - Started;
+	UE_LOG(LogTemp, Display, TEXT("UECling Python failure file=%.3fs state=%s %s"), Seconds, *Status.Phase, *Status.Message);
+	TestTrue(TEXT("Startup import wait is bounded"), Seconds < 8.);
+	TestTrue(TEXT("File script explains the service failure"), Status.Phase == TEXT("configuration_required") &&
+		Status.Message.Contains(TEXT("Python")) && Status.Message.Contains(TEXT("3.11")));
+	ObserveFileStatus();
+	Tick(0);
+	TestTrue(TEXT("File service failure visible"), Offer.IsValid());
+	DismissOffer();
+
+	const FString Previous = ClingPcm::GetActivity(EQueue::Editor).Job;
+	if (!TestTrue(TEXT("Start a real Editor PCM request"), ClingPcm::Prebuild())) return false;
+	AddCommand(new FFunctionLatentCommand([this, Previous, Override, Deadline = FPlatformTime::Seconds() + 9.]()
+	{
+		Tick(0);
+		const auto State = ClingPcm::GetActivity(EQueue::Editor);
+		if (State.Job == Previous || State.IsActive() || !ClingPcm::CanPrebuild())
+		{
+			if (FPlatformTime::Seconds() < Deadline) return false;
+			AddError(TEXT("No bounded service failure or retry remained blocked"));
+			return true;
+		}
+		TestTrue(TEXT("Python failure precedes PCM writes"), State.Phase == EPhase::Failed && !State.bBuilt &&
+			State.Error.Contains(TEXT("Python")) && State.Error.Contains(TEXT("3.11")));
+		TestTrue(TEXT("No pending notification after failure"), Editor.bFinished && !Editor.Pending.IsValid());
+		if (!FParse::Param(FCommandLine::Get(), TEXT("ClingPythonRetryTest"))) return true;
+		// This test is limited to an unattended disposable Editor. Retry in this
+		// same process with its engine Python, then restore the test override.
+		FPlatformMisc::SetEnvironmentVar(TEXT("UECLING_PYTHON"), TEXT(""));
+		if (!TestTrue(TEXT("Can retry a failed service"), ClingPcm::Prebuild()))
+		{
+			FPlatformMisc::SetEnvironmentVar(TEXT("UECLING_PYTHON"), *Override);
+			return true;
+		}
+		AddCommand(new FFunctionLatentCommand([this, Override, Failed = State.Job, End = FPlatformTime::Seconds() + 180.]()
+		{
+			Tick(0);
+			const auto Retry = ClingPcm::GetActivity(EQueue::Editor);
+			if ((Retry.Job == Failed || Retry.IsActive()) && FPlatformTime::Seconds() < End) return false;
+			FPlatformMisc::SetEnvironmentVar(TEXT("UECLING_PYTHON"), *Override);
+			TestTrue(TEXT("Retry returned a verified environment"), Retry.Phase == EPhase::Ready && Retry.Available > 0);
+			return true;
+		}));
 		return true;
 	}));
 	return true;

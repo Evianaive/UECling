@@ -19,7 +19,6 @@ struct FEnvironment
 	TArray<FString> ScriptHeaderArguments;
 };
 
-FString FindPython(const FString& Configured);
 bool UseFastDebugInfo();
 
 // A preview never creates a file, takes the build lock or launches a Worker.

@@ -92,6 +92,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "ClingSavedScriptCompiler.h"
 #include "ClingSetting.h"
 #include "ClingTypedBuildService.h"
+#include "ClingPythonRuntime.h"
 #include "Containers/Ticker.h"
 #include "CoreGlobals.h"
 #include "DirectoryWatcherModule.h"
@@ -387,7 +388,7 @@ bool ReadProfile(FProfile& Result, FString& Error)
 	{
 		if (!SafeArgument(Python))
 		{
-			Error = TEXT("python must point to a Python 3.12 or newer executable.");
+			Error = TEXT("python must point to a Python 3.11 or newer executable.");
 			return false;
 		}
 		Result.Python = ProjectPath(Python);
@@ -396,7 +397,6 @@ bool ReadProfile(FProfile& Result, FString& Error)
 	return true;
 }
 
-using ClingNativePcm::FindPython;
 
 bool Tick(float);
 
@@ -635,13 +635,11 @@ bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 		SetStatus(TEXT("configuration_required"), MoveTemp(Error));
 		return false;
 	}
-	const FString Python = FindPython(Profile.Python);
+	const FString Python = ClingPython::ConfiguredPath(Profile.Python);
 	const FString Driver = BuildDriver();
-	if (Python.IsEmpty() || !FPaths::FileExists(Driver))
+	if (!FPaths::FileExists(Driver))
 	{
-		SetStatus(TEXT("configuration_required"), Python.IsEmpty()
-			? TEXT("Install Python 3.12 or newer and set the python path in the build profile.")
-			: TEXT("The UECling plugin is missing Tools/ScriptCompiler/TypedBuildService.py."));
+		SetStatus(TEXT("configuration_required"), TEXT("The UECling plugin is missing Tools/ScriptCompiler/TypedBuildService.py."));
 		return false;
 	}
 	Status.JobId = Trace->GetId();
@@ -679,7 +677,8 @@ bool LaunchBuild(TMap<FString, TArray<uint8>> Published = {})
 	Trace->Step(TEXT("Build service"));
 	if (!Service.Submit(Python, Driver, JobRoot(), Status.JobId, bFast, Error))
 	{
-		SetStatus(TEXT("build_failed"), MoveTemp(Error));
+		Status.BuildStage = TEXT("service");
+		SetStatus(TEXT("configuration_required"), MoveTemp(Error));
 		return false;
 	}
 	ActiveTrace = MoveTemp(Trace);
@@ -1904,6 +1903,27 @@ bool AdvanceBuild()
 {
 	if (Job.IsSet())
 	{
+		FString Error;
+		const auto StartupState = Service.PollStartup(Error);
+		if (StartupState == FClingTypedBuildService::EStartup::Failed)
+		{
+			Status.ElapsedMs = (FPlatformTime::Seconds() - Job->Started) * 1000;
+			const bool bCurrent = Job->Serial == RequestedSerial;
+			Job.Reset();
+			if (bCurrent)
+			{
+				Status.BuildStage = TEXT("service");
+				SetStatus(TEXT("configuration_required"), MoveTemp(Error));
+			}
+			AfterAdoption();
+			return StartedSerial != RequestedSerial;
+		}
+		if (StartupState == FClingTypedBuildService::EStartup::Pending)
+		{
+			Status.ElapsedMs = (FPlatformTime::Seconds() - Job->Started) * 1000;
+			Status.BuildStage = TEXT("service");
+			return true;
+		}
 		const double Now = FPlatformTime::Seconds();
 		const double Elapsed = Now - Job->Started;
 		const FString Directory = FPaths::GetPath(Job->ResultPath);
@@ -2056,16 +2076,24 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 			bCancelled ? ClingPcm::EPhase::Cancelled : bReady ? ClingPcm::EPhase::Ready : ClingPcm::EPhase::Failed,
 			bReady ? Out.Modules.Num() : 0, OutError);
 	};
-	const FString Python = FindPython({});
+	const FString Python = ClingPython::ConfiguredPath();
 	const FString Driver = BuildDriver();
 	const FString Worker = FindClingCompilerWorker();
-	if (Python.IsEmpty() || !FPaths::FileExists(Driver) || !FPaths::FileExists(Worker) || !FPaths::IsProjectFilePathSet())
+	if (!FPaths::FileExists(Driver) || !FPaths::FileExists(Worker) || !FPaths::IsProjectFilePathSet())
 	{
-		OutError = TEXT("Native Editor PCM requires a built Win64 Editor project, Python, the UECling driver and the compiler Worker.");
+		OutError = TEXT("Native Editor PCM requires a built Win64 Editor project, the UECling driver and the compiler Worker.");
 		return false;
 	}
 	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor"));
 	if (!NativeEditorService.Submit(Python, Driver, Root, Id, UseFastDebugInfo(), OutError)) return false;
+	for (;;)
+	{
+		if (ClingNativePcm::IsStopping() || IsEngineExitRequested()) return false;
+		const auto StartupState = NativeEditorService.PollStartup(OutError);
+		if (StartupState == FClingTypedBuildService::EStartup::Failed) return false;
+		if (StartupState == FClingTypedBuildService::EStartup::Ready) break;
+		FPlatformProcess::Sleep(0.005f);
+	}
 	const FString Path = NativeEditorService.GetDirectory() / (Id + TEXT(".json"));
 	const double Deadline = FPlatformTime::Seconds() + 300.0;
 	int32 NextStage = 0;
@@ -2180,7 +2208,7 @@ void RequestSavedBuild(TMap<FString, TArray<uint8>> Published)
 		}
 		WatchProfile(Profile);
 		const bool bSubmitNow = !Published.IsEmpty() && !Job && StartedSerial == RequestedSerial &&
-			!ClingSavedScriptCompiler::HasBuildWork() && Service.CanReuse(FindPython(Profile.Python), BuildDriver(), UseFastDebugInfo());
+			!ClingSavedScriptCompiler::HasBuildWork() && Service.CanReuse(ClingPython::ConfiguredPath(Profile.Python), BuildDriver(), UseFastDebugInfo());
 		QueueBuild(true);
 		// All editor writes are already visible. Only submit a request here. Adoption
 		// still runs on the ticker, and external changes still supersede this job.

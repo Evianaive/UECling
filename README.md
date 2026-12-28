@@ -39,7 +39,13 @@
 | `UECling-UECppEditor-clice-UE5.9-Win64.zip` | 项目根目录 | 同一版 UECling，加上 UECppEditor 和 clice |
 | `clangCppInterOp.zip` | 已检出本标签的 `UECling` 插件根目录 | 仅为源码用户补齐 SDK。上面两个包已包含它 |
 
-升级前关闭项目并备份自己的修改，把旧插件移出插件扫描目录。保留项目的 `Scripts` 和内容资产。解压后确认存在 `Plugins/UECling/UECling.uplugin`。在本机用 Visual Studio 2022 C++ 工具链、Windows SDK 和 UE 5.9 构建 Win64 Development Editor 后启动项目。脚本工具需要 Python 3.12 或更新版本，可使用引擎自带的 Python。请只运行信任的脚本。
+升级前关闭项目并备份自己的修改，把旧插件移出插件扫描目录。保留项目的 `Scripts` 和内容资产。解压后确认存在 `Plugins/UECling/UECling.uplugin`。在本机用 Visual Studio 2022 C++ 工具链、Windows SDK 和 UE 5.9 构建 Win64 Development Editor 后启动项目。本分支的脚本工具需要 Python 3.11 或更新版本。默认优先使用引擎自带的解释器，通常无需另装 Python。请只运行信任的脚本。
+
+### 找不到 Python 或服务启动超时
+
+先看输出日志里的 `UECling Python`。插件会查找引擎的 `Binaries/ThirdParty/Python3/<版本>/Win64/python.exe` 和 `Binaries/ThirdParty/Python3/Win64/python.exe`，再尝试 PATH 中的解释器。Windows 商店的应用执行别名会被跳过。需要手动指定时，将启动编辑器的进程环境变量 `UECLING_PYTHON` 设为真实 `python.exe` 的完整路径，重新打开编辑器。已有自定义文件脚本或独立 Notebook 配置时，先检查其中的 `python` 字段，该路径优先。
+
+首次启动服务时每个候选等待接单最多约 5 秒，自动查找合计约 10 秒。已接单的 PCM 和 C++ 编译可继续运行。缺少解释器时会显示提示，修复后可从 **工具 → UECling** 再次预构建或重新保存脚本。
 
 ## 先运行一个脚本
 

@@ -3,7 +3,6 @@
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
 #include "ClingSetting.h"
-#include "HAL/PlatformMisc.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -19,33 +18,6 @@ FString PluginPath(const TCHAR* Relative)
 	return Plugin ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / Relative) : FString();
 }
 
-}
-
-FString FindPython(const FString& Configured)
-{
-	if (!Configured.IsEmpty())
-	{
-		return FPaths::FileExists(Configured) ? Configured : FString();
-	}
-	const FString Bundled = FPaths::ConvertRelativePathToFull(FPaths::EngineDir() /
-		TEXT("Binaries/ThirdParty/Python3/3.13/Win64/python.exe"));
-	if (FPaths::FileExists(Bundled))
-	{
-		return Bundled;
-	}
-	TArray<FString> Entries;
-	FPlatformMisc::GetEnvironmentVariable(TEXT("PATH")).ParseIntoArray(Entries, TEXT(";"), true);
-	for (FString& Directory : Entries)
-	{
-		Directory.TrimStartAndEndInline();
-		Directory.TrimQuotesInline();
-		const FString Path = Directory / TEXT("python.exe");
-		if (!FPaths::IsRelative(Path) && FPaths::FileExists(Path))
-		{
-			return Path;
-		}
-	}
-	return {};
 }
 
 bool UseFastDebugInfo()

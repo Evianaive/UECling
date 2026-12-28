@@ -6,6 +6,8 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingNativePcm.h"
+#include "ClingPythonRuntime.h"
+#include "HAL/PlatformMisc.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
@@ -127,6 +129,9 @@ EOffer StartupOffer()
 	const auto Source = ClingNativePcm::SelectDefault(Files, Reason);
 	if (Source == ClingNativePcm::ESource::File) return EOffer::None;
 	if (Source == ClingNativePcm::ESource::Profile) return EOffer::BuildTarget;
+	const auto Candidates = ClingPython::Candidates(ClingPython::ConfiguredPath(),
+		FPaths::ConvertRelativePathToFull(FPaths::EngineDir()), FPlatformMisc::GetEnvironmentVariable(TEXT("PATH")));
+	if (!Candidates.ContainsByPredicate(ClingPython::IsExecutable)) return EOffer::Python;
 	const FString Cache = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
 		TEXT("UECling/NativeEditor/Win64_Editor/cache"));
 	return ClingNativePcm::HasCachedSurface(Cache, ClingNativePcm::UseFastDebugInfo()) ? EOffer::None : EOffer::Prebuild;

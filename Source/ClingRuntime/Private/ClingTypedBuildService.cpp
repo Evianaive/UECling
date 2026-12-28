@@ -1,7 +1,9 @@
 #include "ClingTypedBuildService.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+#include "ClingPythonRuntime.h"
 #include "ClingSetting.h"
+#include "HAL/PlatformMisc.h"
 #include "ClingFileScriptWorkspace.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
@@ -15,9 +17,20 @@ bool FClingTypedBuildService::IsRunning()
 
 void FClingTypedBuildService::Stop()
 {
+	CloseProcess();
+	Startup.Reset();
+}
+
+void FClingTypedBuildService::CloseProcess()
+{
 	if (Handle.IsValid())
 	{
-		if (IsRunning())
+		if (IsRunning() && Startup.IsSet())
+		{
+			// A failed startup must not block shutdown waiting for the request loop.
+			FPlatformProcess::TerminateProc(Handle);
+		}
+		else if (IsRunning())
 		{
 			FFileHelper::SaveStringToFile(TEXT("stop"), *(Directory / TEXT("stop")));
 			const double Deadline = FPlatformTime::Seconds() + 0.25;
@@ -97,28 +110,49 @@ bool FClingTypedBuildService::CanReuse(const FString& Python, const FString& Dri
 bool FClingTypedBuildService::Submit(const FString& Python, const FString& Driver, const FString& Root,
 	const FString& JobId, bool bFast, FString& Error)
 {
-	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
 	const FString ServiceOptions = Options(bFast);
 	const FString Key = BuildServiceKey(Python, Driver, ServiceOptions);
-	if (!IsRunning() || Key != Identity)
+	if (IsRunning() && Key == Identity) return Enqueue(JobId, Error);
+	Stop();
+	Directory.Reset();
+
+	FString Engine = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+	FPaths::NormalizeDirectoryName(Engine);
+	auto& Setup = Startup.Emplace();
+	Setup.Root = Root;
+	Setup.JobId = JobId;
+	Setup.Key = Key;
+	Setup.Driver = Driver;
+	Setup.Engine = Engine;
+	Setup.Options = ServiceOptions;
+	Setup.Candidates = ClingPython::Candidates(Python, Engine, FPlatformMisc::GetEnvironmentVariable(TEXT("PATH")));
+	Setup.LastPython = Python;
+	Setup.Deadline = FPlatformTime::Seconds() + ClingPython::SearchSeconds;
+	return StartCandidate(Error);
+}
+
+bool FClingTypedBuildService::StartCandidate(FString& Error)
+{
+	auto& Setup = Startup.GetValue();
+	while (Setup.Next < Setup.Candidates.Num() && FPlatformTime::Seconds() < Setup.Deadline)
 	{
-		Stop();
-		Directory = Root / (TEXT("service-") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
+		const FString& Python = Setup.Candidates[Setup.Next++];
+		if (!ClingPython::IsExecutable(Python)) continue;
+		Setup.LastPython = Python;
+		Directory = Setup.Root / (TEXT("service-") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
 		if (!IFileManager::Get().MakeDirectory(*Directory, true))
 		{
 			Error = FString::Printf(TEXT("Could not create %s"), *Directory);
+			Stop();
 			return false;
 		}
-		FString Engine = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
-		FPaths::NormalizeDirectoryName(Engine);
-		const FString Args = FString::Printf(TEXT("-B -u \"%s\" \"%s\" \"%s\" %u --engine-dir \"%s\"%s"),
-			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), *Engine, *ServiceOptions);
+		// Use only the bundled standard library and the directory containing the driver.
+		// A user PYTHONHOME, PYTHONPATH or sitecustomize can break even a valid installation.
+		const FString Args = FString::Printf(TEXT("-E -S -B -u -X utf8 \"%s\" \"%s\" \"%s\" %u --engine-dir \"%s\"%s"),
+			*Setup.Driver, *FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()),
+			*Directory, FPlatformProcess::GetCurrentProcessId(), *Setup.Engine, *Setup.Options);
 		Handle = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0, *Directory, nullptr);
-		if (!Handle.IsValid())
-		{
-			Error = FString::Printf(TEXT("Could not start the typed build service with %s."), *Python);
-			return false;
-		}
+		if (!Handle.IsValid()) continue;
 		// The lifetime job also owns any descendants still working when the Editor exits.
 		Lifetime = ::CreateJobObjectW(nullptr, nullptr);
 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION Limits = {};
@@ -131,8 +165,54 @@ bool FClingTypedBuildService::Submit(const FString& Python, const FString& Drive
 			Stop();
 			return false;
 		}
-		Identity = Key;
+		Setup.AttemptDeadline = FMath::Min(Setup.Deadline, FPlatformTime::Seconds() + ClingPython::StartupSeconds);
+		// Publish immediately so cold builds overlap Editor initialization.
+		// _read_request must remove this exact marker before running the job.
+		return Enqueue(Setup.JobId, Error);
 	}
+	Error = ClingPython::Failure(Setup.LastPython, Setup.bTimedOut, Directory.IsEmpty() ? FString() : Directory / TEXT("error.log"));
+	Stop();
+	return false;
+}
+
+FClingTypedBuildService::EStartup FClingTypedBuildService::PollStartup(FString& Error)
+{
+	if (!Startup) return EStartup::Ready;
+	const bool bRunning = IsRunning();
+	const FString Request = Directory / TEXT("request");
+	if (!FPaths::FileExists(Request))
+	{
+		// Never replay an accepted job, even if the service subsequently exits.
+		UE_LOG(LogTemp, Display, TEXT("UECling Python ready queue=%s executable=%s"),
+			Queue == EQueue::NativeEditor ? TEXT("EditorPCM") : TEXT("FileScripts"), *Startup->LastPython);
+		Identity = MoveTemp(Startup->Key);
+		Startup.Reset();
+		return EStartup::Ready;
+	}
+	if (bRunning && FPlatformTime::Seconds() < Startup->AttemptDeadline) return EStartup::Pending;
+	// A same-directory rename competes with the driver's unlink. Only the
+	// winner owns this job. A failed withdrawal must never cause a replay.
+	if (!::MoveFileW(*Request, *(Directory / TEXT("withdrawn"))))
+	{
+		if (!FPaths::FileExists(Request))
+		{
+			Identity = MoveTemp(Startup->Key);
+			Startup.Reset();
+			return EStartup::Ready;
+		}
+		Error = FString::Printf(TEXT("Cannot withdraw unacknowledged Python request %s. No retry."), *Request);
+		Stop();
+		return EStartup::Failed;
+	}
+	Startup->bTimedOut |= bRunning;
+	UE_LOG(LogTemp, Display, TEXT("UECling Python startup %s executable=%s session=%s"),
+		bRunning ? TEXT("timed out") : TEXT("exited"), *Startup->LastPython, *Directory);
+	CloseProcess();
+	return StartCandidate(Error) ? EStartup::Pending : EStartup::Failed;
+}
+
+bool FClingTypedBuildService::Enqueue(const FString& JobId, FString& Error)
+{
 	const FString Pending = Directory / TEXT("pending");
 	const FString Request = Directory / TEXT("request");
 	if (!FFileHelper::SaveStringToFile(JobId, *Pending, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) ||
