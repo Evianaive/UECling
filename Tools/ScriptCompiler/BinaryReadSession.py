@@ -145,7 +145,8 @@ class BinaryReadSession:
 
     def digest(self, path, fallback):
         if path.suffix.lower() != ".pcm" and path.name.lower() not in (
-                "ueclingscriptcompiler.exe", "ueclingfilecompilecloneworker.exe", "clangcppinterop.dll"):
+                "ueclingscriptcompiler.exe", "ueclingfilecompilecloneworker.exe", "ueclingmethodcompiler.exe",
+                "clangcppinterop.dll"):
             return fallback(path)
         self.last_use = time.monotonic()
         key = str(path)
