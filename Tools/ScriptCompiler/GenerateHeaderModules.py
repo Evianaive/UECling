@@ -131,6 +131,80 @@ def parse_includes(text, *, resolve_parents=False):
             yield len(match[1]), path
 
 
+PROPERTY_FALLBACK = "delegate or weak pointer instantiation in PropertyEditor"
+PROPERTY_HEADERS = {"API": "PropertyEditorModule.h", "Helpers": "PropertyCustomizationHelpers.h"}
+
+
+def property_preambles(project):
+    """Keep the spelling stable for project and out-of-tree drivers."""
+    base = Path(__file__).resolve().with_name("ModuleHeaders")
+    installed = project / "Plugins/UECling/Tools/ScriptCompiler/ModuleHeaders"
+    result = {}
+    for sub in PROPERTY_HEADERS:
+        file = base / f"PropertyEditor{sub}.h"
+        if not file.is_file():
+            return {}
+        other = installed / file.name
+        if other.is_file() and other.read_bytes() == file.read_bytes():
+            file = other.resolve(strict=True)
+        result[sub] = file
+    return result
+
+
+def property_boundary(target, direct, entries, original, includes, preambles):
+    """Return the two explicit entries only for the observed toolkit boundary."""
+    peers = {"Core", "CoreUObject", "Engine", "WidgetRegistration", "UnrealEd"}
+    if (not preambles or not peers <= entries.keys() or "SlateCore" in entries
+            or target["Platform"] != "Win64" or not target["Name"].endswith("Editor")):
+        return {}
+
+    def public(name, file):
+        return Path(target["Modules"][name]["Directory"]) / "Public" / file
+
+    api, helpers = [public("PropertyEditor", file) for file in PROPERTY_HEADERS.values()]
+    view = public("PropertyEditor", "IDetailsView.h")
+    material = public("Engine", "Materials/MaterialInterface.h")
+    toolkit = public("UnrealEd", "Toolkits/BaseToolkit.h")
+    builder = public("WidgetRegistration", "ToolkitBuilder.h")
+    # The toolkit must already supply the details-view definitions. Do not
+    # claim that header again, or add a new implicit dependency on the toolkit.
+    if (material.as_posix() not in entries["Engine"]
+            or toolkit.as_posix() not in entries["UnrealEd"]
+            or builder.as_posix() not in entries["WidgetRegistration"]
+            or view not in includes.get(builder, ())
+            or view not in includes.get(api, ())
+            or not {toolkit, api, helpers} <= set(direct)
+            or set(map(Path, original)) - {api, helpers, view}
+            or any(original.get(h.as_posix()) != ["<TU>"] for h in (api, helpers))
+            or any(h in direct and direct.index(h) < direct.index(toolkit) for h in (api, helpers, view))):
+        return {}
+
+    # Do not make Engine visible to scripts that had not already imported
+    # it before the first property-editor include.
+    first_property = next(i for i, h in enumerate(direct) if h in (api, helpers, view))
+    if not any(h.as_posix() in entries["Engine"] for h in direct[:first_property]):
+        return {}
+
+    def reachable(roots):
+        pending = list(roots)
+        seen = set(pending)
+        while pending:
+            for child in includes.get(pending.pop(), ()):
+                if child not in seen:
+                    seen.add(child)
+                    pending.append(child)
+        return seen
+
+    if builder not in reachable([toolkit]) or material not in reachable([helpers]):
+        return {}
+    # Adding either pre-import must not create a cycle or change the imports
+    # of a previously independent PCM through a chain of textual headers.
+    if {api, helpers} & reachable(Path(h) for paths in entries.values() for h in paths):
+        return {}
+    return {sub: [preambles[sub].as_posix(), public("PropertyEditor", file).as_posix()]
+            for sub, file in PROPERTY_HEADERS.items()}
+
+
 def select_textual_modules(target, entries, includes):
     """Select textual boundaries from the actual includes of this translation unit."""
     omitted = {}
@@ -147,7 +221,7 @@ def select_textual_modules(target, entries, includes):
         if "PropertyEditor" in entries and (
                 ("SlateCore" in entries and observed("Slate", "Framework/Commands/UIAction.h")) or
                 ("CoreUObject" in entries and observed("SlateCore", "Types/ReflectionMetadata.h"))):
-            omitted["PropertyEditor"] = "delegate or weak pointer instantiation in PropertyEditor"
+            omitted["PropertyEditor"] = PROPERTY_FALLBACK
         # PropertyEditor can stay textual while UIAction still imports an
         # independent SlateCore PCM. In that PCM ReflectionMetadata constructs
         # TWeakObjectPtr<UClass> without visibility of the weak pointer definition.
@@ -218,22 +292,30 @@ def windows_preamble(project, source=MSVC_WINDOWS):
     return installed
 
 
-def render_map(entries, deps, *, header_sizes):
+def render_map(entries, deps, *, header_sizes, explicit=None):
+    def declaration(path):
+        # Byte sizes for lazy lookup never replace content checks.
+        attr = f" {{ size {Path(path).stat().st_size} }}" if header_sizes else ""
+        return f'header "{path}"{attr}'
+
     lines = []
     for name, headers in entries.items():
         lines.append(f"module UE{name} {{")
-        lines.extend(f"  use UE{other}" for other in deps[name])
-        for path in headers:
-            # Clang can defer speculative file lookups. These are byte counts,
-            # never a substitute for the driver's content dependency checks.
-            attr = f" {{ size {Path(path).stat().st_size} }}" if header_sizes else ""
-            lines.append(f'  header "{path}"{attr}')
-        lines.extend(["  export *", "}"])
+        if explicit and name in explicit:
+            for sub, files in explicit[name].items():
+                lines.append(f"  explicit module {sub} {{")
+                lines.extend("    " + declaration(path) for path in files)
+                lines.extend(["    export *", "  }"])
+        else:
+            lines.extend(f"  use UE{other}" for other in deps[name])
+            lines.extend("  " + declaration(path) for path in headers)
+            lines.append("  export *")
+        lines.append("}")
     return "\n".join(lines) + "\n"
 
 
 def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None,
-             automatic=False, header_sizes=True, preamble=MSVC_WINDOWS):
+             automatic=False, header_sizes=True, preamble=MSVC_WINDOWS, property_headers=None):
     """Use Clang -H -fshow-skipped-includes from a textual compile, without PCH."""
     selected = {}
     roots = {}
@@ -268,6 +350,7 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
 
     candidates = {name: {} for name in selected}
     includes = {}
+    direct = []
     for trace in traces:
         stack = [None]
         files = [None]
@@ -279,6 +362,8 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
                 del files[depth:]
                 if files[-1] is not None:
                     includes.setdefault(files[-1], set()).add(path)
+                else:
+                    direct.append(path)
                 files.append(path)
             parent = stack[-1]
             owner = owner_for(path.parent)
@@ -342,17 +427,35 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
             entries[name][path.as_posix()] = sorted(parents)
         if not entries[name]:
             raise ValueError(f"No eligible public includes for {name}")
+    original = entries.get("PropertyEditor", {})
     omitted = select_textual_modules(target, entries, includes) if automatic else {}
+    explicit = {}
+    if omitted.get("PropertyEditor") == PROPERTY_FALLBACK and property_headers:
+        parts = property_boundary(target, direct, entries, original, includes, property_headers)
+        if parts:
+            omitted.pop("PropertyEditor")
+            explicit["PropertyEditor"] = parts
+            entries["PropertyEditor"] = {h: original.get(h, ["<module import>"])
+                                         for pair in parts.values() for h in pair}
+            for path in original.keys() - entries["PropertyEditor"].keys():
+                excluded[path] = "toolkit details view remains textual"
     for name, reason in omitted.items():
         for path in candidates[name]:
             excluded.setdefault(path.as_posix(), reason)
     deps = {name: [d for d in deps[name] if d in entries] for name in entries}
-    plain = render_map(entries, deps, header_sizes=False)
-    mapping = render_map(entries, deps, header_sizes=True) if header_sizes else plain
+    if explicit:
+        # Existing modules do not gain imports of the new explicit submodules.
+        for name in deps:
+            deps[name] = [dep for dep in deps[name] if dep not in explicit]
+        deps["PropertyEditor"] = ["Engine", "WidgetRegistration"]
+    plain = render_map(entries, deps, header_sizes=False, explicit=explicit)
+    mapping = render_map(entries, deps, header_sizes=True, explicit=explicit) if header_sizes else plain
     info = dict(target=target["Name"], platform=target["Platform"],
                 configuration=target["Configuration"], public_dependencies=deps,
                 header_sizes=header_sizes, declarations_sha256=hashlib.sha256(plain.encode("utf-8")).hexdigest(),
                 entries=entries, textual=excluded, textual_modules=omitted)
+    if explicit:
+        info["explicit_submodules"] = explicit
     return mapping, info
 
 

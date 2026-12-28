@@ -12,8 +12,9 @@ from pathlib import Path
 
 import DiscoveryProof
 from EditorTargetPaths import localize, read_manifest
-from GenerateHeaderModules import (MSVC_WINDOWS, windows_preamble, generate, import_library_path, parse_includes,
-                                   public_dependencies, textual_reason, trace_includes, uses_win32_imports)
+from GenerateHeaderModules import (MSVC_WINDOWS, PROPERTY_HEADERS, generate, import_library_path,
+                                   parse_includes, property_preambles, public_dependencies, textual_reason,
+                                   trace_includes, uses_win32_imports, windows_preamble)
 
 
 class MissingPublicHeader(ValueError):
@@ -827,6 +828,9 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
     header_sizes = config.get("header_sizes", build.use_header_sizes)
     if not isinstance(header_sizes, bool):
         raise ValueError("win64_ue_modules.header_sizes must be a boolean")
+    property_enabled = config.get("property_editor_submodules", True)
+    if not isinstance(property_enabled, bool):
+        raise ValueError("win64_ue_modules.property_editor_submodules must be a boolean")
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
     managed = getattr(build, "scan_pool", None) is not None
     if managed:
@@ -860,9 +864,14 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         # Track their sibling names without appending a new -I search path.
         if win32_imports:
             roots.append(preamble.parent)
+        property_headers = {}
+        if property_enabled and {"BaseToolkit.h", *PROPERTY_HEADERS.values()} <= {h.name for h in headers}:
+            property_headers = property_preambles(build.directory)
+            roots.extend(path.parent for path in property_headers.values())
         key = dict(headers=list(map(str, headers)), header_sizes=header_sizes,
                    args=args, directory=str(build.directory),
-                   inputs=build.snapshot(inputs), search={str(r): build.inventory(r) for r in roots})
+                   inputs=build.snapshot([*inputs, *property_headers.values()]),
+                   search={str(r): build.inventory(r) for r in dict.fromkeys(roots)})
         untracked = has_untracked_search(node, quote_roots=quotes)
         if untracked:
             key["untracked_search"] = True
@@ -905,7 +914,7 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
                 modules.insert(0, "Core")
             mapping, owners = generate(index.target, modules, [trace], transitive=True,
                                        win32_imports=win32_imports, automatic=True, header_sizes=header_sizes,
-                                       preamble=preamble)
+                                       preamble=preamble, property_headers=property_headers)
             # Extra reflection and compatibility headers may not occur in the
             # sampled trace. Recreate the map if any of its header inputs change.
             dependencies.update(Path(path) for entries in owners["entries"].values() for path in entries)
@@ -987,8 +996,14 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
         if record["pcm_candidates"]:
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
             build.generated_map_declarations[str(result["map"])] = owners["declarations_sha256"]
-            if win32_imports and "Core" in owners["entries"]:
-                build.module_header_roots[build.path(result["map"])] = (preamble.parent,)
+            roots = [preamble.parent] if win32_imports and "Core" in owners["entries"] else []
+            if "PropertyEditor" in owners.get("explicit_submodules", {}):
+                sections = owners["explicit_submodules"]["PropertyEditor"]
+                roots.extend(Path(paths[0]).parent for paths in sections.values())
+                record["explicit_submodules"] = owners["explicit_submodules"]
+                build.report(f"UE headers ({node['id']}): explicit PropertyEditor API and Helpers")
+            if roots:
+                build.module_header_roots[build.path(result["map"])] = tuple(dict.fromkeys(roots))
             if generated_root:
                 module_map = build.path(result["map"])
                 # A shared map is eligible only if every probe agrees.
