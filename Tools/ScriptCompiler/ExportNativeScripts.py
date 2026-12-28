@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from CreateTypedProfile import discover_package
-from ScriptSourceRoot import source_folder
+from ScriptSourceRoot import is_junction, source_folder
 
 
 def identifier(name):
@@ -97,7 +97,7 @@ def add_asset_runtime(stage, descriptor):
 
 
 def is_link(path):
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    return path.is_symlink() or is_junction(path)
 
 
 def copy_inputs(source, destination, *, scripts=False):

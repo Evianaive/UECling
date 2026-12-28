@@ -753,7 +753,8 @@ class _RequestWake:
 
 def _read_request(request):
     # A rename may wake the reader while Windows still holds the file open.
-    # Only consume a job after both reading and deleting its marker succeed.
+    # The Editor may withdraw an unclaimed request on startup timeout.
+    # Do not start work until unlink succeeds: it acknowledges this job.
     for attempt in range(8):
         try:
             job = request.read_text(encoding="utf-8-sig").strip()
@@ -804,7 +805,12 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                         byte_cache.clear()
                     wake.wait()
                     continue
-                job = _read_request(request)
+                try:
+                    job = _read_request(request)
+                except FileNotFoundError:
+                    if (session / "withdrawn").exists():
+                        break
+                    raise
                 if not re.fullmatch("[0-9a-fA-F]{32}", job) or (root / job).resolve().parent != root:
                     raise ValueError("Invalid job ID")
                 if native_editor:
@@ -866,6 +872,8 @@ def configure_service(args, environment):
 
 
 if __name__ == "__main__":
+    if sys.version_info < (3, 11):
+        sys.exit("UECling requires Python 3.11 or newer")
     args = service_options()
     configure_service(args, os.environ)
     try:

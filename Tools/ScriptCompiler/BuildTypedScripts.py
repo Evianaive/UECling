@@ -1302,8 +1302,8 @@ def main():
               "compatibility": None, "links": {}, "graph": None, "diagnostics": []}
     build = None
     try:
-        if sys.version_info < (3, 12):
-            raise ValueError("BuildTypedScripts requires Python 3.12 or newer")
+        if sys.version_info < (3, 11):
+            raise ValueError("BuildTypedScripts requires Python 3.11 or newer")
         profile = json.loads(profile_path.read_text(encoding="utf-8-sig"))
         build = TypedBuild(profile_path, profile)
         if args.dependencies or args.affected:

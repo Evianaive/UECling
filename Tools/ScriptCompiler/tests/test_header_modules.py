@@ -1,4 +1,4 @@
-"""Run with Python 3.12+ on Win64. UECLING_TEST_WORKER enables the compiler test."""
+"""Run with Python 3.11+ on Win64. UECLING_TEST_WORKER enables the compiler test."""
 import json
 import os
 from pathlib import Path

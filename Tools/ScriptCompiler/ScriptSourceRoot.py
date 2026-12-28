@@ -1,7 +1,24 @@
 """Resolve the authoring folder separately from the stable UE script module name."""
 
 import codecs
+import os
+import stat
 from pathlib import Path, PureWindowsPath
+
+
+def is_junction(entry):
+    """Path and scandir.DirEntry added is_junction in Python 3.12."""
+    check = getattr(entry, "is_junction", None)
+    if check is not None:
+        return check()
+    if os.name != "nt":
+        return False
+    try:
+        # On the UE 5.8 Python, DirEntry reuses the directory listing here.
+        return entry.stat(follow_symlinks=False).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except FileNotFoundError:
+        # A script source directory may not have been created yet.
+        return False
 
 
 def _project_setting(project):
@@ -38,7 +55,7 @@ def source_folder(project, override=None):
     current = project
     for part in parts:
         current /= part
-        if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+        if current.is_symlink() or is_junction(current):
             raise ValueError(f"Link in Script Source Directory: {current}")
     if not current.resolve().is_relative_to(project.resolve()):
         raise ValueError(f"Script Source Directory outside the project: {name}")

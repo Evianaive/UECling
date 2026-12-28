@@ -17,6 +17,8 @@ from threading import Thread
 import time
 import uuid
 
+from ScriptSourceRoot import is_junction
+
 
 DEP_TARGET = "UEClingDependencies:"
 GRAPH_FORMAT = 1
@@ -667,7 +669,7 @@ class Build:
                         child = parent / entry.name
                         if child == self.cache:
                             continue
-                        if entry.is_symlink() or entry.is_junction():
+                        if entry.is_symlink() or is_junction(entry):
                             raise ValueError(f"Use a real directory for include search: {child}")
                         pending.append((child, prefix + entry.name + "/"))
                     else:
@@ -1522,6 +1524,7 @@ def main():
     mode.add_argument("--notebook-cell", nargs=3, metavar=("KEY", "SOURCE", "CACHE"),
                       help="Build an independent Notebook cell with the plan's notebook target")
     mode.add_argument("--notebook-server", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--announce-ready", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--file-server", action="store_true", help="Build file plans from JSON lines, reusing a compatible Win64 file parent")
     mode.add_argument("--dependencies", action="store_true", help="Show the last successful file plan graph")
     mode.add_argument("--affected", type=Path, action="append", metavar="PATH",
@@ -1537,6 +1540,10 @@ def main():
             graph = build.load_graph()
             print(json.dumps(affected_actions(graph, options.affected) if options.affected else graph, indent=2))
         elif options.notebook_server:
+            if options.announce_ready:
+                if sys.version_info < (3, 11):
+                    parser.error("UECling requires Python 3.11 or newer")
+                print("UECLING_NOTEBOOK_READY", flush=True)
             build_server(warm)
         elif options.file_server:
             from FileClone import FileClone

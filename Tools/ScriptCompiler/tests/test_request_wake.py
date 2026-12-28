@@ -78,6 +78,23 @@ class RequestWakeTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 9)
 
     @unittest.skipUnless(os.name == "nt", "Win32 notifications")
+    def test_withdrawn_request_cannot_start_a_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            request.write_text("a" * 32, encoding="utf-8")
+            read = Path.read_text
+
+            def withdraw(path, **kwargs):
+                content = read(path, **kwargs)
+                path.rename(path.with_name("withdrawn"))
+                return content
+
+            with patch.object(Path, "read_text", withdraw):
+                with self.assertRaises(FileNotFoundError):
+                    _read_request(request)
+            self.assertTrue(request.with_name("withdrawn").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Win32 notifications")
     def test_pending_rename_before_wait_then_stop(self):
         win = ctypes.WinDLL("kernel32", use_last_error=True)
         win.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
