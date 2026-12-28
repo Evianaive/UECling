@@ -139,6 +139,8 @@ public:
 #if WITH_EDITOR
 	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
+	/** Keep a native C++ name available even when the asset has the same short name. */
+	bool ConflictsWithNativeClassName() const;
 	// A Worker result must not replace code or property storage still borrowed by an active native call.
 	static bool CanCompileMethods(FString& Error);
 	bool CompileMethod(FString& Error);

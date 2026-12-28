@@ -3,6 +3,24 @@
 
 #if WITH_EDITOR
 #include "UObject/AssetRegistryTagsContext.h"
+#include "UObject/UObjectGlobals.h"
+
+bool UClingScriptBlueprint::ConflictsWithNativeClassName() const
+{
+	// Look up the short name only among loaded classes. Never load a package
+	// just to decide whether the optional alias (e.g. UObject) can be emitted.
+	if (!ParentClass) return false;
+	TArray<UObject*> Candidates;
+	StaticFindAllObjectsFastSafe(Candidates, UClass::StaticClass(), GetFName());
+	for (UObject* Candidate : Candidates)
+	{
+		const UClass* Type = Cast<UClass>(Candidate);
+		if (IsValid(Type) && Type->HasAnyClassFlags(CLASS_Native) &&
+			FCString::Strcmp(Type->GetPrefixCPP(), ParentClass->GetPrefixCPP()) == 0 &&
+			Type->GetName().Equals(GetName(), ESearchCase::CaseSensitive)) return true;
+	}
+	return false;
+}
 
 void UClingScriptBlueprint::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
 {

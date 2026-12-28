@@ -494,7 +494,7 @@ namespace
 		Prelude += TEXT(" static UClass* StaticClass(); template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR*) const;"
 			" template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR*) const;\n");
 		// Match the forward-declared receiver type in other scripts' headers.
-		if (Asset.ParentClass && ClingScriptMethodEditor::IsMemberName(Asset.GetName()))
+		if (Asset.ParentClass && ClingScriptMethodEditor::IsMemberName(Asset.GetName()) && !Asset.ConflictsWithNativeClassName())
 		{
 			const TCHAR* Prefix = Asset.ParentClass->GetPrefixCPP();
 			Prelude += FString::Printf(TEXT("#define %sScript %s%s\n"), Prefix, Prefix, *Asset.GetName());

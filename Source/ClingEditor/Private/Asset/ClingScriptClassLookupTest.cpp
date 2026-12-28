@@ -9,10 +9,13 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ClingScriptBlueprint.h"
 #include "GameFramework/Actor.h"
+#include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
@@ -165,6 +168,36 @@ bool FClingScriptClassLookupTest::RunTest(const FString&)
 	TestEqual(TEXT("An Actor class can feed a real class pin without spawning it"),
 		FromEvent(Fresh.Get(), TEXT("WeaponClass")), Actor->GeneratedClass.Get());
 	UE_LOG(LogTemp, Display, TEXT("ClingClassLookup actor=%s caller=%s"), *GetPathNameSafe(Actor->GeneratedClass.Get()), *Other->GetPathName());
+
+	// Only the external header mentions StaticClass. Resolving a class must
+	// work without an instance of the imported type or a hint in another method.
+	// "Object" must not introduce a using UObject = ... declaration.
+	TStrongObjectPtr<UClingScriptBlueprint> NamedObject(Create(UObject::StaticClass(), TEXT("Object")));
+	if (!NamedObject) return false;
+	const FString TemplateHeader = FPaths::ConvertRelativePathToFull(
+		FPaths::ProjectSavedDir() / (TEXT("ClingLookup_") + Id + TEXT(".h")));
+	const TCHAR* Templates = TEXT(
+		"template<class T> UClass* ReadType() { return T::StaticClass(); }\n"
+		"template<class T> UClass* ReadParent() { using P = typename T::Super; return P::StaticClass(); }\n");
+	if (!TestTrue(TEXT("Write an external template header"), FFileHelper::SaveStringToFile(
+		Templates, *TemplateHeader, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
+		&IFileManager::Get(), FILEWRITE_NoReplaceExisting))) return false;
+	ON_SCOPE_EXIT { IFileManager::Get().Delete(*TemplateHeader); };
+	const FString Calls = TEXT(
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> LocalFromHeader() const { return ReadType<UScript>(); }\n"
+		"UFUNCTION(BlueprintCallable)\nTSubclassOf<UObject> ParentFromHeader() { return ReadParent<UScript>(); }\n"
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> NativeFromHeader() const { return ReadType<UObject>(); }\n"
+		"UFUNCTION(BlueprintPure)\nTSubclassOf<UObject> OtherFromHeader() const { return ReadType<A") +
+		ActorName + TEXT(">(); }\n};");
+	const FString ViaHeader = TEXT("#include \"") + TemplateHeader + TEXT("\"\n#include \"ScriptBlueprint") +
+		Root + TEXT("/") + ActorName + TEXT(".h\"\n") + NamedObject->MethodDocument.Replace(TEXT("};"), *Calls);
+	if (!TestFalse(TEXT("No direct class lookup in script text"), ViaHeader.Contains(TEXT("StaticClass"))) ||
+		!Build(*NamedObject, ViaHeader)) return false;
+	TStrongObjectPtr<UObject> Reader(NewObject<UObject>(GetTransientPackage(), NamedObject->GeneratedClass));
+	TestEqual(TEXT("Template resolves the declaring class"), FromEvent(Reader.Get(), TEXT("LocalFromHeader")), NamedObject->GeneratedClass.Get());
+	TestEqual(TEXT("The native name is still UObject"), FromEvent(Reader.Get(), TEXT("NativeFromHeader")), UObject::StaticClass());
+	TestEqual(TEXT("Template resolves the direct parent"), FromEvent(Reader.Get(), TEXT("ParentFromHeader")), UObject::StaticClass());
+	TestEqual(TEXT("Template resolves an imported actor"), FromEvent(Reader.Get(), TEXT("OtherFromHeader")), Actor->GeneratedClass.Get());
 	return true;
 }
 #endif

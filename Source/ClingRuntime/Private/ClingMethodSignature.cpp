@@ -95,7 +95,7 @@ FClingMethodSignature FClingMethodSignature::Legacy(const FString& Name)
 	return Result;
 }
 
-FString FClingMethodInterface::Header(bool bForEditor, EView View, bool bClassLookup) const
+FString FClingMethodInterface::Header(bool bForEditor, EView View) const
 {
 	const bool bBase = View != EView::Peer;
 	const bool bRead = View == EView::ReadBase;
@@ -121,7 +121,7 @@ FString FClingMethodInterface::Header(bool bForEditor, EView View, bool bClassLo
 	// Match the user's class declaration, including reciprocal forward declarations.
 	Code += TEXT("class ") + Name + (bBase || bForEditor ? TEXT(" {\npublic:\n") : TEXT(" final {\npublic:\n"));
 	if (bForEditor) Code += TEXT("    static UClass* StaticClass();\n");
-	else if (bClassLookup)
+	else
 	{
 		Code += bBase ? TEXT("    static UClass* StaticClass() { return ::UEClingResolveClass(~3u); }\n") :
 			FString::Printf(TEXT("    static UClass* StaticClass() { return ::UEClingResolveClass(~2u, TEXT(\"%s*\")); }\n"), *Type);

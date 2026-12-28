@@ -43,7 +43,9 @@ public:
 };
 ```
 
-`AScript` 或 `UScript` 是资产内部的逻辑类名。保留新建时生成的类头和父类。该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。需要完整 UHT、原生继承、非反射数据或原生 C++ 虚函数覆盖时，使用工程 `Scripts/` 下的文件脚本。
+内嵌源码的声明读取器要求类名为 `AScript`（Actor）或 `UScript`（其他常用父类）。这个名字只在本资产内使用。复制或重命名资产时，原有声明和草稿仍能解析。不同资产仍有各自的生成类。例如 `BP_Light` 继承 Actor 时，在自己的声明中写 `AScript`，另一个脚本导入它后用 `ABP_Light`，UE 中的生成类名为 `BP_Light_C`。如果资产名加前缀后与已加载的原生类重名（例如 `Object` 与 `UObject`），在本资产内用 `UScript` 指代自己，`UObject` 仍指原生类。需要跨资产引用时，请选择不重名的资产名。
+
+该声明保存在 `.uasset` 内，使用 UECling 的声明读取器和 K2 编译器，无需为每个方法写 `.generated.h`、`exec`、反射注册代码或 `Build.cs`。内嵌方法中的 `this` 指向临时方法视图，`Self` 指向 UE 实例。调用 UObject 接口时使用 `Self->GetClass()` 等写法。`Super::StaticClass()` 可以查询父类，但模板不可假设 `Super` 就是原生 C++ 基类。需要真实的 C++ `this`、原生继承、非反射数据或原生虚函数覆盖时，在 `Scripts/` 下声明代码父类，编译后选择它来创建[配置资产](NativeGame.zh-CN.md)。
 
 ## 继承另一个 Script Blueprint
 
@@ -399,6 +401,7 @@ int32 Attack(ABP_ScriptWeapon* Weapon, int32 Bonus = 0)
 
 - 资产 `/Game/Combat/BP_ScriptWeapon` 对应 `ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h`，类型名为父类前缀加资产名。请使用可作为 C++ 标识符的资产名。同一编译单元中不能导入两个同名脚本类型。移动或重命名资产后，更新引用方的显式 include 并重新编译。
 - `Saved/UECling/EditorDocuments/ScriptBlueprint/` 下的镜像头供代码分析使用。Worker 根据引用资产的已接受声明构造接口。修改生成文件不会改变实际执行的代码。自动 include 只写逻辑路径。继承声明已有父类上下文，不需要为这一行再加入头文件。
+- 编译内嵌方法时总会提供类查询接口。外部头文件里的模板可以直接调用 `T::StaticClass()`，即使脚本正文没有写出该调用。类查询使用当前同步调用的上下文。请勿把方法视图或查询上下文保留到异步回调中。
 - 在脚本同步方法中，`StaticClass()`、`UScript::StaticClass()`（Actor 用 `AScript`）返回声明该方法的生成类，`Super::StaticClass()` 返回它的直接父类，`Self->GetClass()` 返回实例实际类型。通过脚本类型名可以直接取另一个 SBP 当前的生成类，无需创建实例。例如在上面玩家的头部保留 `#include "ScriptBlueprint/Game/Combat/BP_ScriptWeapon.h"`，在类内加入下面的方法。普通蓝图可以从它的返回引脚获得类引用。
 
 ```cpp
