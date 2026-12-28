@@ -51,6 +51,20 @@ class PropertyEditorModules(unittest.TestCase):
                         win32_imports=False, with_ue_reflection=False, header_sizes=sizes,
                         property_headers=self.preambles if enabled else None)
 
+    def test_installed_driver_and_out_of_tree_driver_share_packaged_headers(self):
+        plugin = Path(__file__).resolve().parents[3]
+        rules = (plugin / "Config/FilterPlugin.ini").read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("/Tools/ScriptCompiler/ModuleHeaders/*.h", rules)
+        directory = self.root / "Plugins/UECling/Tools/ScriptCompiler/ModuleHeaders"
+        directory.mkdir(parents=True)
+        self.assertEqual(set(self.preambles), {"API", "Helpers"})
+        for src in self.preambles.values():
+            (directory / src.name).write_bytes(src.read_bytes())
+        installed = property_preambles(self.root)
+        self.assertEqual(installed, {k: directory / v.name for k, v in self.preambles.items()})
+        installed["API"].write_bytes(b"// another plugin generation")
+        self.assertEqual(property_preambles(self.root)["API"], self.preambles["API"])
+
     def test_split_explicit_entries_keep_details_and_unrelated_modules_unchanged(self):
         old, previous = self.render(self.toolkit + self.pair, enabled=False)
         new, report = self.render(self.toolkit + self.pair)
