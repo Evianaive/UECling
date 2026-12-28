@@ -23,14 +23,28 @@ REQUEST = "clone.obj.pcm-request"
 ERRORS = (OSError, ValueError, KeyError, TypeError, struct.error)
 INCLUDE = re.compile(rb'[ \t]*#[ \t]*include[ \t]*(?:"[^"\r\n]+"|<[^>\r\n]+>)[ \t]*(?://.*)?')
 IDENTIFIER = re.compile(rb'[ \t]*[a-zA-Z_][a-zA-Z_0-9]*[ \t\r\n]')
+EDITOR_GUARD = re.compile(rb'[ \t]*#[ \t]*if[ \t]+WITH_EDITOR[ \t]*(?://.*)?')
 
 
-def boundary(data):
+def editor_enabled(flags):
+    """Require one explicit driver definition. A header can still change it."""
+    switches = []
+    args = iter(flags)
+    for arg in args:
+        if arg in ("-D", "-U", "/D", "/U"):
+            arg += next(args, "")
+        if arg[:2] in ("-D", "-U", "/D", "/U") and arg[2:].partition("=")[0] == "WITH_EDITOR":
+            switches.append(arg[1:])
+    return switches == ["DWITH_EDITOR=1"]
+
+
+def boundary(data, flags=()):
     """Nominate a cut. The live Clang lexer must confirm it before use."""
     if len(data) >= LIMIT or b'\0' in data:
         return None
     pos = 3 if data.startswith(b'\xef\xbb\xbf') else 0
     includes = False
+    guarded = False
     while pos < min(len(data), 256 * 1024):
         end = data.find(b'\n', pos)
         if end < 0:
@@ -40,6 +54,11 @@ def boundary(data):
             return None
         if INCLUDE.fullmatch(line):
             includes = True
+        elif not guarded and EDITOR_GUARD.fullmatch(line) and editor_enabled(flags):
+            # Preserve the actual directive and require an include inside it.
+            # If an earlier header disabled it, Clang never sees the cut token.
+            guarded = True
+            includes = False
         elif line.strip() and not line.lstrip().startswith(b'//'):
             first = IDENTIFIER.match(data, pos)
             return data[:first.end()] if includes and first else None
@@ -120,6 +139,32 @@ def absolute(name):
     return path
 
 
+def implicit_roots(drives, directory, environment):
+    # The Worker receives an explicit environment. A bare non-current drive
+    # resolves to its root only if Windows has no per-drive "=D:" directory.
+    if environment is None:
+        return frozenset()
+    assigned = {name[1:].upper() for name in environment if name.startswith("=")}
+    return frozenset(d.upper() for d in drives if re.fullmatch(r"[A-Za-z]:", d)
+                     and d.upper() != directory.drive.upper() and d.upper() not in assigned)
+
+
+def observed_paths(names, directory, roots):
+    # Some Clang probes report both "D:" and "D:\" when the editor is
+    # running on another volume. Require an actual positive root probe too.
+    aliases = {".": directory, directory.drive.upper(): directory}
+    if roots:
+        probed = {s.upper() for s in names if len(s) == 3}
+        for drive in roots:
+            if drive + "\\" in probed or drive + "/" in probed:
+                aliases[drive] = Path(drive + "\\")
+    for name in names:
+        if len(name) <= 2 and name.upper() in aliases:
+            yield aliases[name.upper()]
+        else:
+            yield absolute(name)
+
+
 class Guard:
     """Track actual reads, failed lookups and ancestors from before preparation.
 
@@ -133,10 +178,7 @@ class Guard:
         files = {absolute(p) for p in dependency_names(folder / "preamble.d")}
         require({recipe.source, recipe.header} <= files, "incomplete prefix inputs")
         require(files <= recipe.deps, "unexpected header at preparation")
-        # "." and the bare current drive (e.g. "D:") refer to the bound
-        # working directory. Reject any other drive-relative spelling.
-        cwd = {".", recipe.directory.drive.lower()}
-        files.update(recipe.directory if p.lower() in cwd else absolute(p) for p in record["paths"])
+        files.update(observed_paths(record["paths"], recipe.directory, getattr(recipe, "roots", ())))
         files.update(recipe.tools)
         files.discard(recipe.source)
         absent = set()
@@ -217,6 +259,7 @@ class Recipe:
     fixed: bytes
     capacity: int
     request: bytes = b''
+    roots: frozenset = frozenset()
 
 
 class Changed(RuntimeError):
@@ -374,13 +417,15 @@ class PrefixService:
             if self.active and self.active.source == source and self.client.process and not deep:
                 return
             data = read_stable(source)
-            fixed = boundary(data)
+            fixed = boundary(data, flags)
             if deep and (reload := getattr(build, "script_reload", None)):
                 previous = self.last_edit[1] if self.last_edit and self.last_edit[0] == source else None
                 # Without an edit history, a multi-file change gives no
                 # reason to assume that only the final function was edited.
                 if previous is not None or not multiple:
-                    fixed = method_boundary(data, reload.cuts.get(source, ()), previous)
+                    # Deep cuts still reject all conditionals. Keep a verified
+                    # Editor opening at the first declaration in that case.
+                    fixed = method_boundary(data, reload.cuts.get(source, ()), previous) or fixed
                 self.last_edit = (source, data) if len(data) < LIMIT else None
                 if (fixed and self.active and self.active.source == source and self.client.process
                         and self.active.fixed == fixed):
@@ -427,6 +472,7 @@ class PrefixService:
             recipe.request = request_bytes(session)
         start = time.perf_counter()
         drives = {p.drive for p in recipe.deps | recipe.tools}
+        recipe.roots = implicit_roots(drives, recipe.directory, build.environment)
         cursors = {d: journal(d)[0] for d in drives}
         command = [recipe.worker, session, recipe.header, str(os.getpid()), "120000",
                    "--file-prefix-v1", recipe.source]
@@ -445,6 +491,9 @@ class PrefixService:
         start = time.perf_counter()
         try:
             require(slot.key == recipe.key and str(source) == str(recipe.source), "compile environment")
+            if getattr(recipe, "roots", None):
+                require(recipe.roots == implicit_roots(recipe.roots, recipe.directory, build.environment),
+                        "drive directory changed")
             require((build.environment.get("UECLING_TRACE_INCLUDES") == "1") == recipe.trace, "trace mode")
             require(request_bytes(folder) == recipe.request, "PCM companion plan")
             require(self.client.process and self.client.process.poll() is None, "parent exited")

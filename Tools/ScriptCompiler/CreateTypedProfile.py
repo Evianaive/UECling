@@ -106,8 +106,8 @@ def editor_target(export):
     return Path(target["ProjectFile"]), target["Name"], target["Modules"]["Core"]["Directory"]
 
 
-def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=(), automatic=False,
-           engine_dir=None, script_root=Path("Scripts")):
+def editor_inputs(project_file, worker, *, engine_dir=None):
+    """Read one built Win64 Editor target without requiring or creating script files."""
     project_file = project_file.resolve(strict=True)
     project = project_file.parent
     plugin = project / "Plugins/UECling"
@@ -156,6 +156,26 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
         *shared_defines(definitions, native), "-fno-lto", "-fno-delayed-template-parsing",
     ]
     arguments.extend(ue_layout_options(settings))
+    plan = dict(
+        version=1, directory="..", python=sys.executable, worker=str(worker.resolve()),
+        inputs=[str(definitions), str(response)],
+        win64_dynamic_crt=crt, win64_usn_cache=True, win64_header_journal=True,
+        win64_header_usn_roots=list(map(str, roots + system)),
+        win64_ue_modules=modules,
+        target_inputs={str(ubt): export_digest(export), str(uht): export_digest(manifest),
+                       **{str(path): hashlib.sha256(data).hexdigest() for path, data in identities.items()},
+                       str(definitions): digest(definitions), str(response): hashlib.sha256(response_bytes).hexdigest()},
+    )
+    node = dict(arguments=arguments, include_dirs=list(map(str, roots)), system_include_dirs=list(map(str, system)))
+    return plan, node, index, kernel
+
+
+def create(project_file, worker, header, sources, *, module=None, fast=True, additional_headers=(), automatic=False,
+           engine_dir=None, script_root=Path("Scripts")):
+    project_file = project_file.resolve(strict=True)
+    project = project_file.parent
+    plan, node, index, kernel = editor_inputs(project_file, worker, engine_dir=engine_dir)
+    arguments = node["arguments"]
     # Content-backed Script Structs expose "Game/Folder/Name.h" from any TU.
     # Quoted includes only. Do not add every asset directory to the UE search path.
     # A managed package may acquire its first mirror while the Editor is open.
@@ -181,7 +201,7 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     for path in sources or [header.with_suffix(".cpp")]:
         path = (project / path).resolve(strict=True).relative_to(project)
         objects.append(dict(id=path.stem, source=path.as_posix(), arguments=list(arguments),
-                            include_dirs=list(map(str, roots)), system_include_dirs=list(map(str, system))))
+                            include_dirs=list(node["include_dirs"]), system_include_dirs=list(node["system_include_dirs"])))
     ids = [node["id"] for node in objects]
     if (len({s.lower() for s in [*ids, "registration"]}) != len(ids) + 1
             or not all(re.fullmatch(r"[A-Za-z0-9_-]+", s) for s in ids)):
@@ -193,19 +213,13 @@ def create(project_file, worker, header, sources, *, module=None, fast=True, add
     watched = dict.fromkeys([header.parent, *(p.parent for p in additional),
                              *(Path(n["source"]).parent for n in objects if project / n["source"] != anchor)])
     return dict(
-        version=1, directory="..", python=sys.executable, worker=str(worker.resolve()),
+        **plan,
         **({"script_root": script_root.as_posix()} if script_root.as_posix() != "Scripts" else {}),
         cache=f"Saved/UECling/TypedActions-{module}", watch=True, source_roots=[v.as_posix() for v in watched],
-        inputs=[str(definitions), str(response)], objects=objects,
+        objects=objects,
         typed_headers=[registration],
         links=[dict(id=module, objects=[*ids, "registration"], arguments=["/OPT:REF", "/OPT:NOICF", "/threads:1"],
                     libraries=[index.library("Core"), index.library("CoreUObject"), str(kernel)])],
-        win64_dynamic_crt=crt, win64_usn_cache=True, win64_header_journal=True,
-        win64_header_usn_roots=list(map(str, roots + system)),
-        win64_ue_modules=modules,
-        target_inputs={str(ubt): export_digest(export), str(uht): export_digest(manifest),
-                       **{str(path): hashlib.sha256(data).hexdigest() for path, data in identities.items()},
-                       str(definitions): digest(definitions), str(response): hashlib.sha256(response_bytes).hexdigest()},
     )
 
 

@@ -428,7 +428,10 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		}
 	}
 	FString& Code = Output.Code;
-	Code = Program.Includes + Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
+	// The generated interface itself uses UObject and Core types. A bound PCM
+	// only makes a module available; the translation unit still has to import it.
+	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n") + Program.Includes +
+		Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
 		ReadBase + TEXT(" {\n    const UObject* const Self;\n    const FClingPeer* UEClingCalls;\n") + ReadUsing + ReadMembers;
 	FString Writable = TEXT("};\nstruct FClingMethodView final : FClingReadView") + WriteBase +
 		TEXT(" {\n    UObject* const Self;\n") + WriteUsing + Members;

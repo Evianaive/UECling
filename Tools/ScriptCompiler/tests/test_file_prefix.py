@@ -12,10 +12,49 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from FileClone import FileClone, FileClonePool, dispatch_file
-from FilePrefix import Changed, Guard, PrefixService, REQUEST, Ticket, boundary
+from FilePrefix import (Changed, Guard, PrefixService, REQUEST, Ticket, boundary,
+                        implicit_roots, observed_paths)
 
 
 class BoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', "Windows drive probes")
+    def test_bare_drive_requires_both_root_probe_and_unambiguous_worker_environment(self):
+        directory = Path('F:/Project')
+        roots = implicit_roots(('D:', 'F:', 'C:'), directory, {'=c:': 'C:/Users'})
+        self.assertEqual(roots, {'D:'})
+        self.assertFalse(implicit_roots(('D:',), directory, None))
+        names = ['.', 'f:', 'D:', 'd:/', 'F:/Project/Panel.h']
+        self.assertEqual(list(observed_paths(names, directory, roots)),
+                         [directory, directory, Path('D:/'), Path('D:/'), directory/'Panel.h'])
+        for bad in (['D:'], ['C:', 'C:/'], ['D:foo.h', 'D:/'], ['D:/a/../b'], ['F:foo.h']):
+            with self.subTest(names=bad), self.assertRaisesRegex(ValueError, 'ambiguous input'):
+                list(observed_paths(bad, directory, roots))
+
+    def test_editor_guard_preserves_exact_source(self):
+        opening = b'\xef\xbb\xbf#include "Tool.h"\r\n# if WITH_EDITOR // panel\r\n#include <Slate.h>\r\n\r\n'
+        data = opening + b'class SPanel {};\r\n#endif\r\n'
+        for flags in (["-DWITH_EDITOR=1"], ["-D", "WITH_EDITOR=1"], ["/DWITH_EDITOR=1"],
+                      ["-DWITH_EDITORONLY_DATA=1", "-DWITH_EDITOR=1", "-DTEST=0"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(boundary(data, flags), opening + b'class ')
+        for flags in ([], ["-DWITH_EDITOR=0"], ["-DWITH_EDITORONLY_DATA=1"], ["-DWITH_EDITOR"],
+                      ["-DWITH_EDITOR=1", "-UWITH_EDITOR"], ["-U", "WITH_EDITOR", "-DWITH_EDITOR=1"],
+                      ["-DWITH_EDITOR=1", "/D", "WITH_EDITOR=0"]):
+            with self.subTest(flags=flags):
+                self.assertIsNone(boundary(data, flags))
+
+    def test_editor_guard_keeps_other_directives_conservative(self):
+        flags = ["-DWITH_EDITOR=1"]
+        for guard in (b'#if !WITH_EDITOR', b'#if WITH_EDITOR && OTHER', b'#ifdef WITH_EDITOR',
+                      b'#if WITH_EDITORONLY_DATA', b'#if WITH_EDITOR\n#if WITH_EDITOR',
+                      b'#if WITH_EDITOR\n#else', b'#if WITH_EDITOR\n#elif OTHER',
+                      b'#if WITH_EDITOR\n#endif', b'#undef WITH_EDITOR\n#if WITH_EDITOR',
+                      b'#if WITH_EDITOR\n#line 5', b'#if WITH_EDITOR\n#include HEADER',
+                      b'#if WITH_EDITOR\\', b'#if WITH_EDITOR\0'):
+            with self.subTest(guard=guard):
+                self.assertIsNone(boundary(guard + b'\n#include "Tool.h"\nint Test();\n', flags))
+        self.assertIsNone(boundary(b'#include "Tool.h"\n#if WITH_EDITOR\nint F();\n#endif', flags))
+
     def test_exact_bytes_and_first_identifier(self):
         for opening in [b'#include <Core.h>\n', b'\xef\xbb\xbf// class\r\n  # include "One.h" // UE\r\n\r\n']:
             with self.subTest(opening=opening):
@@ -60,6 +99,23 @@ class RoutingTests(unittest.TestCase):
     def dispatch(self):
         dispatch_file(self.slot, self.build, self.source, self.folder)
 
+    def test_scheduler_uses_guarded_opening_even_with_deep_cuts(self):
+        data = b'#include "Tool.h"\n#if WITH_EDITOR\n#include "Slate.h"\nclass Panel {};\nint F();\n#endif'
+        self.source.write_bytes(data)
+        self.build.hashes[str(self.source)] = hashlib.sha256(data).hexdigest()
+        self.build.script_reload = SimpleNamespace(cuts={self.source: [data.index(b'int F')]})
+        self.build.cache = self.build.directory = self.folder
+        self.build.snapshot = lambda files: {str(path): "unchanged" for path in files}
+        self.build.global_inputs = []
+        self.prefix.retire()
+        for deep in ("0", "1"):
+            with self.subTest(deep=deep), patch.dict(os.environ, UECLING_DEEP_PREFIX=deep), \
+                    patch.object(self.prefix, 'prepare') as prepare:
+                self.prefix.candidates[self.source] = (Path("clone"), Path("preamble"), ("-DWITH_EDITOR=1",), (), ())
+                self.prefix.schedule(self.build)
+                prepare.assert_called_once()
+                self.assertEqual(prepare.call_args.args[1].fixed, data[:data.index(b'Panel')])
+
     def fallback(self):
         self.dispatch()
         self.slot.dispatch.assert_called_once()
@@ -76,6 +132,13 @@ class RoutingTests(unittest.TestCase):
 
     def test_old_environment(self):
         self.slot.key = ('other',)
+        self.fallback()
+
+    def test_worker_drive_directory_changed(self):
+        self.recipe.directory = self.folder
+        drive = 'Q:' if self.folder.drive.upper() != 'Q:' else 'R:'
+        self.recipe.roots = frozenset([drive])
+        self.build.environment['=' + drive.lower()] = drive + '/Elsewhere'
         self.fallback()
 
     def test_companion_change(self):
@@ -163,6 +226,12 @@ class RoutingTests(unittest.TestCase):
                      "Needs the prefix-enabled Win64 Worker and an accessible NTFS journal")
 class NativePrefixTests(unittest.TestCase):
     def test_real_module_variable_length_debug_and_header_invalidation(self):
+        self.check_real_module(b'#include "Helper.h"\n', b'', [])
+
+    def test_real_editor_branch_variable_length_debug_and_header_invalidation(self):
+        self.check_real_module(b'#if WITH_EDITOR\n#include "Helper.h"\n', b'#endif\n', ['-DWITH_EDITOR=1'])
+
+    def check_real_module(self, opening, closing, args):
         from BuildIncremental import Build, build_plan, digest, read_dependencies
         with tempfile.TemporaryDirectory() as tmp, FileClone() as normal, \
                 patch.object(Build, 'typed_clones', True, create=True):
@@ -176,14 +245,14 @@ class NativePrefixTests(unittest.TestCase):
             helper = src / "Helper.h"
             helper.write_bytes(b'#include "Base.h"\n#define EXT 10\n')
             source = src / "Impl.cpp"
-            source.write_bytes(b'#include "Helper.h"\nint F(){return N + EXT + 1;}\n')
+            source.write_bytes(opening + b'int F(){return N + EXT + 1;}\n' + closing)
             plan = root / "plan.json"
             worker = Path(os.environ['UECLING_TEST_CLONE_WORKER']).resolve()
             plan.write_text(json.dumps(dict(
                 version=1, directory=str(src), cache=str(root / 'cache'),
                 objects=[dict(id="Impl", source=source.name, include_dirs=["."],
                               header_module_map="module.modulemap",
-                              arguments=["-std=c++20", "-gcodeview", "-g2"])],
+                              arguments=["-std=c++20", "-gcodeview", "-g2", *args])],
                 worker=os.environ["UECLING_TEST_WORKER"],
                 win64_clone=dict(worker=str(worker), header=header.name, objects=["Impl"]))))
             log = []
@@ -210,7 +279,7 @@ class NativePrefixTests(unittest.TestCase):
                 for idx, change in enumerate((b'100005', b'4')):
                     folder = root / str(idx)
                     folder.mkdir()
-                    edit = b'#include "Helper.h"\nint F(){return N + EXT + ' + change + b';}\n'
+                    edit = opening + b'int F(){return N + EXT + ' + change + b';}\n' + closing
                     source.write_bytes(edit)
                     build.hashes[str(source)] = digest(source)
                     dispatch_file(normal, build, source, folder)

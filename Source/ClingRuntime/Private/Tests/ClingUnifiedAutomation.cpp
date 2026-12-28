@@ -4,10 +4,12 @@
 #include "ClingFileScriptWorkspace.h"
 #include "ClingInterpreterSession.h"
 #include "ClingInterpreterWorker.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "Registry/PtrRegistry.h"
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
@@ -56,6 +58,51 @@ bool FClingEditorModuleInputsTest::RunTest(const FString&)
 		Detail.Contains(TEXT("UMG/Public")) && Detail.Contains(TEXT("-DUMG_API=DLLIMPORT")));
 	Args.Add(TEXT("-DUMG_API=DLLIMPORT"));
 	TestTrue(TEXT("Missing public headers"), FClingInterpreterWorker::MissingEditorModule(Args, &Detail) && Detail == TEXT("UMG/Public"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingNativeEditorPcmTest, "UECling.Integration.NativeEditorPCM",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingNativeEditorPcmTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingNativeEditorPCM")))
+	{
+		AddInfo(TEXT("Run with -UEClingNativeEditorPCM in a disposable project with no file scripts."));
+		return true;
+	}
+	ClingFileScripts::FNotebookEnvironment Environment;
+	if (!TestFalse(TEXT("No file package required"), ClingFileScripts::GetNotebookEnvironment(Environment))) return false;
+	const FString Root = FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor/Win64_Editor");
+	const bool bHadCache = IFileManager::Get().DirectoryExists(*Root);
+	const FString Preview = FClingInterpreterSession::PreviewMethodCompiler();
+	if (!TestTrue(TEXT("Preview selects the native PCM path"), Preview.StartsWith(TEXT("PCM")))
+		|| !TestEqual(TEXT("Preview creates no cache"), IFileManager::Get().DirectoryExists(*Root), bHadCache)) return false;
+	FString Error;
+	auto Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error);
+	if (!Session.IsValid())
+	{
+		AddError(Error);
+		return false;
+	}
+	if (!TestTrue(TEXT("Independent environment"), Session.GetCompilerDetail().Contains(TEXT("independently prepared"))))
+		return false;
+	const auto First = Session.Process(TEXT("#include \"CoreMinimal.h\"\n#include \"Blueprint/UserWidget.h\"\n"
+		"int NativeCell(UUserWidget* Self, int V) { TArray<int> Values{V}; "
+		"return Self && Self->GetWidgetFromName(NAME_None) ? -1 : Values[0] + int(sizeof(FVector)); }\n"));
+	if (!First.bSuccess)
+	{
+		AddError(First.Diagnostics);
+		return false;
+	}
+	int64 Value = 0;
+	if (!Session.EvaluateInteger(TEXT("NativeCell(nullptr, 7)"), Value, Error))
+	{
+		AddError(Error);
+		return false;
+	}
+	TestEqual(TEXT("Later cell sees template, ABI and UMG declaration"), Value, int64(31));
+	TestFalse(TEXT("A native session never publishes a file script"), ClingFileScripts::GetNotebookEnvironment(Environment));
 	return true;
 }
 

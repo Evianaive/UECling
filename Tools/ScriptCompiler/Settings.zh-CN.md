@@ -39,13 +39,23 @@ ScriptSourceDirectory=Gameplay/Abilities
 | Reuse PCM Math Methods (Experimental) | `bReuseScriptPcmMethods` | 关 | 快速调试模式下尝试复用已核验的少量 UE 数学方法，首次验证有开销 |
 | Reload Script Functions (Experimental) | `bReloadScriptFunctions` | 关 | 从首版为符合条件的独立定义建立稳定入口，修改方法体时尝试保留静态状态。 |
 | Reload Script Struct Methods Only (Experimental) | `bReloadScriptStructMethods` | 关 | 只处理通过资产归属及正文校验的结构体方法。启用上一项时采用上一项的范围。 |
-| Prewarm Script Definitions (Experimental) | `bPrewarmScriptDefinitions` | 关 | 在前台编译结束后，最多为一个 CPP 准备可复用的前缀及已解析的定义。 |
+| Prewarm Script Definitions (Experimental) | `bPrewarmScriptDefinitions` | 关 | 在前台编译结束后，最多为一个 CPP 预热前缀与已解析的定义。单层 `#if WITH_EDITOR` 内连续包含头文件时，可预热到第一条声明。 |
 
 [文件脚本热更新说明](NativeReload.zh-CN.md)列出了入口、布局检查、对象迁移和服务注册的边界。函数更新和定义预热彼此独立，均需要配套版本的 Win64 文件 Worker。
 
 启动参数 `-UEClingFullDebug` 优先于 `-UEClingFastDebug`，然后才读取项目的快速调试设置。常驻服务的诊断环境变量也可能覆盖默认行为，例如 `UECLING_PERSISTENT_SEARCH=off` 会在新进程重新检查搜索目录。请只在需要对照时使用这些开关。
 
 ## 控制台、Notebook 与编辑器
+
+### 独立的 UE 原生 PCM 环境（试验）
+
+Win64 Editor 加启动参数 `-UEClingNativeEditorPCM`，无需创建文件脚本。Script Blueprint 方法和 Notebook 的外部 Worker 使用 `Default` 或空配置时，优先复用已发布且完整的文件脚本 PCM 环境。没有可用环境时，首次编译会请求独立的 UE 原生 PCM。打开空工程或预览编译方式不会生成缓存。冷构建可能需要数十秒，同步调用会等待。
+
+需要当前工程的 Win64 Editor 构建信息、模块导入库、可用的 Python、插件脚本和配套 Worker。插件使用已有 UBT 数据，按当前工具链和调试选项校验 `Saved/UECling/NativeEditor/Win64_Editor`。它只对固定的基础头集合跳过额外的预扫描，用户代码仍需正常包含所用头文件。该服务不创建用户源码或运行文件脚本 UHT。
+
+会话收到一套只读的模块绑定。日志中 `using native Editor environment` 表示使用独立环境，`using adopted file environment` 表示使用文件脚本环境。`prepare_ms` 只计服务内准备，`bytes_reused` 是本次免于重复读取的字节数。准备失败时会报告错误，修复输入后可重试。移除启动参数可恢复原选择逻辑。自定义的命名 PCH、嵌入式解释器和 UBT 自身的 PCH 不受此开关影响。
+
+### 预编译头配置
 
 **Project Settings → Plugins → Cling → PCH** 管理预编译头配置。它和文件脚本的 PCM 缓存分别管理。
 

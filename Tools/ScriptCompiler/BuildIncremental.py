@@ -508,6 +508,7 @@ class Build:
         self.global_inputs = [self.worker, self.worker.with_name("clangCppInterOp.dll")]
         self.global_inputs.extend(self.path(path) for path in plan.get("inputs", []))
         self.hashes = {}
+        self.target_exports = {}
         self.inventories = {}
         self.regular_files = set()
         self.binary_cache = None
@@ -562,6 +563,19 @@ class Build:
             checked = self.native_search.resolved_directory(candidate, self.cache) if self.native_search else None
             self.resolved[name] = checked or candidate.resolve()
         return self.resolved[name]
+
+    def check_target(self, profile, modules):
+        """Use the exact UBT and UHT bytes that were checked to interpret search inventories."""
+        from ResolveUeModules import export_digest
+        exports = {self.path(modules[k]) for k in ("ubt", "uht")} if modules else set()
+        for name, expected in profile.get("target_inputs", {}).items():
+            path = self.path(name)
+            if path in exports:
+                contents = path.read_bytes()
+                self.target_exports[str(path)] = contents
+                self.hashes[str(path)] = export_digest(contents)
+            if self.file_hash(path) != expected:
+                raise ValueError(f"Target input changed. Regenerate the typed profile: {name}")
 
     def configure_header_cache(self, plan, *, before_discovery=False):
         roots = plan.get("win64_header_usn_roots", [])
@@ -1214,6 +1228,23 @@ def module_flags(module_map):
             "-fmodule-map-file=" + module_map.as_posix()]
 
 
+def notebook_context(build, authored, link):
+    """Select ONE complete native environment. Merging maps also merges macro visibility."""
+    contexts = [json.loads(build.file_contexts[node["id"]].read_text(encoding="utf-8"))
+                for node in authored if node["id"] in build.file_contexts]
+    if not contexts:
+        return None
+    ctx = max(contexts, key=lambda x: len(x["pcm"]))
+    if not ctx["pcm"]:
+        return None
+    args = readonly_module_args(ctx["arguments"], ctx["pcm"])
+    libraries = [str(build.path(v)) for v in link["libraries"]
+                 if Path(v).name.lower().startswith("unrealeditor-")]
+    inputs = [args, libraries, build.snapshot(map(Path, ctx["pcm"]))]
+    identity = hashlib.sha256(canonical_json(inputs).encode("utf-8")).hexdigest()
+    return dict(arguments=args, pcm=ctx["pcm"], libraries=libraries, identity=identity)
+
+
 def readonly_module_args(arguments, inputs):
     """Bind a verified generation without granting the client an implicit writer."""
     args = [a for a in arguments if not a.startswith("-fmodules-cache-path=")]
@@ -1305,7 +1336,6 @@ def initialize_caches(build, plan):
 
 
 def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=None):
-    link_nodes = plan.get("links", [])
     module_report = None
     module_index = None
     if "win64_ue_modules" in plan:
@@ -1317,6 +1347,12 @@ def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=Non
                 and plan["win64_ue_modules"].get("header_modules")):
             build.configure_header_cache(plan, before_discovery=True)
         module_report, module_index = resolve_modules(build, plan, write_response, dependency_names)
+    return prepare_resolved_inputs(build, plan, module_report, module_index, reflection_owner=reflection_owner)
+
+
+def prepare_resolved_inputs(build, plan, module_report, module_index, *, reflection_owner=None):
+    """Use the same input validation and module-map rules for known Editor headers and discovery."""
+    link_nodes = plan.get("links", [])
     if module_index is not None or getattr(build, "allocation_plugin", None) is not None:
         from Win64Allocation import prepare_allocation_library
         prepare_allocation_library(build, link_nodes, module_index)

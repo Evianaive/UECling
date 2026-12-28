@@ -28,6 +28,7 @@ from BuildIncremental import (
     initialize_caches,
     locked_cache,
     module_flags,
+    notebook_context,
     prepare_file_inputs,
     read_dependencies,
     readonly_module_args,
@@ -78,20 +79,7 @@ class TypedBuild(Build):
         self.registration_parts = []
         self.registration_sources = {}
         self.batch_reflection = False
-        self.target_exports = {}
         self.native_uht_headers = {}
-
-    def check_target(self, profile, modules):
-        from ResolveUeModules import export_digest
-        exports = {self.path(modules[k]) for k in ("ubt", "uht")} if modules else set()
-        for name, expected in profile.get("target_inputs", {}).items():
-            path = self.path(name)
-            if path in exports:
-                contents = path.read_bytes()
-                self.target_exports[str(path)] = contents
-                self.hashes[str(path)] = export_digest(contents)
-            if self.file_hash(path) != expected:
-                raise ValueError(f"Target input changed. Regenerate the typed profile: {name}")
 
     def inputs_changed(self, snapshot):
         # The final check must still read the live exports. Compare their
@@ -561,6 +549,106 @@ def _mirror_type(root, header, payload, structs):
     return path
 
 
+def _inline_mirror(root, header, payload, structs, reload):
+    """Accept a new owned mirror with ordinary inline methods, never a changed old type.
+
+    The stamp proves the file still matches the editor export. Check its
+    declarations against both the compiler records and the reflected field
+    analysis. Unsupported syntax only removes the additive shortcut.
+    """
+    migration = getattr(reload, "migration", None)
+    if (not migration or migration.get("version") != 1 or reload.conflicts
+            or len(structs) != 1 or not header.is_relative_to(root / "Game")):
+        return None
+    path = structs[0]
+    name = "F" + path.rsplit(".", 1)[-1]
+    record = reload.records.get((str(header), name))
+    shape = migration["types"].get(path)
+    if (not record or not shape or not shape.get("struct") or not shape.get("layout")
+            or record.get("vfptr", True) or record.get("vbptr", True)
+            or any(record.get(k) != shape[k] for k in ("size", "alignment"))):
+        return None
+    from DiscoveryProof import verified_struct_stamp
+    from TypedReflectionDiscovery import _tokens
+    content = payload.removeprefix(b"\xef\xbb\xbf")
+    stamp = verified_struct_stamp(content)
+    if not stamp:
+        return None
+    declaration = re.fullmatch(
+        rb'#pragma once\n#include "CoreMinimal.h"\n(?:#include "\w+(?:/\w+)*\.h"\n)*'
+        rb'#include "' + re.escape(header.stem.encode()) + rb'\.generated.h"\n\n'
+        rb'USTRUCT\(BlueprintType\)\nstruct ' + re.escape(name.encode()) +
+        rb'(?: : public (F\w+))?\n\{\n    GENERATED_BODY\(\)\n\n(.*)\};\n',
+        content[len(stamp)+1:], re.DOTALL)
+    if not declaration:
+        return None
+    bases = ([dict(access=0, offset=0, type=declaration[1].decode())] if declaration[1] else [])
+    if record.get("bases") != bases or re.search(rb'#|\\[ \t]*\n|\?\?|%:|\x00', declaration[2]):
+        return None
+    try:
+        values = [t.text for t in _tokens(declaration[2].decode("utf-8"))]
+        if set(values).intersection(("static", "thread_local", "virtual", "asm", "__asm", "__pragma")):
+            return None
+        i = 0
+        for field, actual in zip(shape["fields"], record["fields"], strict=True):
+            if values[i] != "UPROPERTY" or not field["reflected"] or actual["access"] != 0:
+                return None
+            i, spelling = PropertyReload._field(values, i)
+            if (spelling["name"] != field["name"] or field["name"] != actual["name"]
+                    or field["offset"] * 8 != actual["offset"] or field["size"] * 8 != actual["bits"]):
+                return None
+        # Do not consume a declaration, ctor, destructor, operator, static
+        # storage or a second top-level declaration as an inline definition.
+        methods = record["methods"]
+        if len(methods) < 2 or methods[0]["name"] != "StaticStruct" or not methods[0]["static"]:
+            return None
+        for m in methods[1:]:
+            if (m["access"] != 0 or m["static"] or m["virtual"] or m["pure"] or m["overrides"]
+                    or not PropertyReload._identifier(values[i]) or values[i+1] != m["name"]
+                    or not PropertyReload._identifier(m["name"]) or m["name"] == name):
+                return None
+            i = PropertyReload._end(values, i+2, "(", ")")
+            if values[i] == "const":
+                i += 1
+            i = PropertyReload._end(values, i, "{", "}")
+        return path if i == len(values) else None
+    except (ValueError, IndexError, KeyError, TypeError):
+        return None
+
+
+def _append_inputs(actions, inputs, paths, inline_parts, mirrors):
+    """Keep each private header digest with its consuming registration part.
+
+    Shared dependencies stay in the package too. A new include in an old
+    consumer (including an __has_include hit) cannot be hidden by adding a
+    struct. Only a detached registration with the actual header is eligible.
+    """
+    if not inline_parts:
+        return inputs
+    shared = set()
+    # Generated headers live in a directory named after the whole generation.
+    # Their bytes are in each mirror key. Identify edges by owner and role so
+    # adding an unrelated header cannot invalidate every existing dependency.
+    owned = {p: (mirror, index) for mirror, headers in inline_parts.values() for index, p in enumerate(headers)}
+    for name, action in actions.items():
+        if name.startswith("obj-") and name not in inline_parts:
+            shared.update(action["inputs"])
+    exclusive = set()
+    for name, (mirror, _) in inline_parts.items():
+        used = set(actions[name]["inputs"])
+        dependencies = paths.intersection(used)
+        # Include shared inputs as well. If another TU later starts using
+        # a previously private header, an old mirror still has its own proof.
+        edges = sorted(owned[p] for p in owned.keys() & used)
+        mirrors[mirror] = fingerprint([mirrors[mirror], {p: inputs[p] for p in dependencies}, edges])
+        exclusive.update(p for p in dependencies - shared if p.endswith(".h"))
+    fixed = {p: digest for p, digest in inputs.items() if p not in exclusive}
+    for mirror, headers in inline_parts.values():
+        if shared.intersection(headers):
+            fixed[headers[0]] = mirrors[mirror]
+    return fixed
+
+
 def property_layout(build, profile, header, metadata, owner, *, schema_result=None, native_defaults=False,
                     append_result=None):
     """Separate key used only when the ordinary body compatibility check fails.
@@ -593,7 +681,8 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
                      if Path(item["source"]["path"]) == source_header]
             mirror = None if owners else _mirror_type(build.script_root, source_header, payload, types)
             generated_header = build.generated_include / (source_header.stem + ".generated.h")
-            layout_headers.append((source_header, mirror, digest, build.file_hash(generated_header), owners, types))
+            candidate = payload if native_defaults and not owners and not mirror else None
+            layout_headers.append((source_header, mirror, digest, build.file_hash(generated_header), owners, types, candidate))
         text = payload.decode("utf-8-sig")
         shape = PropertyReload.describe(text, owners[0], defaults=native_defaults) if len(owners) == 1 else None
         if native_defaults:
@@ -645,6 +734,9 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
                GENERATOR.with_name("NativeUht.py"), GENERATOR.with_name("NativeUhtBridge.inl"),
                GENERATOR.with_name("BuildIncremental.py")]
     inputs = build.snapshot([p.resolve() for p in [*sources, *libraries]])
+    append_paths = paths.difference(inputs) if append_result is not None else set()
+    if append_paths:
+        append_paths.difference_update(map(str, getattr(build, "global_inputs", ())))
     for path in paths:
         inputs[path] = build.hashes.get(path) or build.file_hash(Path(path))
     common = {"version": 3, "profile": profile, "owner": context, "inputs": inputs,
@@ -663,10 +755,19 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
         # Once split, compare the part which still compiles that header. The
         # detached package only imports CoreUObject, not the Actor's modules.
         parts = context.get("parts") or [context] * len(layout_headers)
-        for (path, mirror, digest, generated_hash, owners, types), part in zip(layout_headers, parts, strict=True):
+        inline_parts = {}
+        for (path, mirror, digest, generated_hash, owners, types, payload), part in zip(layout_headers, parts, strict=True):
             options = {k: v for k, v in part.items() if k not in ("id", "source")}
             options["include_dirs"] = [p for p in options.get("include_dirs", ()) if p != str(build.generated_include)]
             key = fingerprint([str(path), digest, generated_hash, owners, types, options])
+            if payload is not None and context.get("parts"):
+                mirror = _inline_mirror(build.script_root, path, payload, types, reload)
+                if mirror:
+                    action = "obj-" + part["id"]
+                    if str(path) not in build.actions[action]["inputs"]:
+                        raise ValueError(f"Missing inline mirror dependency: {path}")
+                    inline_parts[action] = (mirror, (str(path), str(build.generated_include / (path.stem + ".generated.h"))))
+                    key = fingerprint([key, reload.migration["types"][mirror]["layout"]])
             if mirror:
                 mirrors[mirror] = key
             else:
@@ -680,7 +781,8 @@ def property_layout(build, profile, header, metadata, owner, *, schema_result=No
             anchor, expected = header_unit(build.directory, declaration["module"], header)
             if bodies.get(str(anchor)) == hashlib.sha256(expected).hexdigest():
                 del bodies[str(anchor)]
-        base = fingerprint(dict(common, profile=plan, owner=None, bodies=bodies, fixed=fixed))
+        immutable = _append_inputs(build.actions, inputs, append_paths, inline_parts, mirrors)
+        base = fingerprint(dict(common, profile=plan, owner=None, bodies=bodies, fixed=fixed, inputs=immutable))
         append_result.update(base=base, mirrors=mirrors)
     if len(schemas) == 1:
         path = schemas[0]["path"]
@@ -830,25 +932,6 @@ def prepare_clones(build, profile, nodes):
     build.binary_paths.add(build.clone_worker)
     build.clone_objects = {node["id"] for node in nodes if node.get("header_module_map")
                            and not any(a.startswith(("-include", "/FI")) for a in node.get("arguments", []))}
-
-
-def notebook_context(build, authored, link):
-    # Use the richest complete environment from one real TU. Combining unrelated
-    # maps by concatenation would change macro visibility and module ownership.
-    contexts = [json.loads(build.file_contexts[node["id"]].read_text(encoding="utf-8"))
-                for node in authored if node["id"] in build.file_contexts]
-    if not contexts:
-        return None
-    ctx = max(contexts, key=lambda x: len(x["pcm"]))
-    if not ctx["pcm"]:
-        return None
-    # Bind immutable PCMs by name. A Notebook must never populate or replace a
-    # file Worker's validated generation behind its back.
-    args = readonly_module_args(ctx["arguments"], ctx["pcm"])
-    libraries = [str(build.path(v)) for v in link["libraries"]
-                 if Path(v).name.lower().startswith("unrealeditor-")]
-    return dict(arguments=args, pcm=ctx["pcm"], libraries=libraries,
-                identity=fingerprint([args, libraries, build.snapshot(map(Path, ctx["pcm"]))]))
 
 
 def script_includes(build, node, header, *, managed_profile):

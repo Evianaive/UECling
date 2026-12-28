@@ -9,6 +9,8 @@
 class FClingTypedBuildService
 {
 public:
+	enum class EQueue { FileScripts, NativeEditor };
+	explicit FClingTypedBuildService(EQueue InQueue = EQueue::FileScripts) : Queue(InQueue) {}
 	bool Submit(const FString& Python, const FString& Driver, const FString& Root,
 		const FString& JobId, bool bFast, FString& Error);
 	bool IsRunning();
@@ -16,6 +18,8 @@ public:
 	void Stop();
 	const FString& GetDirectory() const { return Directory; }
 private:
+	FString Options(bool bFast) const;
+	const EQueue Queue;
 	FProcHandle Handle;
 	void* Lifetime = nullptr;
 	FString Directory;

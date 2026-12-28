@@ -41,10 +41,16 @@ void FClingTypedBuildService::Stop()
 	Identity.Reset();
 }
 
-static FString ScriptBuildOptions(bool bFast)
+FString FClingTypedBuildService::Options(bool bFast) const
 {
 	const UClingSetting* Settings = GetDefault<UClingSetting>();
 	FString Args = bFast ? TEXT(" --fast-debug") : TEXT(" --full-debug");
+	if (Queue == EQueue::NativeEditor)
+	{
+		Args += TEXT(" --native-editor-pcm");
+		if (Settings->bLazyModuleHeaderLookup) Args += TEXT(" --lazy-headers");
+		return Args;
+	}
 	Args += FString::Printf(TEXT(" --scripts=\"%s\""), *ClingFileScripts::SourceDirectory());
 	if (Settings->bReuseScriptUhtSession)
 	{
@@ -77,22 +83,23 @@ static FString ScriptBuildOptions(bool bFast)
 	return Args;
 }
 
-static FString BuildServiceKey(const FString& Python, const FString& Driver, bool bFast)
+static FString BuildServiceKey(const FString& Python, const FString& Driver, const FString& Options)
 {
 	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
-	return Python + TEXT("|") + Driver + TEXT("|") + Project + ScriptBuildOptions(bFast);
+	return Python + TEXT("|") + Driver + TEXT("|") + Project + Options;
 }
 
 bool FClingTypedBuildService::CanReuse(const FString& Python, const FString& Driver, bool bFast)
 {
-	return IsRunning() && BuildServiceKey(Python, Driver, bFast) == Identity;
+	return IsRunning() && BuildServiceKey(Python, Driver, Options(bFast)) == Identity;
 }
 
 bool FClingTypedBuildService::Submit(const FString& Python, const FString& Driver, const FString& Root,
 	const FString& JobId, bool bFast, FString& Error)
 {
 	const FString Project = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
-	const FString Key = BuildServiceKey(Python, Driver, bFast);
+	const FString ServiceOptions = Options(bFast);
+	const FString Key = BuildServiceKey(Python, Driver, ServiceOptions);
 	if (!IsRunning() || Key != Identity)
 	{
 		Stop();
@@ -105,7 +112,7 @@ bool FClingTypedBuildService::Submit(const FString& Python, const FString& Drive
 		FString Engine = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
 		FPaths::NormalizeDirectoryName(Engine);
 		const FString Args = FString::Printf(TEXT("-B -u \"%s\" \"%s\" \"%s\" %u --engine-dir \"%s\"%s"),
-			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), *Engine, *ScriptBuildOptions(bFast));
+			*Driver, *Project, *Directory, FPlatformProcess::GetCurrentProcessId(), *Engine, *ServiceOptions);
 		Handle = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0, *Directory, nullptr);
 		if (!Handle.IsValid())
 		{

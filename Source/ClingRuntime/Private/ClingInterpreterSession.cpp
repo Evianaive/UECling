@@ -558,8 +558,10 @@ private:
 #if WITH_EDITOR && PLATFORM_WINDOWS
 // Preview and compilation must agree. This selection has no disk writes, PCH
 // generation or Worker startup, and never mutates a published PCM environment.
-static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEnvironment& Environment, FString& Reason)
+static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEnvironment& Environment, FString& Reason,
+	bool& bPrepareNative)
 {
+	bPrepareNative = false;
 	FString Phase;
 	const bool bAutomatic = Profile.IsNone() || Profile == TEXT("Default");
 	if (!bAutomatic)
@@ -597,6 +599,12 @@ static FString SelectExternalInputs(FName Profile, ClingFileScripts::FNotebookEn
 		if (Phase == TEXT("active")) Reason += TEXT(" Using the active script generated headers.");
 		else Environment.ScriptHeaderArguments.Reset();
 	}
+	if (!bUseModules && bAutomatic && FParse::Param(FCommandLine::Get(), TEXT("UEClingNativeEditorPCM")))
+	{
+		bPrepareNative = true;
+		Reason += TEXT(" The first request will prepare or validate native Editor PCM files. Cold preparation may take a while.");
+		return TEXT("PCM · Native Editor");
+	}
 	const auto& Settings = GetDefault<UClingSetting>()->GetProfile(Profile);
 	if (bUseModules) Reason = FString::Printf(TEXT("Using the file script environment (%d PCM files available)."), Environment.Modules.Num());
 	return bUseModules ? FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num()) :
@@ -609,9 +617,10 @@ FString FClingInterpreterSession::PreviewMethodCompiler()
 #if WITH_EDITOR && PLATFORM_WINDOWS
 	ClingFileScripts::FNotebookEnvironment Environment;
 	FString Reason;
-	const FString Label = SelectExternalInputs(TEXT("Default"), Environment, Reason);
+	bool bPrepareNative = false;
+	const FString Label = SelectExternalInputs(TEXT("Default"), Environment, Reason, bPrepareNative);
 	const auto& Settings = GetDefault<UClingSetting>()->GetProfile(TEXT("Default"));
-	if (Environment.Identity.IsEmpty() && Settings.bEnabled && !FPaths::FileExists(Settings.GetPCHBinaryPath(true)))
+	if (!bPrepareNative && Environment.Identity.IsEmpty() && Settings.bEnabled && !FPaths::FileExists(Settings.GetPCHBinaryPath(true)))
 		Reason += TEXT("\nThe first compile will build a PCH and may take a while.");
 	return Label + TEXT("\n") + Reason;
 #else
@@ -649,7 +658,15 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 		{
 			ClingFileScripts::FNotebookEnvironment Environment;
 			FString Reason, Action;
-			const FString Label = SelectExternalInputs(Profile, Environment, Reason);
+			bool bPrepareNative = false;
+			FString Label = SelectExternalInputs(Profile, Environment, Reason, bPrepareNative);
+			if (bPrepareNative)
+			{
+				if (Trace) Trace->Step(TEXT("Prepare native Editor PCM files"));
+				if (!ClingFileScripts::PrepareNativeEditorEnvironment(Environment, OutError)) return Session;
+				Label = FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num());
+				Reason = TEXT("Using independently prepared native Editor PCM files.");
+			}
 			const bool bUseModules = !Environment.Identity.IsEmpty();
 			if (!bUseModules)
 				UE_LOG(LogTemp, Display, TEXT("UECling compiler [%s] selected %s. %s"), Consumer, *Label, *Reason);
@@ -663,13 +680,14 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 					{
 						if (!FPaths::FileExists(Module))
 						{
-							OutError = TEXT("A shared PCM is missing: ") + Module + TEXT(". Rebuild file scripts and retry.");
+							OutError = TEXT("A shared PCM is missing: ") + Module +
+								(bPrepareNative ? TEXT(". Reopen the session to validate the cache.") : TEXT(". Rebuild file scripts and retry."));
 							return Session;
 						}
 					}
 					Arguments = Environment.Arguments;
-					UE_LOG(LogTemp, Display, TEXT("%s using adopted file environment %s modules=%d"),
-						Consumer, *Environment.Identity, Environment.Modules.Num());
+					UE_LOG(LogTemp, Display, TEXT("%s using %s environment %s modules=%d"),
+						Consumer, bPrepareNative ? TEXT("native Editor") : TEXT("adopted file"), *Environment.Identity, Environment.Modules.Num());
 				}
 				else
 				{

@@ -740,14 +740,14 @@ def _read_request(request):
             time.sleep(0.001)
 
 
-def serve(project, session, owner, fast, engine_dir=None, scripts=None):
+def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, native_editor=False, lazy_headers=False):
     from BinaryReadSession import BinaryReadSession
     from FileLinker import FileLinker
     from NativeSearch import NativeSearch
     from NativeUhtHost import UhtHost
     from ScanService import ScanPool
     native_search = NativeSearch()
-    root = project.parent / "Saved/UECling/FileScripts"
+    root = project.parent / "Saved/UECling" / ("NativeEditor" if native_editor else "FileScripts")
     if session.parent != root or not re.fullmatch("service-[0-9a-fA-F]{32}", session.name):
         raise ValueError("Unexpected typed service directory")
     win = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -759,12 +759,19 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None):
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     request = session / "request"
-    byte_cache = comparison_cache()
+    byte_cache = None if native_editor else comparison_cache()
     last_job = time.monotonic()
     try:
-        with (file_parents() as parent, FileLinker() as linker, UhtHost() as uht_host,
-              ScanPool() as scans, BinaryReadSession() as binaries,
-              _RequestWake(win, session, handle) as wake):
+        with ExitStack() as stack:
+            if native_editor:
+                from NativeEditorEnvironment import run_editor_job
+            else:
+                parent = stack.enter_context(file_parents())
+                linker = stack.enter_context(FileLinker())
+                uht_host = stack.enter_context(UhtHost())
+                scans = stack.enter_context(ScanPool())
+            binaries = stack.enter_context(BinaryReadSession())
+            wake = stack.enter_context(_RequestWake(win, session, handle))
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
                     binaries.idle()
@@ -775,6 +782,12 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None):
                 job = _read_request(request)
                 if not re.fullmatch("[0-9a-fA-F]{32}", job) or (root / job).resolve().parent != root:
                     raise ValueError("Invalid job ID")
+                if native_editor:
+                    if (session / f"{job}.json").exists():
+                        raise ValueError("Reused Editor PCM request")
+                    run_editor_job(project, session, job, engine_dir=engine_dir, fast_debug=fast,
+                                   lazy_headers=lazy_headers, search=native_search, binaries=binaries)
+                    continue
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
                 run_job(project, root, job, parent, fast, native_search, linker, uht_host, scans, byte_cache,
@@ -801,6 +814,8 @@ def service_options(argv=None):
     cli.add_argument("--reload-functions", action="store_true")
     cli.add_argument("--reload-struct-methods", action="store_true")
     cli.add_argument("--prewarm-definitions", action="store_true")
+    cli.add_argument("--native-editor-pcm", action="store_true")
+    cli.add_argument("--lazy-headers", action="store_true")
     return cli.parse_args(argv)
 
 
@@ -829,7 +844,7 @@ if __name__ == "__main__":
     configure_service(args, os.environ)
     try:
         serve(args.project.resolve(strict=True), args.session.resolve(strict=True), args.owner, args.fast_debug,
-              args.engine_dir, args.scripts)
+              args.engine_dir, args.scripts, native_editor=args.native_editor_pcm, lazy_headers=args.lazy_headers)
     except Exception:
         (args.session / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
         raise

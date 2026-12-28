@@ -88,6 +88,7 @@ ClingFileScripts::FReinstanceTypedScript& ClingFileScripts::OnReinstanceTypedScr
 #include "ClingLog/ClingLog.h"
 #include "ClingAllocationProvider.h"
 #include "ClingFileScriptStartup.h"
+#include "ClingInterpreterWorker.h"
 #include "ClingSavedScriptCompiler.h"
 #include "ClingSetting.h"
 #include "ClingTypedBuildService.h"
@@ -216,21 +217,28 @@ struct FStructuralProfile
 
 FStatus Status;
 FClingTypedBuildService Service;
+FClingTypedBuildService NativeEditorService(FClingTypedBuildService::EQueue::NativeEditor);
+FCriticalSection NativeEditorLock;
 FCriticalSection EnvironmentLock;
 FNotebookEnvironment ActiveEnvironment;
 // Editor status is game-thread owned. Expose only its phase to background session creation.
 FString EnvironmentPhase;
 
+bool ReadEnvironment(const FJsonObject& Object, FNotebookEnvironment& Out)
+{
+	return Object.TryGetStringArrayField(TEXT("arguments"), Out.Arguments) && !Out.Arguments.IsEmpty()
+		&& Object.TryGetStringArrayField(TEXT("libraries"), Out.Libraries)
+		&& Object.TryGetStringArrayField(TEXT("pcm"), Out.Modules) && !Out.Modules.IsEmpty()
+		&& Object.TryGetStringField(TEXT("identity"), Out.Identity) && !Out.Identity.IsEmpty();
+}
+
 void PublishEnvironment(const FJsonObject& Result, const FReflection& Definitions)
 {
 	FNotebookEnvironment Next;
 	const TSharedPtr<FJsonObject>* Env = nullptr;
-	if (Result.TryGetObjectField(TEXT("notebook"), Env) && Env && Env->IsValid() &&
-		(*Env)->TryGetStringArrayField(TEXT("arguments"), Next.Arguments) &&
-		(*Env)->TryGetStringArrayField(TEXT("libraries"), Next.Libraries) &&
-		(*Env)->TryGetStringArrayField(TEXT("pcm"), Next.Modules) && !Next.Modules.IsEmpty())
+	if (Result.TryGetObjectField(TEXT("notebook"), Env) && Env && Env->IsValid() && !ReadEnvironment(**Env, Next))
 	{
-		(*Env)->TryGetStringField(TEXT("identity"), Next.Identity);
+		Next = {};
 	}
 	// Even a Core/CoreUObject-only asset needs its generated declarations in
 	// an interactive Actor method. Accept only the active package's UHT output.
@@ -2052,6 +2060,66 @@ bool PrepareWorkspace(FString& OutPath, FString& OutError)
 	return true;
 }
 
+bool PrepareNativeEditorEnvironment(FNotebookEnvironment& InOut, FString& OutError)
+{
+	// Do not hold EnvironmentLock during compilation. The active file package
+	// remains independent of this on-demand, native-only environment.
+	FScopeLock Lock(&NativeEditorLock);
+	const FString Python = FindPython({});
+	const FString Driver = BuildDriver();
+	const FString Worker = FindClingCompilerWorker();
+	if (Python.IsEmpty() || !FPaths::FileExists(Driver) || !FPaths::FileExists(Worker) || !FPaths::IsProjectFilePathSet())
+	{
+		OutError = TEXT("Native Editor PCM requires a built Win64 Editor project, Python, the UECling driver and the compiler Worker.");
+		return false;
+	}
+	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor"));
+	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	if (!NativeEditorService.Submit(Python, Driver, Root, Id, UseFastDebugInfo(), OutError)) return false;
+	const FString Path = NativeEditorService.GetDirectory() / (Id + TEXT(".json"));
+	const double Deadline = FPlatformTime::Seconds() + 300.0;
+	FString Reply;
+	while (!FPaths::FileExists(Path) || !FFileHelper::LoadFileToString(Reply, *Path))
+	{
+		if (!NativeEditorService.IsRunning() || FPlatformTime::Seconds() >= Deadline)
+		{
+			OutError = TEXT("Native Editor PCM service stopped or timed out. See ") + NativeEditorService.GetDirectory();
+			NativeEditorService.Stop();
+			return false;
+		}
+		FPlatformProcess::Sleep(0.005f);
+	}
+	IFileManager::Get().Delete(*Path, false, false, true);
+	TSharedPtr<FJsonObject> Result;
+	FString ResponseId, Diagnostics;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Reply), Result) || !Result ||
+		!Result->TryGetStringField(TEXT("job"), ResponseId) || ResponseId != Id)
+	{
+		OutError = TEXT("Invalid native Editor PCM service reply.");
+		return false;
+	}
+	if (Result->TryGetStringField(TEXT("error"), Diagnostics))
+	{
+		OutError = TEXT("Native Editor PCM preparation failed. ") + Diagnostics;
+		return false;
+	}
+	if (Result->TryGetStringField(TEXT("summary"), Diagnostics))
+		UE_LOG(LogTemp, Display, TEXT("UECling native Editor PCM %s"), *Diagnostics);
+	FNotebookEnvironment Next;
+	FString Missing;
+	if (!ReadEnvironment(*Result, Next) || Next.Libraries.IsEmpty()
+		|| !Next.Arguments.Contains(TEXT("-fno-implicit-modules"))
+		|| FClingInterpreterWorker::MissingEditorModule(Next.Arguments, &Missing))
+	{
+		OutError = TEXT("Invalid native Editor PCM environment. ") + Missing;
+		return false;
+	}
+	Next.ScriptHeaderArguments = MoveTemp(InOut.ScriptHeaderArguments);
+	Next.Arguments.Append(Next.ScriptHeaderArguments);
+	InOut = MoveTemp(Next);
+	return true;
+}
+
 bool GetNotebookEnvironment(FNotebookEnvironment& Out, FString* OutPhase)
 {
 	FScopeLock Lock(&EnvironmentLock);
@@ -2218,6 +2286,10 @@ void StartWatching()
 
 void StopWatching()
 {
+	{
+		FScopeLock Lock(&NativeEditorLock);
+		NativeEditorService.Stop();
+	}
 	if (QueuedTrace) QueuedTrace->Finish(TEXT("cancelled"));
 	QueuedTrace.Reset();
 	CloseTrace(TEXT("cancelled"));
