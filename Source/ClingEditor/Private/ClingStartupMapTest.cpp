@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 #include "ClingFileScriptWorkspace.h"
 
+#include "AssetRegistry/IAssetRegistry.h"
 #include "Editor.h"
 #include "Engine/ObjectReferencer.h"
 #include "Engine/World.h"
@@ -40,6 +41,31 @@ bool SaveScriptReferences(FAutomationTestBase& Test)
 	Args.TopLevelFlags = RF_Public | RF_Standalone;
 	const FString Path = FPackageName::LongPackageNameToFilename(ReferencePackage, FPackageName::GetAssetPackageExtension());
 	return Test.TestTrue(TEXT("Save disposable references"), UPackage::SavePackage(Asset, Object, *Path, Args));
+}
+
+// Run in a fresh editor with a saved references fixture, no usable startup
+// receipt and the initial file build still pending. Do not wait for a build
+// here: the synchronous package load itself has to make the types available.
+bool CheckStartupImport(FAutomationTestBase& Test)
+{
+	IAssetRegistry* Registry = IAssetRegistry::Get();
+	if (!Registry || !FPackageName::DoesPackageExist(ReferencePackage)) return false;
+	Registry->WaitForPackage(ReferencePackage);
+	if (!Test.TestNull(TEXT("Reference package is unopened"), FindPackage(nullptr, ReferencePackage)) ||
+		!Test.TestFalse(TEXT("Startup types are still pending"), ClingFileScripts::HasCanonicalTypes())) return false;
+
+	UPackage* Package = LoadPackage(nullptr, ReferencePackage, LOAD_None);
+	if (!Test.TestNotNull(TEXT("Loaded non-map package"), Package) ||
+		!Test.TestTrue(TEXT("Hard import waited for the file script"), ClingFileScripts::HasCanonicalTypes())) return false;
+	UObject* Asset = FindObjectSafe<UObject>(Package, TEXT("UEClingStartupReferences"));
+	UClass* Holder = FindObjectSafe<UClass>(nullptr, TEXT("/Script/Engine.ObjectReferencer"));
+	if (!Test.TestTrue(TEXT("Reference holder was restored"), Asset && Holder && Asset->IsA(Holder))) return false;
+	const FString Prefix = ClingFileScripts::GetStartupPackage().ToString() + TEXT(".");
+	auto* Class = FindObjectSafe<UClass>(nullptr, *(Prefix + TEXT("ScriptScoreBoard")));
+	auto* Struct = FindObjectSafe<UScriptStruct>(nullptr, *(Prefix + TEXT("ScriptScoreSummary")));
+	const auto& Saved = static_cast<UObjectReferencer*>(Asset)->ReferencedObjects;
+	return Test.TestTrue(TEXT("Class and struct resolved on the initial load"),
+		Class && Struct && Saved.Contains(Class) && Saved.Contains(Struct));
 }
 
 void CheckMissingImport(FAutomationTestBase& Test)
@@ -111,8 +137,12 @@ bool FClingFileStartupMapTest::RunTest(const FString&)
 	FString Mode;
 	if (!FParse::Value(FCommandLine::Get(), TEXT("ClingStartupProbe="), Mode))
 	{
-		AddInfo(TEXT("Use -ClingStartupProbe=create|load|fallback|blocked|references|importfail in an isolated ActorAndNative project."));
+		AddInfo(TEXT("Use -ClingStartupProbe=create|load|fallback|blocked|references|syncimport|importfail in an isolated ActorAndNative project."));
 		return true;
+	}
+	if (Mode == TEXT("syncimport") && !FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		return CheckStartupImport(*this);
 	}
 	if (FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) ||
 		(Mode != TEXT("create") && Mode != TEXT("load") && Mode != TEXT("fallback") && Mode != TEXT("blocked") &&

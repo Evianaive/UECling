@@ -1328,9 +1328,11 @@ bool FClingScriptInputTest::RunTest(const FString&)
 		{
 			Slate.SetKeyboardFocus(Input, EFocusCause::SetDirectly);
 			if (View->bAssistQueued || !Input->HasKeyboardFocus()) return false;
-			if (!TestTrue(TEXT("The real tick inserts the header and preserves the active line"),
-				Input->GetCursorLocation() == FTextLocation(10, 14) && Input->GetText().ToString().Contains(TEXT("ScriptBlueprint/Game/Combat/"))))
-				return Finish();
+			const FTextLocation Cursor = Input->GetCursorLocation();
+			if (!TestTrue(TEXT("The real tick inserts the script header"),
+					Input->GetText().ToString().Contains(TEXT("ScriptBlueprint/Game/Combat/"))) ||
+				!TestEqual(TEXT("Caret follows the inserted include"), Cursor.GetLineIndex(), 10) ||
+				!TestEqual(TEXT("Caret keeps its column"), Cursor.GetOffset(), 14)) return Finish();
 			Slate.ProcessKeyCharEvent(FCharacterEvent('>', FModifierKeysState(), 0, false));
 			++Step;
 			return false;

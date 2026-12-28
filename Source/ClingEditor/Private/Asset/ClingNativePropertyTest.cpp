@@ -138,8 +138,12 @@ struct FDefaultRows
 		UObject* CDO = View->GetSelectedObjects()[0].Get();
 		auto* BP = CDO ? Cast<UClingScriptBlueprint>(CDO->GetClass()->ClassGeneratedBy) : nullptr;
 		if (!BP || !BP->ParentClass) return;
+		// Match SKismetInspector. Without the editor's NotifyPostChange the
+		// CDO changes but newly spawned actors still use the old defaults.
+		FPropertyRowGeneratorArgs Args;
+		Args.NotifyHook = &Ed;
 		Generator = FModuleManager::GetModuleChecked<FPropertyEditorModule>("PropertyEditor")
-			.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs{});
+			.CreatePropertyRowGenerator(Args);
 		Generator->RegisterInstancedCustomPropertyLayout(BP->ParentClass,
 			FOnGetDetailCustomizationInstance::CreateStatic(&SClingComponentPicker::MakeCustomization));
 		Generator->SetObjects({CDO});

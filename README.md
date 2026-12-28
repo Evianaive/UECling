@@ -1,6 +1,6 @@
 # UECling
 
-在 UE Editor 中编写、编译和调试 C++ 脚本。这个集成分支面向 **UE 5.9 Win64 Development Editor**，在 CL 61469031 上验证。可从脚本资产、增量 Notebook 或输出日志的 Cling 输入框运行 C++。只热更新项目的脚本，保留引擎和项目原生模块的构建流程。
+在 UE Editor 中编写、编译和调试 C++ 脚本。这个集成分支的源码已在 **UE 5.8.4（CL 58902052）和 5.9.0（CL 61469031）Win64 Development Editor** 构建并验证了内置编辑器和 Script Blueprint。可从脚本资产、增量 Notebook 或输出日志的 Cling 输入框运行 C++。只热更新项目的脚本，保留引擎和项目原生模块的构建流程。
 
 ## 代码保存在什么地方
 
@@ -22,6 +22,8 @@
 例如在 Content 的 `Combat/Damage` 里编辑 Script Struct，手写脚本可以直接 `#include "Game/Combat/Damage.h"`。Typed Script 可以打开这个生成头并从中推导 include。带有 Script Struct 生成标记的文件只读，请回到定义资产修改。手写类与生成的蓝图函数库共存时，自动发现优先选择手写类。
 
 ## 下载和安装
+
+**UE 5.8.4 用户**请用集成分支源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。下方 RC3 下载包面向 5.9。不要在两个版本间复制插件模块 DLL、生成的项目编译信息或 PCM。5.8.4 验证使用了引擎自带的 Python 3.11 和内置代码编辑器，未覆盖可选的 UECppEditor 组合包。
 
 **2026.12.26 RC3** 支持内嵌脚本蓝图继承、父脚本函数覆写、三层源码视图和 Cling 命令行补全。组合包提供 UECppEditor 0.3.2-rc.2 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
 
@@ -103,7 +105,7 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 资产内外都编辑工程 `Scripts` 里的同一批源码。**Show includes** 展开原文，**Fold includes** 折叠文件开头的 include。**Auto include** 在编辑时为唯一可定位的 UE、项目反射类型和脚本类型补全头文件。保存时写出完整源码，编译不补写用户文件。
 
-[跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用当前 UE 5.9 自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM。修改布局后，打开 **Script Build Status** 可分别查看最新注册的类型和旧资产正在使用的类型。
+[跨文件继承示例](Tools/ScriptCompiler/examples/NativeReflection/Widgets/ScriptBoard.h) 演示了子类如何复用另一个脚本文件的类型并单独引入 UMG。脚本包含多个反射头或用到复杂反射声明时，编译服务会调用项目所用引擎自带的 UHT。生成文件留在工程的 `Saved/UECling` 内。只改方法实现可以复用反射数据和原生 PCM。修改布局后，打开 **Script Build Status** 可分别查看最新注册的类型和旧资产正在使用的类型。
 
 ## Script Blueprint
 
@@ -129,7 +131,7 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 底栏显示当前代码编辑器和最近一次成功编译的环境。悬停可查看基础编辑器的选择原因、clice 状态、可用的 PCM 数量，或 PCH 的选择与复用情况。没有文件脚本时也可以直接编译资产内的方法。
 
-详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 UE 5.9 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
+详见 [Script Blueprint 使用指南](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md)，包括类型范围、默认参数、玩家与武器互调、编译失败恢复和测试方法。这条路径面向 Win64 Editor 和 PIE。需要可打包的逻辑时请先核对目标构建支持。
 
 ## 可选的 UECppEditor
 
@@ -180,6 +182,8 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 | Prewarm Script Definitions (Experimental) | 关 | 编辑间隙为一个 CPP 预热已解析的定义。源文件前缀和依赖都一致时才复用。 |
 
 再次打开项目时，若能恢复最近一次有效脚本，已有资产可以先使用该版本。后台会核对当前源码和构建输入。启用常驻 UHT 时，服务可以在这段时间内准备并比对本次会话的反射环境。更换工具或引擎后可能需要等到编译完成，才能加载硬引用脚本类型的地图。
+
+UE 5.8 没有 5.9 的脚本包导入回调。对地图以外的资产，5.8 在游戏线程同步加载时检查当前包已入库的直接硬依赖。只有需要项目脚本类型且类型尚未就绪时，才会尝试等待构建。若资产还未被索引或走异步加载，请先等脚本编译成功再打开它。加载时已经缺失类型的资产需要重新打开。
 
 ## 怎样判断模块缓存是否正常
 
