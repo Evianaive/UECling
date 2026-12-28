@@ -367,14 +367,19 @@ def read_dependencies(path, directory, regular_files=(), *, missing=None):
 
 
 @contextmanager
-def locked_cache(cache):
+def locked_cache(cache, *, wait_seconds=0):
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / "build.lock").open("a+b") as stream:
         stream.seek(0)
-        try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as error:
-            raise ValueError(f"Another process is building in {cache}") from error
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline or not isinstance(error, PermissionError):
+                    raise ValueError(f"Another process is building in {cache}") from error
+                time.sleep(.1)
         try:
             yield
         finally:
@@ -487,6 +492,11 @@ class WarmCompiler:
             return False
 
 
+def pcm_root(build):
+    # Explicit plans without a project-wide store retain their private cache.
+    return getattr(build, "module_cache", build.cache) / "pcm"
+
+
 class Build:
     def __init__(self, plan_path, plan, warm, report):
         if plan["version"] != 1:
@@ -499,7 +509,8 @@ class Build:
         self.force_link = False
         self.versioned_images = False
         self.cache = self.path(plan["cache"])
-        if self.directory.is_relative_to(self.cache):
+        self.module_cache = self.path(plan["win64_editor_pcm_cache"]) if plan.get("win64_editor_pcm_cache") else self.cache
+        if self.directory.is_relative_to(self.cache) or self.directory.is_relative_to(self.module_cache):
             raise ValueError("The cache cannot contain the build directory")
         plan_id = hashlib.sha256(os.path.normcase(str(plan_path)).encode("utf-8")).hexdigest()
         self.graph_path = self.cache / "graphs" / f"{plan_id}.json"
@@ -591,7 +602,7 @@ class Build:
         name = str(path)
         if name not in self.hashes:
             if self.binary_cache and (path in self.binary_paths or
-                    (path.suffix == ".pcm" and path.is_relative_to(self.cache / "pcm"))):
+                    (path.suffix == ".pcm" and path.is_relative_to(pcm_root(self)))):
                 self.hashes[name] = self.binary_cache.digest(path, digest)
             elif (self.header_cache and name in self.regular_files and name.startswith(self.header_prefixes)
                   and path.suffix.lower() in ("", ".h", ".hpp", ".hxx", ".hh", ".inl", ".inc")):
@@ -792,16 +803,17 @@ class Build:
         # Preserve the previous write_text() representation on Windows.
         data = text.replace("\n", os.linesep).encode("utf-8")
         digest_name = hashlib.sha256(data).hexdigest()
-        path = self.cache / "ue-maps" / digest_name / "module.modulemap"
+        path = self.module_cache / "ue-maps" / digest_name / "module.modulemap"
         if path.is_file() and self.file_hash(path) == digest_name:
             return path
-        # Runs under locked_cache. Publish only complete data, including
-        # when repairing a corrupt output from a previous action.
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = folder / "module.modulemap.tmp"
-        temporary.write_bytes(data)
-        replace_file(temporary, path)
-        self.hashes.pop(str(path), None)
+        # Action caches may live on different volumes. Stage and publish on
+        # the map volume, under a lock shared by every producer of this map.
+        with locked_cache(path.parent, wait_seconds=30):
+            if not path.is_file() or digest(path) != digest_name:
+                temporary = path.with_suffix(".tmp")
+                temporary.write_bytes(data)
+                replace_file(temporary, path)
+            self.hashes.pop(str(path), None)
         return path
 
     def script_quote_roots(self, arguments):
@@ -837,8 +849,15 @@ class Build:
         if "native_modules" in key:
             identity["native_modules"] = key["native_modules"]
         token = hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
-        folder = self.cache / "pcm" / (f"{self.pcm_target}-{token}" if self.pcm_target else token)
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = pcm_root(self) / (f"{self.pcm_target}-{token}" if self.pcm_target else token)
+        # Separate action caches may produce the exact same native generation.
+        # Take only its lock, never another action cache's lock.
+        with locked_cache(folder, wait_seconds=180):
+            with self._module_generation(folder, token, identity, module_map, key, arguments) as inputs:
+                yield inputs
+
+    @contextmanager
+    def _module_generation(self, folder, token, identity, module_map, key, arguments):
         index = folder / "current.json"
         saved, proof_verified = read_index(index, token, self.lookup_prefixes())
         generation, inputs = folder / uuid.uuid4().hex, {}
@@ -929,9 +948,9 @@ class Build:
             # Previously an OBJ could reference a PCM without its transitive
             # inputs. Never reuse such a record for the complete-input check.
             key["module_context"] = [3, bool(self.native_module_sets.get(module_map))]
-            pcm_root = self.cache / "pcm"
-            pcm_storage = self.path(pcm_root)
-            if pcm_storage != pcm_root:
+            logical_pcm_root = pcm_root(self)
+            pcm_storage = self.path(logical_pcm_root)
+            if pcm_storage != self.cache / "pcm":
                 # Retargeting the junction must invalidate the OBJ action,
                 # including old actions that recorded both spellings.
                 key["pcm_storage"] = str(pcm_storage)
@@ -1030,7 +1049,7 @@ class Build:
                     evidence = None
                     if typed_clone and trace.is_file() and getattr(self, "early_clones", None):
                         evidence = {"trace": digest(trace), "dependencies": sorted(map(str, discovered))}
-                    bind_pcm_paths(discovered, module_inputs, pcm_root, pcm_storage)
+                    bind_pcm_paths(discovered, module_inputs, logical_pcm_root, pcm_storage)
                     observed = observed_module_names(arguments, module_inputs, discovered)
                     # Both Clang's explicit -fmodule-file mode and the clone
                     # can list a PCM without listing its original headers. A
@@ -1229,6 +1248,26 @@ def readonly_module_args(arguments, inputs):
     return args
 
 
+def readonly_environment(build, authored, link):
+    # Use the richest complete environment from one real TU. Combining unrelated
+    # maps by concatenation would change macro visibility and module ownership.
+    contexts = [json.loads(build.file_contexts[node["id"]].read_text(encoding="utf-8"))
+                for node in authored if node["id"] in build.file_contexts]
+    if not contexts:
+        return None
+    ctx = max(contexts, key=lambda x: len(x["pcm"]))
+    if not ctx["pcm"]:
+        return None
+    # Bind immutable PCMs by name. A Notebook must never populate or replace a
+    # file Worker's validated generation behind its back.
+    args = readonly_module_args(ctx["arguments"], ctx["pcm"])
+    libraries = [str(build.path(v)) for v in link["libraries"]
+                 if Path(v).name.lower().startswith("unrealeditor-")]
+    identity = canonical_json([args, libraries, build.snapshot(map(Path, ctx["pcm"]))])
+    return dict(arguments=args, pcm=ctx["pcm"], libraries=libraries,
+                identity=hashlib.sha256(identity.encode()).hexdigest())
+
+
 def affected_actions(graph, changed):
     directory = Path(graph["directory"])
     files = list(dict.fromkeys((directory / path).resolve() for path in changed))
@@ -1305,7 +1344,6 @@ def initialize_caches(build, plan):
 
 
 def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=None):
-    link_nodes = plan.get("links", [])
     module_report = None
     module_index = None
     if "win64_ue_modules" in plan:
@@ -1317,6 +1355,12 @@ def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=Non
                 and plan["win64_ue_modules"].get("header_modules")):
             build.configure_header_cache(plan, before_discovery=True)
         module_report, module_index = resolve_modules(build, plan, write_response, dependency_names)
+    return prepare_resolved_inputs(build, plan, module_report, module_index, reflection_owner=reflection_owner)
+
+
+def prepare_resolved_inputs(build, plan, module_report, module_index, *, reflection_owner=None):
+    """Use the same input validation and module-map rules for known Editor headers and discovery."""
+    link_nodes = plan.get("links", [])
     if module_index is not None or getattr(build, "allocation_plugin", None) is not None:
         from Win64Allocation import prepare_allocation_library
         prepare_allocation_library(build, link_nodes, module_index)

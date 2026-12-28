@@ -57,6 +57,11 @@ TArray<FString> FindEditorImportLibraries()
 }
 }
 
+TConstArrayView<const TCHAR*> FClingInterpreterWorker::GetEditorImports()
+{
+	return EditorImports;
+}
+
 const TCHAR* FClingInterpreterWorker::MissingEditorModule(const TArray<FString>& Arguments, FString* OutDetail)
 {
 	if (OutDetail) OutDetail->Reset();

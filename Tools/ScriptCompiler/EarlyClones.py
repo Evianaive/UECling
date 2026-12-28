@@ -15,7 +15,7 @@ import re
 import tempfile
 import time
 
-from BuildIncremental import (compiler_arguments, digest, module_flags, read_dependencies,
+from BuildIncremental import (compiler_arguments, digest, module_flags, pcm_root, read_dependencies,
                               readonly_module_args, write_clone_response)
 from FileClone import FileDiagnostic, dispatch_file, readonly_modules
 
@@ -163,7 +163,7 @@ class EarlyClones:
             inputs = set(build.actions["obj-" + name]["inputs"])
             pcm = context["pcm"]
             if (not pcm or not set(pcm).issubset(inputs)
-                    or any(not p.endswith(".pcm") or not Path(p).is_relative_to(build.cache / "pcm") for p in pcm)):
+                    or any(not p.endswith(".pcm") or not Path(p).is_relative_to(pcm_root(build)) for p in pcm)):
                 return
             header = build.clone_header
             deps = {Path(p) for p in evidence["dependencies"]}

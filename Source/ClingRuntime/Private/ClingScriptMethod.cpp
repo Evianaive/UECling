@@ -428,7 +428,10 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		}
 	}
 	FString& Code = Output.Code;
-	Code = Program.Includes + Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
+	// A body-only asset supplies no includes. The view declares UObject and
+	// Core types itself, so it must import them even with a read-only PCM.
+	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n") +
+		Program.Includes + Interfaces + Bases + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\nstruct FClingReadView") +
 		ReadBase + TEXT(" {\n    const UObject* const Self;\n    const FClingPeer* UEClingCalls;\n") + ReadUsing + ReadMembers;
 	FString Writable = TEXT("};\nstruct FClingMethodView final : FClingReadView") + WriteBase +
 		TEXT(" {\n    UObject* const Self;\n") + WriteUsing + Members;

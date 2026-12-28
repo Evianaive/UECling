@@ -239,13 +239,16 @@ double Scale(double Base, float Multiplier = 1.5f) const
 | Basic editor | 内置编辑区。鼠标悬停可区分未启用、强制基础模式、仅支持文件和接口冲突。 |
 | UECppEditor | 当前编辑区已由插件接管。clice 就绪后显示 **UECppEditor + language service**。0.2 仅支持共享文件编辑，资产内的函数体、签名表单正文和整类源码需要提供 Fragment.v1 的版本。 |
 | PCM × N | 使用当前文件脚本发布的兼容环境，N 是这套环境可用的 PCM 数量。单个方法不一定导入了全部 N 份。 |
-| PCH · Default | 当前没有已发布的文件脚本环境，或它缺少交互编译所需的公开目录、模块导入宏。悬停可查看原因、复用来源或本次生成时间。查看日志中的 PCH [Default] 可区分生成和跳过。 |
+| PCM · Editor | Win64 外部 Worker 按项目的 Editor 目标准备 UE 原生模块。首次编译负责生成，后续请求使用只读绑定。预览不会启动编译。 |
+| PCH · Default | 工程没有 Editor 目标导出，或通过 `-UEClingLegacyPCH` 关闭了独立 PCM 路径。查看日志中的 PCH [Default] 可区分生成和跳过。 |
 | Text includes | 选用的配置禁用了 PCH，使用文本头文件。 |
 | Data only | 没有需要编译的方法，不为这个资产启动方法 Worker。 |
 
-文件脚本和资产内方法独立选择编译输入。新项目不必为了写一个资产先建立文件脚本。文件脚本编译并被 UE 成功接收后，下次编译资产时重新检查能否共享 PCM。Notebook 已打开的解释器保留原环境，重建会话后才选新环境。已经选中的只读 PCM 文件丢失时会报出缺失路径，请先重新构建文件脚本。
+默认配置优先使用 UE 已接收且兼容的文件脚本环境。没有文件脚本，或已发布环境缺少交互编译所需的公开目录或导入宏时，ScriptBlueprint 和外部 Notebook 可以按需生成独立环境。工程须已构建 Win64 Development Editor 目标，并保留 UBT、UHT 导出、编译响应文件和配套 Worker。没有目标导出的工程仍可使用 PCH。显式指定的其他配置保持原行为。
 
-例如工程只有 Script Struct 时，文件编译环境可能只含 Core 和 CoreUObject。Actor 方法需要 Engine，缺少 `Engine/Public` 和 `-DENGINE_API=DLLIMPORT` 时会选用默认 PCH。当前项目的结构体成功注册后，默认配置依然会带上这一代的 UHT 头文件目录和脚本模块宏，悬停可看到 `Using the active script generated headers`。只需引用结构体的普通头文件，不要自己添加 `.generated.h` 或缓存目录。
+自动生成的 TypedScript 配置和独立环境将原生模块图和 PCM 放在项目的 `Saved/UECling/NativeEditor/cache`。编译参数、模块图、搜索路径或依赖不兼容时，各自生成不同版本。文件脚本的 UHT 头、OBJ 和 DLL 仍由自己的编译任务管理。已注册结构体通过本代生成头目录和模块宏暴露，脚本只需引用普通头文件。
+
+重开 UE 后，首次请求重新校验磁盘缓存。已打开的 Notebook 保持原会话，重建会话后重新选择。已选文件脚本 PCM 丢失时，重新构建文件脚本。独立 PCM 准备失败时查看 Output Log 中的 `UECling native Editor PCM`，检查构建输入并重试。排查时可以加 `-UEClingLegacyPCH`，该开关只关闭独立构建，不禁用兼容的已发布文件环境。
 
 ### 参数精度和元数据
 

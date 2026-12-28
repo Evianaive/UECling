@@ -47,7 +47,7 @@ ScriptSourceDirectory=Gameplay/Abilities
 
 ## 控制台、Notebook 与编辑器
 
-**Project Settings → Plugins → Cling → PCH** 管理预编译头配置。它和文件脚本的 PCM 缓存分别管理。
+**Project Settings → Plugins → Cling → PCH** 管理预编译头配置。默认配置的外部 Notebook 和 ScriptBlueprint 可以自动使用已发布的兼容文件环境，也可以直接准备 Editor PCM。显式指定的其他配置保留 PCH 或文本头文件行为。详见[编译环境说明](ScriptBlueprint.zh-CN.md)。
 
 | 配置项 | 默认配置 | 新增配置的初始值 |
 | --- | --- | --- |
