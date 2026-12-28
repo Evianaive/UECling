@@ -4,6 +4,9 @@
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "AssetRegistry/AssetData.h"
+#include "AssetRegistry/ARFilter.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Blueprint/BlueprintSupport.h"
 #include "BlueprintEditorLibrary.h"
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 #include "Engine/LevelScriptActor.h"
@@ -395,22 +398,52 @@ static bool CheckChildren(UClingScriptBlueprint& Asset, const FClingScriptDocume
 		}
 		return true;
 	};
+	TArray<FTopLevelAssetPath> Pending{Asset.GeneratedClass->GetClassPathName()};
 	TArray<UClass*> Loaded;
 	GetDerivedClasses(Asset.GeneratedClass, Loaded, true);
 	for (const UClass* Class : Loaded)
 	{
 		const auto* Child = UClingScriptBlueprintFactory::InlineParent(Class);
-		if (Child && !Check(Child->GetPathName(), Child->PublishedScriptAPI, Class)) return false;
+		if (!Child) continue;
+		if (!Check(Child->GetPathName(), Child->PublishedScriptAPI, Class)) return false;
+		// An unsaved reparent can move a whole unopened branch.
+		Pending.Add(Class->GetClassPathName());
 	}
 	if (!Asset.IsAsset() || Asset.HasAnyFlags(RF_Transient)) return true;
+
+	// The generic Blueprint lookup requests live tags from every in-memory
+	// asset for each parent. Index only saved script edges once. The live
+	// hierarchy above takes precedence over stale parent tags on disk.
+	FARFilter Filter;
+	Filter.ClassPaths.Add(UClingScriptBlueprint::StaticClass()->GetClassPathName());
+	Filter.bIncludeOnlyOnDiskAssets = true;
 	TArray<FAssetData> Assets;
-	FBlueprintEditorUtils::GetChildrenOfBlueprint(&Asset, Assets);
-	for (const FAssetData& Data : Assets)
+	FAssetRegistryModule::GetRegistry().GetAssets(Filter, Assets);
+	auto ClassPath = [](const FAssetData& Data, FName Tag)
 	{
-		FString Metadata;
-		if (!Data.IsAssetLoaded() && UClingScriptBlueprintFactory::IsScriptParentAsset(Data) &&
-			Data.GetTagValue(GET_MEMBER_NAME_CHECKED(UClingScriptBlueprint, PublishedScriptAPI), Metadata) &&
-			!Check(Data.GetObjectPathString(), Metadata, nullptr)) return false;
+		return Data.GetTagValueRef<FAssetRegistryExportPath>(Tag).ToTopLevelAssetPath();
+	};
+	TMap<FTopLevelAssetPath, TArray<int32>> Children;
+	for (int32 Index = 0; Index < Assets.Num(); ++Index)
+	{
+		const auto Parent = ClassPath(Assets[Index], FBlueprintTags::ParentClassPath);
+		if (!Parent.IsNull()) Children.FindOrAdd(Parent).Add(Index);
+	}
+	while (!Pending.IsEmpty())
+	{
+		// Consume each edge once, even when stale registry entries form a cycle.
+		TArray<int32> Branch;
+		if (!Children.RemoveAndCopyValue(Pending.Pop(EAllowShrinking::No), Branch)) continue;
+		for (int32 Index : Branch)
+		{
+			const FAssetData& Data = Assets[Index];
+			if (Data.IsAssetLoaded() || !UClingScriptBlueprintFactory::IsScriptParentAsset(Data)) continue;
+			FString Metadata;
+			if (Data.GetTagValue(GET_MEMBER_NAME_CHECKED(UClingScriptBlueprint, PublishedScriptAPI), Metadata) &&
+				!Check(Data.GetObjectPathString(), Metadata, nullptr)) return false;
+			const auto Generated = ClassPath(Data, FBlueprintTags::GeneratedClassPath);
+			if (!Generated.IsNull()) Pending.Add(Generated);
+		}
 	}
 	return true;
 }
