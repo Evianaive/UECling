@@ -492,9 +492,14 @@ namespace
 		if (const UClass* Parent = Asset.ParentClass) Include = Parent->GetMetaData(TEXT("IncludePath"));
 		if (Include.IsEmpty()) Include = TEXT("GameFramework/Actor.h");
 		FString Prelude = FString::Printf(TEXT("#include \"%s\"\n#include \"UObject/SoftObjectPtr.h\"\n"), *Include) + ParentPrelude;
-		Prelude += TEXT("#undef UCLASS\n#define UCLASS(...)\n#undef GENERATED_BODY\n#define GENERATED_BODY(...) ");
+		FClingCppClass Components;
+		FClingScriptDocument::AppendComponentFields(Asset, Components);
+		Prelude += Components.ComponentIncludes;
+		Prelude += TEXT("#undef UCLASS\n#define UCLASS(...)\n#undef GENERATED_BODY\n#define GENERATED_BODY(...) public: ");
 		if (ParentPrelude.IsEmpty()) Prelude += TEXT("UObject* Self; using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
 		else Prelude += TEXT("using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
+		for (const auto& Field : Components.Fields)
+			Prelude += TEXT(" ") + Field.Type + TEXT(" ") + Field.Name + TEXT(";");
 		Prelude += TEXT(" static UClass* StaticClass(); template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR*) const;"
 			" template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR*) const;\n");
 		// Match the forward-declared receiver type in other scripts' headers.

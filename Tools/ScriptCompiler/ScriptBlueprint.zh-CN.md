@@ -49,7 +49,7 @@ public:
 
 ### 父类需要哪些信息
 
-Clang 要能看到父类声明并调用可链接的构造函数，UE 也要能确认实际对象有一样的大小、对齐和字段位置。原生类使用可访问的 C++ 头。脚本父类提供已通过编译的声明和布局。若 Kismet 还在父类末尾追加了组件指针等字段，子类声明会为它们保留空间，再放自己的成员。例如一份 Win64 Actor 样例的 C++ 父类占 1136 字节，UE 在偏移 1136 处又存了 8 字节的 `DefaultSceneRoot`，子类从 1144 以后放字段。这些数字由当前构建计算。
+Clang 需要父类声明和可链接的构造函数。UE 在安装构造入口时核对大小、对齐、字段位置和类型。内嵌脚本的原生组件引用会进入生成的 C++ 声明。子类直接继承父类的这些成员。Kismet 还可能追加无法表示成 C++ 成员的属性，子类声明会为这些剩余字节保留空间。
 
 即使没有组件，编译器也可能复用父类末尾的对齐填充。实测 Win64 UE 5.8.4 的 `ACharacter` 大小为 2144 字节，普通派生类的首个 `int32` 可以出现在偏移 2136 处。脚本生成器会让首个字段从 2144 开始，保留 UE 记录的整段父类空间。在 UE 5.9 上对应的起点为 2160。发布前还会对照每个反射字段的类型和最终偏移。
 
@@ -145,6 +145,26 @@ public:
 空的 `UCLASS()` 仍然可用。重复、冲突和未支持的标记会给出源码位置。例如 `NotBlueprintable` 不能可靠地禁止普通蓝图派生，当前会报错。
 
 当 UE 允许编辑组件时，内嵌 Actor 脚本和文件脚本的 Actor 配置资产都使用原生组件树与预览视口。内嵌 Actor 的 **C++ Script** 只编辑该资产，文件父类的 **Shared C++** 会影响共用它的配置资产。**Asset Defaults** 编辑当前资产的类默认值。两种 Actor 编辑器都不提供事件图。`ActorComponent` 和普通 `Object` 保留源码编辑界面。需要 UMG Designer 时，用 `UUserWidget` 文件脚本作为标准 Widget Blueprint 的父类。
+
+### 在 Actor 方法里直接使用组件
+
+在内嵌脚本蓝图的组件树中添加一个 **Static Mesh** 组件，命名为 `WeaponMesh`，在它下面添加一个 **Sphere Collision**，命名为 `HitSphere`。在该 Actor 类的公开区域写入以下方法，按 F7 编译。
+
+```cpp
+UFUNCTION(BlueprintCallable)
+void ConfigureWeapon(float Radius)
+{
+    if (!WeaponMesh || !HitSphere) return;
+    WeaponMesh->SetVisibility(true);
+    HitSphere->SetSphereRadius(Radius);
+}
+```
+
+不用另写 `UPROPERTY` 或组件头文件。切换到 **Worker C++** 可查看自动生成的 `TObjectPtr<UStaticMeshComponent> WeaponMesh` 等成员。Kismet 创建属性，SCS 在执行构造脚本时把实际组件引用填进去。Clang 使用同一位置，实例中只占一份引用。在类默认对象和组件尚未创建的阶段，这个引用可能为空。
+
+- 可以使用本类和脚本父类的组件。父类代码看不到只在子类中新增的组件。`DefaultSceneRoot` 仅在树中存在同名节点时可用。如果只关心当前根组件，用 `GetRootComponent()`。
+- 直接访问要求组件类型是具有可用头文件的原生 C++ 类，变量名是脚本支持的 C++ 标识符。采用英文字母开头的名字，避免关键字和保留名称。没有可用声明的节点仍由 UE 管理。
+- 移动组件、调整半径等操作不会改变成员声明。新增、删除、改名或换类型后，检查引用它的代码并重新编译所属脚本。改名不会自动改写方法体。已加载的脚本子类会尝试重新编译，独立引用方遇到不兼容的旧布局时需要重新编译。只改方法体时可复用原对象和已有组件。
 
 ## 两种视图
 

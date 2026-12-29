@@ -62,6 +62,8 @@ struct FClingScriptDocument
 	// Called on Apply in the declaration form, never during compilation.
 	FString WithTypeIncludes(const FMember& Member) const;
 
+	static bool ComponentFieldsChanged(const UClingScriptBlueprint& Asset);
+	static void AppendComponentFields(const UClingScriptBlueprint& Asset, FClingCppClass& Class);
 	static FClingCppClass CppClass(const UClingScriptBlueprint& Asset, const FClingScriptDocument& Doc, const UClass* Parent);
 	static FString EmptyClass(const UClingScriptBlueprint& Asset);
 	static FString BaseName(const UClass* Parent);

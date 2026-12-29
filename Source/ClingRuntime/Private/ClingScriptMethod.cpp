@@ -299,6 +299,7 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		}
 		if (!C.NativePath.IsEmpty() && !C.BaseHeader.IsEmpty())
 			Headers += TEXT("#include \"") + C.BaseHeader + TEXT("\"\n");
+		Headers += C.ComponentIncludes;
 		Declarations.Add(C.Type);
 		Output.Classes.Add(C);
 		for (const auto& Field : C.Fields) ClingScriptMethod::CollectType(Field.Type, Types);
@@ -688,7 +689,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 					Program.BaseClass->GetMinAlignment());
 				return false;
 			}
-			L->Fields.Add({FName(*F.Name), F.Type, Offset, Info.X, Info.Y, F.bReflected, F.Initializer});
+			L->Fields.Add({FName(*F.Name), F.Type, Offset, Info.X, Info.Y, F.bReflected, F.Initializer, F.ComponentClassPath});
 			End = Offset + Info.X;
 		}
 		Classes.Add(C.Type, L);

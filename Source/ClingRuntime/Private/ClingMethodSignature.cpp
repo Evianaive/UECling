@@ -149,6 +149,7 @@ FString FClingMethodInterface::Header(bool bForEditor, EView View) const
 	if (Classes.IsEmpty()) return Code;
 	if (!Classes[0].BaseHeader.IsEmpty())
 		Code += TEXT("#include \"") + Classes[0].BaseHeader + TEXT("\"\n");
+	for (const auto& C : Classes) Code += C.ComponentIncludes;
 	Code += Includes + TEXT("\n");
 	TSet<FString> Forward;
 	for (const auto& M : Methods)

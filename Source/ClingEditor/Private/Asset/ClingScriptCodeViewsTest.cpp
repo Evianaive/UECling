@@ -28,6 +28,11 @@ bool FClingScriptCodeViewsTest::RunTest(const FString&)
 	TSharedRef<SClingScriptViews> Panel = SNew(SClingScriptViews, BP.Get());
 	Panel->SwitchTo(SClingScriptViews::EView::Text);
 	const auto Original = Panel->Code;
+	FString Before, After;
+	Panel->BuildContext(Before, After);
+	const FString Component = TEXT("TObjectPtr<USceneComponent> DefaultSceneRoot;");
+	TestTrue(TEXT("The language provider gets the tree without changing the document"),
+		Before.Contains(Component) && Before.Contains(TEXT("Components/SceneComponent.h")) && !Sample.Contains(Component));
 	Panel->SetLevel(ELevel::Expanded);
 	if (!TestTrue(TEXT("Expanded"), Panel->Level == ELevel::Expanded)) return false;
 	TestTrue(TEXT("Implementation pair, untouched helper"), Panel->PreviewText.Contains(TEXT("Score(int32 Value);")) &&
@@ -37,7 +42,8 @@ bool FClingScriptCodeViewsTest::RunTest(const FString&)
 	Panel->SetLevel(ELevel::Worker);
 	if (!TestTrue(TEXT("Shared generator"), Panel->Level == ELevel::Worker &&
 		Panel->PreviewText.Contains(TEXT("UEClingMethod_Score")) && Panel->PreviewText.Contains(TEXT(" : public AActor")) &&
-		Panel->PreviewText.Contains(TEXT("UEClingConstruct_V1")) && !Panel->PreviewText.Contains(TEXT("FClingMethodView")))) return false;
+		Panel->PreviewText.Contains(Component) && Panel->PreviewText.Contains(TEXT("UEClingConstruct_V1")) &&
+		!Panel->PreviewText.Contains(TEXT("FClingMethodView")))) return false;
 	const auto& Text = Panel->PreviewText;
 	const int32* Begin = Panel->BodyOffsets.Find(TEXT("Score"));
 	if (!TestNotNull(TEXT("Writable body map"), Begin)) return false;

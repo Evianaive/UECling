@@ -1435,6 +1435,7 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	const FString HeaderPath = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include;
 	FString Header;
 	if (!TestTrue(TEXT("Mirrored public C++ header"), FFileHelper::LoadFileToString(Header, *HeaderPath) &&
+		Header.Contains(TEXT("TObjectPtr<USceneComponent> DefaultSceneRoot;")) &&
 		Header.Contains(TEXT("int32 Power;")) && Header.Contains(TEXT("FString Describe(const FString& Prefix)")) &&
 		Header.Contains(TEXT("TOptional<int32> NativeDamage(")) && !Weapon->GeneratedClass->FindFunctionByName(TEXT("NativeDamage")))) return false;
 	FClingScriptDocument Selection, Selected;
@@ -1456,7 +1457,9 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 		"UCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n"
 		"\tUFUNCTION(BlueprintCallable)\n"
 		"\tint32 Attack(A%s* Weapon, int32 Bonus, FString& Label)\n"
-		"\t{\n\t\tif (!Weapon) return -1;\n\t\tWeapon->Power += 2;\n"
+		"\t{\n\t\tif (!Weapon) return -1;\n"
+		"\t\tif (!Weapon->DefaultSceneRoot || Weapon->DefaultSceneRoot.Get() != Weapon->GetRootComponent()) return -2;\n"
+		"\t\tWeapon->Power += 2;\n"
 		"\t\tLabel = Weapon->Describe(TEXT(\"Damage \"));\n"
 		"\t\treturn Weapon->Damage(Bonus);\n\t}\n"
 		"\tUFUNCTION(BlueprintCallable)\n\tint32 AttackNative(A%s* Weapon)\n"

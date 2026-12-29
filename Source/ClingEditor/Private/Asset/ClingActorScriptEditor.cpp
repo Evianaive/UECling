@@ -2,6 +2,7 @@
 
 #include "Asset/ClingComponentPicker.h"
 #include "Asset/ClingScriptBlueprintEditor.h"
+#include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "Asset/SClingScriptViews.h"
 #include "BlueprintEditorModes.h"
@@ -228,6 +229,7 @@ void FClingActorScriptEditor::Compile()
 	// graphs while an inline C++ draft is pending. Surface errors in that tab.
 	const auto* BP = Cast<UClingScriptBlueprint>(GetBlueprintObj());
 	if (IsInlineScript() && BP && (BP->bHasMethodDraft || !BP->HasCompiledMethod() ||
+		FClingScriptDocument::ComponentFieldsChanged(*BP) ||
 		(MethodViews && MethodViews->HasOpenMemberForm())))
 	{
 		if (!MethodViews) OpenInlineSource();

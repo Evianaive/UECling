@@ -12,6 +12,8 @@ struct FClingCppField
 	FString Type;
 	bool bReflected = true;
 	FString Initializer;
+	// Non-empty only for a slot Kismet creates from an SCS node.
+	FString ComponentClassPath;
 };
 
 struct CLINGRUNTIME_API FClingCppClass
@@ -19,6 +21,7 @@ struct CLINGRUNTIME_API FClingCppClass
 	FString Type;
 	FString Base;
 	FString BaseHeader;
+	FString ComponentIncludes;
 	FString NativePath;
 	FString AssetPath;
 	int32 ParentTail = 0;

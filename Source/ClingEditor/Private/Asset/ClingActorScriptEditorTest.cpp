@@ -280,7 +280,9 @@ bool FClingInlineActorTest::RunTest(const FString&)
 	const FString Source = TEXT("#include \"CoreMinimal.h\"\n\nUCLASS(Blueprintable, BlueprintType, NotPlaceable, meta=(DisplayName=\"Signal Beacon\"))\n")
 		TEXT("class AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n")
 		TEXT("\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Power = 12;\n\n")
-		TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 Amplify(int32 Input)\n\t{\n\t\treturn Input * Power;\n\t}\n};\n");
+		TEXT("\tUFUNCTION(BlueprintCallable)\n\tint32 Amplify(int32 Input)\n\t{\n")
+		TEXT("\t\tif (!Cube || !Sphere || Sphere->GetAttachParent() != Cube.Get()) return -1;\n")
+		TEXT("\t\tSphere->SetSphereRadius(Input * Power);\n\t\treturn Input * Power;\n\t}\n};\n");
 	if (!bReload)
 	{
 		FString Error;
@@ -324,7 +326,7 @@ bool FClingInlineActorTest::RunTest(const FString&)
 	int32 Result = 0;
 	const bool bExecuted = BP->InvokeNamedMethod(Actor, TEXT("Amplify"), 3, Result);
 	const auto* Part = Actor->FindComponentByClass<USphereComponent>();
-	TestTrue(TEXT("Actor runs script with its default and components"), bExecuted && Result == 36 && Part &&
+	TestTrue(TEXT("Actor runs script with its default and components"), bExecuted && Result == 36 && Part && Part->GetUnscaledSphereRadius() == 36.f &&
 		Part->GetAttachParent() == Actor->FindComponentByClass<UStaticMeshComponent>());
 	Actor->Destroy();
 	if (bDisk && !bReload)

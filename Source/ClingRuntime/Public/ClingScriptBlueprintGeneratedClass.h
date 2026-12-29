@@ -14,6 +14,7 @@ struct FClingScriptClassLayout
 		int32 Offset, Size, Alignment;
 		bool bReflected;
 		FString Initializer;
+		FString ComponentClassPath;
 	};
 
 	using FConstruct = void(*)(const FObjectInitializer&, const uint8*);

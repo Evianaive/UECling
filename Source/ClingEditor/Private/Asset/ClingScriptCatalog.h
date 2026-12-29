@@ -54,6 +54,7 @@ private:
 		const FString& Document, const FClingScriptDocument& Local, bool bBrowse, const FString& Filter, bool bCode, int32 Argument);
 	TArray<FClingScriptSymbol> Symbols;
 	TArray<FClingScriptSymbol> Inherited;
+	TArray<FClingCppField> Components;
 	TMap<FString, TArray<FClingScriptSymbol>> PlainMembers;
 	TMultiMap<FString, FString> Headers;
 	TArray<FSoftObjectPath> LegacyAssets;

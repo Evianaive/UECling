@@ -26,8 +26,10 @@ bool SameStorage(const FClingScriptClassLayout& Live, const FClingScriptClassLay
 	{
 		const auto& A = Live.Fields[I];
 		const auto& B = Expected.Fields[I];
-		if (A.Name != B.Name || A.Offset != B.Offset || A.Size != B.Size || A.Alignment != B.Alignment ||
-			A.bReflected != B.bReflected || !A.Type.Equals(B.Type, ESearchCase::CaseSensitive) ||
+		if (!A.Name.IsEqual(B.Name, ENameCase::CaseSensitive) || A.Offset != B.Offset ||
+			A.Size != B.Size || A.Alignment != B.Alignment ||
+			A.bReflected != B.bReflected || A.ComponentClassPath != B.ComponentClassPath ||
+			!A.Type.Equals(B.Type, ESearchCase::CaseSensitive) ||
 			(!bReadOnlyPrefix && !A.Initializer.Equals(B.Initializer, ESearchCase::CaseSensitive))) return false;
 	}
 	return !Live.Parent || SameStorage(*Live.Parent, *Expected.Parent, bReadOnlyPrefix);
@@ -187,6 +189,13 @@ void UClingScriptBlueprintGeneratedClass::Link(FArchive& Ar, bool bRelinkExistin
 		if (!P || P->GetOwnerStruct() != this || P->ArrayDim != 1 || P->GetSize() != Field.Size ||
 			P->GetMinAlignment() != Field.Alignment || !IsAligned(Field.Offset, Field.Alignment))
 			return;
+		// Two different component types have the same pointer layout. A K2-only
+		// edit must not let an old thunk dereference the replacement as its old type.
+		if (!Field.ComponentClassPath.IsEmpty())
+		{
+			const auto* Object = CastField<FObjectProperty>(P);
+			if (!Object || !Object->PropertyClass || Object->PropertyClass->GetPathName() != Field.ComponentClassPath) return;
+		}
 		Mask[L.InheritedCount + I] = P->HasAnyPropertyFlags(CPF_ZeroConstructor);
 	}
 	int32 End = L.Size;
@@ -194,7 +203,7 @@ void UClingScriptBlueprintGeneratedClass::Link(FArchive& Ar, bool bRelinkExistin
 	for (FProperty* P : TFieldRange<FProperty>(this, EFieldIteratorFlags::ExcludeSuper))
 	{
 		const auto* Field = L.Fields.FindByPredicate([&](const auto& F) { return F.bReflected && F.Name == P->GetFName(); });
-		// Kismet-owned slots (SCS, event frame, etc.) must follow the complete
+		// Unmapped Kismet slots (e.g. event frames) must follow the complete
 		// native object, even when the native type has trailing padding.
 		SetPropertiesSize(Field ? Field->Offset : End);
 		const int32 After = P->Link(Ar);

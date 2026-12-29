@@ -82,6 +82,22 @@ FString FClingScriptCatalog::Describe(const FClingMethodInterface& API)
 		Writer->WriteValue(TEXT("decl"), Field.Value + TEXT(" ") + Field.Key);
 		Writer->WriteObjectEnd();
 	}
+	// A newly named parent component can also collide with a child's
+	// ordinary C++ member. Index both without exposing either as extra
+	// script properties or duplicating the reflected fields above.
+	for (const auto& Class : API.Classes)
+	{
+		for (const auto& Field : Class.Fields)
+		{
+			if (Field.bReflected && Field.ComponentClassPath.IsEmpty()) continue;
+			Writer->WriteObjectStart();
+			Writer->WriteValue(TEXT("name"), Field.Name);
+			if (Class.AssetPath != API.AssetPath) Writer->WriteValue(TEXT("inherited"), true);
+			Writer->WriteValue(TEXT("decl"), Field.Type + TEXT(" ") + Field.Name);
+			if (!Field.ComponentClassPath.IsEmpty()) Writer->WriteValue(TEXT("component"), true);
+			Writer->WriteObjectEnd();
+		}
+	}
 	for (const auto& Method : API.Methods)
 	{
 		Writer->WriteObjectStart();
@@ -202,6 +218,9 @@ void FClingScriptCatalog::AddAsset(const FString& Name, const FString& Header, c
 			!(*Object)->TryGetStringField(TEXT("decl"), Symbol.Declaration) || !ClingScriptMethodEditor::IsMemberName(Symbol.Name)) continue;
 		bool bInherited = false;
 		if (bBase && (*Object)->TryGetBoolField(TEXT("inherited"), bInherited) && bInherited) continue;
+		// Live trees for this class and its ancestors are collected in Refresh.
+		bool bComponent = false;
+		if (bBase && (*Object)->TryGetBoolField(TEXT("component"), bComponent) && bComponent) continue;
 		Symbol.Owner = bBase ? TEXT("Super") : Type;
 		if (!bBase) Symbol.Header = Header;
 		bool bReflected = false;
@@ -272,6 +291,12 @@ void FClingScriptCatalog::AddNativeType(UStruct* Type, const FString& Source)
 void FClingScriptCatalog::Refresh(const UClingScriptBlueprint& Asset, bool bForce)
 {
 	using namespace ClingScriptCatalog;
+	// SCS edits do not update the source draft or advance the asset registry
+	// epoch. Refresh only this already-loaded chain, never scan other assets.
+	FClingCppClass Tree;
+	for (const auto* Owner = &Asset; Owner; Owner = UClingScriptBlueprintFactory::InlineParent(Owner->ParentClass))
+		FClingScriptDocument::AppendComponentFields(*Owner, Tree);
+	Components = MoveTemp(Tree.Fields);
 	const auto& Native = ClingFileScripts::GetLatestReflection();
 	if (!bForce && Revision == Epoch && Generation == Native.Generation) return;
 	const bool bScanFiles = bForce || FileHeaders.Root.IsEmpty() || Generation != Native.Generation;
@@ -568,6 +593,17 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 		Receivers.Add(Words[J], Words[I]);
 		Operators.Add(Words[J], bPointer ? TEXT("->") : TEXT("."));
 	}
+	// A local variable with an explicit type shadows the component name.
+	const auto* Component = Access == TEXT("->") && !Receivers.Contains(Target)
+		? Components.FindByPredicate([&](const auto& F) { return F.Name == Target; }) : nullptr;
+	if (Component)
+	{
+		FString Type = Component->Type;
+		Type.RemoveFromStart(TEXT("TObjectPtr<"));
+		Type.RemoveFromEnd(TEXT(">"));
+		Receivers.Add(Target, MoveTemp(Type));
+		Operators.Add(Target, TEXT("->"));
+	}
 	const bool bThis = Target == TEXT("this") && Access == TEXT("->");
 	const bool bSuper = Target == TEXT("Super") && Access == TEXT("::");
 	const FString Owner = Access == TEXT("::") ? Target : Receivers.FindRef(Target);
@@ -655,6 +691,15 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 			}
 		}
 	}
+	for (const auto& Field : Components)
+	{
+		FClingScriptSymbol Entry;
+		Entry.Owner = TEXT("this");
+		Entry.Name = Field.Name;
+		Entry.Declaration = Field.Type + TEXT(" ") + Field.Name;
+		Entry.Kind = EKind::Field;
+		Consider(Entry, true);
+	}
 	for (const auto& Field : Local.Members)
 	{
 		FClingScriptSymbol Entry;
@@ -687,12 +732,12 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 	// assets or keeping raw UField pointers across reloads.
 	if (!bBrowse && !Owner.IsEmpty() && !Headers.Contains(Owner) && !UE::IsSavingPackage() && !IsGarbageCollecting())
 	{
-		const FString Path = ClingTypedScriptAssets::FindPublicTypePath(Owner);
+		const FString Path = Component ? Component->ComponentClassPath : ClingTypedScriptAssets::FindPublicTypePath(Owner);
 		UStruct* Type = Path.IsEmpty() ? nullptr : FindObject<UStruct>(nullptr, *Path);
 		if (Type && (FString(Type->GetPrefixCPP()) + Type->GetName()).Equals(Owner, ESearchCase::CaseSensitive))
 		{
 			TArray<FClingScriptSymbol> Members;
-			AppendReflectedMembers(Type, Owner, ClingTypedScriptAssets::FindPublicTypeHeader(Owner),
+			AppendReflectedMembers(Type, Owner, Component ? FString() : ClingTypedScriptAssets::FindPublicTypeHeader(Owner),
 				Members, EFieldIterationFlags::IncludeSuper);
 			for (const auto& Member : Members) Consider(Member, false);
 		}

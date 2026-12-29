@@ -117,7 +117,7 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 继承 `AActor` 的配置资产还会打开 UE 原生**组件树、视口和细节**。双击组件可以从源码页回到视口。组件属于当前资产。父类可声明 `FComponentReference`，各个子类在 **Asset Defaults** 里指定不同组件。[可运行的父类示例](Tools/ScriptCompiler/examples/ComponentBinding) 也演示了按标签查找。普通 `UObject` 和 `UActorComponent` 的配置资产只提供源码、字段和默认值。配置资产编辑器不提供事件图。
 
-**使用内嵌源码时**，可选能提供 C++ 声明的原生类，如 `Actor`，或已编译的脚本蓝图。源码保存在资产内，创建时不生成文件脚本。Worker 编译真实 C++ 子类并提供构造入口、大小、对齐和字段偏移。方法中的 `this` 就是 UE 实例。可混用反射属性和[受支持的普通成员](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#c-方法的范围)。这种资产依赖编辑器的脚本编译服务，不能直接用上述命令打包。
+**使用内嵌源码时**，可选能提供 C++ 声明的原生类，如 `Actor`，或已编译的脚本蓝图。源码保存在资产内，创建时不生成文件脚本。Worker 编译真实 C++ 子类并提供构造入口、大小、对齐和字段偏移。方法中的 `this` 就是 UE 实例。可混用反射属性和[受支持的普通成员](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#c-方法的范围)。Actor 脚本可以[直接按组件树变量名访问原生组件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#在-actor-方法里直接使用组件)，例如 `WeaponMesh->SetVisibility(true);`。这种资产依赖编辑器的脚本编译服务，不能直接用上述命令打包。
 
 直接选 `Actor` 也能使用 UE 的 **Components**、**Viewport**、**Details** 和 **Asset Defaults**。点视口旁的 **C++ Script** 编辑当前资产的代码。可在 **C++ Source** 中用 `UCLASS(Abstract, Blueprintable)` 声明抽象基类，再派生普通蓝图。可用的[类标记与编辑操作](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类设置)见使用指南。
 

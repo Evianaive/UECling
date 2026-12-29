@@ -235,6 +235,17 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 	Program.BaseClass = NewParent ? NewParent : Asset.ParentClass.Get();
 	if (!Program.BaseClass) { Error = TEXT("Missing C++ parent."); return false; }
 	Program.Cpp = FClingScriptDocument::CppClass(Asset, Doc, Program.BaseClass);
+	// Component slots come from the tree, even when no K2 property has
+	// been created yet. Never let a script declaration shadow the same name.
+	for (const auto& F : Program.Cpp.Fields)
+	{
+		if (F.ComponentClassPath.IsEmpty()) continue;
+		if (Doc.Members.ContainsByPredicate([&](const auto& M) { return M.Name.Equals(F.Name, ESearchCase::IgnoreCase); }))
+		{
+			Error = TEXT("The component tree already declares ") + F.Name + TEXT(". Use the component directly or rename it.");
+			return false;
+		}
+	}
 	Program.DeclaredName = Doc.DeclaredName;
 	// Only expose signatures whose script arguments are known to this TU.
 	auto Restrict = [&](FClingMethodInterface& API)
@@ -383,7 +394,7 @@ static bool Linked(const UClingScriptBlueprint& Asset)
 {
 	auto* Class = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
 	const auto Layout = Asset.CompilationLayout();
-	return Layout && Class && Class->UsesLayout(*Layout);
+	return Layout && Class && Class->UsesLayout(*Layout) && !FClingScriptDocument::ComponentFieldsChanged(Asset);
 }
 
 static bool EnsureParent(const UClass* Type, FString& Error)
@@ -430,10 +441,21 @@ static void RefreshChildren(UClingScriptBlueprint& Asset)
 // K2 can rename a conflicting child variable or graph while adding a parent
 // member. It cannot also rewrite the child's saved C++ document. Check before
 // graph edits, including unsaved classes and the registry of unopened assets.
-static bool CheckChildren(UClingScriptBlueprint& Asset, const FClingScriptDocument& Doc, FString& Error)
+static bool CheckChildren(UClingScriptBlueprint& Asset, const FClingScriptDocument& Doc, const FClingCppClass& Cpp, FString& Error)
 {
-	if (!Asset.GeneratedClass || Doc.Text.Equals(Asset.MethodDocument, ESearchCase::CaseSensitive)) return true;
+	if (!Asset.GeneratedClass) return true;
 	TSet<FName> Added;
+	// A tree edit can introduce a public member without touching the source.
+	// K2 can already have created this property by the time Compile is pressed.
+	const auto Previous = Asset.CompilationLayout();
+	for (const auto& Field : Cpp.Fields)
+	{
+		if (Field.ComponentClassPath.IsEmpty()) continue;
+		const FName Name(*Field.Name);
+		if (!Previous || !Previous->Fields.ContainsByPredicate([&](const auto& Slot) { return Slot.Name == Name; }))
+			Added.Add(Name);
+	}
+	if (Added.IsEmpty() && Doc.Text.Equals(Asset.MethodDocument, ESearchCase::CaseSensitive)) return true;
 	for (const auto& Member : Doc.Members)
 	{
 		const FName Name(*Member.Name);
@@ -448,7 +470,8 @@ static bool CheckChildren(UClingScriptBlueprint& Asset, const FClingScriptDocume
 		const auto Names = FClingScriptCatalog::DeclaredNames(Metadata);
 		for (FName Name : Added)
 		{
-			if (Names.Contains(Name) || (Class && (FindFProperty<FProperty>(Class, Name) || Class->FindFunctionByName(Name))))
+			if (Names.Contains(Name) || (Class && (FindFProperty<FProperty>(Class, Name, EFieldIterationFlags::None) ||
+				Class->FindFunctionByName(Name, EIncludeSuperFlag::ExcludeSuper))))
 			{
 				Error = FString::Printf(TEXT("Cannot add %s: child Script Blueprint %s already declares it."),
 					*Name.ToString(), *Path);
@@ -820,7 +843,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	TArray<FClingMethodSignature> Functions;
 	if (!ClingScriptDocument::MakeProgram(Doc, Asset, Program, Functions, Error)) return false;
 	const int32 ExistingCount = Asset.NewVariables.Num();
-	if (!ClingScriptDocument::CheckChildren(Asset, Doc, Error)) return false;
+	if (!ClingScriptDocument::CheckChildren(Asset, Doc, Program.Cpp, Error)) return false;
 
 	bool bChangesGraphs = false;
 	if (!ClingScriptMethodEditor::CheckGraphs(Asset, Functions, Error, &bChangesGraphs)) return false;
