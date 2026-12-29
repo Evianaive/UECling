@@ -2473,7 +2473,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingMixedSlateTest, "UECling.ScriptBlueprint.
 
 bool FClingMixedSlateTest::RunTest(const FString&)
 {
-	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	// A file-script project needs its watcher active to supply the shared
+	// environment. The method-only flag deliberately disables that watcher.
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) &&
+		!FParse::Param(FCommandLine::Get(), TEXT("UEClingTestUnified"))) return true;
 
 	// Link an actual native widget override, reflected UObject fields and a peer
 	// script in one translation unit. No package is saved by this test.
