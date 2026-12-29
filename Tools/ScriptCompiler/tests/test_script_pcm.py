@@ -59,8 +59,8 @@ class ScriptPcmTest(unittest.TestCase):
             if step == "text":
                 self.assertIn("-fno-implicit-modules", args)
                 (out / "text.macros").write_text("#define PANEL_VISIBLE 1\n")
-                dep = self.header.as_posix().replace(" ", "\\ ")
-                (out / "text.d").write_text("UEClingDependencies: " + dep + "\n", encoding="utf-8")
+                self.assertIn("-MV", args)
+                (out / "text.d").write_text(f'UEClingDependencies: "{self.header}"\n', encoding="utf-8")
             if step == "produce":
                 self.assertNotIn("-fno-implicit-modules", args)
                 self.assertIn("-fmodule-file=UECore=" + str(self.core), args)
@@ -75,6 +75,27 @@ class ScriptPcmTest(unittest.TestCase):
             return ""
         self.enterContext(patch.object(imports, "_compile", side_effect=compile_only))
         self.enterContext(patch.object(Build, "module_inputs", return_value={self.header}))
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_worker_tracks_header_under_a_system_path_with_spaces(self):
+        sdk = self.root / "Program Files (x86)" / "Test SDK"
+        (sdk / "UObject").mkdir(parents=True)
+        (sdk / "CoreMinimal.h").write_text("#pragma once\n")
+        (sdk / "UObject/Object.h").write_text("#pragma once\n")
+        system = sdk / "Tools.h"
+        system.write_text("#pragma once\nstruct Tool {};\n")
+        self.header.write_text("#pragma once\n#include <Tools.h>\nTool Value();\n")
+        self.plan["worker"] = os.environ["UECLING_TEST_WORKER"]
+        base = dict(self.base, pcm=[], arguments=[
+            "--no-default-config", "-nostdinc", "-std=c++20", "-fmodules", "-fno-implicit-modules",
+            "-fno-implicit-module-maps", "-I", str(self.header.parent), "-isystem", str(sdk)])
+        first = self.request_pcm(base=base)
+        self.assertEqual(first["script_pcm"], "queued")
+        result = self.finish(first)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.request_pcm(base=base)["script_pcm"], "hit", self.log)
+        record = json.loads(next(self.pool.cache.glob("*/current.json")).read_bytes())
+        self.assertIn(str(system), record["inputs"])
 
     def test_non_literal_and_non_public_includes_remain_textual(self):
         for include in ('#if IS_TEST\n#include "Test.h"\n#endif', '#define X 1\n#include "Test.h"',

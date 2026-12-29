@@ -145,7 +145,9 @@ def _produce(project, folder, plan, context, surface, token, cache, search):
         use.write_text(prefix, encoding="utf-8")
         before = _inventory(build, roots)
         dep, macros = out / "text.d", out / "text.macros"
-        _compile(build, out, "text", [*args, "-E", "-dM", "-MD", "-MT", "UEClingDependencies",
+        # Match read_dependencies() and the main compile. Clang's default
+        # makefile escaping splits paths such as "Program Files" in our reader.
+        _compile(build, out, "text", [*args, "-E", "-dM", "-MD", "-MV", "-MT", "UEClingDependencies",
                                       "-MF", dep.as_posix(), "-o", macros.as_posix(), use.as_posix()])
         deps = read_dependencies(dep, build.directory, build.regular_files) - {use, *map(Path, context["pcm"])}
         initial = build.snapshot(deps | {module_map})
