@@ -125,6 +125,8 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
+在 **Members** 左侧依次点选多个函数，右侧会为每个函数打开一个标签。**Ctrl+Page Up / Page Down** 切换函数，**Ctrl+F4** 关闭当前标签。各标签记住自己的光标位置，共用一份资产草稿。关闭标签会保留函数及其修改。
+
 **Base Class** 可沿继承链浏览父脚本已发布的源码和原生头文件。**C++ Methods → Override** 在当前草稿生成覆写及 `Super::` 调用，例如 `void Tick(float DeltaSeconds) override`。也可点 **+** 勾选 **Virtual** 定义新的 C++ 虚函数。[查看基类并覆写原生虚函数](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#查看基类并覆写原生虚函数)。
 
 在 **C++ Source** 里选择 **Source** 编辑草稿，选择 **Expanded** 查看等价声明，选择 **Worker C++** 查看当前草稿生成的编译输入。后两个视图只读。在预览的方法体内按 **F12** 回到源码对应位置。

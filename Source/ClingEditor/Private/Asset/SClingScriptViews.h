@@ -57,6 +57,7 @@ private:
 	friend class FClingScriptCodeViewsTest;
 	friend class FClingInlineActorTest;
 	friend class FClingScriptBasePageTest;
+	friend class FClingMethodTabsTest;
 	friend class FClingScriptAssetReferenceTest;
 	friend class FClingScriptMCPTest;
 	TMap<FName, FClingScriptAssetReference> FormAssets;
@@ -105,6 +106,28 @@ private:
 	void ShowText();
 	void ShowMembers();
 	void ShowSelection();
+	// One asset draft. Only the selected tab can edit it or answer context
+	// requests. Inactive tabs retain the Slate editor's selection and undo.
+	struct FMethodTab
+	{
+		FString Name;
+		TSharedPtr<SClingCodeEditor> Editor;
+		uint64 EditorId = 0;
+	};
+	TArray<FMethodTab> MethodTabs;
+	TSharedPtr<class SScrollBox> TabStrip;
+	uint64 NextEditorId = 0;
+	TSharedRef<SWidget> MakeTabBar();
+	TSharedRef<SWidget> MakeTabMenu();
+	void RefreshTabs();
+	int32 TabIndex(const FString& Name) const;
+	bool IsActiveBody(uint64 EditorId) const;
+	void OpenBody(const FClingScriptDocument::FMember& Member);
+	bool ReadForNavigation();
+	FReply ActivateTab(FString Name);
+	FReply CloseTab(FString Name);
+	void CloseOtherTabs(bool bAll);
+	FReply HandleTabKey(const FKeyEvent& Key);
 	TSharedRef<SWidget> MakeDefaultValue(const FClingScriptDocument::FMember& Field);
 	void OnCodeChanged(const FText& Text);
 	void OnFormBodyChanged(const FText& Text);
