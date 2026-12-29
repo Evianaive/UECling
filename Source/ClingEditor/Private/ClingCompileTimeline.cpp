@@ -91,6 +91,12 @@ bool FRecord::Parse(const FString& Directory, FString Data)
 		{
 			auto& Lane = Event == TEXT("step") ? Editor : Service;
 			if (!Row->TryGetStringField(TEXT("label"), Label) || (!Lane.IsEmpty() && Ms < Lane.Last().Ms)) return false;
+			// The next editor marker closes exactly one Link, including a
+			// failed optional PCM attempt followed by a textual retry.
+			const TSharedPtr<FJsonObject>* Detail;
+			if (Event == TEXT("step") && !Lane.IsEmpty() && Lane.Last().Label == TEXT("Link") &&
+				Row->TryGetObjectField(TEXT("previous_link"), Detail) && Detail->IsValid())
+				Lane.Last().Link = *Detail;
 			// A live PCM count update is part of the same build interval.
 			if (Label != TEXT("pcm") || Lane.IsEmpty() || Lane.Last().Label != Label)
 				Lane.Add({MoveTemp(Label), Ms});
@@ -152,6 +158,41 @@ static FString Duration(double Ms)
 	return Ms >= 1000 ? FString::Printf(TEXT("%.3f s"), Ms * .001) : FString::Printf(TEXT("%.2f ms"), Ms);
 }
 
+FString FMarker::LinkSummary() const
+{
+	if (!Link) return {};
+	auto Read = [this](const TCHAR* Key)
+	{
+		double Value;
+		return Link->TryGetNumberField(Key, Value) && FMath::IsFinite(Value) && Value >= 0. ? Value : -1.;
+	};
+	const double Total = Read(TEXT("link_roundtrip_ms"));
+	if (Total < 0.) return {};
+	const double Dispatch = Read(TEXT("dispatch_ms")), Wait = Read(TEXT("lock_ms")), Lld = Read(TEXT("link_ms"));
+	bool bLaunch = false;
+	Link->TryGetBoolField(TEXT("launched"), bLaunch);
+	const double Launch = bLaunch ? Read(TEXT("launch_ms")) : 0.;
+	FString Summary = TEXT("LLD ") + Duration(Lld);
+	const bool bChinese = Chinese();
+	const double Marker = Read(TEXT("marker_ms"));
+	if (Marker >= 1.)
+		Summary += (bChinese ? TEXT("   ·   写入时间线 ") : TEXT("   ·   Trace write ")) + Duration(Marker);
+	Summary += (bChinese ? TEXT("   ·   调度 ") : TEXT("   ·   Dispatch ")) + Duration(Dispatch);
+	Summary += (bChinese ? TEXT("   ·   等锁 ") : TEXT("   ·   Lock wait ")) + Duration(Wait);
+	if (bLaunch)
+		Summary += (bChinese ? TEXT("   ·   创建进程 ") : TEXT("   ·   Launch ")) + Duration(Launch);
+	// IPC, argument preparation, process initialization after CreateProc
+	// and scheduling on return are not distinguishable from the outside.
+	if (Lld >= 0. && Dispatch >= 0. && Wait >= 0. && Launch >= 0.)
+		Summary += (bChinese ? TEXT("   ·   其他 ") : TEXT("   ·   Other ")) +
+			Duration(FMath::Max(0., Total - Dispatch - Wait - Launch - Lld));
+	int32 Libraries;
+	if (Link->TryGetNumberField(TEXT("library_count"), Libraries) && Libraries >= 0)
+		Summary += bChinese ? FString::Printf(TEXT("   ·   %d 个库"), Libraries)
+			: FString::Printf(TEXT("   ·   %d libraries"), Libraries);
+	return Summary;
+}
+
 // Keep trace keys stable across editor languages and in tooltips and logs.
 static FString DisplayLabel(const FString& Label)
 {
@@ -171,6 +212,8 @@ static FString DisplayLabel(const FString& Label)
 		{TEXT("Open Worker session"), TEXT("打开 Worker 会话")},
 		{TEXT("Compile (Worker round trip)"), TEXT("编译（含 Worker 通信）")},
 		{TEXT("Link"), TEXT("链接")},
+		{TEXT("Handle link failure"), TEXT("处理链接失败")},
+		{TEXT("Retry optional headers as text"), TEXT("按文本头重试")},
 		{TEXT("Commit artifact"), TEXT("保存编译产物")},
 		{TEXT("Dispatch to editor"), TEXT("返回编辑器")},
 		{TEXT("Load artifact"), TEXT("加载编译产物")},
@@ -627,7 +670,10 @@ private:
 			const double End = Lane.IsValidIndex(Index+1) ? Lane[Index+1].Ms : (bService ? Record.ServiceMs : Record.EndMs);
 			const auto Color = Marker.Label == TEXT("pcm") ? FLinearColor(.95f,.48f,.08f) :
 				(End < 0 && Record.IsRunning() ? FLinearColor(.09f,.78f,.54f) : FLinearColor(.10f,.43f,.88f));
-			const auto Tip = FText::FromString(Marker.Label + TEXT("    +") + Duration(Start));
+			const FString Summary = Marker.LinkSummary();
+			FString Tooltip = Marker.Label + TEXT("    +") + Duration(Start);
+			if (!Summary.IsEmpty()) Tooltip += TEXT("\n") + Summary;
+			const auto Tip = FText::FromString(Tooltip);
 			Rows->AddSlot().AutoHeight().Padding(0,3)
 			[
 				SNew(SHorizontalBox)
@@ -644,6 +690,11 @@ private:
 						return bService ? (Chinese() ? INVTEXT("进行中") : LOCTEXT("Pending", "running")) : FText::FromString(Duration(Record.Elapsed() - Start));
 					})]]
 			];
+			if (!Summary.IsEmpty())
+			{
+				Rows->AddSlot().AutoHeight().Padding(12, 0, 0, 4)
+				[SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(Summary)).ToolTipText(Tip)];
+			}
 		}
 	}
 };

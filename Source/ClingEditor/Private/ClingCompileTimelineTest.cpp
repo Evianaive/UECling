@@ -101,6 +101,43 @@ bool FClingCompileTimelineTest::RunTest(const FString&)
 	TestEqual(TEXT("Created"), Record.Created, 1);
 	TestEqual(TEXT("Reused"), Record.Cached, 2);
 	TestEqual(TEXT("Built"), Record.Actions, 1);
+
+	// A failed link and retry must stay distinct. Workers that lack a
+	// successful internal timer must never be credited the whole round trip.
+	FClingCompileTrace Links(TEXT("Automation"), TEXT("Link timing"), TEXT("Link > Retry > Link"));
+	ON_SCOPE_EXIT
+	{
+		IFileManager::Get().Delete(*(Links.GetDirectory() / TEXT("events.jsonl")));
+		IFileManager::Get().DeleteDirectory(*Links.GetDirectory(), false, false);
+	};
+	Links.Step(TEXT("Link"));
+	auto Failure = MakeShared<FJsonObject>();
+	Failure->SetNumberField(TEXT("link_roundtrip_ms"), 125.);
+	Links.Step(TEXT("Handle link failure"), Failure);
+	Links.Step(TEXT("Retry optional headers as text"));
+	Links.Step(TEXT("Link"));
+	Links.ServiceStep(TEXT("compile"), 0.);
+	if (!TestTrue(TEXT("Read live retry"), Record.Read(Links.GetDirectory()) && Record.Editor.Num() == 4)) return false;
+	TestTrue(TEXT("Missing LLD time remains unknown"), Record.Editor[0].LinkSummary().Contains(TEXT("LLD —")));
+	TestTrue(TEXT("No stale details on the next live attempt"), Record.Editor[3].LinkSummary().IsEmpty());
+	auto Timing = MakeShared<FJsonObject>();
+	Timing->SetNumberField(TEXT("marker_ms"), 30.);
+	Timing->SetNumberField(TEXT("link_roundtrip_ms"), 8100.);
+	Timing->SetNumberField(TEXT("link_ms"), 120.);
+	Timing->SetNumberField(TEXT("dispatch_ms"), 15.);
+	Timing->SetNumberField(TEXT("lock_ms"), 7800.);
+	Timing->SetNumberField(TEXT("launch_ms"), 25.);
+	Timing->SetBoolField(TEXT("launched"), true);
+	Timing->SetNumberField(TEXT("library_count"), 20);
+	Links.Step(TEXT("Commit artifact"), Timing);
+	Links.Finish();
+	if (!TestTrue(TEXT("Details do not add a second timing lane"),
+		Record.Read(Links.GetDirectory()) && Record.Editor.Num() == 5 && Record.Service.Num() == 1)) return false;
+	const FString Summary = Record.Editor[3].LinkSummary();
+	TestTrue(TEXT("LLD, contention and remainder are distinct"), Summary.Contains(TEXT("LLD 120.00 ms")) &&
+		Summary.Contains(TEXT("7.800 s")) && Summary.Contains(TEXT("140.00 ms")));
+	TestTrue(TEXT("Trace write is outside the request"), Summary.Contains(TEXT("30.00 ms")));
+	TestTrue(TEXT("Commit has no duplicated link time"), Record.Editor[4].LinkSummary().IsEmpty());
 	return true;
 }
 #endif

@@ -424,8 +424,11 @@ private:
 			bArtifactFailed = true;
 			return {false, {}, TEXT("The Notebook compiler returned a mismatched artifact generation.")};
 		}
+		// The timeline stamps the marker before appending it to Saved. Slow
+		// storage can extend this interval without the linker being involved.
+		const double MarkerStart = FPlatformTime::Seconds();
 		Trace.Step(TEXT("Link"));
-		const double LinkStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
+		const double LinkStart = FPlatformTime::Seconds();
 		const auto OnGameThread = [Call](TFunctionRef<FString()> Work)
 		{
 			return Call ? Call->Invoke(Work) : InvokeArtifactOnGameThread(Work);
@@ -433,6 +436,7 @@ private:
 		void* ObjectInit = nullptr;
 		void* ObjectValue = nullptr;
 		FReply Link;
+		TSharedPtr<FJsonObject> LinkTiming;
 		if (ObjectLinker)
 		{
 			FString Hash;
@@ -458,16 +462,40 @@ private:
 		}
 		else
 		{
-			Link = RunInterpreterCallOnBackground([&]() { return Worker.Link(Reply.Fields.ToSharedRef()); });
+			LinkTiming = MakeShared<FJsonObject>();
+			Link = RunInterpreterCallOnBackground([&]()
+			{
+				LinkTiming->SetNumberField(TEXT("dispatch_ms"), (FPlatformTime::Seconds() - LinkStart) * 1000.);
+				return Worker.Link(Reply.Fields.ToSharedRef(), *LinkTiming);
+			});
 		}
-		const double LinkRoundTripMs = bMeasurePhases ? (FPlatformTime::Seconds() - LinkStart) * 1000.0 : 0.0;
+		const double LinkRoundTripMs = (FPlatformTime::Seconds() - LinkStart) * 1000.0;
+		if (LinkTiming)
+		{
+			const double MarkerMs = (LinkStart - MarkerStart) * 1000.;
+			LinkTiming->SetNumberField(TEXT("marker_ms"), MarkerMs);
+			double Lld = -1.;
+			if (Link.Fields && Link.Fields->TryGetNumberField(TEXT("link_ms"), Lld) && FMath::IsFinite(Lld) && Lld >= 0.)
+				LinkTiming->SetNumberField(TEXT("link_ms"), Lld);
+			LinkTiming->SetNumberField(TEXT("link_roundtrip_ms"), LinkRoundTripMs);
+			LinkTiming->SetStringField(TEXT("session"), Id.ToString(EGuidFormats::Digits));
+			LinkTiming->SetNumberField(TEXT("generation"), Published);
+			LinkTiming->SetBoolField(TEXT("ok"), Link.bSuccess);
+			if (LinkRoundTripMs + MarkerMs >= 1000.)
+			{
+				UE_LOG(LogTemp, Display,
+					TEXT("UECling slow link job=%s session=%s generation=%d marker_ms=%.2f link_roundtrip_ms=%.2f link_ms=%.2f"),
+					*Trace.GetId(), *Id.ToString(EGuidFormats::Digits), Published, MarkerMs, LinkRoundTripMs, Lld);
+			}
+		}
 		if (!Link.bSuccess)
 		{
+			Trace.Step(TEXT("Handle link failure"), LinkTiming);
 			bFailedBeforeLoad = !ObjectLinker;
 			bArtifactFailed = true;
 			return {false, {}, Reply.Error + Link.Error};
 		}
-		Trace.Step(TEXT("Commit artifact"));
+		Trace.Step(TEXT("Commit artifact"), LinkTiming);
 		const auto Commit = MakeShared<FJsonObject>();
 		Commit->SetNumberField(TEXT("generation"), Published);
 		const FReply Accepted = Send(TEXT("commit"), Commit);

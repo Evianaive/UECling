@@ -15,6 +15,8 @@ public:
 	const FString& GetId() const { return Id; }
 	const FString& GetDirectory() const { return Directory; }
 	void Step(const FString& Label);
+	// Close the previous Link interval on the same write as its successor.
+	void Step(const FString& Label, const TSharedPtr<class FJsonObject>& PreviousLink);
 	// The service owns a different time origin. Do not subtract its timestamps from editor time.
 	void ServiceStep(const FString& Label, double Ms);
 	void ServiceResult(const TSharedRef<class FJsonObject>& Result);

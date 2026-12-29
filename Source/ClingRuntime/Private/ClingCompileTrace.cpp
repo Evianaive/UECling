@@ -91,9 +91,15 @@ void FClingCompileTrace::Append(const TSharedRef<FJsonObject>& Event)
 
 void FClingCompileTrace::Step(const FString& Label)
 {
+	Step(Label, nullptr);
+}
+
+void FClingCompileTrace::Step(const FString& Label, const TSharedPtr<FJsonObject>& PreviousLink)
+{
 	if (Directory.IsEmpty() || bFinished) return;
 	auto Row = ClingCompileTrace::Event(TEXT("step"), (FPlatformTime::Seconds() - Start) * 1000.);
 	Row->SetStringField(TEXT("label"), Label);
+	if (PreviousLink) Row->SetObjectField(TEXT("previous_link"), PreviousLink);
 	Append(Row);
 }
 

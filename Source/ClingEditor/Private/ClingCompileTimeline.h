@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 
 class SWidget;
+class FJsonObject;
 class UClingScriptBlueprint;
 
 namespace ClingCompileTimeline
@@ -20,6 +21,9 @@ struct FMarker
 {
 	FString Label;
 	double Ms = 0;
+	TSharedPtr<const FJsonObject> Link = nullptr;
+
+	FString LinkSummary() const;
 };
 
 /** Presentation data only. Editor and service offsets never share an origin. */

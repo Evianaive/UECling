@@ -274,32 +274,52 @@ void FClingInterpreterWorker::InvalidateTemplates(FName Profile)
 	}
 }
 
-FClingWorkerReply FClingInterpreterWorker::Link(const TSharedRef<FJsonObject>& Request)
+FClingWorkerReply FClingInterpreterWorker::Link(const TSharedRef<FJsonObject>& Request, FJsonObject& Timing)
 {
+	TArray<FString> Arguments;
+	if (!Request->TryGetStringArrayField(TEXT("arguments"), Arguments) || Arguments.IsEmpty())
+	{
+		return {nullptr, TEXT("Missing Notebook link arguments.")};
+	}
 	if (!AllocationLibrary.IsEmpty())
 	{
-		TArray<FString> Arguments;
-		if (!Request->TryGetStringArrayField(TEXT("arguments"), Arguments) || Arguments.IsEmpty())
-		{
-			return {nullptr, TEXT("Missing Notebook link arguments.")};
-		}
 		// The Worker appends CRT archives ahead of normal engine imports.
 		// Supply the allocator before any archive can resolve operator new.
 		ClingAllocation::Prepend(Arguments, AllocationLibrary, 1);
 		Request->SetArrayField(TEXT("arguments"), ToJsonStrings(Arguments));
 	}
-	FScopeLock Lock(&FProcess::LinkerMutex);
-	if (!FProcess::Linker || !FProcess::Linker->IsRunning())
+	int32 Libraries = 0;
+	for (const FString& Argument : Arguments)
 	{
+		if (Argument.EndsWith(TEXT(".lib")) && !Argument.StartsWith(TEXT("/implib:"))) ++Libraries;
+	}
+	Timing.SetNumberField(TEXT("library_count"), Libraries);
+	// The shipped link worker can time lldMain without enabling any Clang
+	// tracing. Never send the diagnostic object back as part of the request.
+	Request->SetBoolField(TEXT("measure_phases"), true);
+	const double Wait = FPlatformTime::Seconds();
+	FScopeLock Lock(&FProcess::LinkerMutex);
+	Timing.SetNumberField(TEXT("lock_ms"), (FPlatformTime::Seconds() - Wait) * 1000.);
+	const bool bLaunch = !FProcess::Linker || !FProcess::Linker->IsRunning();
+	Timing.SetBoolField(TEXT("launched"), bLaunch);
+	if (bLaunch)
+	{
+		const double Start = FPlatformTime::Seconds();
 		FString Error;
 		FProcess::Linker = MakeUnique<FProcess>();
-		if (!FProcess::Linker->Start(FindClingCompilerWorker(), TEXT("--notebook-artifact-linker"), Error))
+		const bool bStarted = FProcess::Linker->Start(FindClingCompilerWorker(), TEXT("--notebook-artifact-linker"), Error);
+		Timing.SetNumberField(TEXT("launch_ms"), (FPlatformTime::Seconds() - Start) * 1000.);
+		if (!bStarted)
 		{
 			FProcess::Linker.Reset();
 			return {nullptr, MoveTemp(Error)};
 		}
 	}
-	return FProcess::Linker->Send(TEXT("link"), Request);
+	Timing.SetNumberField(TEXT("pid"), FProcess::Linker->Pid);
+	const double Start = FPlatformTime::Seconds();
+	auto Reply = FProcess::Linker->Send(TEXT("link"), Request);
+	Timing.SetNumberField(TEXT("send_ms"), (FPlatformTime::Seconds() - Start) * 1000.);
+	return Reply;
 }
 
 bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments,
