@@ -22,6 +22,9 @@ struct FClingScriptClassLayout
 	FConstruct Construct = nullptr;
 	FString Type;
 	FString NativePath;
+	// Ordered declarations with compiler type identities, including overrides
+	// which may change only the vfptr and leave sizeof completely unchanged.
+	TArray<FString> Virtuals;
 	int32 NativeSize = 0, NativeAlignment = 0;
 	int32 Size = 0, Alignment = 0, BaseSize = 0, BaseAlignment = 0;
 	int32 ParentTail = 0;

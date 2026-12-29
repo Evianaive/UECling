@@ -16,29 +16,6 @@ struct FClingCppField
 	FString ComponentClassPath;
 };
 
-struct CLINGRUNTIME_API FClingCppClass
-{
-	FString Type;
-	FString Base;
-	FString BaseHeader;
-	FString ComponentIncludes;
-	FString NativePath;
-	FString AssetPath;
-	int32 ParentTail = 0;
-	TArray<FClingCppField> Fields;
-	FString BeginClass(bool bEditor, bool bScriptBase, int32 MaskStart) const;
-};
-
-/** Exact source for Session.Process. Offsets point into Code, never into a DLL. */
-struct FClingMethodSource
-{
-	FString Code;
-	TArray<FClingCppClass> Classes;
-	TArray<FString> Types, NativeTypes;
-	TMap<FString, int32> BodyOffsets;
-	TArray<FName> DispatchNames;
-};
-
 // The same declaration is consumed by the document editor, K2 graph builder,
 // Worker and call site. Type names here are canonical C++ spellings.
 enum class EClingParameterMode : uint8
@@ -92,6 +69,13 @@ struct CLINGRUNTIME_API FClingMethodSignature
 	// parameter types and they never become K2 graphs or UFunction call frames.
 	FString CppSignature;
 	bool bCppPeer = false;
+	// A native vtable slot belongs to the declaring class. bOverride above
+	// is reserved for K2 overrides, which have a completely different ABI.
+	bool bCppVirtual = false;
+	bool bCppOverride = false;
+	bool bCppFinal = false;
+	bool bCppNoexcept = false;
+	FString VirtualDeclaration(const FString& FunctionName) const;
 	bool HasCallFrame() const { return !IsCppOnly() || bCppPeer; }
 	bool IsCppOnly() const { return !CppSignature.IsEmpty(); }
 	FString FunctionMacro(bool bWrap = false, const FString& Indent = FString()) const;
@@ -102,6 +86,32 @@ struct CLINGRUNTIME_API FClingMethodSignature
 	FString ForwardingBody(int32 Slot, const TCHAR* Receiver) const;
 	FString Declaration(bool bNative = false, bool bIncludeMetadata = true) const;
 	static FClingMethodSignature Legacy(const FString& Name);
+};
+
+struct CLINGRUNTIME_API FClingCppClass
+{
+	FString Type;
+	FString Base;
+	FString BaseHeader;
+	FString ComponentIncludes;
+	FString NativePath;
+	FString AssetPath;
+	int32 ParentTail = 0;
+	TArray<FClingCppField> Fields;
+	// Never flatten this into the most derived script interface. The order
+	// and declaring class must match in the owner, derived classes and peers.
+	TArray<FClingMethodSignature> Virtuals;
+	FString BeginClass(bool bEditor, bool bScriptBase, int32 MaskStart) const;
+};
+
+/** Exact source for Session.Process. Offsets point into Code, never into a DLL. */
+struct FClingMethodSource
+{
+	FString Code;
+	TArray<FClingCppClass> Classes;
+	TArray<FString> Types, NativeTypes;
+	TMap<FString, int32> BodyOffsets;
+	TArray<FName> DispatchNames;
 };
 
 /** An immutable snapshot of the public native interface used to compile an

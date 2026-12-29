@@ -10,6 +10,20 @@ struct FClingCppMethodReader : FClingScriptDeclarationReader
 {
 	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
 
+	// The editor owns a game-thread-only binding. These UE entry points may
+	// run before publication, on other threads or during garbage collection.
+	// Swallowing a required engine call (e.g. BeginDestroy) is never safe.
+	static bool RequiresNativeLifetime(const FString& Name)
+	{
+		static const TSet<FString> Reserved = {
+			TEXT("PostInitProperties"), TEXT("PostCDOContruct"), TEXT("PostLoad"), TEXT("PostLoadSubobjects"),
+			TEXT("Serialize"), TEXT("BeginDestroy"), TEXT("IsReadyForFinishDestroy"), TEXT("FinishDestroy"),
+			TEXT("IsReadyForAsyncPostLoad"), TEXT("IsPostLoadThreadSafe"), TEXT("IsDestructionThreadSafe"),
+			TEXT("AsyncPhysicsTickActor"), TEXT("AsyncPhysicsTickComponent")
+		};
+		return Reserved.Contains(Name) || Name.EndsWith(TEXT("_Concurrent"), ESearchCase::CaseSensitive);
+	}
+
 	bool Type(FString& Spelling)
 	{
 		Skip();
@@ -75,17 +89,33 @@ struct FClingCppMethodReader : FClingScriptDeclarationReader
 		};
 		FString Result;
 		TArray<FClingMethodParameter> Params;
+		if (Method.bCppVirtual) Accept(TEXT("virtual"));
+		const bool bConstResult = Method.bCppVirtual && Accept(TEXT("const"));
+		if (Method.bCppVirtual && !Accept(TEXT("class"))) Accept(TEXT("struct"));
 		if (!Type(Result) || ContainsView(Result) || Identifier() != Method.Name || !Accept(TEXT("("))) return false;
+		if (bConstResult)
+		{
+			if (!Result.EndsWith(TEXT("*"))) return false;
+			Result = TEXT("const ") + Result;
+		}
 		if (!Accept(TEXT(")")))
 		{
 			do
 			{
 				FClingMethodParameter P;
 				const bool bConst = Accept(TEXT("const"));
+				if (Method.bCppVirtual && !Accept(TEXT("class"))) Accept(TEXT("struct"));
 				if (!Type(P.Type)) return false;
 				const bool bRef = Accept(TEXT("&"));
-				if (bConst && !bRef) return false;
-				if (bRef) P.Mode = bConst ? EClingParameterMode::ConstReference : EClingParameterMode::InOut;
+				if (bConst && !bRef && !Method.bCppVirtual) return false;
+				// A reference to a pointer-to-const is still a mutable reference.
+				// Keep pointee qualification in the transported type itself.
+				if (bConst && Method.bCppVirtual && (!bRef || P.Type.EndsWith(TEXT("*"))))
+				{
+					P.Type = TEXT("const ") + P.Type;
+					if (bRef) P.Mode = EClingParameterMode::InOut;
+				}
+				else if (bRef) P.Mode = bConst ? EClingParameterMode::ConstReference : EClingParameterMode::InOut;
 				if (const auto* Path = Imports.Find(P.Type))
 				{
 					if (bRef) return false;
@@ -99,8 +129,16 @@ struct FClingCppMethodReader : FClingScriptDeclarationReader
 			} while (Accept(TEXT(",")));
 			if (!Accept(TEXT(")"))) return false;
 		}
-		Accept(TEXT("const"));
-		Accept(TEXT("noexcept"));
+		const bool bConstMethod = Accept(TEXT("const"));
+		const bool bNoexcept = Accept(TEXT("noexcept"));
+		if (Method.bCppVirtual)
+		{
+			Method.bConst = bConstMethod;
+			Method.bCppNoexcept = bNoexcept;
+			Method.bCppOverride = Accept(TEXT("override"));
+			Method.bCppFinal = Accept(TEXT("final"));
+			if (Method.bCppFinal && !Method.bCppOverride) Method.bCppOverride = Accept(TEXT("override"));
+		}
 		Skip();
 		if (Peek() || !Error.IsEmpty()) return false;
 		Method.Type = MoveTemp(Result);

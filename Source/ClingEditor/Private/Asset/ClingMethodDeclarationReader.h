@@ -233,7 +233,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 	// A helper's full declaration belongs to Clang. Only find the name, the
 	// top-level parameter list and the method body. In particular, never treat
 	// a non-reflected field, forward declaration or global as a helper.
-	bool ReadCppSignature(FClingScriptDocument::FMember& Member)
+	bool ReadCppSignature(FClingScriptDocument::FMember& Member, const UClass* Parent = nullptr)
 	{
 		Member.bMethod = true;
 		Member.SignatureBegin = At;
@@ -256,6 +256,9 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 				FString Ignored;
 				FClingCppMethodReader Candidate(Member.CppSignature, Ignored);
 				Member.bCppPeer = Candidate.Read(Member, Imports);
+				if (Member.bCppVirtual && !Member.bCppPeer)
+					return Fail(TEXT("Unsupported virtual signature for ") + Member.Name +
+						TEXT(". Use a value or void return and named parameters (values, pointers, const or mutable references)."));
 				return true;
 			}
 			if (C == '"' || C == '\'' || (C == 'R' && Peek(1) == '"'))
@@ -270,7 +273,8 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 				if (Parens || Brackets || Angles) continue;
 				if (!bParameters)
 				{
-					if (Token == TEXT("virtual") || Token == TEXT("friend") || Token == TEXT("operator") ||
+					if (Token == TEXT("virtual") && Parent) Member.bCppVirtual = true;
+					else if (Token == TEXT("virtual") || Token == TEXT("friend") || Token == TEXT("operator") ||
 						Token == TEXT("UPROPERTY") || Token == TEXT("UFUNCTION") || Token == TEXT("UCLASS"))
 						return Fail(TEXT("Use a regular C++ member function with a body."));
 					if (Token == TEXT("static")) Member.bConst = true;
@@ -279,10 +283,16 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 				}
 				else if (Token == TEXT("override"))
 				{
-					// Replay a bare override with the reflected parameter grammar.
-					At = Member.SignatureBegin;
-					return ReadSignature(Member, true);
+					// Only a known K2 slot uses the reflected parameter grammar.
+					// Clang checks native override against the real superclass.
+					if (!Parent || (!Member.bCppVirtual && FClingScriptDocument::CanOverride(Parent, FName(*Member.Name))))
+					{
+						At = Member.SignatureBegin;
+						return ReadSignature(Member, true);
+					}
+					Member.bCppVirtual = true;
 				}
+				else if (Token == TEXT("final") && Parent) Member.bCppVirtual = true;
 				else if (Token == TEXT("const")) Member.bConst = true;
 				continue;
 			}

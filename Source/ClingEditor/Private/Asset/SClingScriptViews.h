@@ -56,6 +56,7 @@ private:
 	friend class FClingScriptInputTest;
 	friend class FClingScriptCodeViewsTest;
 	friend class FClingInlineActorTest;
+	friend class FClingScriptBasePageTest;
 	friend class FClingScriptAssetReferenceTest;
 	friend class FClingScriptMCPTest;
 	TMap<FName, FClingScriptAssetReference> FormAssets;
@@ -69,7 +70,12 @@ private:
 	void SetAssetTarget(const FAssetData& Data, FName Key);
 	TSharedRef<SWidget> MakeAssetMenu();
 	TOptional<FTextLocation> AssetDropLocation(const FDragDropEvent& Event) const;
-	enum class EView { Members, Text };
+	enum class EView { Members, Text, Base };
+	// Viewing an ancestor leaves the selected editor and its cursor alive.
+	TSharedPtr<SBox> BaseArea;
+	TSharedPtr<class SClingScriptBasePage> BasePage;
+	void CloseBase();
+	bool bNewCppVirtual = false;
 	enum class ELevel { Source, Expanded, Worker };
 	ELevel Level = ELevel::Source;
 	TSharedPtr<SBox> TextArea;

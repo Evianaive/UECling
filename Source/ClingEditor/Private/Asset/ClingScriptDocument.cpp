@@ -291,6 +291,16 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 				}
 				continue;
 			}
+			if (Member.bCppVirtual && Program.Parent.Methods.ContainsByPredicate([&](const auto& Base)
+				{ return Base.bCppVirtual && Base.Name.Equals(Member.Name, ESearchCase::CaseSensitive); }))
+			{
+				if (!Member.bCppOverride)
+				{
+					Error = TEXT("Use override for the inherited C++ virtual method ") + Member.Name;
+					return false;
+				}
+				continue; // Clang verifies const, argument types, final and return covariance.
+			}
 			if (Name == TEXT("Super") ||
 				Program.Parent.Fields.ContainsByPredicate([&](const auto& F) { return Name == FName(*F.Key); }) ||
 				Program.Parent.Methods.ContainsByPredicate([&](const auto& M) { return Name == FName(*M.Name); }))

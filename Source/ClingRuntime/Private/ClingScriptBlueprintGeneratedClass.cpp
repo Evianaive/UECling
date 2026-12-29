@@ -16,7 +16,9 @@ bool SameStorage(const FClingScriptClassLayout& Live, const FClingScriptClassLay
 	if (Live.Type != Expected.Type || Live.ParentTail != Expected.ParentTail || Live.NativePath != Expected.NativePath ||
 		Live.Alignment != Expected.Alignment || Live.BaseSize != Expected.BaseSize || Live.BaseAlignment != Expected.BaseAlignment ||
 		Live.NativeSize != Expected.NativeSize || Live.NativeAlignment != Expected.NativeAlignment ||
-		Live.Parent.IsValid() != Expected.Parent.IsValid()) return false;
+		Live.Parent.IsValid() != Expected.Parent.IsValid() || Live.Virtuals.Num() != Expected.Virtuals.Num()) return false;
+	for (int32 I = 0; I < Expected.Virtuals.Num(); ++I)
+		if (!Live.Virtuals[I].Equals(Expected.Virtuals[I], ESearchCase::CaseSensitive)) return false;
 	if (bReadOnlyPrefix)
 	{
 		if (Live.Size < Expected.Size || Live.Fields.Num() < Expected.Fields.Num()) return false;

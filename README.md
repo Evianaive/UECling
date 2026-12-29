@@ -125,6 +125,8 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
+**Base Class** 可沿继承链浏览父脚本已发布的源码和原生头文件。**C++ Methods → Override** 在当前草稿生成覆写及 `Super::` 调用，例如 `void Tick(float DeltaSeconds) override`。也可点 **+** 勾选 **Virtual** 定义新的 C++ 虚函数。[查看基类并覆写原生虚函数](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#查看基类并覆写原生虚函数)。
+
 在 **C++ Source** 里选择 **Source** 编辑草稿，选择 **Expanded** 查看等价声明，选择 **Worker C++** 查看当前草稿生成的编译输入。后两个视图只读。在预览的方法体内按 **F12** 回到源码对应位置。
 
 子脚本可用 `override` 覆写允许 K2 重写的父脚本函数。调用 `Target->Score(3)` 时按实际接收对象分派，调用 `Super::Score(3)` 时执行父实现。参见[父脚本、子脚本和第三方调用示例](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让父类型的调用执行子类方法)。升级后请让编辑器从已保存的脚本源码重新生成方法模块。旧版方法 DLL 的调用接口与本版不兼容。

@@ -51,6 +51,7 @@ FClingCppClass FClingScriptDocument::CppClass(const UClingScriptBlueprint& Asset
 	}
 	for (const auto& M : Doc.Members)
 	{
+		if (M.bCppVirtual) Class.Virtuals.Add(M);
 		if (M.bMethod) continue;
 		Class.Fields.Add({M.Name, M.Type, !M.bCppField, M.bCppField && M.bHasInitializer ? Doc.Content(M) : FString(), {}});
 	}

@@ -106,9 +106,9 @@ struct FReader : FClingMethodDeclarationReader
 		return Expect(TEXT(")"));
 	}
 
-	bool ReadMethod(FClingScriptDocument::FMember& Member, bool bBlueprint)
+	bool ReadMethod(FClingScriptDocument::FMember& Member, bool bBlueprint, const UClass* Parent)
 	{
-		if (!(bBlueprint ? ReadSignature(Member) : ReadCppSignature(Member)) || !Expect(TEXT("{"))) return false;
+		if (!(bBlueprint ? ReadSignature(Member) : ReadCppSignature(Member, Parent)) || !Expect(TEXT("{"))) return false;
 		// Exclude the surrounding line breaks only. Never trim the user's body.
 		if (Peek() == '\r' && Peek(1) == '\n') At += 2;
 		else if (Peek() == '\n') ++At;
@@ -292,11 +292,16 @@ struct FReader : FClingMethodDeclarationReader
 			{
 				if (!ReadNativeField(Member)) return false;
 			}
-			else if (!ReadMethod(Member, Accept(TEXT("UFUNCTION")))) return false;
+			else if (!ReadMethod(Member, Accept(TEXT("UFUNCTION")), Asset.ParentClass)) return false;
 			Member.DeclarationEnd = At;
 
 			if (!ClingScriptMethodEditor::IsMemberName(Member.Name)) return Fail(TEXT("Invalid or reserved C++ member name: ") + Member.Name);
 			const FName Key(*Member.Name);
+			if (Member.bCppVirtual && FClingCppMethodReader::RequiresNativeLifetime(Member.Name))
+				return Fail(TEXT("Keep ") + Member.Name +
+					TEXT(" on a native class. Script virtual methods require a live game-thread binding outside object initialization and garbage collection."));
+			if (Member.bCppVirtual && Asset.ParentClass && Asset.ParentClass->FindFunctionByName(Key))
+				return Fail(TEXT("This is a reflected function. Use a Blueprint override instead of a C++ virtual method: ") + Member.Name);
 			if (Key == UEdGraphSchema_K2::FN_UserConstructionScript) return Fail(TEXT("Construction Script is reserved."));
 			if (Names.Contains(Key)) return Fail(TEXT("Duplicate Blueprint member: ") + Member.Name);
 			Names.Add(Key);
@@ -439,7 +444,7 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 			Added.Add(Param.ScriptPath);
 		}
 	}
-	if (!Member && Signature.bOverride)
+	if (!Member && (Signature.bOverride || Signature.bCppOverride))
 	{
 		FClingMethodSignature Override = Signature;
 		TArray<FString> Args;
@@ -448,7 +453,8 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 			Args.Add(Param.Name);
 			Param.Default.Reset();
 		}
-		const FString Method = TEXT("\n\t") + Override.Declaration(false, false) + TEXT(" override\n\t{\n\t\t") +
+		const FString Declaration = Override.bCppOverride ? Override.VirtualDeclaration(Override.Name) : Override.Declaration(false, false);
+		const FString Method = TEXT("\n\t") + Declaration + TEXT(" override\n\t{\n\t\t") +
 			(Override.HasReturn() ? TEXT("return ") : TEXT("")) + TEXT("Super::") + Override.Name +
 			TEXT("(") + FString::Join(Args, TEXT(", ")) + TEXT(");\n\t}\n");
 		return Prefix + Text.Left(InsertAt) + Method + Text.Mid(InsertAt);

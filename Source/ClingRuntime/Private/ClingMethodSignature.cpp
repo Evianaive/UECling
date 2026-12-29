@@ -86,6 +86,17 @@ bool FClingMethodSignature::IsLegacy() const
 		Parameters[0].Type == TEXT("int32") && Parameters[0].Mode == EClingParameterMode::Value;
 }
 
+FString FClingMethodSignature::VirtualDeclaration(const FString& FunctionName) const
+{
+	// A non-virtual, non-overloaded body entry. The public wrapper retains
+	// the exact source spelling, including defaults, override and final.
+	FClingMethodSignature Body = *this;
+	Body.CppSignature.Reset();
+	Body.Name = FunctionName;
+	for (auto& Param : Body.Parameters) Param.Default.Reset();
+	return Body.Declaration(true) + (bCppNoexcept ? TEXT(" noexcept") : TEXT(""));
+}
+
 FClingMethodSignature FClingMethodSignature::Legacy(const FString& Name)
 {
 	FClingMethodSignature Result;
@@ -139,6 +150,8 @@ FString FClingCppClass::BeginClass(bool bEditor, bool bScriptBase, int32 MaskSta
 		Code += TEXT("    explicit ") + Type + TEXT("(const FObjectInitializer& Init, const uint8* Zero) : Super(Init") +
 			(bScriptBase ? TEXT(", Zero") : TEXT("")) + TEXT(") {\n") + Zero + TEXT("    }\n    ~") + Type + TEXT("() override {}\n");
 	}
+	if (bEditor)
+		for (const auto& Method : Virtuals) Code += TEXT("    ") + Method.CppSignature + TEXT(";\n");
 	return Code;
 }
 
@@ -167,6 +180,7 @@ FString FClingMethodInterface::Header(bool bForEditor, EView View) const
 		{
 			for (const auto& M : Methods)
 			{
+				if (M.bCppVirtual) continue;
 				Code += FString(M.IsCppOnly() ? TEXT("    ") : TEXT("    virtual ")) + M.Declaration(true) + TEXT(";\n");
 				if (!M.IsCppOnly())
 				{
@@ -190,6 +204,7 @@ FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver)
 	Code += TEXT(" {\n");
 	if (bNativeResult)
 	{
+		if (M.bCppVirtual) Code += TEXT("        using ClingReturnType = ") + M.Type + TEXT(";\n");
 		Code += TEXT("        static_assert(std::is_same_v<ClingReturnType, ") + M.Type +
 			TEXT("> && std::is_move_constructible_v<ClingReturnType> && std::is_destructible_v<ClingReturnType>, ")
 			TEXT("\"A cross-script C++ result must support construction from an rvalue and destruction. Use an output reference for this type.\");\n");
@@ -208,9 +223,20 @@ FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver)
 	else if (M.HasReturn()) Code += TEXT("        ") + M.Type + TEXT(" ClingResult{};\n");
 	const TCHAR* Out = bNativeResult ? TEXT("&ClingResult.Slot") :
 		(M.HasReturn() ? TEXT("__builtin_addressof(ClingResult)") : TEXT("nullptr"));
-	Code += FString::Printf(TEXT("        ::UEClingDispatch(this, %s, %d, %s, %s);\n"),
-		Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
-	if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
+	if (M.bCppVirtual)
+	{
+		// Native callers have no script frame, including the first call
+		// from AActor*. Never cache a body address in the instance vtable.
+		Code += FString::Printf(TEXT("        ::UEClingDispatchVirtual(this, %s, TEXT(\"%s\"), TEXT(%s), %s, %s);\n"),
+			Receiver, *M.Name, *QuoteClingMetadata(M.CppSignature), Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
+	}
+	else
+		Code += FString::Printf(TEXT("        ::UEClingDispatch(this, %s, %d, %s, %s);\n"),
+			Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
+	if (M.bCppVirtual && bNativeResult)
+		Code += TEXT("        if (!ClingResult.Slot.Value) return {};\n")
+			TEXT("        return static_cast<ClingReturnType&&>(*static_cast<ClingReturnType*>(ClingResult.Slot.Value));\n");
+	else if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
 	else if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");
 	Code += TEXT("    }\n");
 	return Code;

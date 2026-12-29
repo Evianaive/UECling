@@ -183,31 +183,38 @@ int32 FLineNumberTextLayout::OnPaint(
 
     // === Draw line numbers ===
     // Track displayed logical lines to avoid duplicate line numbers for auto-wrapped continuation lines
-    TSet<int32> DisplayedModelIndices;
+    int32 LastModelIndex = INDEX_NONE;
+    const float InverseScale = 1.0f / GetScale();
 
     for (const FTextLayout::FLineView& LineView : LocalLineViews)
     {
         const int32 ModelIdx = LineView.ModelIndex;
 
         // Skip already displayed logical lines (continuation lines from auto-wrapping)
-        if (DisplayedModelIndices.Contains(ModelIdx))
+        if (ModelIdx == LastModelIndex)
         {
             continue;
         }
-        DisplayedModelIndices.Add(ModelIdx);
+        LastModelIndex = ModelIdx;
+
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+        float LineNumberY = LineView.Offset.Y * InverseScale;
+#else
+        // 5.9 stores document-space offsets. Apply the same scroll and
+        // margin transform as FSlateTextLayout before culling and drawing.
+        float LineNumberY = (LineView.OffsetY + GetVerticalDisplayOffset()) * InverseScale;
+#endif
+        const float LineHeight = LineView.Size.Y * InverseScale;
+        if (LineNumberY + LineHeight <= 0.f) continue;
+        if (LineNumberY >= LineNumberAreaHeight) break;
 
         // Line number = logical line index + 1
         const int32 LineNumber = ModelIdx + 1;
         const FString LineNumberText = FString::FromInt(LineNumber);
         const FVector2D TextSize = FontMeasure->Measure(LineNumberText, LineNumberStyle.Font);
 
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
-        float LineNumberY = LineView.Offset.Y;
-#else
-        float LineNumberY = LineView.OffsetY;
-#endif
         // Vertical centering
-        LineNumberY += (LineView.Size.Y - TextSize.Y) * 0.5f;
+        LineNumberY += (LineHeight - TextSize.Y) * 0.5f;
         
         
         float LineNumberX = LineNumberAreaWidth - TextSize.X - 8.0f;
@@ -258,7 +265,7 @@ void SCppMultiLineEditableTextBox::Construct(const FArguments& InArgs)
 				if (!Info->Layout.IsValid()) Info->Layout = Result;
 				return Result;
 			});
-	    OverrideDefaultArgs.Margin(FMargin(30,0,0,0));
+	    if (!InArgs._Margin.IsSet()) OverrideDefaultArgs.Margin(FMargin(30,0,0,0));
 	}
     if (!InArgs._AutoWrapText.IsSet())
     {

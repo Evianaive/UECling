@@ -16,6 +16,8 @@
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
+#include "Asset/SClingScriptBasePage.h"
+#include "Widgets/Input/SSearchBox.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Framework/Commands/GenericCommands.h"
@@ -375,6 +377,14 @@ bool FClingInlineActorTest::RunTest(const FString&)
 			TestTrue(TEXT("Member capture"), ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("members.png")));
 			View->SwitchTo(SClingScriptViews::EView::Text);
 			TestTrue(TEXT("Inline capture"), ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("source.png")));
+			View->SwitchTo(SClingScriptViews::EView::Base);
+			if (!View->BasePage) return false;
+			View->BasePage->Filter->SetText(INVTEXT("Tick"));
+			const int32 Method = View->BasePage->Source.Methods.IndexOfByPredicate([](const auto& Row) { return Row.Signature.Name == TEXT("Tick"); });
+			if (!TestTrue(TEXT("Actor Tick in the base class page"), Method != INDEX_NONE)) return false;
+			View->BasePage->Reveal(Method);
+			TestTrue(TEXT("Base class capture"), ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("base.png")));
+			View->SwitchTo(SClingScriptViews::EView::Text);
 			View->SetLevel(SClingScriptViews::ELevel::Expanded);
 			TestTrue(TEXT("Expanded capture"), View->Level == SClingScriptViews::ELevel::Expanded &&
 				ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("expanded.png")));

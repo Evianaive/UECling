@@ -275,7 +275,7 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 			if (!Signature.IsCppOnly() || P.ScriptPath.IsEmpty()) Add(P.Type);
 	};
 	const bool bHasParent = !Program.Parent.AssetPath.IsEmpty();
-	const bool bHasPeers = bHasParent || !Program.Interfaces.IsEmpty();
+	const bool bHasPeers = bHasParent || !Program.Interfaces.IsEmpty() || !Program.Cpp.Virtuals.IsEmpty();
 	const auto& Own = Program.Cpp.Type;
 	if (!Program.BaseClass || Own.IsEmpty() || Program.Cpp.Base.IsEmpty() ||
 		(!bHasParent && !Program.BaseClass->HasAnyClassFlags(CLASS_Native)))
@@ -295,7 +295,11 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		if (Declarations.Contains(C.Type))
 		{
 			const auto* Other = Output.Classes.FindByPredicate([&](const auto& A){ return A.Type == C.Type; });
-			return Other && C.Base == Other->Base && C.NativePath == Other->NativePath && C.AssetPath == Other->AssetPath;
+			if (!Other || C.Base != Other->Base || C.NativePath != Other->NativePath || C.AssetPath != Other->AssetPath ||
+				C.Virtuals.Num() != Other->Virtuals.Num()) return false;
+			for (int32 I = 0; I < C.Virtuals.Num(); ++I)
+				if (!C.Virtuals[I].CppSignature.Equals(Other->Virtuals[I].CppSignature, ESearchCase::CaseSensitive)) return false;
+			return true;
 		}
 		if (!C.NativePath.IsEmpty() && !C.BaseHeader.IsEmpty())
 			Headers += TEXT("#include \"") + C.BaseHeader + TEXT("\"\n");
@@ -303,6 +307,7 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		Declarations.Add(C.Type);
 		Output.Classes.Add(C);
 		for (const auto& Field : C.Fields) ClingScriptMethod::CollectType(Field.Type, Types);
+		for (const auto& Method : C.Virtuals) Collect(Method);
 		return true;
 	};
 	auto Import = [&](const FClingMethodInterface& API)
@@ -338,6 +343,8 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	});
 	auto& Code = Output.Code;
 	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
+	const bool bHasVirtuals = Output.Classes.ContainsByPredicate([](const auto& C){ return !C.Virtuals.IsEmpty(); });
+	if (bHasVirtuals) Code += TEXT("#include <atomic>\n");
 	for (const auto& C : Output.Classes)
 		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Code += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
 	if (bAssetAccess) Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
@@ -404,12 +411,40 @@ template<class T> struct TClingPeerResult final {
 )cpp");
 	}
 
+	if (bHasVirtuals)
+	{
+		Code += TEXT(R"cpp(
+using FClingVirtualDispatch = void (*)(const UObject*, const TCHAR*, const TCHAR*, const TCHAR*, void**, void*);
+static std::atomic<FClingVirtualDispatch> UEClingVirtualHost{nullptr};
+extern "C" __declspec(dllexport) void UEClingBindVirtuals_V1(FClingVirtualDispatch Host) {
+    UEClingVirtualHost.store(Host, std::memory_order_release);
+}
+static void UEClingDispatchVirtual(const UObject* Object, const TCHAR* Owner, const TCHAR* Name,
+                                   const TCHAR* Signature, void** Args, void* Out) {
+    if (auto Host = UEClingVirtualHost.load(std::memory_order_acquire))
+        Host(Object, Owner, Name, Signature, Args, Out);
+}
+)cpp");
+	}
 	TMap<FString, int32> Counts;
 	for (const auto& C : Output.Classes)
 	{
 		const int32 Inherited = Counts.FindRef(C.Base);
 		Counts.Add(C.Type, Inherited + C.Fields.Num());
 		Code += C.BeginClass(false, C.NativePath.IsEmpty(), Inherited);
+		for (const auto& Virtual : C.Virtuals)
+		{
+			// A failing override belongs to the user's declaration, not to the
+			// generated forwarding code or a previous method's body.
+			if (C.Type == Own)
+			{
+				const auto* Method = Program.Methods.FindByPredicate([&](const auto& M) { return M.Name == Virtual.Name; });
+				if (Method) Code += FString::Printf(TEXT("#line %d \"%s.%s.cpp\"\n"),
+					FMath::Max(1, Method->DeclarationLine), *GetName(), *Virtual.Name);
+			}
+			Code += TEXT("    ") + Virtual.CppSignature + TEXT("\n#line 1 \"UEClingVirtualDispatch.cpp\"\n");
+			Code += Virtual.ForwardingBody(INDEX_NONE, *(TEXT("TEXT(\"") + C.Type + TEXT("\")")));
+		}
 		if (C.Type == Own) break;
 		if (const auto* Found = Interfaces.Find(C.Type))
 		{
@@ -417,6 +452,7 @@ template<class T> struct TClingPeerResult final {
 			for (int32 I = 0; I < API.Methods.Num(); ++I)
 			{
 				const auto& M = API.Methods[I];
+				if (M.bCppVirtual) continue; // emitted on its declaring class
 				Collect(M);
 				if (M.IsCppOnly() && M.HasReturn())
 					Code += TEXT("    template<class ClingReturnType = ") + M.Type + TEXT(">\n");
@@ -452,6 +488,9 @@ template<class T> struct TClingPeerResult final {
 		if (M.bPure && !M.bConst) Code += TEXT(" const");
 		Code += M.ForwardingBody(Output.DispatchNames.Add(FName(*M.Name)), TEXT("nullptr"));
 	};
+	// An unmarked C++ method could otherwise silently override a native
+	// virtual and escape the stable dispatch path on the next body edit.
+	Code += TEXT("#pragma clang diagnostic error \"-Wsuggest-override\"\n");
 	for (const auto& Inherited : Program.Parent.Methods)
 		if (!Inherited.IsCppOnly() && !Program.Methods.ContainsByPredicate(
 			[&](const auto& M) { return M.Name == Inherited.Name; })) PublicMethod(Inherited);
@@ -460,8 +499,10 @@ template<class T> struct TClingPeerResult final {
 		const FString File = GetName() + TEXT(".") + Method.Name + TEXT(".cpp");
 		if (Method.IsCppOnly())
 		{
+			const FString Signature = Method.bCppVirtual ?
+				Method.VirtualDeclaration(TEXT("UEClingBody_") + Method.Name) : Method.CppSignature;
 			Code += FString::Printf(TEXT("\n#line %d \"%s\"\n    %s {\n"),
-				FMath::Max(1, Method.DeclarationLine), *File, *Method.CppSignature);
+				FMath::Max(1, Method.DeclarationLine), *File, *Signature);
 		}
 		else
 		{
@@ -490,7 +531,8 @@ template<class T> struct TClingPeerResult final {
 				TEXT("    Slot->Value = ::new (Slot->Storage) ClingReturnType(");
 		}
 		else if (Method.HasReturn()) Exports += TEXT("*static_cast<") + Method.Type + TEXT("*>(Result) = ");
-		Exports += FString(Method.IsCppOnly() ? TEXT("Instance->") : TEXT("Instance->UEClingBody_")) + Method.Name + TEXT("(");
+		Exports += FString(Method.IsCppOnly() && !Method.bCppVirtual ? TEXT("Instance->") : TEXT("Instance->UEClingBody_")) +
+			Method.Name + TEXT("(");
 		for (int32 I = 0; I < Method.Parameters.Num(); ++I)
 		{
 			const auto& Param = Method.Parameters[I];
@@ -651,6 +693,20 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		L->BaseSize = Storage[At++];
 		L->BaseAlignment = Storage[At++];
 		L->Parent = Classes.FindRef(C.Base);
+		for (const auto& Method : C.Virtuals)
+		{
+			FString& Key = L->Virtuals.Add_GetRef(Method.CppSignature);
+			auto AppendType = [&](const FString& Type)
+			{
+				if (Type == TEXT("void")) return;
+				const auto Size = Candidate.Layouts.FindRef(Type);
+				Key += FString::Printf(TEXT("\n%s %d/%d"), *Candidate.NativeTypes.FindRef(Type), Size.X, Size.Y);
+			};
+			AppendType(Method.Type);
+			for (const auto& Param : Method.Parameters)
+				if (Param.ScriptPath.IsEmpty()) AppendType(Param.Type);
+				else Key += TEXT("\n") + Param.ScriptPath;
+		}
 		if (!L->Parent && C.NativePath.IsEmpty())
 		{
 			Error = TEXT("Missing C++ script declaration for ") + C.Base;
@@ -719,6 +775,40 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		}
 		FClingMethodBinding::FEntry Entry{Method, Invoke};
 		Candidate.Entries.Add(FName(*Method.Name), MoveTemp(Entry));
+	}
+	if (Source.Classes.ContainsByPredicate([](const auto& C){ return !C.Virtuals.IsEmpty(); }))
+	{
+		using FDispatch = void (*)(const UObject*, const TCHAR*, const TCHAR*, const TCHAR*, void**, void*);
+		const auto Bind = reinterpret_cast<void (*)(FDispatch)>(Session.GetArtifactExport(TEXT("UEClingBindVirtuals_V1")));
+		if (!Bind)
+		{
+			Error = TEXT("Missing native Script Blueprint virtual dispatch.");
+			return false;
+		}
+		// Only the stable host address crosses into the DLL. Never capture a
+		// candidate, asset or function address here. All of them can change.
+		Bind([](const UObject* Instance, const TCHAR* Type, const TCHAR* Name, const TCHAR* Signature, void** Args, void* Out)
+		{
+			if (!IsInGameThread() || IsGarbageCollecting() || !IsValid(Instance)) return;
+			for (const UClass* C = Instance->GetClass(); C; C = C->GetSuperClass())
+			{
+				if (C->HasAnyClassFlags(CLASS_NewerVersionExists)) return;
+				const auto* Script = Cast<UClingScriptBlueprintGeneratedClass>(C);
+				if (!Script || !Script->GetCppLayout() ||
+					!Script->GetCppLayout()->Type.Equals(Type, ESearchCase::CaseSensitive)) continue;
+				const auto* Owner = Cast<UClingScriptBlueprint>(C->ClassGeneratedBy);
+				const auto* Active = IsValid(Owner) && Owner->GeneratedClass == C ? Owner->ActiveBinding() : nullptr;
+				const auto* Entry = Active ? Active->Entries.Find(FName(Name, FNAME_Find)) : nullptr;
+				if (!Entry || !Entry->Signature.bCppVirtual ||
+					!Entry->Signature.CppSignature.Equals(Signature, ESearchCase::CaseSensitive)) return;
+				// The C++ vfptr already chose the override. Qualified Super:: calls
+				// must enter this exact owner's body, never redispatch on the leaf.
+				FString Why;
+				if (!Owner->InvokeNative(const_cast<UObject*>(Instance), *Active, *Entry, Args, Out, Why) && !Why.IsEmpty())
+					UE_LOG(LogTemp, Warning, TEXT("Script Blueprint virtual %s::%s: %s"), Type, Name, *Why);
+				return;
+			}
+		});
 	}
 	Candidate.bReady = true;
 	if (Local) Local->Finish(TEXT("prepared"));
