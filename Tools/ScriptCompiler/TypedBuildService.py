@@ -790,8 +790,10 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
     try:
         with ExitStack() as stack:
             if native_editor:
-                from NativeEditorEnvironment import run_editor_job
+                from NativeEditorEnvironment import run_editor_job, SurfaceCache
                 from ScriptPcm import Pool
+                surface = SurfaceCache()
+                stack.callback(surface.close)
                 promotions = Pool(project, session)
                 stack.callback(promotions.close)
             else:
@@ -804,6 +806,8 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
             while win.WaitForSingleObject(handle, 0) == 258 and not (session / "stop").exists():
                 if not request.is_file():
                     binaries.idle()
+                    if native_editor:
+                        surface.idle()
                     if byte_cache and byte_cache.used and time.monotonic() - last_job >= 120:
                         byte_cache.clear()
                     wake.wait()
@@ -821,7 +825,7 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                         raise ValueError("Reused Editor PCM request")
                     run_editor_job(project, session, job, engine_dir=engine_dir, fast_debug=fast,
                                    lazy_headers=lazy_headers, search=native_search, binaries=binaries,
-                                   progress=JobProgress(session, job + "."), promotions=promotions)
+                                   progress=JobProgress(session, job + "."), promotions=promotions, reuse=surface)
                     continue
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")

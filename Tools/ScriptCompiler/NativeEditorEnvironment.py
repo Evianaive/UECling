@@ -7,12 +7,13 @@ import sys
 import time
 
 from BuildIncremental import (
-    configure_dynamic_crt, configure_ue_layout, initialize_caches, locked_cache,
+    configure_dynamic_crt, configure_resolved_headers, configure_ue_layout, initialize_caches, locked_cache,
     notebook_context, prepare_resolved_inputs, save_caches, write_json,
 )
 from CreateTypedProfile import editor_inputs
 from NativeEditorPCM import HEADERS as SURFACE, EditorSurfaceBuild, editor_headers, validate_environment, verify_target
 from NativeSearch import NativeSearch
+from EditorSurfaceCache import SurfaceCache
 from ResolveUeModules import check_ufunction_layout
 import SearchSnapshot
 import ScriptModuleImports
@@ -50,7 +51,7 @@ def validate_context(context):
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
             report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None, script=None,
-            promotions=None):
+            promotions=None, reuse=None):
     project = project.resolve(strict=True)
     directory = (cache_root or project.parent / "Saved/UECling/NativeEditor/Win64_Editor").resolve()
     plan, node, index, _ = editor_inputs(project, worker, engine_dir=engine_dir)
@@ -101,27 +102,40 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         build.native_search = search or NativeSearch()
         build.native_search.begin()
         SearchSnapshot.resume(build, modules)
-        build.configure_header_cache(plan, before_discovery=True)
         check_ufunction_layout(index, [node])
         index.add_engine_source(node)
         summary = resolve_surface(build, node, index)
-        prepare_resolved_inputs(build, plan, summary, index)
-        # Use the very same native key as an isolated file build, including
-        # module order, flags, headers and lookup evidence. Never splice maps.
-        names = tuple("UE" + name for name in summary[node["id"]]["pcm_candidates"])
-        if not names:
-            raise ValueError("No Editor PCM candidates")
-        build.native_module_sets[build.path(node["header_module_map"])] = names
-        build.objects([node], {})
-        libs = [index.library(name) for name in EDITOR_IMPORTS] + summary[node["id"]]["libraries"]
-        context = notebook_context(build, [node], dict(libraries=list(dict.fromkeys(libs))))
-        validate_context(context)
-        # Never hand out a result for a target that was rebuilt while its PCMs
-        # were being generated. Re-read the inputs, bypassing the per-build memo.
-        verify_target(plan)
+        key = reuse.begin(build, plan, summary) if reuse else None
+        grouped = reuse and reuse.ready(key)
+        if not grouped:
+            build.configure_header_cache(plan, before_discovery=True)
+            if reuse:
+                configure_resolved_headers(build, plan)
+        context = reuse.read(key, build) if reuse else None
+        hit = context is not None
+        if hit:
+            report("Reused validated native Editor surface")
+        else:
+            if grouped:
+                build.configure_header_cache(plan, before_discovery=True)
+            prepare_resolved_inputs(build, plan, summary, index)
+            # Use the very same native key as an isolated file build, including
+            # module order, flags, headers and lookup evidence. Never splice maps.
+            names = tuple("UE" + name for name in summary[node["id"]]["pcm_candidates"])
+            if not names:
+                raise ValueError("No Editor PCM candidates")
+            build.native_module_sets[build.path(node["header_module_map"])] = names
+            build.objects([node], {})
+            libs = [index.library(name) for name in EDITOR_IMPORTS] + summary[node["id"]]["libraries"]
+            context = notebook_context(build, [node], dict(libraries=list(dict.fromkeys(libs))))
+        if not hit or not script:
+            # Only cache a validated environment. For hits with script-specific
+            # imports the final context and target are checked after binding.
+            validate_context(context)
+            verify_target(plan)
         if method_codegen:
             context["method_inputs"] = list(dict.fromkeys([*plan["target_inputs"], *map(str, build.global_inputs)]))
-        if sorted(Path(p).stem.split("-")[0] for p in context["pcm"]) != sorted(names):
+        if not hit and sorted(Path(p).stem.split("-")[0] for p in context["pcm"]) != sorted(names):
             raise ValueError("Incomplete native Editor module set")
         if source.read_bytes() != SOURCE:
             raise ValueError("Editor PCM surface changed during preparation")
@@ -129,6 +143,8 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         # Save the common surface before looking up asset-specific headers.
         # A different SBP must not rewrite the whole Editor search inventory.
         SearchSnapshot.save(build, modules)
+        if reuse and not hit:
+            reuse.remember(key, build, context)
         report(f"Editor inventories reused={build.native_search.roots} scanned={build.native_search.scans}")
     if script:
         context = ScriptModuleImports.bind(context, script, index, build.native_search, EDITOR_IMPORTS, report,
@@ -141,7 +157,7 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
 
 
 def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries, progress=None,
-                   promotions=None):
+                   promotions=None, reuse=None):
     """The Editor owns a separate serial queue. No shared script-state updates or UHT execution."""
     start = time.perf_counter()
     epoch, previous = search.epoch, binaries.bytes_reused
@@ -152,8 +168,10 @@ def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_header
         script = json.loads(inputs.read_bytes()) if inputs.is_file() else None
         response = prepare(project, worker, engine_dir=engine_dir, fast_debug=fast_debug,
                            lazy_headers=lazy_headers, report=messages.append, search=search, binaries=binaries,
-                           progress=progress, script=script, promotions=promotions)
+                           progress=progress, script=script, promotions=promotions, reuse=reuse)
     except Exception as error:
+        if reuse:
+            reuse.close()
         if search.epoch != epoch:
             search.rollback()
         response = {"error": str(error)[-3000:]}

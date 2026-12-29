@@ -21,6 +21,16 @@ HEADERS = (
 
 
 class EditorSurfaceBuild(Build):
+    def prepare_action(self, name, key, *args, **kwargs):
+        result = super().prepare_action(name, key, *args, **kwargs)
+        if hasattr(self, "surface_indexes"):
+            self.surface_indexes.add(self.cache / name / "current.json")
+            if key.get("untracked_search") or result[0] is None:
+                # Validate a freshly generated action through the usual hot
+                # reader at least once before sharing it with later jobs.
+                self.surface_proven = False
+        return result
+
     @contextmanager
     def consumer_modules(self, module_map, key, arguments):
         names = self.native_module_sets[module_map]

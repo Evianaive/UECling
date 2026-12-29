@@ -1394,12 +1394,8 @@ def prepare_file_inputs(build, plan, notebook_link=None, *, reflection_owner=Non
     return prepare_resolved_inputs(build, plan, module_report, module_index, reflection_owner=reflection_owner)
 
 
-def prepare_resolved_inputs(build, plan, module_report, module_index, *, reflection_owner=None):
-    """Use the same input validation and module-map rules for known Editor headers and discovery."""
-    link_nodes = plan.get("links", [])
-    if module_index is not None or getattr(build, "allocation_plugin", None) is not None:
-        from Win64Allocation import prepare_allocation_library
-        prepare_allocation_library(build, link_nodes, module_index)
+def configure_resolved_headers(build, plan):
+    """Apply the exact same header proof policy to new and reused Editor surfaces."""
     if build.header_cache is None:
         build.configure_header_cache(plan)
     elif build.track_resolved_native_headers and build.header_journal:
@@ -1424,6 +1420,15 @@ def prepare_resolved_inputs(build, plan, module_report, module_index, *, reflect
                     unjournaled.add(prefix)
         build.header_prefixes += tuple(sorted(extra.difference(build.header_prefixes)))
         build.extra_lookup_prefixes = tuple(sorted(unjournaled.difference(build.header_prefixes)))
+
+
+def prepare_resolved_inputs(build, plan, module_report, module_index, *, reflection_owner=None):
+    """Use the same input validation and module-map rules for known Editor headers and discovery."""
+    link_nodes = plan.get("links", [])
+    if module_index is not None or getattr(build, "allocation_plugin", None) is not None:
+        from Win64Allocation import prepare_allocation_library
+        prepare_allocation_library(build, link_nodes, module_index)
+    configure_resolved_headers(build, plan)
     if build.binary_cache:
         build.binary_paths.update(build.path(lib) for node in link_nodes
                                   for lib in node.get("libraries", []) if Path(lib).suffix.lower() == ".lib")

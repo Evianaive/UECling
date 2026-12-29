@@ -21,6 +21,7 @@ class NativeSearch:
         self.records = {}
         self.paths = {}
         self._uht = None
+        self.live_directories = None
 
     def uht_headers(self):
         if self._uht is None:
@@ -51,6 +52,7 @@ class NativeSearch:
 
     def begin(self):
         self.epoch += 1
+        self.live_directories = None
         # Retain only entries checked in the last successful build. A copy
         # of the cursors must travel with the old inventories. Otherwise an
         # edit during a failed build can fall behind the next USN interval.
@@ -69,6 +71,8 @@ class NativeSearch:
 
     def rollback(self):
         """Discard this request's partial inventories, including its cursors."""
+        if self.live_directories:
+            self.live_directories.close()
         self.cursors, self.records, self.paths = self.old_cursors, self.old, self.old_paths
         self.verified_paths.clear()
         self.expansions.clear()
@@ -206,8 +210,10 @@ class NativeSearch:
         return None
 
     def inventory(self, root, cache):
-        self.volume(root.drive)
+        cursor = self.volume(root.drive)
         hit = self.get((root, cache))
+        if hit is None and not cursor and self.live_directories:
+            hit = self.live_directories.lookup((root, cache))
         if hit is not None:
             self.roots += 1
         else:
@@ -215,6 +221,9 @@ class NativeSearch:
         return hit
 
     def remember(self, root, cache, folders, digest, regular):
+        if self.live_directories and not self.volume(root.drive):
+            self.live_directories.remember((root, cache), digest, regular)
+            return
         try:
             self.records[root, cache] = self.guard(folders), (digest, regular)
             self.paths[str(root), cache] = root
