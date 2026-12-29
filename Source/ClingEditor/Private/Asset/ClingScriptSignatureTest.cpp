@@ -2112,6 +2112,351 @@ bool FClingScriptParentLoadTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingSlotDispatchTest, "UECling.ScriptBlueprint.SlotDispatch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingSlotDispatchTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	IConsoleVariable* Switch = IConsoleManager::Get().FindConsoleVariable(TEXT("UECling.SBP.UseSlots"));
+	if (!TestNotNull(TEXT("Dispatch switch"), Switch)) return false;
+	const int32 Saved = Switch->GetInt();
+	TStrongObjectPtr<UClingScriptBlueprint> Base(Create(true));
+	if (!Base) return false;
+	FAssetRegistryModule::AssetCreated(Base.Get());
+	ON_SCOPE_EXIT
+	{
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		Switch->Set(Saved, ECVF_SetByCode);
+		FAssetRegistryModule::AssetDeleted(Base.Get());
+		Base->ClearFlags(RF_Public | RF_Standalone);
+		Base->GetPackage()->SetDirtyFlag(false);
+	};
+	FString Error;
+	auto Build = [&](UClingScriptBlueprint& BP, const FString& Source)
+	{
+		FClingScriptDocument::SetDraft(BP, Source);
+		if (FClingScriptDocument::Compile(BP, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	const FString BaseText = Base->MethodDocument.Replace(TEXT("};"), TEXT(
+		"UFUNCTION(BlueprintCallable)\nint32 Score(int32 Value) { return Value + 1; }\n"
+		"UFUNCTION(BlueprintCallable)\nint32 FromBase(int32 Value) { return Score(Value); }\n};"));
+	if (!Build(*Base, BaseText)) return false;
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->ParentClass = Base->GeneratedClass;
+	TStrongObjectPtr<UClingScriptBlueprint> Child(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
+		UClingScriptBlueprint::StaticClass(), GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UClingScriptBlueprint::StaticClass(), TEXT("BP_SlotChild")),
+		RF_Transient | RF_Transactional, nullptr, GWarn)));
+	if (!Child) return false;
+	const FString ChildTemplate = Child->MethodDocument;
+	const FString Decoy = TEXT("UFUNCTION(BlueprintCallable)\nint32 Decoy(int32 Value) { return Value + 700; }\n");
+	const FString OverrideText = TEXT("int32 Score(int32 Value) override { return Super::Score(Value) + 10; }\n");
+	const FString ChildText = ChildTemplate.Replace(TEXT("};"), *(Decoy + OverrideText + TEXT("};")));
+	if (!Build(*Child, ChildText)) return false;
+	// A different SBP calls through the public interface of the parent. Its
+	// interface ordinal is deliberately unrelated to the child's Entry index.
+	TStrongObjectPtr<UClingScriptBlueprint> Peer(Create(false));
+	if (!Peer) return false;
+	const FString Include = TEXT("ScriptBlueprint") + Base->GetOutermost()->GetName() + TEXT(".h");
+	const FString PeerSource = FString::Printf(TEXT(
+		"#include \"%s\"\nUCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n"
+		"\tUFUNCTION(BlueprintCallable)\n\tint32 ReadScore(A%s* Other) { return Other ? Other->Score(3) : -1; }\n"
+		"\tUFUNCTION(BlueprintCallable)\n\tint32 Alternate(A%s* First, A%s* Second) {\n"
+		"\t\tint32 A = First->Score(3);\n\t\tint32 B = Second->Score(3);\n"
+		"\t\treturn A*10000 + B*100 + First->Score(3);\n\t}\n};\n"),
+		*Include, *Base->GetName(), *Base->GetName(), *Base->GetName());
+	if (!Build(*Peer, PeerSource)) return false;
+	const FGuid PeerRevision = Peer->MethodRevision;
+	TWeakObjectPtr<AActor> Reader = Spawn(*Peer);
+	ON_SCOPE_EXIT { if (Reader.IsValid()) Reader->Destroy(); };
+	auto ReadScore = [&](const TCHAR* Label, TWeakObjectPtr<AActor> Target, int32 Expected, bool bSlot)
+	{
+		if (!Reader.IsValid() || !Target.IsValid() || PeerRevision != Peer->MethodRevision) return false;
+		FCall Read(Reader.Get(), TEXT("ReadScore"));
+		if (!TestNotNull(Label, Read.Function)) return false;
+		Read.Ref<TObjectPtr<AActor>>(TEXT("Other")) = Target.Get();
+		FClingSlotCounters C;
+		UClingScriptBlueprint::SetSlotCounters(&C);
+		Read.Run();
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		const int32 Value = Read.Ref<int32>();
+		UE_LOG(LogTemp, Display, TEXT("SLOT_PEER %s value=%d direct=%d events=%d"), Label, Value, C.PeerSlots, C.PublicEvents);
+		return TestTrue(Label, Value == Expected && C.PeerSlots == (bSlot ? 1 : 0) && C.PublicEvents == (bSlot ? 0 : 1));
+	};
+	TWeakObjectPtr<AActor> Plain = Spawn(*Base);
+	TWeakObjectPtr<AActor> Receiver = Spawn(*Child);
+	auto Alternate = [&](TWeakObjectPtr<AActor> Other, int32 Expected, int32 Slots)
+	{
+		if (!Reader.IsValid() || !Receiver.IsValid() || !Other.IsValid() || PeerRevision != Peer->MethodRevision) return false;
+		FCall Read(Reader.Get(), TEXT("Alternate"));
+		if (!Read.Function) return false;
+		Read.Ref<TObjectPtr<AActor>>(TEXT("First")) = Receiver.Get();
+		Read.Ref<TObjectPtr<AActor>>(TEXT("Second")) = Other.Get();
+		FClingSlotCounters C;
+		UClingScriptBlueprint::SetSlotCounters(&C);
+		Read.Run();
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		return TestTrue(TEXT("One caller alternates receivers without pinning an implementation"),
+			Read.Ref<int32>() == Expected && C.PeerSlots == Slots && C.PublicEvents == 3 - Slots);
+	};
+	// Never dereference the old address. Kismet can replace the actor on a
+	// graph reorder, even though the fields have the same layout.
+	UObject* ReceiverKey = Receiver.Get();
+	int32 Replacements = 0;
+	const FDelegateHandle Handle = FCoreUObjectDelegates::OnObjectsReinstanced.AddLambda(
+		[&](const FCoreUObjectDelegates::FReplacementObjectMap& Objects)
+		{
+			if (UObject* Next = Objects.FindRef(ReceiverKey))
+			{
+				ReceiverKey = Next;
+				Receiver = Cast<AActor>(Next);
+				++Replacements;
+			}
+		});
+	ON_SCOPE_EXIT
+	{
+		FCoreUObjectDelegates::OnObjectsReinstanced.Remove(Handle);
+		if (Plain.IsValid()) Plain->Destroy();
+		if (Receiver.IsValid()) Receiver->Destroy();
+	};
+	if (!Plain.IsValid() || !Receiver.IsValid()) return false;
+	auto Check = [&](const TCHAR* Label, TWeakObjectPtr<AActor> Weak, int32 Use, bool bExternal, int32 Expected,
+		int32 Frames, int32 Events, int32 Native, int32 Hits, int32 SuperCalls, bool bHot = false)
+	{
+		Switch->Set(Use, ECVF_SetByCode);
+		AActor* Object = Weak.Get();
+		if (!TestTrue(Label, IsValid(Object))) return false;
+		FClingSlotCounters C;
+		int32 Value = -1;
+		bool bSuccess = true;
+		if (bExternal)
+		{
+			FCall From(Object, TEXT("FromBase"));
+			if (!TestNotNull(Label, From.Function)) return false;
+			From.Ref<int32>(TEXT("Value")) = 3;
+			UClingScriptBlueprint::SetSlotCounters(&C);
+			From.Run();
+			Value = From.Ref<int32>();
+		}
+		else
+		{
+			UClingScriptBlueprint::SetSlotCounters(&C);
+			bSuccess = Base->InvokeNamedMethod(Object, TEXT("FromBase"), 3, Value);
+		}
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		UE_LOG(LogTemp, Display, TEXT("SLOT_CASE name=%s mode=%d external=%d result=%d frames=%d public=%d native=%d slots=%d super=%d plans=%d parentChecks=%d replaced=%d"),
+			Label, Use, bExternal, Value, C.Frames, C.PublicEvents, C.NativeCalls, C.Slots, C.Super, C.Plans, C.ParentChecks, Replacements);
+		return TestTrue(Label, bSuccess && Value == Expected && C.Frames == Frames && C.PublicEvents == Events &&
+			C.NativeCalls == Native && C.Slots == Hits && C.Super == SuperCalls && (!bHot || (!C.Plans && !C.ParentChecks)));
+	};
+	if (!Check(TEXT("plain"), Plain, 1, true, 4, 1, 0, 2, 1, 0) ||
+		!Check(TEXT("old"), Receiver, 0, true, 14, 2, 1, 3, 0, 1) ||
+		!ReadScore(TEXT("peerDisabled"), Receiver, 14, false) ||
+		!Check(TEXT("child"), Receiver, 1, true, 14, 1, 0, 3, 1, 1) ||
+		!ReadScore(TEXT("peerChild"), Receiver, 14, true) ||
+		!ReadScore(TEXT("peerBase"), Plain, 4, true) ||
+		!Alternate(Plain, 140414, 3) ||
+		!Check(TEXT("alternating"), Plain, 1, false, 4, 0, 0, 2, 1, 0, true) ||
+		!Check(TEXT("native"), Receiver, 1, false, 14, 0, 0, 3, 1, 1, true)) return false;
+
+	const FGuid ParentRev = Base->MethodRevision;
+	const FGuid First = Child->MethodRevision;
+	const FString Updated = ChildText.Replace(TEXT("+ 10;"), TEXT("+ 20;"));
+	if (!Build(*Child, Updated) || !TestTrue(TEXT("Only child republished"),
+		ParentRev == Base->MethodRevision && First != Child->MethodRevision) ||
+		!Check(TEXT("childEdit"), Receiver, 1, false, 24, 0, 0, 3, 1, 1) ||
+		!ReadScore(TEXT("peerChildEdit"), Receiver, 24, true)) return false;
+	// Only use editor transactions in a dedicated automation process.
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingViewTestUndo")))
+	{
+		const FGuid Second = Child->MethodRevision;
+		if (!TestTrue(TEXT("Undo child edit"), GEditor->UndoTransaction() && Child->MethodRevision == First) ||
+			!Check(TEXT("undo"), Receiver, 1, false, 14, 0, 0, 3, 1, 1) ||
+			!ReadScore(TEXT("peerUndo"), Receiver, 14, true) ||
+			!TestTrue(TEXT("Redo child edit"), GEditor->RedoTransaction() && Child->MethodRevision == Second) ||
+			!Check(TEXT("redo"), Receiver, 1, false, 24, 0, 0, 3, 1, 1) ||
+			!ReadScore(TEXT("peerRedo"), Receiver, 24, true)) return false;
+	}
+	FClingScriptDocument::SetDraft(*Child, Updated.Replace(TEXT("int32 Value) override"), TEXT("float Value) override")));
+	if (!TestTrue(TEXT("Reject incompatible override"), !FClingScriptDocument::Compile(*Child, Error) && !Error.IsEmpty()) ||
+		!Check(TEXT("failed"), Receiver, 1, false, 24, 0, 0, 3, 1, 1, true) ||
+		!ReadScore(TEXT("peerFailed"), Receiver, 24, true)) return false;
+	FClingScriptDocument::DiscardDraft(*Child);
+	const FGuid ChildRev = Child->MethodRevision;
+	if (!Build(*Base, BaseText.Replace(TEXT("+ 1;"), TEXT("+ 2;"))) ||
+		!TestTrue(TEXT("Only parent republished"), ChildRev == Child->MethodRevision && ParentRev != Base->MethodRevision) ||
+		!Check(TEXT("parentEdit"), Receiver, 1, false, 25, 0, 0, 3, 1, 1) ||
+		!Check(TEXT("warm"), Receiver, 1, true, 25, 1, 0, 3, 1, 1, true)) return false;
+
+	if (!TestEqual(TEXT("Body edits used the original instance"), Replacements, 0)) return false;
+	const FGuid CallerRev = Base->MethodRevision;
+	const FString Reordered = ChildTemplate.Replace(TEXT("};"),
+		*(OverrideText.Replace(TEXT("+ 10;"), TEXT("+ 30;")) + Decoy + TEXT("};")));
+	if (!Build(*Child, Reordered) || !Check(TEXT("reorder"), Receiver, 1, false, 35, 0, 0, 3, 1, 1) ||
+		!TestTrue(TEXT("Same parent caller after reorder"), CallerRev == Base->MethodRevision)) return false;
+
+	// A real K2 override must win, even when its caller is an SBP.
+	using K2 = UEdGraphSchema_K2;
+	auto* BP = FKismetEditorUtilities::CreateBlueprint(Base->GeneratedClass, GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("BP_K2SlotChild")),
+		BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass(), TEXT("UEClingSlotTest"));
+	if (!TestNotNull(TEXT("K2 child"), BP)) return false;
+	auto* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, TEXT("Score"), UEdGraph::StaticClass(), K2::StaticClass());
+	FBlueprintEditorUtils::CreateFunctionGraph<UClass>(BP, Graph, false, Base->GeneratedClass);
+	TArray<UK2Node_FunctionEntry*> Entries;
+	Graph->GetNodesOfClass(Entries);
+	if (!TestEqual(TEXT("One Score entry"), Entries.Num(), 1)) return false;
+	auto* Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entries[0]);
+	auto* Then = Entries[0]->FindPin(K2::PN_Then);
+	auto* Execute = Result ? Result->FindPin(K2::PN_Execute) : nullptr;
+	auto* Return = Result ? Result->FindPin(K2::PN_ReturnValue) : nullptr;
+	if (!TestTrue(TEXT("K2 override pins"), Then && Execute && Return)) return false;
+	Then->BreakAllPinLinks();
+	Execute->BreakAllPinLinks();
+	Then->MakeLinkTo(Execute);
+	Return->BreakAllPinLinks();
+	GetDefault<K2>()->TrySetDefaultValue(*Return, TEXT("91"));
+	BP->FunctionGraphs.Add(Graph);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+	FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave);
+	auto* Score = BP->GeneratedClass ? BP->GeneratedClass->FindFunctionByName(TEXT("Score")) : nullptr;
+	if (!TestTrue(TEXT("K2 owns Score"), BP->Status != BS_Error && Score && Score->GetOuterUClass() == BP->GeneratedClass)) return false;
+	TWeakObjectPtr<AActor> K2Actor = Spawn(*BP);
+	ON_SCOPE_EXIT { if (K2Actor.IsValid()) K2Actor->Destroy(); };
+	if (!Check(TEXT("k2"), K2Actor, 1, true, 91, 1, 1, 1, 0, 0) ||
+		!ReadScore(TEXT("peerK2"), K2Actor, 91, false) ||
+		!Alternate(K2Actor, 359135, 2) ||
+		!ReadScore(TEXT("peerReorder"), Receiver, 35, true)) return false;
+
+	if (!Build(*Child, ChildTemplate.Replace(TEXT("};"), *(Decoy + TEXT("};"))))) return false;
+	return TestTrue(TEXT("Same parent caller after removing override"), CallerRev == Base->MethodRevision) &&
+		Check(TEXT("removed"), Receiver, 1, false, 5, 0, 0, 2, 1, 0) &&
+		ReadScore(TEXT("peerRemove"), Receiver, 5, true);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingSlotGridTest, "UECling.ScriptBlueprint.SlotGrid",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingSlotGridTest::RunTest(const FString&)
+{
+	using namespace ClingSignatureTest;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+	IConsoleVariable* Switch = IConsoleManager::Get().FindConsoleVariable(TEXT("UECling.SBP.UseSlots"));
+	if (!TestNotNull(TEXT("Dispatch switch"), Switch)) return false;
+	const int32 Saved = Switch->GetInt();
+	TStrongObjectPtr<UClingScriptBlueprint> BP(Create(true));
+	if (!BP) return false;
+	FAssetRegistryModule::AssetCreated(BP.Get());
+	ON_SCOPE_EXIT
+	{
+		FAssetRegistryModule::AssetDeleted(BP.Get());
+		BP->ClearFlags(RF_Public | RF_Standalone);
+		BP->GetPackage()->SetDirtyFlag(false);
+	};
+	const FString Math = TEXT("FVector V = Position / 200.f;\n"
+		"V.X = FMath::RoundToFloat(V.X)*200.f;\nV.Y = FMath::RoundToFloat(V.Y)*200.f;\nV.Z = 0.f;\n");
+	const FString Loop = TEXT("(int32 Count) const {\nFVector Total = FVector::ZeroVector;\n"
+		"for (int32 I=0; I<Count; ++I) {\n"
+		"const FVector P((I*137)%23089-11544.25, (I*851)%31479-15739.75, I%91);\n"
+		"for (int32 J=0; J<32; ++J) {\nconst FVector Position = P + FVector(101.*J, -73.*J, 0.);\n");
+	const FString End = TEXT("}\n}\nreturn Total;\n}\n");
+	const FString Source = TEXT("UFUNCTION(BlueprintCallable)\nFVector SteppedPosition(const FVector& Position) const {\n") +
+		Math + TEXT("return V;\n}\nUFUNCTION(BlueprintCallable)\nFVector SumGrid") + Loop +
+		TEXT("Total += SteppedPosition(Position);\n") + End + TEXT("UFUNCTION(BlueprintCallable)\nFVector SumBody") +
+		Loop + Math + TEXT("Total += V;\n") + End +
+		TEXT("UPROPERTY(EditAnywhere, BlueprintReadWrite)\nFVector ProbeVector;\n"
+			"UFUNCTION(BlueprintCallable)\nFVector CopyBeforeWrite(const FVector& V) { ProbeVector.X = 99.; return V; }\n"
+			"UFUNCTION(BlueprintCallable)\nFVector ProbeAlias() { ProbeVector.X = 17.; return CopyBeforeWrite(ProbeVector); }\n};");
+	FString Error;
+	FClingScriptDocument::SetDraft(*BP, BP->MethodDocument.Replace(TEXT("};"), *Source));
+	if (!FClingScriptDocument::Compile(*BP, Error)) { AddError(Error); return false; }
+	TStrongObjectPtr<UClingScriptBlueprint> Other(Create());
+	if (!Other) return false;
+	const FString PeerClass = TEXT("A") + BP->GetName();
+	const FString PeerSource = TEXT("#include \"ScriptBlueprint") + BP->GetOutermost()->GetName() +
+		TEXT(".h\"\nUCLASS()\nclass AScript : public AActor\n{\nGENERATED_BODY()\npublic:\n"
+			"UFUNCTION(BlueprintCallable)\nFVector SumPeer") +
+		Loop.Replace(TEXT("(int32 Count)"), *(TEXT("(") + PeerClass + TEXT("* Target, int32 Count)"))) +
+		TEXT("Total += Target->SteppedPosition(Position);\n") + End + TEXT("};");
+	FClingScriptDocument::SetDraft(*Other, PeerSource);
+	if (!FClingScriptDocument::Compile(*Other, Error)) { AddError(Error); return false; }
+	AActor* Object = Spawn(*BP);
+	if (!Object) return false;
+	AActor* Reader = Spawn(*Other);
+	ON_SCOPE_EXIT
+	{
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		Switch->Set(Saved, ECVF_SetByCode);
+		if (IsValid(Reader)) Reader->Destroy();
+		if (IsValid(Object)) Object->Destroy();
+	};
+	if (!Reader) return false;
+	for (int32 Mode : {0, 1})
+	{
+		Switch->Set(Mode, ECVF_SetByCode);
+		FCall Alias(Object, TEXT("ProbeAlias"));
+		if (!Alias.Function) return false;
+		FClingSlotCounters C;
+		UClingScriptBlueprint::SetSlotCounters(&C);
+		Alias.Run();
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		if (!TestTrue(TEXT("Const input snapshots the field before the callee writes to it"),
+			Alias.Ref<FVector>().X == 17. && C.Slots == Mode)) return false;
+	}
+	constexpr int32 Count = 2048, Points = Count * 32;
+	FVector Expected = FVector::ZeroVector;
+	for (int32 I = 0; I < Count; ++I)
+	{
+		for (int32 J = 0; J < 32; ++J)
+		{
+			Expected.X += FMath::RoundToDouble(((I * 137) % 23089 - 11544.25 + 101. * J) / 200.) * 200.;
+			Expected.Y += FMath::RoundToDouble(((I * 851) % 31479 - 15739.75 - 73. * J) / 200.) * 200.;
+		}
+	}
+	FCall Grid(Object, TEXT("SumGrid")), Body(Object, TEXT("SumBody")), Peer(Reader, TEXT("SumPeer"));
+	if (!Grid.Function || !Body.Function || !Peer.Function) return false;
+	Grid.Ref<int32>(TEXT("Count")) = Body.Ref<int32>(TEXT("Count")) = Peer.Ref<int32>(TEXT("Count")) = Count;
+	Peer.Ref<TObjectPtr<AActor>>(TEXT("Target")) = Object;
+	FCall* Modes[] = {&Grid, &Grid, &Body, &Peer, &Peer};
+	// Count dispatches separately. Each timed sample has one external entry.
+	for (int32 Mode = 0; Mode < UE_ARRAY_COUNT(Modes); ++Mode)
+	{
+		FCall& Frame = *Modes[Mode];
+		const bool bBridge = Mode == 0 || Mode == 3;
+		Switch->Set(int32(!bBridge), ECVF_SetByCode);
+		FClingSlotCounters C;
+		UClingScriptBlueprint::SetSlotCounters(&C);
+		Frame.Run();
+		UClingScriptBlueprint::SetSlotCounters(nullptr);
+		UE_LOG(LogTemp, Display, TEXT("SLOT_GRID mode=%d points=%d x=%.0f y=%.0f frames=%d public=%d native=%d slots=%d plans=%d peer=%d"),
+			Mode, Points, Frame.Ref<FVector>().X, Frame.Ref<FVector>().Y, C.Frames, C.PublicEvents, C.NativeCalls, C.Slots, C.Plans, C.PeerSlots);
+		if (!TestTrue(TEXT("Same grid and expected routing"), Frame.Ref<FVector>() == Expected &&
+			C.Frames == (bBridge ? Points + 1 : 1) && C.PublicEvents == (bBridge ? Points : 0) &&
+			C.PeerSlots == (Mode == 4 ? Points : 0) && C.Slots == (Mode == 1 ? Points : 0) &&
+			C.NativeCalls == (Mode == 2 ? 1 : Points + 1))) return false;
+	}
+	for (int32 Rep = -1; Rep < 10; ++Rep)
+	{
+		// Rotate and reverse the order. No counters in the timed loop.
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Modes); ++Index)
+		{
+			const int32 Mode = ((Rep + 10) + ((Rep % 2) ? -1 : 1) * Index) % UE_ARRAY_COUNT(Modes);
+			FCall& Frame = *Modes[Mode];
+			Switch->Set(int32(Mode != 0 && Mode != 3), ECVF_SetByCode);
+			const double Start = FPlatformTime::Seconds();
+			Frame.Run();
+			const double Ms = (FPlatformTime::Seconds() - Start) * 1000.;
+			if (!TestTrue(TEXT("Timed checksum"), Frame.Ref<FVector>() == Expected)) return false;
+			UE_LOG(LogTemp, Display, TEXT("SLOT_TIME mode=%d rep=%d ms=%.6f"), Mode, Rep, Ms);
+		}
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptInheritanceTest, "UECling.ScriptBlueprint.Inheritance",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

@@ -14,6 +14,16 @@ namespace ClingScriptMethod
 // Both the bindings and live Blueprint properties are game-thread only. This
 // includes re-entrant editor operations from a callback into script code.
 static int32 DispatchDepth = 0;
+static uint64 NextGeneration = 0;
+static int32 UseSlots = 1;
+static FAutoConsoleVariableRef SlotSwitch(TEXT("UECling.SBP.UseSlots"), UseSlots,
+	TEXT("Dispatch eligible Script Blueprint self and peer calls through versioned method slots."));
+#if WITH_DEV_AUTOMATION_TESTS
+static FClingSlotCounters* Counters = nullptr;
+#define CLING_SLOT_COUNT(Field) do { if (ClingScriptMethod::Counters) ++ClingScriptMethod::Counters->Field; } while (false)
+#else
+#define CLING_SLOT_COUNT(Field) do {} while (false)
+#endif
 // ProcessEvent cannot return a bridge failure. Scope it to the synchronous call.
 static FString* FrameError = nullptr;
 
@@ -214,6 +224,7 @@ static bool CallPublic(UObject* Object, const UClingScriptBlueprint& Owner, cons
 			P.ScriptPath.IsEmpty() ? Args[I] : &Borrowed, true);
 	}
 	TGuardValue<FString*> Capture(FrameError, &Error);
+	CLING_SLOT_COUNT(PublicEvents);
 	Object->ProcessEvent(Actual, Memory);
 	if (!Error.IsEmpty()) return false;
 	for (int32 I = 0; I < Signature.Parameters.Num(); ++I)
@@ -238,6 +249,14 @@ static bool HasStorage(const UClingScriptBlueprint& Asset, const FClingMethodBin
 	return true;
 }
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+void UClingScriptBlueprint::SetSlotCounters(FClingSlotCounters* Counters)
+{
+	check(IsInGameThread());
+	ClingScriptMethod::Counters = Counters;
+}
+#endif
 
 bool UClingScriptBlueprint::CanCompileMethods(FString& Error)
 {
@@ -765,8 +784,9 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 			Error = TEXT("Compiled module did not export ") + Symbol;
 			return false;
 		}
-		FClingMethodBinding::FEntry Entry{Method, Invoke};
-		Candidate.Entries.Add(FName(*Method.Name), MoveTemp(Entry));
+		const FName Name(*Method.Name);
+		const int32 Slot = Method.IsCppOnly() ? INDEX_NONE : Candidate.DispatchNames.IndexOfByKey(Name);
+		Candidate.ByName.Add(Name, Candidate.Entries.Add({Method, Invoke, Slot}));
 	}
 	if (Source.Classes.ContainsByPredicate([](const auto& C){ return !C.Virtuals.IsEmpty(); }))
 	{
@@ -790,7 +810,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 					!Script->GetCppLayout()->Type.Equals(Type, ESearchCase::CaseSensitive)) continue;
 				const auto* Owner = Cast<UClingScriptBlueprint>(C->ClassGeneratedBy);
 				const auto* Active = IsValid(Owner) && Owner->GeneratedClass == C ? Owner->ActiveBinding() : nullptr;
-				const auto* Entry = Active ? Active->Entries.Find(FName(Name, FNAME_Find)) : nullptr;
+				const auto* Entry = Active ? Active->FindEntry(FName(Name, FNAME_Find)) : nullptr;
 				if (!Entry || !Entry->Signature.bCppVirtual ||
 					!Entry->Signature.CppSignature.Equals(Signature, ESearchCase::CaseSensitive)) return;
 				// The C++ vfptr already chose the override. Qualified Super:: calls
@@ -835,17 +855,18 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 			return false;
 		}
 	}
-	for (const auto& Pair : Candidate.Entries)
+	for (const auto& Pair : Candidate.ByName)
 	{
+		const auto& Entry = Candidate.Entries[Pair.Value];
 		UFunction* Function = GeneratedClass->FindFunctionByName(Pair.Key);
-		if (Pair.Value.Signature.IsCppOnly())
+		if (Entry.Signature.IsCppOnly())
 		{
-			if (Pair.Value.Invoke && !Function) continue;
+			if (Entry.Invoke && !Function) continue;
 			Error = TEXT("C++ helper conflicts with a reflected function: ") + Pair.Key.ToString();
 			return false;
 		}
-		if (!Function || Function->GetOuterUClass() != GeneratedClass || !Pair.Value.Invoke ||
-			!ClingScriptMethod::CheckFunction(Candidate, Pair.Value.Signature, Function, Error))
+		if (!Function || Function->GetOuterUClass() != GeneratedClass || !Entry.Invoke ||
+			!ClingScriptMethod::CheckFunction(Candidate, Entry.Signature, Function, Error))
 		{
 			if (Error.IsEmpty()) Error = TEXT("Missing Blueprint function: ") + Pair.Key.ToString();
 			return false;
@@ -864,6 +885,7 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 	// the preceding entry set for one step, and reject any older revision.
 	if (Binding.Revision == MethodRevision && Candidate.Revision != MethodRevision)
 		PreviousBinding = MoveTemp(Binding);
+	Candidate.Generation = ++ClingScriptMethod::NextGeneration;
 	Binding = MoveTemp(Candidate);
 	return true;
 }
@@ -878,7 +900,7 @@ bool UClingScriptBlueprint::InvokeNamedMethod(UObject* Instance, FName Name, int
 	if (!IsInGameThread() || !bNativeMethod || !GeneratedClass || !IsValid(Instance) || !Instance->IsA(GeneratedClass)) return false;
 	const auto* Active = ActiveBinding();
 	if (!Active) return false;
-	const auto* Entry = Active->Entries.Find(Name);
+	const auto* Entry = Active->FindEntry(Name);
 	if (!Entry || !Entry->Signature.IsLegacy()) return false;
 	void* Args[] = { &Value };
 	FString Error;
@@ -939,7 +961,7 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 		const FName Name(*Method.Name);
 		const auto* Owner = DeclaringAsset(Name);
 		const auto* Active = Owner ? Owner->ActiveBinding() : nullptr;
-		const auto* Target = Active ? Active->Entries.Find(Name) : nullptr;
+		const auto* Target = Active ? Active->FindEntry(Name) : nullptr;
 		UFunction* Function = Owner ? Owner->GeneratedClass->FindFunctionByName(Name) : nullptr;
 		if (Target && Target->Invoke && Method.IsCppOnly() && Target->Signature.IsCppOnly() && !Function &&
 			Method.CppSignature.Equals(Target->Signature.CppSignature, ESearchCase::CaseSensitive))
@@ -962,7 +984,7 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 			}
 			if (bCompatible)
 			{
-				Functions.Add({Owner, Target});
+				Functions.Add({Owner, Active->Generation, Active->ByName.FindChecked(Name)});
 				continue;
 			}
 		}
@@ -974,10 +996,237 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 			Error = TEXT("Changed Script Blueprint method. Recompile the caller of ") + Expected.Type + TEXT("::") + Method.Name;
 			return false;
 		}
-		Functions.Add({Owner, Target});
+		Functions.Add({Owner, Active->Generation, Active->ByName.FindChecked(Name)});
 	}
 	return true;
 }
+
+// A slot is indexed by the caller's compiled ordinal, never by the target's
+// declaration order. Only cache indices and weak identities across calls.
+// A bounded per-publication cache accommodates alternating receiver classes.
+// A changed binding anywhere in a chain invalidates that plan, including undo.
+struct FClingDispatchPlan
+{
+	using FBinding = FClingMethodBinding;
+	using FResolved = UClingScriptBlueprint::FResolvedMethod;
+	struct FClass
+	{
+		TWeakObjectPtr<UClass> Class;
+		TWeakObjectPtr<UClingScriptBlueprint> Asset;
+		uint64 Generation;
+		FGuid Layout;
+	};
+	struct FRoute
+	{
+		int32 ClassIndex = INDEX_NONE;
+		int32 EntryIndex = INDEX_NONE;
+		TWeakObjectPtr<UFunction> Function;
+		// A K2 const input is a snapshot, even when the C++ declaration takes
+		// a reference to a field which the method can itself modify.
+		TArray<TPair<int32, int32>> Snapshots;
+	};
+	TArray<FClass, TInlineAllocator<3>> Chain;
+	TArray<FRoute> Slots;
+	TArray<FRoute> ParentSlots;
+	bool bParentReady = false;
+
+	static bool Eligible(const FClingMethodSignature& Method)
+	{
+		// Restrict the fast path to plain inputs without K2 copy-back or
+		// authority, RPC or special event behaviour.
+		auto Plain = [](const FString& Type)
+		{
+			return Type == TEXT("int32") || Type == TEXT("float") || Type == TEXT("double") ||
+				Type == TEXT("bool") || Type == TEXT("FVector");
+		};
+		if (Method.IsCppOnly() || Method.bCallInEditor || Method.bAuthorityOnly || Method.bCosmetic || Method.bExec ||
+			!Method.Metadata.IsEmpty() || (Method.HasReturn() && !Plain(Method.Type))) return false;
+		for (const auto& P : Method.Parameters)
+			if (!P.ScriptPath.IsEmpty() || !P.Metadata.IsEmpty() || P.IsMutable() || !Plain(P.Type)) return false;
+		return true;
+	}
+
+	bool Matches(UClass* Class) const
+	{
+		for (const FClass& Stamp : Chain)
+		{
+			if (!Class || Class != Stamp.Class.Get() || Class->HasAnyClassFlags(CLASS_NewerVersionExists)) return false;
+			const auto* Owner = Stamp.Asset.Get();
+			if (!Owner || Owner->GeneratedClass != Class || Owner->bBeingCompiled || Class->ClassGeneratedBy != Owner) return false;
+			const auto* Current = Owner->ActiveBinding();
+			const auto& Layout = static_cast<UClingScriptBlueprintGeneratedClass*>(Class)->GetCppLayout();
+			if (!Current || Current->Generation != Stamp.Generation || !Layout || Layout->Generation != Stamp.Layout) return false;
+			Class = Class->GetSuperClass();
+		}
+		return Class && Class->HasAnyClassFlags(CLASS_Native);
+	}
+
+	FRoute Resolve(const UClingScriptBlueprint* Owner, FName Name, const FBinding& Caller, UObject* Instance) const
+	{
+		UFunction* Declared = Owner->GeneratedClass->FindFunctionByName(Name);
+		UFunction* Actual = Instance->FindFunction(Name);
+		if (!Declared || !Actual || Actual->HasAnyFunctionFlags(FUNC_Net | FUNC_Static | FUNC_Native |
+			FUNC_BlueprintAuthorityOnly | FUNC_BlueprintCosmetic | FUNC_Exec)) return {};
+		UFunction* Base = Actual;
+		while (Base && Base != Declared) Base = Base->GetSuperFunction();
+		if (!Base) return {};
+		const auto* Local = Caller.FindEntry(Name);
+		const auto* Signature = Local ? &Local->Signature : Caller.Parent.Methods.FindByPredicate(
+			[&](const auto& M){ return FName(*M.Name) == Name; });
+		if (!Signature || !Eligible(*Signature)) return {};
+		for (int32 I = 0; I < Chain.Num(); ++I)
+		{
+			if (Chain[I].Class.Get() != Actual->GetOuterUClass()) continue;
+			const auto* Target = Chain[I].Asset.Get()->ActiveBinding();
+			const int32* Index = Target ? Target->ByName.Find(Name) : nullptr;
+			if (!Index || !Eligible(Target->Entries[*Index].Signature)) return {};
+			const auto& Impl = Target->Entries[*Index].Signature;
+			if (Impl.Type != Signature->Type || Impl.Parameters.Num() != Signature->Parameters.Num() ||
+				Impl.bPure != Signature->bPure || Impl.bConst != Signature->bConst) return {};
+			FString Error;
+			if (!ClingScriptMethod::CheckFunction(Caller, *Signature, Actual, Error)) return {};
+			FRoute Route{I, *Index, Actual, {}};
+			for (int32 P = 0; P < Impl.Parameters.Num(); ++P)
+			{
+				const auto& A = Signature->Parameters[P];
+				const auto& B = Impl.Parameters[P];
+				// CheckFunction validates by name. A direct call also needs identical order.
+				if (A.Type != B.Type || A.Name != B.Name || A.Mode != B.Mode) return {};
+				if (A.Mode == EClingParameterMode::ConstReference)
+				{
+					const auto Layout = Caller.Layouts.FindRef(A.Type);
+					if (Layout.X <= 0 || Layout.X > int32(sizeof(FVector)) || Layout.Y > int32(alignof(FVector))) return {};
+					Route.Snapshots.Emplace(P, Layout.X);
+				}
+			}
+			return Route;
+		}
+		return {};
+	}
+
+	static FClingDispatchPlan* Get(const UClingScriptBlueprint* Owner, const FBinding& Binding, UObject* Object)
+	{
+		UClass* Type = Object->GetClass();
+		if (!Cast<UClingScriptBlueprintGeneratedClass>(Type)) return nullptr;
+		auto& Plans = Binding.Plans;
+		for (int32 I = 0; I < Plans.Num(); ++I)
+		{
+			if (Plans[I]->Matches(Type))
+			{
+				if (I) Plans.Swap(0, I);
+				return Plans[0].Get();
+			}
+		}
+		if (!Owner->GeneratedClass || !Type->IsChildOf(Owner->GeneratedClass)) return nullptr;
+		TSharedPtr<FClingDispatchPlan> Plan = MakeShared<FClingDispatchPlan>();
+		for (UClass* C = Type; C && !C->HasAnyClassFlags(CLASS_Native); C = C->GetSuperClass())
+		{
+			const auto* Script = Cast<UClingScriptBlueprintGeneratedClass>(C);
+			auto* BP = Cast<UClingScriptBlueprint>(C->ClassGeneratedBy);
+			if (!Script || !BP || !BP->bNativeMethod || BP->GeneratedClass != C || BP->bBeingCompiled ||
+				C->HasAnyClassFlags(CLASS_NewerVersionExists)) return nullptr;
+			const auto* Active = BP->ActiveBinding();
+			if (!Active || !Active->Layout || !Script->UsesLayout(*Active->Layout)) return nullptr;
+			Plan->Chain.Add(FClass{C, BP, Active->Generation, Script->GetCppLayout()->Generation});
+		}
+		if (Plan->Chain.IsEmpty()) return nullptr;
+		CLING_SLOT_COUNT(Plans);
+		Plan->Slots.Reserve(Binding.DispatchNames.Num());
+		for (FName Name : Binding.DispatchNames)
+			Plan->Slots.Add(Plan->Resolve(Owner, Name, Binding, Object));
+		Plans.RemoveAllSwap([Type](const auto& P)
+		{
+			return !P->Chain[0].Class.IsValid() || P->Chain[0].Class.Get() == Type;
+		}, EAllowShrinking::No);
+		constexpr int32 MaxReceiverClasses = 4;
+		if (Plans.Num() == MaxReceiverClasses) Plans.Pop(EAllowShrinking::No);
+		Plans.Insert(MoveTemp(Plan), 0);
+		return Plans[0].Get();
+	}
+
+	bool Read(const FRoute& Route, FResolved& Out) const
+	{
+		const UFunction* Function = Route.Function.Get();
+		if (!Function || !Chain.IsValidIndex(Route.ClassIndex)) return false;
+		const auto& Stamp = Chain[Route.ClassIndex];
+		if (Function->GetOuter() != Stamp.Class.Get()) return false;
+		const auto* Owner = Stamp.Asset.Get();
+		const auto* Target = Owner ? Owner->ActiveBinding() : nullptr;
+		if (!Target || Target->Generation != Stamp.Generation || !Target->Entries.IsValidIndex(Route.EntryIndex)) return false;
+		Out = {Owner, Stamp.Generation, Route.EntryIndex};
+		return true;
+	}
+
+	// Resolve from the declared owner's table, even for an imported interface.
+	// Return false only if nothing ran. An invocation error must not run K2 a second time.
+	static bool TryInvoke(const UClingScriptBlueprint* Owner, const FBinding& Binding, UObject* Receiver,
+		int32 Slot, void** Args, void* Out, FString& Error, bool bPeer)
+	{
+		if (!ClingScriptMethod::UseSlots || !Binding.DispatchNames.IsValidIndex(Slot)) return false;
+		const auto* Plan = Get(Owner, Binding, Receiver);
+		FResolved Callee{};
+		if (!Plan || !Plan->Read(Plan->Slots[Slot], Callee)) return false;
+		const auto* Current = Callee.Owner->ActiveBinding();
+		if (!Current || Current->Generation != Callee.Generation || !Current->Entries.IsValidIndex(Callee.EntryIndex))
+			return false;
+		const auto& Entry = Current->Entries[Callee.EntryIndex];
+		const auto& Snapshots = Plan->Slots[Slot].Snapshots;
+		struct alignas(FVector) FPlainInput { uint8 Storage[sizeof(FVector)]; };
+		TArray<FPlainInput, TInlineAllocator<2>> Values;
+		ClingScriptMethod::FAddresses Addresses;
+		if (!Snapshots.IsEmpty())
+		{
+			Addresses.Append(Args, Entry.Signature.Parameters.Num());
+			Values.SetNumUninitialized(Snapshots.Num());
+			for (int32 I = 0; I < Snapshots.Num(); ++I)
+			{
+				const auto& Copy = Snapshots[I];
+				FMemory::Memcpy(Values[I].Storage, Args[Copy.Key], Copy.Value);
+				Addresses[Copy.Key] = Values[I].Storage;
+			}
+			Args = Addresses.GetData();
+		}
+		if (bPeer) { CLING_SLOT_COUNT(PeerSlots); }
+		else { CLING_SLOT_COUNT(Slots); }
+		// Recursive calls can evict this plan. No cache entry is used past this point.
+		if (!Callee.Owner->InvokeNative(Receiver, *Current, Entry, Args, Out, Error) && Error.IsEmpty())
+			Error = TEXT("Failed to dispatch the selected script implementation.");
+		return true;
+	}
+
+	// Explicit Super uses the declared parent, not the most-derived route.
+	// ResolveInterface has already validated the complete accepted interface.
+	void RememberParent(const TArray<FResolved>& Methods)
+	{
+		bParentReady = false;
+		ParentSlots.Reset();
+		for (const auto& Callee : Methods)
+		{
+			const auto* Binding = Callee.Owner->ActiveBinding();
+			if (!Binding || Binding->Generation != Callee.Generation || !Binding->Entries.IsValidIndex(Callee.EntryIndex)) return;
+			const auto& Signature = Binding->Entries[Callee.EntryIndex].Signature;
+			if (!Eligible(Signature)) return;
+			const int32 I = Chain.IndexOfByPredicate([&](const FClass& C){ return C.Asset.Get() == Callee.Owner; });
+			const FName Name(*Signature.Name);
+			UFunction* Function = Callee.Owner->GeneratedClass->FindFunctionByName(Name);
+			if (I == INDEX_NONE || !Function) return;
+			ParentSlots.Add(FRoute{I, Callee.EntryIndex, Function, {}});
+		}
+		bParentReady = true;
+	}
+
+	bool ReadParent(TArray<FResolved>& Out) const
+	{
+		if (!bParentReady) return false;
+		for (const auto& Route : ParentSlots)
+		{
+			FResolved Target{};
+			if (!Read(Route, Target)) { Out.Reset(); return false; }
+			Out.Add(Target);
+		}
+		return true;
+	}
+};
 
 // Both a Blueprint frame and a native caller pass pointers to initialized
 // values. The single exception is a borrowed script parameter: it is the
@@ -994,6 +1243,7 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 		Error = FString::Printf(TEXT("Script Blueprint recursion limit (%d) reached in %s."), Limit, *Entry.Signature.Name);
 		return false;
 	}
+	CLING_SLOT_COUNT(NativeCalls);
 	TGuardValue<int32> InCall(ClingScriptMethod::DispatchDepth, ClingScriptMethod::DispatchDepth + 1);
 	const auto& Params = Entry.Signature.Parameters;
 	if (!ClingScriptMethod::HasStorage(*this, Active, Instance))
@@ -1032,6 +1282,10 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 		UObject* Object;
 		FString& Error;
 		TArray<FTarget, TInlineAllocator<2>> Targets;
+		// A generated forwarding body passes the same TEXT literal each time.
+		// This hint lives in this call frame only. An index survives TArray growth.
+		const TCHAR* LastKey = nullptr;
+		int32 LastTarget = INDEX_NONE;
 
 		bool Bind(UObject* Target, const FClingMethodInterface* API)
 		{
@@ -1050,11 +1304,34 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 					Out.Object = Target;
 					Out.Owner = Script;
 					Out.API = API;
-					return Script->ResolveInterface(Target, *API, Binding, Out.Methods, Error);
+					FClingDispatchPlan* Plan = nullptr;
+					if (ClingScriptMethod::UseSlots && Target == Object && API == &Binding.Parent &&
+						API->Fields.IsEmpty() && Binding.ClassImports.IsEmpty())
+					{
+						Plan = FClingDispatchPlan::Get(Owner, Binding, Target);
+						if (Plan && Plan->ReadParent(Out.Methods)) return true;
+					}
+					if (API == &Binding.Parent) CLING_SLOT_COUNT(ParentChecks);
+					if (!Script->ResolveInterface(Target, *API, Binding, Out.Methods, Error)) return false;
+					if (Plan) Plan->RememberParent(Out.Methods);
+					return true;
 				}
 			}
 			Error = TEXT("Cannot bind the script parameter ") + API->Type;
 			return false;
+		}
+
+		const FTarget* Bound(UObject* Receiver, const TCHAR* Key)
+		{
+			if (Key == LastKey && Targets.IsValidIndex(LastTarget) && Targets[LastTarget].Object == Receiver)
+				return &Targets[LastTarget];
+			const auto& Parent = Binding.Parent;
+			const auto* API = Receiver == Object && !Parent.AssetPath.IsEmpty() && Parent.Type + TEXT("*") == Key
+				? &Parent : Binding.Interfaces.Find(Key);
+			if (!Bind(Receiver, API)) return nullptr;
+			LastKey = Key;
+			LastTarget = Targets.IndexOfByPredicate([&](const auto& T) { return T.API == API && T.Object == Receiver; });
+			return Targets.IsValidIndex(LastTarget) ? &Targets[LastTarget] : nullptr;
 		}
 	};
 	FContext Context{this, Active, Instance, Error, {}};
@@ -1104,23 +1381,31 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 		if (!IsValid(Object)) { Self.Error = TEXT("Invalidated Script Blueprint call target."); return; }
 		if (Key)
 		{
-			const auto& Parent = Self.Binding.Parent;
-			const bool bSuper = Self.Object == Object && !Parent.AssetPath.IsEmpty() && Parent.Type + TEXT("*") == Key;
-			const auto* API = bSuper ? &Parent : Self.Binding.Interfaces.Find(Key);
-			if (!Self.Bind(Object, API)) return;
-			const auto* Target = Self.Targets.FindByPredicate([&](const auto& T) { return T.API == API && T.Object == Object; });
+			const auto* Target = Self.Bound(Object, Key);
+			if (!Self.Error.IsEmpty()) return;
 			if (!Target || Slot >= uint32(Target->Methods.Num()))
 			{
 				Self.Error = TEXT("Invalid Script Blueprint method slot.");
 				return;
 			}
+			const bool bSuper = Target->API == &Self.Binding.Parent;
+			if (bSuper) CLING_SLOT_COUNT(Super);
 			const auto Callee = Target->Methods[Slot];
 			const auto* Current = Callee.Owner->ActiveBinding();
-			if (!Current) { Self.Error = TEXT("The script target has changed."); return; }
-			if (!bSuper && !Callee.Entry->Signature.IsCppOnly())
-				ClingScriptMethod::CallPublic(Object, *Callee.Owner, *Current, Callee.Entry->Signature, Args, Out, Self.Error);
+			if (!Current || Current->Generation != Callee.Generation || !Current->Entries.IsValidIndex(Callee.EntryIndex))
+			{
+				Self.Error = TEXT("The script target has changed during the call.");
+				return;
+			}
+			const auto& Method = Current->Entries[Callee.EntryIndex];
+			if (!bSuper && !Method.Signature.IsCppOnly())
+			{
+				if (!FClingDispatchPlan::TryInvoke(Callee.Owner, *Current, Object,
+					Method.DispatchSlot, Args, Out, Self.Error, true))
+					ClingScriptMethod::CallPublic(Object, *Callee.Owner, *Current, Method.Signature, Args, Out, Self.Error);
+			}
 			else
-				Callee.Owner->InvokeNative(Object, *Current, *Callee.Entry, Args, Out, Self.Error);
+				Callee.Owner->InvokeNative(Object, *Current, Method, Args, Out, Self.Error);
 			return;
 		}
 		if (Slot >= uint32(Self.Binding.DispatchNames.Num()))
@@ -1128,8 +1413,10 @@ bool UClingScriptBlueprint::InvokeNative(UObject* Instance, const FClingMethodBi
 			Self.Error = TEXT("Invalid Script Blueprint method slot.");
 			return;
 		}
+		if (FClingDispatchPlan::TryInvoke(Self.Owner, Self.Binding,
+			Object, int32(Slot), Args, Out, Self.Error, Object != Self.Object)) return;
 		const FName Name = Self.Binding.DispatchNames[Slot];
-		const auto* Local = Self.Binding.Entries.Find(Name);
+		const auto* Local = Self.Binding.FindEntry(Name);
 		const auto* Method = Local ? &Local->Signature : Self.Binding.Parent.Methods.FindByPredicate(
 			[&](const auto& M) { return FName(*M.Name) == Name; });
 		if (!Method || Method->IsCppOnly()) { Self.Error = TEXT("Missing reflected method ") + Name.ToString(); return; }
@@ -1146,7 +1433,7 @@ bool UClingScriptBlueprint::InvokeMethodFrame(UObject* Instance, UFunction* Func
 		!Function || Function->GetOuterUClass() != GeneratedClass ||
 		GeneratedClass->FindFunctionByName(Function->GetFName()) != Function) return false;
 	const auto* Active = ActiveBinding();
-	const auto* Entry = Active ? Active->Entries.Find(Function->GetFName()) : nullptr;
+	const auto* Entry = Active ? Active->FindEntry(Function->GetFName()) : nullptr;
 	if (!Entry)
 	{
 		Error = TEXT("No compatible implementation. Compile the Script Blueprint in the Editor.");
@@ -1233,6 +1520,7 @@ DEFINE_FUNCTION(UClingBlueprintFunctionLibrary::execInvokeClingFrame)
 #if WITH_EDITOR
 	if (IsInGameThread() && Stack.Node)
 	{
+		CLING_SLOT_COUNT(Frames);
 		UClingScriptBlueprint* Owner = Cast<UClingScriptBlueprint>(Stack.Node->GetOuterUClass()->ClassGeneratedBy);
 		if (Owner && Owner->InvokeMethodFrame(Stack.Object, Stack.Node, Properties, Values, Error)) return;
 		if (ClingScriptMethod::FrameError)
@@ -1246,6 +1534,8 @@ DEFINE_FUNCTION(UClingBlueprintFunctionLibrary::execInvokeClingFrame)
 		Error.IsEmpty() ? TEXT("Incompatible or unavailable method frame.") : *Error);
 	P_NATIVE_END;
 }
+
+#undef CLING_SLOT_COUNT
 
 int32 UClingBlueprintFunctionLibrary::InvokeClingMethod(UObject* Receiver, int32 Value)
 {

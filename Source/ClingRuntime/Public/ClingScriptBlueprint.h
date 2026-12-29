@@ -36,6 +36,14 @@ struct FClingMethodCall
 	void (*Dispatch)(void*, UObject*, const TCHAR*, uint32, void**, void*);
 };
 
+// Only for editor automation. Counts dispatches, not elapsed time.
+struct FClingSlotCounters
+{
+	int32 Frames = 0, PublicEvents = 0, NativeCalls = 0;
+	int32 Slots = 0, PeerSlots = 0, Super = 0, Plans = 0, ParentChecks = 0;
+};
+
+struct FClingDispatchPlan;
 struct FClingMethodBinding
 {
 	FClingMethodBinding() = default;
@@ -65,9 +73,21 @@ private:
 	{
 		FClingMethodSignature Signature;
 		FInvoke Invoke = nullptr;
+		int32 DispatchSlot = INDEX_NONE;
 	};
-	TMap<FName, FEntry> Entries;
+	friend struct FClingDispatchPlan;
+	// Indices belong to this compiled generation only. A previous version can
+	// be selected again by undo without ever patching a live code pointer.
+	TArray<FEntry> Entries;
+	TMap<FName, int32> ByName;
+	const FEntry* FindEntry(FName Name) const
+	{
+		const int32* Index = ByName.Find(Name);
+		return Index ? &Entries[*Index] : nullptr;
+	}
 	TArray<FName> DispatchNames;
+	uint64 Generation = 0;
+	mutable TArray<TSharedPtr<FClingDispatchPlan>> Plans;
 	// Keep class-only imports alive through GC, including cycles and one-step undo.
 	TMap<FString, TObjectPtr<class UClingScriptBlueprint>> ClassImports;
 
@@ -158,6 +178,9 @@ public:
 	bool ConflictsWithNativeClassName() const;
 	// A Worker result must not replace code or property storage still borrowed by an active native call.
 	static bool CanCompileMethods(FString& Error);
+#if WITH_DEV_AUTOMATION_TESTS
+	static void SetSlotCounters(FClingSlotCounters* Counters);
+#endif
 	bool GenerateMethodSource(const FClingMethodProgram& Program, FClingMethodSource& Output, FString& Error) const;
 	bool PrepareMethods(const FClingMethodProgram& Program, FClingMethodBinding& Candidate, FString& Error,
 		class FClingCompileTrace* Trace = nullptr, class FClingMethodBuild* Prepared = nullptr) const;
@@ -183,10 +206,13 @@ public:
 
 private:
 	friend class UClingBlueprintFunctionLibrary;
+	friend struct FClingDispatchPlan;
 	struct FResolvedMethod
 	{
 		const UClingScriptBlueprint* Owner;
-		const FClingMethodBinding::FEntry* Entry;
+		// A nested call can publish another version before the next use.
+		uint64 Generation;
+		int32 EntryIndex;
 	};
 	bool ResolveInterface(UObject* Instance, const FClingMethodInterface& Expected, const FClingMethodBinding& Caller,
 		TArray<FResolvedMethod>& Functions, FString& Error) const;
