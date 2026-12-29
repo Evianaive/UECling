@@ -39,22 +39,22 @@ TArray<TSharedPtr<FJsonValue>> ToJsonStrings(const TArray<FString>& Strings)
 constexpr const TCHAR* EditorImports[] = {TEXT("Core"), TEXT("CoreUObject"), TEXT("Engine"), TEXT("SlateCore"),
 	TEXT("Slate"), TEXT("UMG"), TEXT("ApplicationCore"), TEXT("InputCore"), TEXT("RenderCore"), TEXT("RHI"),
 	TEXT("UnrealEd"), TEXT("Projects"), TEXT("DeveloperSettings"), TEXT("Json")};
+}
 
-TArray<FString> FindEditorImportLibraries()
+TArray<FString> FClingInterpreterWorker::ResolveLinkLibraries(TArray<FString> Libraries)
 {
 	const FString ImportDirectory = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir() /
 		TEXT("Build/Win64/x64/UnrealEditor/Development"));
-	TArray<FString> Result;
 	for (const TCHAR* Module : EditorImports)
 	{
 		const FString Import = ImportDirectory / Module / FString::Printf(TEXT("UnrealEditor-%s.lib"), Module);
-		if (FPaths::FileExists(Import))
+		if (FPaths::FileExists(Import) &&
+			!Libraries.ContainsByPredicate([&Import](const FString& File) { return FPaths::IsSamePath(File, Import); }))
 		{
-			Result.Add(Import);
+			Libraries.Add(Import);
 		}
 	}
-	return Result;
-}
+	return Libraries;
 }
 
 TConstArrayView<const TCHAR*> FClingInterpreterWorker::GetEditorImports()
@@ -322,15 +322,7 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	const auto Attach = MakeShared<FJsonObject>();
 	Attach->SetStringField(TEXT("directory"), OutputDirectory);
 	Attach->SetBoolField(TEXT("memory_link"), bMemoryLink);
-	TArray<FString> Libraries = Imports;
-	for (const FString& Import : FindEditorImportLibraries())
-	{
-		if (!Libraries.ContainsByPredicate([&Import](const FString& File) { return FPaths::IsSamePath(File, Import); }))
-		{
-			Libraries.Add(Import);
-		}
-	}
-	Attach->SetArrayField(TEXT("libraries"), ToJsonStrings(Libraries));
+	Attach->SetArrayField(TEXT("libraries"), ToJsonStrings(ResolveLinkLibraries(Imports)));
 	TArray<FString> Identity{Worker, LexToString(IFileManager::Get().GetTimeStamp(*Worker).GetTicks()), PCH, EnvironmentId};
 	if (!PCH.IsEmpty())
 	{

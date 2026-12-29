@@ -28,6 +28,8 @@ public:
 	static void InvalidateTemplates(FName Profile = NAME_None);
 	static const TCHAR* MissingEditorModule(const TArray<FString>& Arguments, FString* OutDetail = nullptr);
 	static TConstArrayView<const TCHAR*> GetEditorImports();
+	// Use the same imports for validating adopted PCMs and attaching code.
+	static TArray<FString> ResolveLinkLibraries(TArray<FString> Libraries);
 
 private:
 	FString AllocationLibrary;

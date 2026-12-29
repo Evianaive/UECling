@@ -93,7 +93,9 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 		File->SetStringField(TEXT("identity"), Adopted.Identity);
 		File->SetArrayField(TEXT("pcm"), Strings(Adopted.Modules));
 		File->SetArrayField(TEXT("arguments"), Strings(Adopted.Arguments));
-		File->SetArrayField(TEXT("libraries"), Strings(Adopted.Libraries));
+		// File packages may omit libraries supplied by the interactive Worker.
+		// Validate against the actual link inputs without changing the file package.
+		File->SetArrayField(TEXT("libraries"), Strings(FClingInterpreterWorker::ResolveLinkLibraries(Adopted.Libraries)));
 		Request->SetObjectField(TEXT("adopted"), File);
 	}
 	else if (!Adopted.ScriptHeaderArguments.IsEmpty())

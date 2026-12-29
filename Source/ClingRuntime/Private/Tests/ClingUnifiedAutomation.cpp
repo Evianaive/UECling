@@ -4,6 +4,7 @@
 #include "ClingFileScriptWorkspace.h"
 #include "ClingInterpreterSession.h"
 #include "ClingInterpreterWorker.h"
+#include "ClingMethodSignature.h"
 #include "ClingNativePcm.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
@@ -144,6 +145,22 @@ bool FClingPcmSourceTest::RunTest(const FString&)
 	TestTrue(TEXT("Fixture passes actual file validation"), IsUsable(File, Detail));
 	TestTrue(TEXT("Both available before preparation"), SelectDefault(File, Detail) == Expected);
 	TestTrue(TEXT("File arrived during preparation"), SelectDefault(File, Detail, true) == Expected);
+	// A file package need not import every module made available by the Worker.
+	// The SBP producer still has to verify the libraries for its extra PCMs.
+	FEnvironment Minimal = File;
+	Minimal.Libraries.Reset();
+	FClingMethodSource Source;
+	Source.NativeIncludes = TEXT("#include \"Components/NativeWidgetHost.h\"\n");
+	const FString Request = ScriptRequest(&Source, Minimal, false);
+	const auto Imports = FClingInterpreterWorker::ResolveLinkLibraries({});
+	TestFalse(TEXT("Worker has Editor libraries"), Imports.IsEmpty());
+	TestTrue(TEXT("Already supplied libraries are not duplicated"),
+		FClingInterpreterWorker::ResolveLinkLibraries(Imports) == Imports);
+	TestTrue(TEXT("No mutation of the file package"), Minimal.Libraries.IsEmpty());
+	for (const FString& Library : Imports)
+	{
+		TestTrue(TEXT("SBP request exposes the same Worker inputs"), Request.Contains(FPaths::GetCleanFilename(Library)));
+	}
 	File.Modules.Pop();
 	TestFalse(TEXT("A missing pin is incompatible"), IsUsable(File, Detail));
 	TestTrue(TEXT("Reject partial file inputs before preparation"), SelectDefault(File, Detail) == ESource::Native);
