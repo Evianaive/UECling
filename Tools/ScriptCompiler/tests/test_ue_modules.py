@@ -810,6 +810,58 @@ class ModuleTests(unittest.TestCase):
         trace.write_text(f". {events}\n. {key}\n. {editor}\n")
         self.assertFalse(generate(self.target, pair, [trace], automatic=True)[1]["textual_modules"])
 
+    def test_slate_imports_textual_events_without_a_slate_core_pcm(self):
+        action = self.module("Slate") / "Action.h"
+        events = self.module("SlateCore") / "Input/Events.h"
+        key = self.module("InputCore") / "InputCoreTypes.h"
+        for path in (action, events, key):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#pragma once\n")
+        self.target["Modules"]["Slate"]["PublicDependencyModules"] = ["InputCore"]
+        trace = self.root / "events.txt"
+        trace.write_text(f". {action}\n.. {events}\n... {key}\n")
+        mapping, info = generate(self.target, ["Slate", "InputCore"], [trace], automatic=True)
+        self.assertEqual(set(info["textual_modules"]), {"InputCore"})
+        self.assertIn("module UESlate", mapping)
+        self.assertNotIn("UEInputCore", mapping)
+
+    def test_spline_destructor_uses_textual_interface_only_on_affected_edge(self):
+        engine = self.module("Engine")
+        geometry = self.module("GeometryCore")
+        spline = engine.parent / "Classes/Curves/Spline.h"
+        interface = geometry / "Splines/SplineInterfaces.h"
+        for path in (spline, interface):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#pragma once\n")
+        self.target["Modules"]["Engine"]["PublicIncludePaths"].append(str(engine.parent / "Classes"))
+        self.target["Modules"]["Engine"]["PublicDependencyModules"] = ["GeometryCore"]
+        trace = self.root / "spline.txt"
+        pair = ["Engine", "GeometryCore"]
+        trace.write_text(f". {spline}\n.. {interface}\n")
+        mapping, info = generate(self.target, pair, [trace], automatic=True)
+        self.assertEqual(set(info["textual_modules"]), {"GeometryCore"})
+        self.assertIn("module UEEngine", mapping)
+        self.assertNotIn("UEGeometryCore", mapping)
+        self.assertFalse(generate(self.target, pair, [trace])[1]["textual_modules"])
+        trace.write_text(f". {spline}\n. {interface}\n")
+        self.assertFalse(generate(self.target, pair, [trace], automatic=True)[1]["textual_modules"])
+
+    def test_check_state_return_type_through_slate_without_property_editor(self):
+        action = self.module("Slate") / "Framework/Commands/UIAction.h"
+        types = self.module("SlateCore") / "Styling/SlateTypes.h"
+        for path in (action, types):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#pragma once\n")
+        self.target["Modules"]["Slate"]["PublicDependencyModules"] = ["SlateCore"]
+        trace = self.root / "action.txt"
+        trace.write_text(f". {action}\n.. {types}\n")
+        mapping, info = generate(self.target, ["Slate", "SlateCore"], [trace], automatic=True)
+        self.assertEqual(set(info["textual_modules"]), {"SlateCore"})
+        self.assertIn("module UESlate", mapping)
+        self.assertNotIn("UESlateCore", mapping)
+        trace.write_text(f". {action}\n. {types}\n")
+        self.assertFalse(generate(self.target, ["Slate", "SlateCore"], [trace], automatic=True)[1]["textual_modules"])
+
     def test_slate_core_weak_pointer_in_details_registration(self):
         slate = self.module("SlateCore")
         obj = self.module("CoreUObject")
@@ -831,6 +883,50 @@ class ModuleTests(unittest.TestCase):
         trace.write_text(f". {weak}\n. {window}\n.. {meta}\n... {weak}\n")
         _, info = generate(self.target, modules[:2], [trace], **opts)
         self.assertEqual(set(info["entries"]), set(modules[:2]))
+
+    def test_weak_metadata_in_editor_mode_widget_and_registry(self):
+        meta = self.module("SlateCore") / "Types/ReflectionMetadata.h"
+        weak = self.module("CoreUObject") / "UObject/WeakObjectPtr.h"
+        mode = self.module("UnrealEd") / "EdMode.h"
+        widget = self.module("Slate") / "Widgets/Layout/SWidgetSwitcher.h"
+        window = meta.parents[1] / "Widgets/SWindow.h"
+        for path in (meta, weak, mode, widget, window):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#pragma once\n")
+        trace = self.root / "trace.txt"
+        for owner, header in (("SlateCore", window), ("Slate", widget)):
+            with self.subTest(owner=owner):
+                trace.write_text(f". {weak}\n. {mode}\n.. {weak}\n. {header}\n.. {meta}\n... {weak}\n")
+                modules = ["CoreUObject", "UnrealEd", owner]
+                opts = dict(automatic=True, with_ue_reflection=False)
+                _, info = generate(self.target, modules, [trace], **opts)
+                self.assertEqual(set(info["entries"]), {"UnrealEd", "CoreUObject"})
+                self.assertIn("FWeakObjectPtr", info["textual_modules"][owner])
+                trace.write_text(f". {weak}\n. {mode}\n.. {weak}\n. {header}\n")
+                _, info = generate(self.target, modules, [trace], **opts)
+                self.assertEqual(set(info["entries"]), set(modules))
+
+    def test_editor_widget_weak_pointer_when_action_is_also_imported(self):
+        meta = self.module("SlateCore") / "Types/ReflectionMetadata.h"
+        weak = self.module("CoreUObject") / "UObject/WeakObjectPtr.h"
+        mode = self.module("UnrealEd") / "EdMode.h"
+        slate = self.module("Slate")
+        widget = slate / "Widgets/Layout/SWidgetSwitcher.h"
+        action = slate / "Framework/Commands/UIAction.h"
+        core = self.module("Core") / "CoreMinimal.h"
+        for path in (meta, weak, mode, widget, action, core):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#pragma once\n")
+        trace = self.root / "trace.txt"
+        inputs = f". {weak}\n. {mode}\n.. {weak}\n. {widget}\n.. {meta}\n... {weak}\n. {action}\n"
+        opts = dict(automatic=True, with_ue_reflection=False)
+        modules = ["Core", "CoreUObject", "UnrealEd", "Slate"]
+        trace.write_text(inputs + f". {core}\n")
+        _, info = generate(self.target, modules, [trace], **opts)
+        self.assertEqual(set(info["textual_modules"]), {"Slate"})
+        trace.write_text(inputs + f". {core}\n.. {weak}\n... {core}\n")
+        _, info = generate(self.target, modules, [trace], **opts)
+        self.assertEqual(set(info["textual_modules"]), {"CoreUObject"})
 
     def test_discovery_cache_rejects_nontrivial_preprocessor_inputs(self):
         src = self.root / "test.cpp"

@@ -208,6 +208,7 @@ def property_boundary(target, direct, entries, original, includes, preambles):
 def select_textual_modules(target, entries, includes):
     """Select textual boundaries from the actual includes of this translation unit."""
     omitted = {}
+    editor_widget = False
     if target.get("Platform") == "Win64":
         def observed(module, header):
             entry = target["Modules"].get(module)
@@ -216,8 +217,28 @@ def select_textual_modules(target, entries, includes):
         # In the Win64 UE 5.9 / Clang 22 combination, these instantiations
         # cannot see a definition in a third PCM. Keep the responsible
         # boundary textual only when the affected headers are actually used.
-        if ("InputCore" in entries and "SlateCore" in entries and observed("SlateCore", "Input/Events.h")):
+        # Slate can include Events.h textually even when the translation unit
+        # does not own a separate SlateCore PCM.
+        if ("InputCore" in entries and ("SlateCore" in entries or "Slate" in entries)
+                and observed("SlateCore", "Input/Events.h")):
             omitted["InputCore"] = "FKey in SlateCore's TSet<FKey>"
+        # FSpline's inline special members instantiate Core's TDefaultDelete.
+        # In a separately imported GeometryCore PCM Clang cannot reach
+        # TSplineInterface at that point. Keep the definition in the Engine
+        # translation unit only on the actual cross-module include edge.
+        if "Engine" in entries and "GeometryCore" in entries:
+            spline = Path(target["Modules"]["Engine"]["Directory"]) / "Classes/Curves/Spline.h"
+            interface = Path(target["Modules"]["GeometryCore"]["Directory"]) / "Public/Splines/SplineInterfaces.h"
+            if interface in includes.get(spline, ()):
+                omitted["GeometryCore"] = "TSplineInterface in FSpline's TUniquePtr"
+        # UIAction executes a Core TDelegate returning ECheckBoxState.
+        # Building the Slate and SlateCore PCMs separately makes the enum
+        # unreachable at that instantiation even without PropertyEditor.
+        if "Slate" in entries and "SlateCore" in entries:
+            action = Path(target["Modules"]["Slate"]["Directory"]) / "Public/Framework/Commands/UIAction.h"
+            check_state = Path(target["Modules"]["SlateCore"]["Directory"]) / "Public/Styling/SlateTypes.h"
+            if check_state in includes.get(action, ()):
+                omitted["SlateCore"] = "ECheckBoxState in Slate's FGetActionCheckState"
         if "PropertyEditor" in entries and (
                 ("SlateCore" in entries and observed("Slate", "Framework/Commands/UIAction.h")) or
                 ("CoreUObject" in entries and observed("SlateCore", "Types/ReflectionMetadata.h"))):
@@ -225,10 +246,16 @@ def select_textual_modules(target, entries, includes):
         # PropertyEditor can stay textual while UIAction still imports an
         # independent SlateCore PCM. In that PCM ReflectionMetadata constructs
         # TWeakObjectPtr<UClass> without visibility of the weak pointer definition.
-        if ("SlateCore" in entries and "CoreUObject" in entries and
-                observed("SlateCore", "Types/ReflectionMetadata.h") and
-                observed("PropertyEditor", "PropertyEditorModule.h")):
-            omitted["SlateCore"] = "FWeakObjectPtr in SlateCore's FReflectionMetaData"
+        if "CoreUObject" in entries and observed("SlateCore", "Types/ReflectionMetadata.h"):
+            # Editor mode registration can reach the same metadata without
+            # PropertyEditor. If SlateCore is already textual, a standalone
+            # SWidgetSwitcher can become the site of the instantiation.
+            mode = observed("UnrealEd", "EdMode.h")
+            if "SlateCore" in entries and (mode or observed("PropertyEditor", "PropertyEditorModule.h")):
+                omitted["SlateCore"] = "FWeakObjectPtr in SlateCore's FReflectionMetaData"
+            if mode and "Slate" in entries:
+                public = Path(target["Modules"]["Slate"]["Directory"]) / "Public"
+                editor_widget = (public / "Widgets/Layout/SWidgetSwitcher.h").as_posix() in entries["Slate"]
         for name in omitted:
             del entries[name]
 
@@ -254,6 +281,14 @@ def select_textual_modules(target, entries, includes):
             graph[name] = sorted(imports)
         try:
             TopologicalSorter(graph).prepare()
+            # Even in a larger Slate PCM containing UIAction, the switcher
+            # can instantiate a weak pointer from textual SlateCore. Do this
+            # after resolving cycles: if CoreUObject is now textual too, the
+            # definition is reachable and we can still reuse Slate.
+            if editor_widget and "Slate" in entries and "CoreUObject" in entries:
+                omitted["Slate"] = "FWeakObjectPtr in SWidgetSwitcher's FReflectionMetaData"
+                del entries["Slate"]
+                continue
             return omitted
         except CycleError as error:
             # graphlib follows dependents. Report the actual include order.

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import NativeUht
@@ -14,6 +15,26 @@ from BuildTypedScripts import collect_diagnostics
 
 
 class UhtTests(unittest.TestCase):
+    def test_only_project_settings_race_restarts_registration_once(self):
+        build = SimpleNamespace(report=Mock())
+        error = NativeUht._ProjectEngineChanged("changed")
+        params = (build, {}, self.header, {})
+        with patch.object(NativeUht, "_generate_once", side_effect=[error, "fresh"]) as run:
+            result = NativeUht.generate(*params, iter([self.header]), split=True)
+            self.assertEqual(result, "fresh")
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+            self.assertEqual(run.call_args.args[-1], (self.header,))
+            self.assertTrue(run.call_args.kwargs["split"])
+        with patch.object(NativeUht, "_generate_once", side_effect=error) as run:
+            with self.assertRaises(NativeUht._ProjectEngineChanged):
+                NativeUht.generate(*params)
+            self.assertEqual(run.call_count, 2)
+        with patch.object(NativeUht, "_generate_once", side_effect=ValueError("invalid script")) as run:
+            with self.assertRaisesRegex(ValueError, "invalid script"):
+                NativeUht.generate(*params)
+            run.assert_called_once()
+
     def test_map_paths_are_not_registration_inputs(self):
         normal = NativeUht._registration_config
         section = b"[/Script/EngineSettings.GameMapsSettings]\r\n"

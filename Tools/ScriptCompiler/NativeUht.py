@@ -711,7 +711,23 @@ def _project_engine_stamp(path):
     return hashlib.sha256(_registration_config(data)).hexdigest()
 
 
+class _ProjectEngineChanged(ValueError):
+    """DefaultEngine.ini changed after this UHT action's inputs were captured."""
+
+
 def generate(build, declaration, header, modules, additional=(), *, split=False):
+    # On a clean project an editor plugin can write its defaults during the
+    # first background build. Never publish that in-flight registration.
+    # Recreate the complete action key with the new settings exactly once.
+    additional = tuple(additional)
+    try:
+        return _generate_once(build, declaration, header, modules, additional, split=split)
+    except _ProjectEngineChanged:
+        build.report("DefaultEngine.ini changed during UHT. Retrying registration once with fresh settings.")
+        return _generate_once(build, declaration, header, modules, additional, split=split)
+
+
+def _generate_once(build, declaration, header, modules, additional, *, split):
     from ResolveUeModules import target_index
     import NativeUhtHost
     import NativeUhtPlan
@@ -818,7 +834,7 @@ def generate(build, declaration, header, modules, additional=(), *, split=False)
             if hashlib.sha256(p.read_bytes()).hexdigest() != key["inputs"][str(p)]:
                 raise ValueError(f"Script header changed while UHT was running: {p}")
         if engine_stamp != _project_engine_stamp(project_engine):
-            raise ValueError("Project engine settings changed while UHT was running")
+            raise _ProjectEngineChanged("Project engine settings changed while UHT was running")
         if not native_matches(build, observed):
             raise ValueError("A native header changed while UHT was running")
 

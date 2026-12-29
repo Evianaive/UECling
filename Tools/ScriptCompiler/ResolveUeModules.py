@@ -516,6 +516,35 @@ def scan_identity(source, registration_directory, *, content=None):
     return _discovery_input(DiscoveryProof.discovery_bytes(source, content), allow_whole_file=True)
 
 
+def guarded_source_key(content):
+    """Only for a resident Clang scan with closed file-query evidence.
+
+    Editor-only CPPs often put their includes inside #if WITH_EDITOR.
+    Do not try to predict which branches run or reuse an edited body. The
+    complete input, including inactive code, is part of this separate key.
+    """
+    if (not content or b"#" not in content or
+            re.search(rb'%:|\?\?|\\[ \t\v\f]*(?:[\r\n]|\Z)|##|__has_|__DATE__|__TIME|'
+                      rb'\b(?:import|module|_Pragma|__pragma|include_alias)\b', content)):
+        return None
+    guarded = header = False
+    for line in content.removeprefix(b"\xef\xbb\xbf").splitlines(keepends=True):
+        if b"#" not in line:
+            continue
+        line = line.lstrip(b" \t")
+        match = _PREFIX_TOKEN.fullmatch(line)
+        if match and match.lastgroup == "header":
+            if b".." in line or re.search(rb'["<]/', line):
+                return None
+            header = True
+        elif re.fullmatch(rb"#[ \t]*(?:if|ifdef|ifndef|elif)\s+[^#\r\n]+[\r\n]*", line):
+            guarded = True
+        elif not re.fullmatch(rb"#[ \t]*(?:else|endif|define|undef)\b[^#\r\n]*[\r\n]*", line):
+            return None
+    if guarded and header:
+        return "source:closed-guards:" + hashlib.sha256(content).hexdigest()
+
+
 def has_untracked_search(node, *, quote_roots=()):
     from BuildIncremental import untracked_file_arguments
     return untracked_file_arguments(node.get("arguments", ()), quote_roots=quote_roots)
@@ -542,6 +571,11 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
     structured = automatic and not has_untracked_search(node, quote_roots=quotes)
     content = source.read_bytes() if structured else None
     prefix = scan_identity(source, registration_directory, content=content) if structured else None
+    guarded = False
+    if (structured and not prefix and pool is not None and getattr(build, "scan_pool", None) is not None
+            and source.suffix.lower() == ".cpp" and not source.name.endswith(".generated.cpp")):
+        prefix = guarded_source_key(content)
+        guarded = prefix is not None
     proof = {}
     args = scan_args(node, build.path)
     if automatic:
@@ -590,7 +624,7 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
 
     action = "include-scan-" + name
     discovery = getattr(getattr(build, "early_clones", None), "discovery", None)
-    if discovery:
+    if discovery and not guarded:
         proposed = discovery.propose(build, name, source, content, key)
         if proposed:
             return proposed
@@ -636,7 +670,7 @@ def scan_entries(build, node, work, automatic, write_response, dependency_names,
         # enumerated directory. Keep the result for this build only.
         prefixes = tuple(str(r) + os.sep for r in roots)
         observed = proof.get("closed") is True
-        if (((proof or lookup != prefix) and not observed) or any(".." in p.parts for p in names)
+        if (((guarded or proof or lookup != prefix) and not observed) or any(".." in p.parts for p in names)
                 or any(not str(p).startswith(prefixes) for p in paths)
                 or any(not tracked_queries(p, build.file_hash(p), observed and str(p).startswith(build.header_prefixes))
                        for p in paths)):

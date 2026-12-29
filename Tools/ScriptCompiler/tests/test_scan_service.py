@@ -122,6 +122,60 @@ class ScanServiceTests(unittest.TestCase):
         self.assertIn("mismatch", note)
         self.assertEqual(log.read_text(), "original")
 
+    def test_guard_key_never_projects_the_body_or_accepts_untracked_directives(self):
+        from ResolveUeModules import guarded_source_key
+        code = b'#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS\n#include "Panel.h"\nint x = 1;\n#endif\n'
+        key = guarded_source_key(code)
+        self.assertTrue(key.startswith("source:closed-guards:"))
+        for changed in (b"2", b"3"):
+            self.assertNotEqual(key, guarded_source_key(code.replace(b"1", changed)))
+        for line in (b"#include HEADER", b"#include \"../Other.h\"", b"#include </local.h>",
+                     b"#pragma once", b"#embed \"data.bin\"", b"import X;", b"__has_include(X)",
+                     b"__TIMESTAMP__", b"??=include HEADER", b"#define X a ## b", b"%:include HEADER",
+                     b"#inc\\\nlude HEADER"):
+            self.assertIsNone(guarded_source_key(code + line + b"\n"), line)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_CLONE_WORKER"),
+                         "Set the Win64 Worker pair for the integration test")
+    def test_guarded_cpp_requires_closed_scan_and_full_input(self):
+        from BuildIncremental import locked_cache
+        from ResolveUeModules import scan_entries
+
+        plan = dict(version=1, directory="Scripts", cache="../Cache", worker=os.environ["UECLING_TEST_WORKER"])
+        main = self.scripts / "Panel.cpp"
+        header = self.scripts / "Tools.h"
+        main.write_text('#if WITH_EDITOR\n#include "Tools.h"\nint x = 1;\n#endif\n')
+        header.write_text('#pragma once\n')
+        with ScanPool() as sessions, ThreadPoolExecutor(max_workers=1) as pool:
+            def scan(editor=1, proof_ok=True):
+                messages = []
+                build = Build(self.root / "plan.json", plan, None, messages.append)
+                self.search.begin()
+                build.native_search = self.search
+                build.scan_pool = sessions
+                build.scan_executable = Path(os.environ["UECLING_TEST_CLONE_WORKER"])
+                build.submit_dependency_scan = lambda jobs, rsp, log, proof, one_shot: sessions.submit(
+                    jobs, build, rsp, log, proof if proof_ok else None)
+                node = dict(id="Panel", source="Panel.cpp", arguments=["-std=c++20", f"-DWITH_EDITOR={editor}"])
+                with locked_cache(build.cache):
+                    result = scan_entries(build, node, build.cache, True, write_response, dependency_names, pool)
+                    result = result() if callable(result) else result
+                    files = {Path(s).name for s in dependency_names(result["dependencies"])}
+                    self.assertEqual("Tools.h" in files, bool(editor))
+                return "reused include-scan-Panel" in messages
+
+            self.assertFalse(scan(proof_ok=False))
+            self.assertFalse(scan())
+            self.assertTrue(scan())
+            main.write_text(main.read_text().replace("1;", "2;"))
+            self.assertFalse(scan())
+            self.assertTrue(scan())
+            header.write_text("#pragma once\nint new_declaration;\n")
+            self.assertFalse(scan())
+            self.assertTrue(scan())
+            self.assertFalse(scan(editor=0))
+            self.assertTrue(scan(editor=0))
+
     @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER") and os.getenv("UECLING_TEST_CLONE_WORKER"),
                          "Set the Win64 Worker pair for the integration test")
     def test_body_changes_require_proof_and_respect_forbidden_names(self):
