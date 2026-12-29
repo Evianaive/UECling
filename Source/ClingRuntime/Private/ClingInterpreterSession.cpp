@@ -640,7 +640,7 @@ FString FClingInterpreterSession::PreviewMethodCompiler()
 }
 
 FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBackend Backend, FName Profile,
-	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace)
+	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace, const FClingMethodSource* Script)
 {
 	return RunInterpreterCallOnBackground([&]()
 	{
@@ -671,16 +671,28 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 			FString Reason, Action;
 			bool bNative;
 			FString Label = SelectExternalInputs(Profile, Environment, Reason, bNative);
-			if (bNative)
+			const FString Imports = ClingNativePcm::ScriptRequest(Script, Environment);
+			const bool bExtendFile = !bNative && !Environment.Identity.IsEmpty() && !Imports.IsEmpty();
+			if (bNative || bExtendFile)
 			{
-				if (Trace) Trace->Step(TEXT("Prepare native Editor PCM"));
+				if (Trace) Trace->Step(bExtendFile ? TEXT("Resolve script modules") : TEXT("Prepare native Editor PCM"));
 				ClingFileScripts::FNotebookEnvironment Native;
-				if (!ClingFileScripts::PrepareNativeEditorEnvironment(Native, OutError, Trace)) return Session;
+				if (!ClingFileScripts::PrepareNativeEditorEnvironment(Native, OutError, Trace, false, Imports, bExtendFile)) return Session;
 				// Do not retain stale script headers or splice maps across a concurrent file build.
 				ClingFileScripts::FNotebookEnvironment Latest;
 				FString Phase, Selection;
 				ClingFileScripts::GetNotebookEnvironment(Latest, &Phase);
-				if (ClingNativePcm::SelectDefault(Latest, Selection, true) == ClingNativePcm::ESource::File)
+				if (bExtendFile)
+				{
+					if (Latest.Identity != Environment.Identity || Latest.ScriptHeaderArguments != Environment.ScriptHeaderArguments ||
+						Native.Modules != Environment.Modules)
+					{
+						OutError = TEXT("File script environment changed while resolving Script Blueprint modules. Compile again.");
+						return Session;
+					}
+					Environment = MoveTemp(Native);
+				}
+				else if (ClingNativePcm::SelectDefault(Latest, Selection, true) == ClingNativePcm::ESource::File && Imports.IsEmpty())
 				{
 					Environment = MoveTemp(Latest);
 					bNative = false;

@@ -867,7 +867,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 		Trace.Step(TEXT("Generate Worker source"));
 		FClingMethodSource Source;
 		if (!Asset.GenerateMethodSource(Program, Source, Error)) return false;
-		Build->Launch(MoveTemp(Source.Code));
+		Build->Launch(MoveTemp(Source));
 		return true;
 	}
 	FClingMethodBinding Candidate;

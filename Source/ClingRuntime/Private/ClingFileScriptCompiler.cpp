@@ -2225,7 +2225,8 @@ bool PrepareWorkspace(FString& OutPath, FString& OutError)
 	return true;
 }
 
-bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError, FClingCompileTrace* Trace, bool bExplicit)
+bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError, FClingCompileTrace* Trace,
+	bool bExplicit, const FString& ScriptRequest, bool bAdopted)
 {
 	// Do not hold EnvironmentLock during compilation. The active file package
 	// remains independent of this on-demand, native-only environment.
@@ -2250,6 +2251,16 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		return false;
 	}
 	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor"));
+	// Publish before the job id. A Python startup retry gets the same inputs
+	// even if the service directory changes. Only this request owns the file.
+	const FString Inputs = Root / (Id + TEXT(".imports.json"));
+	ON_SCOPE_EXIT { if (!ScriptRequest.IsEmpty()) IFileManager::Get().Delete(*Inputs, false, false, true); };
+	if (!ScriptRequest.IsEmpty() && (!IFileManager::Get().MakeDirectory(*Root, true) ||
+		!FFileHelper::SaveStringToFile(ScriptRequest, *Inputs, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)))
+	{
+		OutError = TEXT("Could not write Script Blueprint module inputs: ") + Inputs;
+		return false;
+	}
 	if (!NativeEditorService.Submit(Python, Driver, Root, Id, UseFastDebugInfo(), OutError)) return false;
 	for (;;)
 	{
@@ -2314,14 +2325,20 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 	ClingNativePcm::RecoverStages(ClingPcm::EQueue::Editor, Id, *Result, NextStage);
 	if (Result->TryGetStringField(TEXT("error"), Diagnostics))
 	{
-		OutError = TEXT("Native Editor PCM preparation failed. ") + Diagnostics;
+		OutError = (ScriptRequest.IsEmpty() ? TEXT("Native Editor PCM preparation failed. ") :
+			TEXT("Script Blueprint dependency preparation failed. ")) + Diagnostics;
 		return false;
 	}
 	if (Result->TryGetStringField(TEXT("summary"), Diagnostics))
 		UE_LOG(LogTemp, Display, TEXT("UECling native Editor PCM %s"), *Diagnostics);
 	FNotebookEnvironment Next;
 	FString Missing;
-	if (!ReadEnvironment(*Result, Next) || !ClingNativePcm::IsUsable(Next, Missing, true))
+	if (!ScriptRequest.IsEmpty() && !Result->HasField(TEXT("script_modules")))
+	{
+		OutError = TEXT("The Editor service did not resolve Script Blueprint dependencies. Update the UECling compiler tools.");
+		return false;
+	}
+	if (!ReadEnvironment(*Result, Next) || !ClingNativePcm::IsUsable(Next, Missing, !bAdopted))
 	{
 		OutError = TEXT("Invalid native Editor PCM environment. ") + Missing;
 		return false;

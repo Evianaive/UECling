@@ -15,6 +15,7 @@ from NativeEditorPCM import HEADERS as SURFACE, EditorSurfaceBuild, editor_heade
 from NativeSearch import NativeSearch
 from ResolveUeModules import check_ufunction_layout
 import SearchSnapshot
+import ScriptModuleImports
 
 
 # Keep this in sync with ClingInterpreterWorker.cpp. A library or an API macro
@@ -48,10 +49,18 @@ def validate_context(context):
 
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
-            report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None):
+            report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None, script=None):
     project = project.resolve(strict=True)
     directory = (cache_root or project.parent / "Saved/UECling/NativeEditor/Win64_Editor").resolve()
     plan, node, index, _ = editor_inputs(project, worker, engine_dir=engine_dir)
+    if script and "adopted" in script:
+        # UE has already checked these file-package bindings. Do not build a
+        # second map or combine it with the independent native generation.
+        search = search or NativeSearch()
+        search.begin()
+        context = ScriptModuleImports.bind(script["adopted"], script, index, search, EDITOR_IMPORTS, report)
+        verify_target(plan)
+        return context
     if method_codegen:
         # The stable-entry compiler cannot unwind through an active version
         # gate. Request its own compatible generation, never retag normal PCMs.
@@ -104,6 +113,9 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         libs = [index.library(name) for name in EDITOR_IMPORTS] + summary[node["id"]]["libraries"]
         context = notebook_context(build, [node], dict(libraries=list(dict.fromkeys(libs))))
         validate_context(context)
+        if script:
+            context = ScriptModuleImports.bind(context, script, index, build.native_search, EDITOR_IMPORTS, report)
+            validate_context(context)
         # Never hand out a result for a target that was rebuilt while its PCMs
         # were being generated. Re-read the inputs, bypassing the per-build memo.
         verify_target(plan)
@@ -126,9 +138,11 @@ def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_header
     messages = []
     worker = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe"
     try:
+        inputs = session.parent / f"{job}.imports.json"
+        script = json.loads(inputs.read_bytes()) if inputs.is_file() else None
         response = prepare(project, worker, engine_dir=engine_dir, fast_debug=fast_debug,
                            lazy_headers=lazy_headers, report=messages.append, search=search, binaries=binaries,
-                           progress=progress)
+                           progress=progress, script=script)
     except Exception as error:
         if search.epoch != epoch:
             search.rollback()

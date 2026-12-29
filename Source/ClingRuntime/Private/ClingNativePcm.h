@@ -5,6 +5,7 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 class FJsonObject;
+struct FClingMethodSource;
 
 namespace ClingNativePcm
 {
@@ -20,6 +21,10 @@ struct FEnvironment
 };
 
 bool UseFastDebugInfo();
+
+/** Describe only the dependencies of this SBP translation unit. An adopted
+ *  environment is copied so resolving extra modules cannot mutate the package. */
+FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted);
 
 // A preview never creates a file, takes the build lock or launches a Worker.
 bool CanBuild(FString& Reason);

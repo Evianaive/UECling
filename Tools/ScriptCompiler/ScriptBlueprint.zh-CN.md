@@ -429,6 +429,28 @@ float ComputeRadius(float BaseRadius) const override
 - 使用显式 `virtual` 声明新虚函数，覆写时写 `override`。支持具名参数、值、指针、常量引用和可变引用。返回 `void` 或可默认构造、可移动的值。引用返回、同名重载、纯虚声明和虚函数模板不在这个调用接口内。C++ 要求覆写的参数类型及成员函数的 `const` 与父类一致。
 - 适用于 Win64 编辑器游戏线程上已绑定的实例。对象初始化、序列化、垃圾回收和异步物理等入口可能早于绑定或运行在其他线程。将这类逻辑保留在原生父类，页面会过滤已知不安全的入口。自定义方法也应只从游戏线程调用。Actor 的 `OnConstruction` 在生成实例后运行，可用于读取 SCS 组件。构造回调可能重复执行，请避免重复创建组件。
 
+### 覆写 NativeWidgetHost
+
+以 `UNativeWidgetHost` 为父类，从 **Base Class** 页选择 `RebuildWidget` 并覆写。先保留生成的 `return Super::RebuildWidget();` 即可编译。要显示 Slate 文本，在类声明前加 `#include "Widgets/Text/STextBlock.h"`，再编辑这个方法。
+
+```cpp
+TSharedRef<SWidget> RebuildWidget() override
+{
+    SetContent(SNew(STextBlock).Text(FText::FromString(TEXT("SBP"))));
+    return Super::RebuildWidget();
+}
+```
+
+这种写法保留了父类的 `SBox`，以后可以继续调用 `SetContent()`。如果直接返回自定义的根控件，避免再对它调用继承的 `SetContent()`，UE 5.8 和 5.9 的这个方法会把缓存的根控件当作 `SBox`。方法更新后，已有 Slate 树要等下一次重建才会执行新的 `RebuildWidget()`。
+
+### 使用基础 PCM 之外的模块
+
+Win64 Development Editor 下，原生父类的 `/Script/模块.类名` 和源码开头的普通 `#include` 都能引入依赖。比如继承 Enhanced Input 的 `UInputModifier`，再使用 `#include "InputAction.h"`。项目模块和项目插件也可以使用公开头文件。无需在 SBP 里配置 Build.cs 或指定导入库。
+
+插件先使用一套兼容的只读 PCM，再从当前 Editor 目标的 UBT 导出和 UHT 清单中补齐本次所需的公开目录、生成头目录、模块宏和导入库。模块图未覆盖的头由 Clang 按文本处理。编译日志中的 `SBP public modules=` 列出额外识别的直接依赖，`PCM × N` 仍表示基础环境中可用的 PCM 数量。
+
+新启用插件或新增原生模块后，先构建项目的 Editor 目标并更新 UECling 的模块导出。目标配置变化可能触发基础 PCM 重建。使用的符号必须能从当前目标链接，缺失的 DLL、导入库和未导出的函数无法通过补头文件解决。两个模块有同名头文件时，优先使用能唯一定位的包含路径。显式选择旧 PCH 配置时沿用该配置的搜索路径。
+
 ### C++ 方法的范围
 
 同一资产内可使用方法模板、`auto`、`TOptional` 和普通 C++ 类型，声明与实现写在类中。当前一个成员名对应一个声明，不支持同名重载。函数体可直接访问本类字段。`const` 和蓝图纯函数按只读方式编译。

@@ -2,7 +2,10 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
+#include "ClingMethodSignature.h"
 #include "ClingSetting.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonSerializer.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -26,6 +29,52 @@ bool UseFastDebugInfo()
 	static const bool bFast = !FParse::Param(FCommandLine::Get(), TEXT("UEClingFullDebug")) &&
 		(FParse::Param(FCommandLine::Get(), TEXT("UEClingFastDebug")) || GetDefault<UClingSetting>()->bFastScriptDebugInfo);
 	return bFast;
+}
+
+FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted)
+{
+	if (!Source) return {};
+	// Avoid crossing the service boundary for simple classes compiled on top
+	// of an already adopted file package. Its mandatory inputs cover these.
+	TArray<FString> Lines;
+	Source->NativeIncludes.ParseIntoArrayLines(Lines);
+	if (!Lines.ContainsByPredicate([](FString Line)
+	{
+		Line.TrimStartAndEndInline();
+		return !Line.IsEmpty() && Line != TEXT("#include \"CoreMinimal.h\"") &&
+			Line != TEXT("#include \"UObject/Object.h\"") && Line != TEXT("#include \"GameFramework/Actor.h\"");
+	})) return {};
+
+	const auto Request = MakeShared<FJsonObject>();
+	Request->SetStringField(TEXT("includes"), Source->NativeIncludes);
+	TArray<TSharedPtr<FJsonValue>> Bases;
+	for (const auto& C : Source->Classes)
+	{
+		if (C.BaseHeader.IsEmpty() || C.NativePath.IsEmpty()) continue;
+		const auto Base = MakeShared<FJsonObject>();
+		Base->SetStringField(TEXT("header"), C.BaseHeader);
+		Base->SetStringField(TEXT("class"), C.NativePath);
+		Bases.Add(MakeShared<FJsonValueObject>(Base));
+	}
+	Request->SetArrayField(TEXT("bases"), MoveTemp(Bases));
+	if (!Adopted.Identity.IsEmpty())
+	{
+		auto Strings = [](const TArray<FString>& Values)
+		{
+			TArray<TSharedPtr<FJsonValue>> Items;
+			for (const auto& V : Values) Items.Add(MakeShared<FJsonValueString>(V));
+			return Items;
+		};
+		const auto File = MakeShared<FJsonObject>();
+		File->SetStringField(TEXT("identity"), Adopted.Identity);
+		File->SetArrayField(TEXT("pcm"), Strings(Adopted.Modules));
+		File->SetArrayField(TEXT("arguments"), Strings(Adopted.Arguments));
+		File->SetArrayField(TEXT("libraries"), Strings(Adopted.Libraries));
+		Request->SetObjectField(TEXT("adopted"), File);
+	}
+	FString Json;
+	FJsonSerializer::Serialize(Request, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json));
+	return Json;
 }
 
 bool CanBuild(FString& Reason)

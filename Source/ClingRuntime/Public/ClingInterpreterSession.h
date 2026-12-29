@@ -38,7 +38,8 @@ class CLINGRUNTIME_API FClingInterpreterSession
 {
 public:
 	static FClingInterpreterSession Create(EClingInterpreterBackend Backend, FName Profile, FString& OutError,
-		bool bRefillOnHit = true, const TCHAR* Consumer = TEXT("Notebook"), class FClingCompileTrace* Trace = nullptr);
+		bool bRefillOnHit = true, const TCHAR* Consumer = TEXT("Notebook"), class FClingCompileTrace* Trace = nullptr,
+		const struct FClingMethodSource* Script = nullptr);
 
 	bool IsValid() const { return State.IsValid(); }
 	FGuid GetId() const;

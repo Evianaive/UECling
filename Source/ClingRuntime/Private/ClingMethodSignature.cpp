@@ -234,7 +234,7 @@ FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver)
 		Code += FString::Printf(TEXT("        ::UEClingDispatch(this, %s, %d, %s, %s);\n"),
 			Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
 	if (M.bCppVirtual && bNativeResult)
-		Code += TEXT("        if (!ClingResult.Slot.Value) return {};\n")
+		Code += TEXT("        if (!ClingResult.Slot.Value) return ::UEClingMissingVirtualResult<ClingReturnType>();\n")
 			TEXT("        return static_cast<ClingReturnType&&>(*static_cast<ClingReturnType*>(ClingResult.Slot.Value));\n");
 	else if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
 	else if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");

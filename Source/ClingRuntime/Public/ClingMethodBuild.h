@@ -15,7 +15,7 @@ public:
 	FClingMethodBuild(const FClingMethodBuild&) = delete;
 	FClingMethodBuild& operator=(const FClingMethodBuild&) = delete;
 
-	void Launch(FString Code);
+	void Launch(struct FClingMethodSource&& Source);
 	bool HasStarted() const { return Work.IsValid(); }
 	bool Poll(bool bCancel);
 	bool WasCancelled() const;

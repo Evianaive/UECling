@@ -15,7 +15,7 @@ bool GetNotebookEnvironment(FNotebookEnvironment& Out, FString* OutPhase = nullp
 
 /** Called for an external session or explicit prebuild, never by a preview. */
 bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError,
-	FClingCompileTrace* Trace = nullptr, bool bExplicit = false);
+	FClingCompileTrace* Trace = nullptr, bool bExplicit = false, const FString& ScriptRequest = {}, bool bAdopted = false);
 #endif
 void StartWatching();
 void StopWatching();

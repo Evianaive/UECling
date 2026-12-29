@@ -344,11 +344,12 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	auto& Code = Output.Code;
 	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
 	const bool bHasVirtuals = Output.Classes.ContainsByPredicate([](const auto& C){ return !C.Virtuals.IsEmpty(); });
-	if (bHasVirtuals) Code += TEXT("#include <atomic>\n");
+	if (bHasVirtuals) Code += TEXT("#include <atomic>\n#include \"Widgets/SNullWidget.h\"\n");
 	for (const auto& C : Output.Classes)
 		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Code += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
 	if (bAssetAccess) Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
-	Code += Headers + Program.Includes + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\n");
+	Output.NativeIncludes = Headers + Program.Includes;
+	Code += Output.NativeIncludes + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\n");
 	for (const auto& C : Output.Classes) Code += TEXT("class ") + C.Type + TEXT(";\n");
 	const FString Local = Own.Left(1) + TEXT("Script");
 	auto Alias = [&](const FString& Name)
@@ -416,6 +417,15 @@ template<class T> struct TClingPeerResult final {
 		Code += TEXT(R"cpp(
 using FClingVirtualDispatch = void (*)(const UObject*, const TCHAR*, const TCHAR*, const TCHAR*, void**, void*);
 static std::atomic<FClingVirtualDispatch> UEClingVirtualHost{nullptr};
+// A virtual can be entered before binding, during teardown or off the game
+// thread. TSharedRef<SWidget>() would try to allocate an abstract SWidget.
+// Compare actual types so aliases and explicit ESPMode spellings work too.
+template<class T> static T UEClingMissingVirtualResult() {
+    if constexpr (std::is_same_v<T, decltype(SNullWidget::NullWidget)>)
+        return SNullWidget::NullWidget;
+    else
+        return {};
+}
 extern "C" __declspec(dllexport) void UEClingBindVirtuals_V1(FClingVirtualDispatch Host) {
     UEClingVirtualHost.store(Host, std::memory_order_release);
 }
@@ -617,7 +627,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	else
 	{
 		Trace->Step(TEXT("Prepare interpreter and Worker"));
-		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"), Trace);
+		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"), Trace, &Source);
 		if (!Session.IsValid()) return false;
 		auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
 		if (!Compiled.bSuccess)

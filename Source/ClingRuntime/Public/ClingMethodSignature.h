@@ -108,6 +108,9 @@ struct CLINGRUNTIME_API FClingCppClass
 struct FClingMethodSource
 {
 	FString Code;
+	// The literal include prefix of the class, its bases and imported peers.
+	// Only this part of the translation unit participates in module discovery.
+	FString NativeIncludes;
 	TArray<FClingCppClass> Classes;
 	TArray<FString> Types, NativeTypes;
 	TMap<FString, int32> BodyOffsets;
