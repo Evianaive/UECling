@@ -655,8 +655,11 @@ def _run(build, dotnet, ubt, project, plan, stamp, data, expected, native):
     with _locked_inputs(expected), log.open("w", encoding="utf8") as stream:
         build.report(f"UHT guarded UBT inputs={len(expected)}")
         try:
+            # In 5.8 UBT and UnrealHeaderToolMode both open -Log=, so the
+            # second writer tries to rotate a file already in use. Capture
+            # both streams in this job's generator.log on all versions.
             result = subprocess.run([dotnet, ubt, "-Mode=UnrealHeaderTool", project, plan,
-                "-NoGoWide", "-Log="+str(plan.with_name("uht.log"))], cwd=plan.parent,
+                "-NoGoWide", "-NoLog"], cwd=plan.parent,
                 env=environment(dotnet), stdout=stream, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=180)
         except subprocess.TimeoutExpired as error:

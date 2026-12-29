@@ -15,6 +15,24 @@ from BuildTypedScripts import collect_diagnostics
 
 
 class UhtTests(unittest.TestCase):
+    def test_guarded_ubt_uses_one_log_even_without_a_resident_host(self):
+        plan = self.root / "script.uhtmanifest"
+        build = SimpleNamespace(report=Mock())
+        def run(args, **options):
+            self.assertIn("-Mode=UnrealHeaderTool", args)
+            self.assertIn("-NoLog", args)
+            self.assertFalse(any(str(arg).startswith("-Log=") for arg in args))
+            self.assertEqual(options["stderr"], NativeUht.subprocess.STDOUT)
+            options["stdout"].write("UHT test diagnostic")
+            return SimpleNamespace(returncode=6)
+        with patch.object(NativeUht, "_locked_inputs"), \
+             patch("NativeUhtHost.environment", return_value={}), \
+             patch.object(NativeUht.subprocess, "run", side_effect=run):
+            status, log = NativeUht._run(build, "dotnet", "ubt", "project", plan, self.stamp, {}, {}, {})
+        self.assertEqual(status, 6)
+        self.assertEqual(log, self.root / "generator.log")
+        self.assertIn("UHT test diagnostic", log.read_text(encoding="utf8"))
+
     def test_only_project_settings_race_restarts_registration_once(self):
         build = SimpleNamespace(report=Mock())
         error = NativeUht._ProjectEngineChanged("changed")
