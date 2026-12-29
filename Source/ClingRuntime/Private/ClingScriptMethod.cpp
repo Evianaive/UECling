@@ -344,7 +344,7 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	auto& Code = Output.Code;
 	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
 	const bool bHasVirtuals = Output.Classes.ContainsByPredicate([](const auto& C){ return !C.Virtuals.IsEmpty(); });
-	if (bHasVirtuals) Code += TEXT("#include <atomic>\n#include \"Widgets/SNullWidget.h\"\n");
+	if (bHasVirtuals) Code += TEXT("#include <atomic>\n");
 	for (const auto& C : Output.Classes)
 		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Code += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
 	if (bAssetAccess) Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
@@ -417,15 +417,6 @@ template<class T> struct TClingPeerResult final {
 		Code += TEXT(R"cpp(
 using FClingVirtualDispatch = void (*)(const UObject*, const TCHAR*, const TCHAR*, const TCHAR*, void**, void*);
 static std::atomic<FClingVirtualDispatch> UEClingVirtualHost{nullptr};
-// A virtual can be entered before binding, during teardown or off the game
-// thread. TSharedRef<SWidget>() would try to allocate an abstract SWidget.
-// Compare actual types so aliases and explicit ESPMode spellings work too.
-template<class T> static T UEClingMissingVirtualResult() {
-    if constexpr (std::is_same_v<T, decltype(SNullWidget::NullWidget)>)
-        return SNullWidget::NullWidget;
-    else
-        return {};
-}
 extern "C" __declspec(dllexport) void UEClingBindVirtuals_V1(FClingVirtualDispatch Host) {
     UEClingVirtualHost.store(Host, std::memory_order_release);
 }

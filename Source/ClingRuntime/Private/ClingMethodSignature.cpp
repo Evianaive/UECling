@@ -234,8 +234,26 @@ FString FClingMethodSignature::ForwardingBody(int32 Slot, const TCHAR* Receiver)
 		Code += FString::Printf(TEXT("        ::UEClingDispatch(this, %s, %d, %s, %s);\n"),
 			Receiver, Slot, Args.IsEmpty() ? TEXT("nullptr") : TEXT("ClingArguments"), Out);
 	if (M.bCppVirtual && bNativeResult)
-		Code += TEXT("        if (!ClingResult.Slot.Value) return ::UEClingMissingVirtualResult<ClingReturnType>();\n")
-			TEXT("        return static_cast<ClingReturnType&&>(*static_cast<ClingReturnType*>(ClingResult.Slot.Value));\n");
+	{
+		// A native caller may arrive before the binding is live. A qualified
+		// base call bypasses this vtable slot and honours the parent's return
+		// contract, even when the result has no default constructor.
+		if (M.bCppOverride)
+		{
+			TArray<FString> Arguments;
+			for (const auto& Param : M.Parameters)
+				Arguments.Add(Param.Mode == EClingParameterMode::Value ?
+					TEXT("MoveTempIfPossible(") + Param.Name + TEXT(")") : Param.Name);
+			Code += TEXT("        if (!ClingResult.Slot.Value) return Super::") + M.Name +
+				TEXT("(") + FString::Join(Arguments, TEXT(", ")) + TEXT(");\n");
+		}
+		else
+		{
+			// A new script-only slot has no inherited implementation.
+			Code += TEXT("        if (!ClingResult.Slot.Value) return {};\n");
+		}
+		Code += TEXT("        return static_cast<ClingReturnType&&>(*static_cast<ClingReturnType*>(ClingResult.Slot.Value));\n");
+	}
 	else if (bNativeResult) Code += TEXT("        return ClingResult.Take();\n");
 	else if (M.HasReturn()) Code += TEXT("        return ClingResult;\n");
 	Code += TEXT("    }\n");

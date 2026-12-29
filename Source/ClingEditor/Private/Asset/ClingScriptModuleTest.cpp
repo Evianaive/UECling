@@ -73,7 +73,9 @@ bool FClingNativeWidgetHostTest::RunTest(const FString&)
 	FString Probe = Draft;
 	int32 End = INDEX_NONE;
 	if (!Probe.FindLastChar('}', End)) return false;
-	Probe.InsertAt(End, TEXT("\n    UFUNCTION(BlueprintCallable)\n    int32 CheckWidget() { return TakeWidget()->GetType() == FName(TEXT(\"SBox\")) ? 42 : 0; }\n"));
+	Probe.InsertAt(End, TEXT(
+		"\n    UFUNCTION(BlueprintCallable)\n    int32 CheckWidget() { return TakeWidget()->GetType() == FName(TEXT(\"SBox\")) ? 42 : 0; }\n"
+		"    UFUNCTION(BlueprintCallable)\n    int32 Evaluate(int32 Value) { return RebuildWidget()->GetType() == FName(TEXT(\"SBox\")) ? Value : 0; }\n"));
 	if (!Publish(*this, *BP, Probe)) return false;
 	TStrongObjectPtr<UObject> Instance(NewObject<UObject>(GetTransientPackage(), BP->GeneratedClass));
 	auto* Function = Instance->FindFunction(TEXT("CheckWidget"));
@@ -84,13 +86,27 @@ bool FClingNativeWidgetHostTest::RunTest(const FString&)
 	if (!TestEqual(TEXT("UMG returns parent Slate widget"), Value, 42)) return false;
 	FString Edited = TEXT("#include \"Widgets/Text/STextBlock.h\"\n") + Probe;
 	Edited.ReplaceInline(TEXT("return Super::RebuildWidget();"), TEXT("return SNew(STextBlock).Text(FText::FromString(TEXT(\"SBP\")));"));
-	Edited.ReplaceInline(TEXT("SBox"), TEXT("STextBlock"));
+	Edited.ReplaceInline(TEXT("TakeWidget()->GetType() == FName(TEXT(\"SBox\"))"),
+		TEXT("TakeWidget()->GetType() == FName(TEXT(\"STextBlock\"))"));
 	if (!Publish(*this, *BP, Edited)) return false;
 	if (!TestTrue(TEXT("A method-only edit keeps the live host"), Instance->GetClass() == BP->GeneratedClass)) return false;
 	Value = 0;
 	Instance->ProcessEvent(Instance->FindFunctionChecked(TEXT("CheckWidget")), &Value);
 	AddInfo(FString::Printf(TEXT("NativeWidgetHost custom Slate = %d"), Value));
 	if (!TestEqual(TEXT("Edited implementation provides the actual Slate widget"), Value, 42)) return false;
+
+	// Force the real stale-generation guard on this transient class. Its body
+	// deliberately never calls Super. The inherited implementation returns an
+	// SBox, so this also distinguishes it from a fabricated empty widget.
+	{
+		auto* Class = Instance->GetClass();
+		TGuardValue<EClassFlags> Retired(Class->ClassFlags, Class->ClassFlags | CLASS_NewerVersionExists);
+		Value = 0;
+		// ProcessEvent rejects retired classes before entering the vtable.
+		if (!TestTrue(TEXT("Native entry on retired instance"), BP->InvokeMethod(Instance.Get(), 41, Value))) return false;
+		AddInfo(FString::Printf(TEXT("NativeWidgetHost retired generation uses parent = %d"), Value));
+		if (!TestEqual(TEXT("Missing binding preserves the parent contract"), Value, 41)) return false;
+	}
 
 	// NativeWidgetHost::SetContent expects the cached root to be the parent's
 	// SBox. Exercise the documented, replaceable-content variant separately.
