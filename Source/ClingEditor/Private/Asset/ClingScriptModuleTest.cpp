@@ -7,6 +7,7 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDocument.h"
 #include "ClingMethodBuild.h"
+#include "ClingPcmPreparation.h"
 #include "ClingScriptBlueprint.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
@@ -146,7 +147,34 @@ bool FClingScriptEnginePluginTest::RunTest(const FString&)
 	int32 Value = 0;
 	Instance->ProcessEvent(Instance->FindFunctionChecked(TEXT("CheckPlugin")), &Value);
 	AddInfo(FString::Printf(TEXT("EnhancedInput method and parent = %d"), Value));
-	return TestEqual(TEXT("EnhancedInput module available"), Value, 61);
+	if (!TestEqual(TEXT("EnhancedInput module available"), Value, 61)) return false;
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingCheckAutoPCM"))) return true;
+	// This is the only wait. Normal editing keeps using text while the PCM is prepared.
+	AddCommand(new FFunctionLatentCommand([this, BP, Instance, Probe, Start = FPlatformTime::Seconds()]()
+	{
+		const auto Status = ClingPcm::GetActivity(ClingPcm::EQueue::Imports);
+		if (Status.IsActive() && FPlatformTime::Seconds() - Start < 80.) return false;
+		if (!TestTrue(TEXT("Optional PCM producer completed or was already warm"),
+			Status.Phase == ClingPcm::EPhase::Idle || Status.Phase == ClingPcm::EPhase::Ready)) return true;
+		const bool bNoImports = FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptPCM"));
+		const int32 Last = FParse::Param(FCommandLine::Get(), TEXT("ClingRepeatAutoPCM")) ? 65 : 62;
+		for (int32 Expected = 62; Expected <= Last; ++Expected)
+		{
+			const FString Edit = Probe.Replace(TEXT("? 61 :"), *FString::Printf(TEXT("? %d :"), Expected));
+			const double Begin = FPlatformTime::Seconds();
+			if (!ClingModuleTest::Publish(*this, *BP, Edit)) return true;
+			TestEqual(TEXT("Expected PCM policy on body edit"),
+				BP->GetCompilerDetail().Contains(TEXT("SBP PCM hit (EnhancedInput)")), !bNoImports);
+			if (!TestEqual(TEXT("Body edit keeps the original class"), Instance->GetClass(), BP->GeneratedClass.Get())) return true;
+			int32 Edited = 0;
+			Instance->ProcessEvent(Instance->FindFunctionChecked(TEXT("CheckPlugin")), &Edited);
+			AddInfo(FString::Printf(TEXT("EnhancedInput edited on original instance = %d imports=%d elapsed_ms=%.2f"),
+				Edited, !bNoImports, (FPlatformTime::Seconds() - Begin) * 1000.));
+			TestEqual(TEXT("Edited implementation executed"), Edited, Expected);
+		}
+		return true;
+	}));
+	return true;
 }
 
 // Optional PlainGame lab target. Keep the editor module independent of user modules.
@@ -221,6 +249,55 @@ bool FClingScriptProjectModulesTest::RunTest(const FString&)
 		Instance->ProcessEvent(Function, &Value);
 		AddInfo(FString::Printf(TEXT("Project probe BP_AsyncPanel = %d"), Value));
 		TestEqual(TEXT("Asynchronous include-only plugin"), Value, 23);
+		return true;
+	}));
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingCheckAutoPCM")))
+	{
+		AddCommand(new FFunctionLatentCommand([this, Start = FPlatformTime::Seconds()]()
+		{
+			const auto Status = ClingPcm::GetActivity(ClingPcm::EQueue::Imports);
+			if (Status.IsActive() && FPlatformTime::Seconds() - Start < 100.) return false;
+			TestTrue(*FString::Printf(TEXT("Project PCM generation completed or already warm (%s)"), *Status.Error),
+				Status.Phase == ClingPcm::EPhase::Idle || Status.Phase == ClingPcm::EPhase::Ready);
+			return true;
+		}));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptTextRecoveryTest, "UECling.ScriptBlueprint.TextualRecovery",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingScriptTextRecoveryTest::RunTest(const FString&)
+{
+	using namespace ClingModuleTest;
+	// The isolated project installs tests/fixtures/SbpTextOnly.h under
+	// ClingWidgetLab/Public/Lab. Never write into a real user's modules.
+	if (!Enabled() || !FParse::Param(FCommandLine::Get(), TEXT("ClingTextRecoveryFixture"))) return true;
+	TStrongObjectPtr<UClingScriptBlueprint> BP(Create(UObject::StaticClass(), TEXT("BP_TextRecovery")));
+	if (!BP) return false;
+	FString Probe = TEXT("#include \"Lab/SbpTextOnly.h\"\n") + FClingScriptDocument::Read(*BP);
+	int32 End = INDEX_NONE;
+	if (!Probe.FindLastChar('}', End)) return false;
+	Probe.InsertAt(End, TEXT("\n    UFUNCTION(BlueprintCallable)\n    int32 CheckRecovery() { return 71; }\n"));
+	if (!Publish(*this, *BP, Probe)) return false;
+	TStrongObjectPtr<UObject> Instance(NewObject<UObject>(GetTransientPackage(), BP->GeneratedClass));
+	AddCommand(new FFunctionLatentCommand([this, BP, Instance, Probe, Start = FPlatformTime::Seconds()]()
+	{
+		if (ClingPcm::GetActivity(ClingPcm::EQueue::Imports).IsActive() && FPlatformTime::Seconds() - Start < 80.) return false;
+		for (const int32 Expected : {72, 73})
+		{
+			const FString Edit = Probe.Replace(TEXT("return 71;"),
+				*FString::Printf(TEXT("return FClingTextOnly::Value() + %d;"), Expected - 72));
+			if (!ClingModuleTest::Publish(*this, *BP, Edit)) return true;
+			const FString Detail = BP->GetCompilerDetail();
+			TestTrue(TEXT("Retry then bypass this generation"), Detail.Contains(
+				Expected == 72 ? TEXT("Retried optional module headers as text") : TEXT("SBP PCM rejected")));
+			int32 Value = 0;
+			Instance->ProcessEvent(Instance->FindFunctionChecked(TEXT("CheckRecovery")), &Value);
+			TestEqual(TEXT("Text-only symbol works on original instance"), Value, Expected);
+			AddInfo(FString::Printf(TEXT("Text recovery = %d. %s"), Value, *Detail));
+		}
 		return true;
 	}));
 	return true;

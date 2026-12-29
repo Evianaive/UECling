@@ -2331,6 +2331,7 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 	}
 	if (Result->TryGetStringField(TEXT("summary"), Diagnostics))
 		UE_LOG(LogTemp, Display, TEXT("UECling native Editor PCM %s"), *Diagnostics);
+	ClingNativePcm::TrackImports(NativeEditorService.GetDirectory(), *Result);
 	FNotebookEnvironment Next;
 	FString Missing;
 	if (!ScriptRequest.IsEmpty() && !Result->HasField(TEXT("script_modules")))
@@ -2343,6 +2344,8 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		OutError = TEXT("Invalid native Editor PCM environment. ") + Missing;
 		return false;
 	}
+	Result->TryGetStringField(TEXT("script_pcm"), Next.ImportStatus);
+	Result->TryGetStringField(TEXT("script_pcm_modules"), Next.ImportModules);
 	Out = MoveTemp(Next);
 	bReady = true;
 	return true;

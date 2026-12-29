@@ -2,6 +2,7 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
+#include "ClingFileScriptWorkspace.h"
 #include "ClingMethodSignature.h"
 #include "ClingSetting.h"
 #include "Dom/JsonObject.h"
@@ -10,11 +11,15 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
 
 namespace ClingNativePcm
 {
 namespace
 {
+FCriticalSection ImportLock;
+TArray<FString> RejectedImports;
+
 FString PluginPath(const TCHAR* Relative)
 {
 	const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
@@ -31,7 +36,14 @@ bool UseFastDebugInfo()
 	return bFast;
 }
 
-FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted)
+void PreferTextFor(const FString& Identity)
+{
+	FScopeLock Lock(&ImportLock);
+	RejectedImports.AddUnique(Identity);
+	if (RejectedImports.Num() > 32) RejectedImports.RemoveAt(0);
+}
+
+FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted, bool bTextImports)
 {
 	if (!Source) return {};
 	// Avoid crossing the service boundary for simple classes compiled on top
@@ -41,11 +53,23 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 	if (!Lines.ContainsByPredicate([](FString Line)
 	{
 		Line.TrimStartAndEndInline();
-		return !Line.IsEmpty() && Line != TEXT("#include \"CoreMinimal.h\"") &&
+		return !Line.IsEmpty() && Line != TEXT("#include <atomic>") && Line != TEXT("#include \"CoreMinimal.h\"") &&
 			Line != TEXT("#include \"UObject/Object.h\"") && Line != TEXT("#include \"GameFramework/Actor.h\"");
 	})) return {};
 
 	const auto Request = MakeShared<FJsonObject>();
+	Request->SetBoolField(TEXT("warm"), !bTextImports && !FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptPCM")));
+	{
+		FScopeLock Lock(&ImportLock);
+		if (!RejectedImports.IsEmpty())
+		{
+			TArray<TSharedPtr<FJsonValue>> Rejected;
+			for (const auto& Id : RejectedImports) Rejected.Add(MakeShared<FJsonValueString>(Id));
+			Request->SetArrayField(TEXT("rejected"), MoveTemp(Rejected));
+		}
+	}
+	Request->SetStringField(TEXT("script_directory"), FPaths::ConvertRelativePathToFull(
+		FPaths::ProjectDir() / ClingFileScripts::SourceDirectory()));
 	Request->SetStringField(TEXT("includes"), Source->NativeIncludes);
 	TArray<TSharedPtr<FJsonValue>> Bases;
 	for (const auto& C : Source->Classes)
@@ -57,14 +81,14 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 		Bases.Add(MakeShared<FJsonValueObject>(Base));
 	}
 	Request->SetArrayField(TEXT("bases"), MoveTemp(Bases));
+	auto Strings = [](const TArray<FString>& Values)
+	{
+		TArray<TSharedPtr<FJsonValue>> Items;
+		for (const auto& V : Values) Items.Add(MakeShared<FJsonValueString>(V));
+		return Items;
+	};
 	if (!Adopted.Identity.IsEmpty())
 	{
-		auto Strings = [](const TArray<FString>& Values)
-		{
-			TArray<TSharedPtr<FJsonValue>> Items;
-			for (const auto& V : Values) Items.Add(MakeShared<FJsonValueString>(V));
-			return Items;
-		};
 		const auto File = MakeShared<FJsonObject>();
 		File->SetStringField(TEXT("identity"), Adopted.Identity);
 		File->SetArrayField(TEXT("pcm"), Strings(Adopted.Modules));
@@ -72,9 +96,31 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 		File->SetArrayField(TEXT("libraries"), Strings(Adopted.Libraries));
 		Request->SetObjectField(TEXT("adopted"), File);
 	}
+	else if (!Adopted.ScriptHeaderArguments.IsEmpty())
+	{
+		// PreferNativePCM can still expose a live package's generated headers.
+		Request->SetArrayField(TEXT("generated_arguments"), Strings(Adopted.ScriptHeaderArguments));
+	}
 	FString Json;
 	FJsonSerializer::Serialize(Request, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json));
 	return Json;
+}
+
+bool ExtendsFile(const FEnvironment& File, const FEnvironment& Candidate)
+{
+	// Preserve the adopted generation, in order. The only extra bindings
+	// allowed here belong to the service's immutable SBP import map.
+	if (Candidate.Modules.Num() < File.Modules.Num()) return false;
+	for (int32 I = 0; I < Candidate.Modules.Num(); ++I)
+	{
+		if (I < File.Modules.Num())
+		{
+			if (Candidate.Modules[I] != File.Modules[I]) return false;
+		}
+		else if (!FPaths::GetBaseFilename(Candidate.Modules[I]).StartsWith(TEXT("UESBP"), ESearchCase::CaseSensitive))
+			return false;
+	}
+	return true;
 }
 
 bool CanBuild(FString& Reason)

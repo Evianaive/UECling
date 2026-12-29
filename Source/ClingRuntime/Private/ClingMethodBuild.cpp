@@ -38,19 +38,9 @@ void FClingMethodBuild::Launch(FClingMethodSource&& Source)
 	Trace.Step(TEXT("Queue Worker"));
 	Work->Result = Async(EAsyncExecution::ThreadPool, [Job = Work.Get(), Log = &Trace]() -> FString
 	{
-		if (Job->Call.IsCancelled()) return {};
-		Log->Step(TEXT("Prepare interpreter and Worker"));
 		FString Error;
-		Job->Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker,
-			TEXT("Default"), Error, false, TEXT("Script Blueprint"), Log, &Job->Source);
-		if (!Job->Session.IsValid() || Job->Call.IsCancelled()) return Error;
-		auto Result = Job->Session.ProcessTraced(Job->Source.Code, *Log, &Job->Call);
-		if (Result.bSuccess)
-		{
-			Job->Diagnostics = MoveTemp(Result.Diagnostics);
-			return {};
-		}
-		return Result.Diagnostics.IsEmpty() ? FString(TEXT("C++ compilation failed.")) : MoveTemp(Result.Diagnostics);
+		Job->Session.CompileMethod(Job->Source, *Log, Error, Job->Diagnostics, &Job->Call);
+		return Error;
 	});
 }
 

@@ -27,6 +27,28 @@ class NativeSearch:
             self._uht = UhtHeaders()
         return self._uht
 
+    def fork_inventories(self, cache):
+        """Start an independent reader at this request's journal checkpoint.
+
+        Published directory records (guards, digests, regular file sets) are
+        read-only. Do not share mutable cursors, owner searches or per-request
+        shortcuts. The new reader must call begin() before using any record.
+        """
+        child = NativeSearch()
+        child.cursors = self.cursors.copy()
+        child.paths = {k: v for k, v in self.paths.items() if k[1] == cache}
+        child.records = {(root, cache): self.records[root, cache] for root in child.paths.values()}
+        return child
+
+    def retain_owners(self, index, limit=32):
+        # Alternating SBPs request different headers. Carry only recent
+        # ownership proofs that survived this request's journal interval.
+        for key in reversed(self.old):
+            if key[0] is index and key not in self.records and self.get(key) is not None:
+                limit -= 1
+                if not limit:
+                    break
+
     def begin(self):
         self.epoch += 1
         # Retain only entries checked in the last successful build. A copy

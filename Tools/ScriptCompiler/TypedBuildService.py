@@ -791,6 +791,9 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
         with ExitStack() as stack:
             if native_editor:
                 from NativeEditorEnvironment import run_editor_job
+                from ScriptPcm import Pool
+                promotions = Pool(project, session)
+                stack.callback(promotions.close)
             else:
                 parent = stack.enter_context(file_parents())
                 linker = stack.enter_context(FileLinker())
@@ -818,7 +821,7 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                         raise ValueError("Reused Editor PCM request")
                     run_editor_job(project, session, job, engine_dir=engine_dir, fast_debug=fast,
                                    lazy_headers=lazy_headers, search=native_search, binaries=binaries,
-                                   progress=JobProgress(session, job + "."))
+                                   progress=JobProgress(session, job + "."), promotions=promotions)
                     continue
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")

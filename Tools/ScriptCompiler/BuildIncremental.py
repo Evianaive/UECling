@@ -919,21 +919,24 @@ class Build:
         for pcm in modules:
             if str(pcm) in inputs:
                 continue
-            response = pcm.with_suffix(".info.rsp")
-            log = pcm.with_suffix(".info.log")
-            write_response(response, ["clang", "--no-default-config", "-module-file-info", pcm.as_posix()])
-            self.run_worker("--compile-only", response, log)
-            paths = {Path(name.removesuffix(" [System]")) for name in
-                     re.findall(r"^  Input file: (.+)$", log.read_text(encoding="utf-8"), re.M)}
-            if not paths or any(not path.is_absolute() for path in paths):
-                raise ValueError(f"Cannot verify inputs for {pcm}")
-            inputs.update(self.snapshot(paths | {pcm}))
+            inputs.update(self.snapshot(self.module_inputs(pcm) | {pcm}))
             changed = True
         if changed:
             record = {"generation": generation.name, "inputs": inputs}
             if not key.get("untracked_search"):
                 covered_queries(record, token, identity["search"], (), self.lookup_prefixes())
             write_json(index, record)
+
+    def module_inputs(self, pcm):
+        response = pcm.with_suffix(".info.rsp")
+        log = pcm.with_suffix(".info.log")
+        write_response(response, ["clang", "--no-default-config", "-module-file-info", pcm.as_posix()])
+        self.run_worker("--compile-only", response, log)
+        paths = {Path(name.removesuffix(" [System]")) for name in
+                 re.findall(r"^  Input file: (.+)$", log.read_text(encoding="utf-8"), re.M)}
+        if not paths or any(not path.is_absolute() for path in paths):
+            raise ValueError(f"Cannot verify inputs for {pcm}")
+        return paths
 
     def compile(self, node, parent, suffix, action_kind=None, *, overlap=None, before_miss=None):
         source = self.path(node["source"])

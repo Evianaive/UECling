@@ -16,6 +16,8 @@ struct FEnvironment
 	TArray<FString> Arguments;
 	TArray<FString> Libraries;
 	TArray<FString> Modules;
+	// Optional, diagnostic only. The list of validated pins is authoritative.
+	FString ImportStatus, ImportModules;
 	// Only the currently adopted script package can supply these declarations.
 	TArray<FString> ScriptHeaderArguments;
 };
@@ -24,7 +26,8 @@ bool UseFastDebugInfo();
 
 /** Describe only the dependencies of this SBP translation unit. An adopted
  *  environment is copied so resolving extra modules cannot mutate the package. */
-FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted);
+FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted, bool bTextImports = false);
+void PreferTextFor(const FString& Identity);
 
 // A preview never creates a file, takes the build lock or launches a Worker.
 bool CanBuild(FString& Reason);
@@ -32,6 +35,8 @@ bool HasCachedSurface(const FString& Cache, bool bFast);
 
 // Per-queue progress is written only by its owning request.
 void BeginPreparation(const FString& Id, bool bExplicit);
+void TrackImports(const FString& Directory, const FJsonObject& Result);
+bool ExtendsFile(const FEnvironment& File, const FEnvironment& Candidate);
 void ObserveStage(ClingPcm::EQueue Queue, const FString& Id, const FJsonObject& Stage);
 void RecoverStages(ClingPcm::EQueue Queue, const FString& Id, const FJsonObject& Result, int32 Read);
 void FinishPreparation(ClingPcm::EQueue Queue, const FString& Id, ClingPcm::EPhase Result,

@@ -26,6 +26,7 @@
 #endif
 
 #if WITH_EDITOR
+#include "ClingMethodSignature.h"
 namespace ClingNotebookSymbols
 {
 bool ExtractFunctionSignatures(CppImpl::CppInterpWrapper& Interp, const FString& Code, TArray<FClingFunctionSignature>& Signatures);
@@ -111,6 +112,8 @@ struct FClingInterpreterSession::FState
 {
 	FString CompilerLabel;
 	FString CompilerDetail;
+	FString OptionalPcm;
+	bool bFailedBeforeLoad = false;
 	virtual ~FState() = default;
 	FString ConsumerName;
 	virtual FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call, FClingCompileTrace& Trace) = 0;
@@ -411,6 +414,7 @@ private:
 		if (!Reply.bSuccess)
 		{
 			bool bReplay = false;
+			bFailedBeforeLoad = true;
 			bArtifactFailed = Reply.Fields && Reply.Fields->TryGetBoolField(TEXT("replay_required"), bReplay) && bReplay;
 			return {false, {}, Reply.Error};
 		}
@@ -459,6 +463,7 @@ private:
 		const double LinkRoundTripMs = bMeasurePhases ? (FPlatformTime::Seconds() - LinkStart) * 1000.0 : 0.0;
 		if (!Link.bSuccess)
 		{
+			bFailedBeforeLoad = !ObjectLinker;
 			bArtifactFailed = true;
 			return {false, {}, Reply.Error + Link.Error};
 		}
@@ -642,6 +647,13 @@ FString FClingInterpreterSession::PreviewMethodCompiler()
 FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBackend Backend, FName Profile,
 	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace, const FClingMethodSource* Script)
 {
+	return CreateImpl(Backend, Profile, OutError, bRefillOnHit, Consumer, Trace, Script, false);
+}
+
+FClingInterpreterSession FClingInterpreterSession::CreateImpl(EClingInterpreterBackend Backend, FName Profile,
+	FString& OutError, bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace, const FClingMethodSource* Script,
+	bool bTextImports)
+{
 	return RunInterpreterCallOnBackground([&]()
 	{
 		FClingInterpreterSession Session;
@@ -671,7 +683,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 			FString Reason, Action;
 			bool bNative;
 			FString Label = SelectExternalInputs(Profile, Environment, Reason, bNative);
-			const FString Imports = ClingNativePcm::ScriptRequest(Script, Environment);
+			const FString Imports = ClingNativePcm::ScriptRequest(Script, Environment, bTextImports);
 			const bool bExtendFile = !bNative && !Environment.Identity.IsEmpty() && !Imports.IsEmpty();
 			if (bNative || bExtendFile)
 			{
@@ -685,7 +697,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 				if (bExtendFile)
 				{
 					if (Latest.Identity != Environment.Identity || Latest.ScriptHeaderArguments != Environment.ScriptHeaderArguments ||
-						Native.Modules != Environment.Modules)
+						!ClingNativePcm::ExtendsFile(Environment, Native))
 					{
 						OutError = TEXT("File script environment changed while resolving Script Blueprint modules. Compile again.");
 						return Session;
@@ -700,12 +712,25 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 				}
 				else
 				{
+					const bool bActive = Phase == TEXT("active");
+					if (Native.ImportStatus == TEXT("hit") && (bActive ?
+						Latest.ScriptHeaderArguments != Environment.ScriptHeaderArguments : !Environment.ScriptHeaderArguments.IsEmpty()))
+					{
+						// A file build published a different include overlay while the
+						// optional PCM was being checked. Never attach it to a stale map.
+						const FString Text = ClingNativePcm::ScriptRequest(Script, Environment, true);
+						if (!ClingFileScripts::PrepareNativeEditorEnvironment(Native, OutError, Trace, false, Text, false)) return Session;
+					}
 					Environment = MoveTemp(Native);
-					if (Phase == TEXT("active")) Environment.Arguments.Append(Latest.ScriptHeaderArguments);
+					if (bActive && Environment.ImportStatus != TEXT("hit")) Environment.Arguments.Append(Latest.ScriptHeaderArguments);
 					Reason = TEXT("Using independently prepared native Editor PCM files.");
 					if (!Selection.IsEmpty()) Reason += TEXT(" ") + Selection;
 				}
 				Label = FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num());
+				if (!Environment.ImportStatus.IsEmpty())
+					Reason += FString::Printf(TEXT(" SBP PCM %s (%s)."), *Environment.ImportStatus, *Environment.ImportModules);
+				else if (bTextImports)
+					Reason += TEXT(" Retried optional module headers as text.");
 			}
 			const bool bUseModules = !Environment.Identity.IsEmpty();
 			if (!bUseModules)
@@ -747,6 +772,7 @@ FClingInterpreterSession FClingInterpreterSession::Create(EClingInterpreterBacke
 				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer))
 				{
 					Worker->CompilerLabel = Label;
+					if (Environment.ImportStatus == TEXT("hit")) Worker->OptionalPcm = Environment.Identity;
 					Worker->CompilerDetail = Action.IsEmpty() ? Reason : Reason + TEXT("\n") + Action;
 					UE_LOG(LogTemp, Display, TEXT("UECling compiler [%s] ready: %s. %s %s"), Consumer, *Label, *Reason, *Action);
 					Session.State = Worker;
@@ -793,6 +819,45 @@ FClingInterpreterExecutionResult FClingInterpreterSession::Process(const FString
 	Trace.Finish(Result.bSuccess ? TEXT("complete") : TEXT("failed"));
 	return Result;
 }
+
+#if WITH_EDITOR
+bool FClingInterpreterSession::CompileMethod(const FClingMethodSource& Source, FClingCompileTrace& Trace,
+	FString& Error, FString& Messages, FClingConsoleCall* Call)
+{
+	// Header probes cannot exercise every template use in the real TU.
+	// Only retry before loading any code into UE, never after an initializer
+	// or an in-process linker might have produced side effects.
+	FString Rejected;
+	for (;;)
+	{
+		if (Call && Call->IsCancelled()) return false;
+		const bool bText = !Rejected.IsEmpty();
+		Trace.Step(bText ? TEXT("Retry optional headers as text") : TEXT("Prepare interpreter and Worker"));
+		*this = CreateImpl(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false,
+			TEXT("Script Blueprint"), &Trace, &Source, bText);
+		if (!IsValid() || (Call && Call->IsCancelled())) return false;
+		auto Result = ProcessTraced(Source.Code, Trace, Call);
+		if (Result.bSuccess)
+		{
+#if PLATFORM_WINDOWS
+			// An ordinary script error fails both ways and must not disable a
+			// good PCM. Only exclude this exact generation after text succeeds.
+			if (bText) ClingNativePcm::PreferTextFor(Rejected);
+#endif
+			Messages = MoveTemp(Result.Diagnostics);
+			return true;
+		}
+		if (bText || State->OptionalPcm.IsEmpty() || !State->bFailedBeforeLoad)
+		{
+			Error = Result.Diagnostics.IsEmpty() ? FString(TEXT("C++ compilation failed.")) : MoveTemp(Result.Diagnostics);
+			return false;
+		}
+		UE_LOG(LogTemp, Display, TEXT("UECling retrying SBP with textual imports. %s"), *Result.Diagnostics.Left(480));
+		Rejected = State->OptionalPcm;
+		State.Reset();
+	}
+}
+#endif
 
 FClingInterpreterExecutionResult FClingInterpreterSession::ProcessTraced(const FString& Code, FClingCompileTrace& Trace,
 	FClingConsoleCall* Call) const

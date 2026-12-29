@@ -344,11 +344,12 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	auto& Code = Output.Code;
 	Code = TEXT("#include \"CoreMinimal.h\"\n#include \"UObject/Object.h\"\n");
 	const bool bHasVirtuals = Output.Classes.ContainsByPredicate([](const auto& C){ return !C.Virtuals.IsEmpty(); });
-	if (bHasVirtuals) Code += TEXT("#include <atomic>\n");
+	FString Preamble;
+	if (bHasVirtuals) Preamble += TEXT("#include <atomic>\n");
 	for (const auto& C : Output.Classes)
-		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Code += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
-	if (bAssetAccess) Code += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
-	Output.NativeIncludes = Headers + Program.Includes;
+		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Preamble += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
+	if (bAssetAccess) Preamble += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
+	Output.NativeIncludes = Preamble + Headers + Program.Includes;
 	Code += Output.NativeIncludes + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\n");
 	for (const auto& C : Output.Classes) Code += TEXT("class ") + C.Type + TEXT(";\n");
 	const FString Local = Own.Left(1) + TEXT("Script");
@@ -615,19 +616,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	{
 		if (!Prepared->Take(Source.Code, Session, Error, &Candidate.CompilerMessages)) return false;
 	}
-	else
-	{
-		Trace->Step(TEXT("Prepare interpreter and Worker"));
-		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"), Trace, &Source);
-		if (!Session.IsValid()) return false;
-		auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
-		if (!Compiled.bSuccess)
-		{
-			Error = Compiled.Diagnostics.IsEmpty() ? TEXT("C++ compilation failed.") : Compiled.Diagnostics;
-			return false;
-		}
-		Candidate.CompilerMessages = MoveTemp(Compiled.Diagnostics);
-	}
+	else if (!Session.CompileMethod(Source, *Trace, Error, Candidate.CompilerMessages)) return false;
 	Candidate.CompilerLabel = Session.GetCompilerLabel();
 	Candidate.CompilerDetail = Session.GetCompilerDetail();
 	Trace->Step(TEXT("Check layouts and exports"));

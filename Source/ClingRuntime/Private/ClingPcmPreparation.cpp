@@ -1,6 +1,7 @@
 #include "ClingPcmPreparation.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+#include "Algo/Count.h"
 #include "Async/Async.h"
 #include "ClingCompileTrace.h"
 #include "ClingFileScriptCompiler.h"
@@ -25,7 +26,8 @@ namespace ClingPcm
 namespace
 {
 FCriticalSection ProgressLock;
-FActivity EditorActivity, ScriptsActivity;
+FActivity EditorActivity, ScriptsActivity, ImportActivity;
+TMap<FString, FString> ImportResults;
 TOptional<FActivity> PendingEditorResult, PendingScriptsResult;
 
 TOptional<FActivity>& PendingResult(EQueue Queue)
@@ -37,6 +39,7 @@ TAtomic<bool> Stopping(false);
 
 FActivity& Slot(EQueue Queue)
 {
+	if (Queue == EQueue::Imports) return ImportActivity;
 	return Queue == EQueue::Editor ? EditorActivity : ScriptsActivity;
 }
 
@@ -47,16 +50,53 @@ bool ReadIndex(const FString& Path, TSharedPtr<FJsonObject>& Out)
 	return Bytes > 0 && Bytes <= 4 * 1024 * 1024 && FFileHelper::LoadFileToString(Json, *Path) &&
 		FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Out) && Out.IsValid();
 }
+
+// Only advisory files are polled here. Compilation never waits on the toast
+// and the compiler independently verifies every published import before use.
+void PollImports()
+{
+	if (ImportResults.IsEmpty()) return;
+	auto& State = ImportActivity;
+	const double Now = FPlatformTime::Seconds();
+	for (auto It = ImportResults.CreateIterator(); It; ++It)
+	{
+		TSharedPtr<FJsonObject> Result;
+		if (!ReadIndex(It.Key(), Result) && Now - State.Started < 300) continue;
+		const int32 Modules = 1 + Algo::Count(It.Value(), TCHAR(','));
+		bool bReady = false;
+		if (Result && Result->TryGetBoolField(TEXT("ok"), bReady) && bReady)
+		{
+			State.Available += Modules;
+		}
+		else
+		{
+			State.Error = It.Value();
+			FString Reason;
+			if (Result) Result->TryGetStringField(TEXT("error"), Reason);
+			UE_LOG(LogTemp, Display, TEXT("UECling optional PCM kept textual includes for %s. %s"), *It.Value(), *Reason);
+		}
+		State.Written += Modules;
+		It.RemoveCurrent();
+	}
+	if (ImportResults.IsEmpty())
+	{
+		State.Phase = State.Error.IsEmpty() ? EPhase::Ready : EPhase::Failed;
+		State.Ended = Now;
+		UE_LOG(LogTemp, Display, TEXT("UECling background PCM ready=%d/%d %.2fs"), State.Available, State.Planned, Now - State.Started);
+	}
+}
 }
 
 FActivity GetActivity(EQueue Queue)
 {
 	FScopeLock Lock(&ProgressLock);
+	if (Queue == EQueue::Imports) PollImports();
 	return Slot(Queue);
 }
 
 FActivity PollNotification(EQueue Queue)
 {
+	if (Queue == EQueue::Imports) return GetActivity(Queue);
 	FScopeLock Lock(&ProgressLock);
 	auto& Completed = PendingResult(Queue);
 	if (!Completed.IsSet()) return Slot(Queue);
@@ -76,6 +116,7 @@ FText FActivity::Describe(EQueue Queue, double Now) const
 {
 	const bool Zh = FInternationalization::Get().GetCurrentLanguage()->GetTwoLetterISOLanguageName() == TEXT("zh");
 	const TCHAR* Kind = Queue == EQueue::Editor ? (Zh ? TEXT("编辑器 PCM") : TEXT("Editor PCM")) :
+		Queue == EQueue::Imports ? (Zh ? TEXT("脚本蓝图后台 PCM") : TEXT("Script Blueprint background PCM")) :
 		(Zh ? TEXT("脚本依赖 PCM") : TEXT("Script PCM"));
 	const int32 Seconds = FMath::Max(0, FMath::FloorToInt((IsActive() ? Now : Ended) - Started));
 	const TCHAR* Action = TEXT("");
@@ -185,6 +226,28 @@ bool HasCachedSurface(const FString& Cache, bool bFast)
 			IFileManager::Get().FileSize(*(Cache / Module.Mid(Offset + 1))) <= 0) return false;
 	}
 	return true;
+}
+
+void TrackImports(const FString& Directory, const FJsonObject& Result)
+{
+	FString Status, Job, Names;
+	FGuid Id;
+	if (!Result.TryGetStringField(TEXT("script_pcm"), Status) || Status != TEXT("queued") ||
+		!Result.TryGetStringField(TEXT("script_pcm_job"), Job) || !FGuid::ParseExact(Job, EGuidFormats::Digits, Id) ||
+		!Result.TryGetStringField(TEXT("script_pcm_modules"), Names)) return;
+	FScopeLock Lock(&ClingPcm::ProgressLock);
+	auto& State = ClingPcm::ImportActivity;
+	if (ClingPcm::ImportResults.IsEmpty())
+	{
+		State = {};
+		State.Job = Job;
+		State.Started = FPlatformTime::Seconds();
+		State.Phase = ClingPcm::EPhase::Building;
+		State.bBuilt = true;
+	}
+	ClingPcm::ImportResults.Add(Directory / (Job + TEXT(".imports.result.json")), Names);
+	State.ActiveModules = Names;
+	State.Planned += 1 + Algo::Count(Names, TCHAR(','));
 }
 
 void BeginPreparation(const FString& Id, bool bExplicit)

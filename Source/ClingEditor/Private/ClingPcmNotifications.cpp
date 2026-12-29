@@ -49,6 +49,19 @@ FText PrebuildTip()
 FText Details(const FActivity& Activity, EQueue Queue)
 {
 	const bool Zh = Chinese();
+	if (Queue == EQueue::Imports)
+	{
+		if (Activity.Phase == EPhase::Failed)
+			return FText::Format(Zh ? INVTEXT("{0} 未通过预构建。仍可使用文本头文件编译。") :
+				LOCTEXT("ImportFailed", "{0} could not be prebuilt. Textual includes are still available."),
+				FText::FromString(Activity.Error.Left(96)));
+		if (Activity.Phase == EPhase::Ready)
+			return Zh ? INVTEXT("下一次编译会自动复用兼容的模块。") :
+				LOCTEXT("ImportReady", "Compatible modules will be reused on the next compile.");
+		return FText::Format(Zh ? INVTEXT("正在后台准备 {0}。可以继续编辑和编译。") :
+			LOCTEXT("ImportProgress", "Preparing {0} in the background. You can keep editing and compiling."),
+			FText::FromString(Activity.ActiveModules.Left(96)));
+	}
 	switch (Activity.Phase)
 	{
 	case EPhase::Checking:
@@ -207,7 +220,7 @@ struct FToast
 	}
 };
 
-FToast Editor, Scripts;
+FToast Editor, Scripts, Imports;
 
 bool Tick(float)
 {
@@ -236,6 +249,7 @@ bool Tick(float)
 	}
 	Editor.Update(EQueue::Editor, Native, Now);
 	Scripts.Update(EQueue::Scripts, Files, Now);
+	Imports.Update(EQueue::Imports, ClingPcm::PollNotification(EQueue::Imports), Now);
 	return true;
 }
 }
@@ -269,6 +283,7 @@ void Shutdown()
 	DismissOffer();
 	Editor.Close();
 	Scripts.Close();
+	Imports.Close();
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

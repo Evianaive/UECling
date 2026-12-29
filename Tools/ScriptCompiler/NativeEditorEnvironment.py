@@ -49,18 +49,21 @@ def validate_context(context):
 
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
-            report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None, script=None):
+            report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None, script=None,
+            promotions=None):
     project = project.resolve(strict=True)
     directory = (cache_root or project.parent / "Saved/UECling/NativeEditor/Win64_Editor").resolve()
     plan, node, index, _ = editor_inputs(project, worker, engine_dir=engine_dir)
+    headers = {}
     if script and "adopted" in script:
         # UE has already checked these file-package bindings. Do not build a
         # second map or combine it with the independent native generation.
         search = search or NativeSearch()
         search.begin()
-        context = ScriptModuleImports.bind(script["adopted"], script, index, search, EDITOR_IMPORTS, report)
+        context = ScriptModuleImports.bind(script["adopted"], script, index, search, EDITOR_IMPORTS, report,
+                                           resolved_headers=headers)
         verify_target(plan)
-        return context
+        return promotions.apply(context, script, headers, index, plan, search, report) if promotions else context
     if method_codegen:
         # The stable-entry compiler cannot unwind through an active version
         # gate. Request its own compatible generation, never retag normal PCMs.
@@ -113,9 +116,6 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         libs = [index.library(name) for name in EDITOR_IMPORTS] + summary[node["id"]]["libraries"]
         context = notebook_context(build, [node], dict(libraries=list(dict.fromkeys(libs))))
         validate_context(context)
-        if script:
-            context = ScriptModuleImports.bind(context, script, index, build.native_search, EDITOR_IMPORTS, report)
-            validate_context(context)
         # Never hand out a result for a target that was rebuilt while its PCMs
         # were being generated. Re-read the inputs, bypassing the per-build memo.
         verify_target(plan)
@@ -126,12 +126,22 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         if source.read_bytes() != SOURCE:
             raise ValueError("Editor PCM surface changed during preparation")
         save_caches(build)
+        # Save the common surface before looking up asset-specific headers.
+        # A different SBP must not rewrite the whole Editor search inventory.
         SearchSnapshot.save(build, modules)
         report(f"Editor inventories reused={build.native_search.roots} scanned={build.native_search.scans}")
+    if script:
+        context = ScriptModuleImports.bind(context, script, index, build.native_search, EDITOR_IMPORTS, report,
+                                           resolved_headers=headers)
+        validate_context(context)
+        verify_target(plan)
+    if promotions and script:
+        return promotions.apply(context, script, headers, index, plan, build.native_search, report, build)
     return context
 
 
-def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries, progress=None):
+def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries, progress=None,
+                   promotions=None):
     """The Editor owns a separate serial queue. No shared script-state updates or UHT execution."""
     start = time.perf_counter()
     epoch, previous = search.epoch, binaries.bytes_reused
@@ -142,7 +152,7 @@ def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_header
         script = json.loads(inputs.read_bytes()) if inputs.is_file() else None
         response = prepare(project, worker, engine_dir=engine_dir, fast_debug=fast_debug,
                            lazy_headers=lazy_headers, report=messages.append, search=search, binaries=binaries,
-                           progress=progress, script=script)
+                           progress=progress, script=script, promotions=promotions)
     except Exception as error:
         if search.epoch != epoch:
             search.rollback()

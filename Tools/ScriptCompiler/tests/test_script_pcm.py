@@ -1,0 +1,226 @@
+"""Protocol, producer isolation and failure behavior of optional SBP PCMs."""
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+import copy
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ScriptPcm as imports
+from BuildIncremental import Build
+
+
+class ScriptPcmTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.project = self.root / "Game.uproject"
+        self.project.touch()
+        self.session = self.root / "Saved/NativeEditor/service"
+        self.session.mkdir(parents=True)
+        self.pool = imports.Pool(self.project, self.session)
+        self.addCleanup(self.pool.executor.shutdown)
+        self.plan = dict(worker=str(self.root / "Worker.exe"), target_inputs={},
+                         win64_ue_modules=dict(ubt="", uht=""))
+        self.module = self.root / "Source/Panel"
+        self.index = SimpleNamespace(modules={"Panel": dict(Directory=str(self.module))})
+        self.header = self.module / "Public/Test.h"
+        self.header.parent.mkdir(parents=True)
+        self.header.write_text("#pragma once\nint Value();\n")
+        self.headers = {"Test.h": ("Panel", self.header)}
+        self.request = dict(bases=[], includes='#include "Test.h"', script_directory=str(self.root / "Scripts"))
+        self.lib = self.root / "UnrealEditor-Panel.lib"
+        self.lib.touch()
+        self.core = self.root / "UECore-hash.pcm"
+        self.core.write_bytes(b"Core")
+        self.base = dict(identity="base", script_modules=["Panel"], libraries=[str(self.lib)],
+                         arguments=["-I", str(self.header.parent), "-fno-implicit-module-maps",
+                                    "-fno-implicit-modules", "-fmodule-file=UECore=" + str(self.core)],
+                         pcm=[str(self.core)])
+        self.log = []
+
+    def request_pcm(self, request=None, base=None):
+        return self.pool.apply(base or self.base, request or self.request, self.headers, self.index,
+                               self.plan, None, self.log.append)
+
+    def finish(self, response):
+        job = response["script_pcm_job"]
+        next(f for j, f in self.pool.jobs.values() if j == job).result(timeout=15)
+        return json.loads((self.session / (job + ".imports.result.json")).read_bytes())
+
+    def stub_worker(self):
+        # Keep the real producer, guards, journal, publication and pin handling.
+        # Only replace the external Clang processes.
+        def compile_only(build, out, step, args):
+            if step == "text":
+                self.assertIn("-fno-implicit-modules", args)
+                (out / "text.macros").write_text("#define PANEL_VISIBLE 1\n")
+                dep = self.header.as_posix().replace(" ", "\\ ")
+                (out / "text.d").write_text("UEClingDependencies: " + dep + "\n", encoding="utf-8")
+            if step == "produce":
+                self.assertNotIn("-fno-implicit-modules", args)
+                self.assertIn("-fmodule-file=UECore=" + str(self.core), args)
+                pcm = out / "pcm/ctx/UESBPPanel-f.pcm"
+                pcm.parent.mkdir(parents=True)
+                pcm.write_bytes(b"Panel")
+            if step == "verify":
+                self.assertIn("-fno-implicit-modules", args)
+                self.assertTrue(any(a.startswith("-fmodule-file=UESBPPanel=") for a in args))
+                self.assertIn("#ifndef PANEL_VISIBLE", (out / "Use.cpp").read_text())
+                return "remark: importing module 'UESBPPanel'"
+            return ""
+        self.enterContext(patch.object(imports, "_compile", side_effect=compile_only))
+        self.enterContext(patch.object(Build, "module_inputs", return_value={self.header}))
+
+    def test_non_literal_and_non_public_includes_remain_textual(self):
+        for include in ('#if IS_TEST\n#include "Test.h"\n#endif', '#define X 1\n#include "Test.h"',
+                        '#include HEADER', '#include "Other.h"', '// #include "Test.h"'):
+            self.assertIs(self.base, self.request_pcm(dict(self.request, includes=include)))
+        self.assertIs(self.base, self.request_pcm(dict(self.request, warm=False)))
+        self.headers["Test.h"] = "Panel", self.module / "Private/Test.h"
+        self.assertIs(self.base, self.request_pcm())
+        self.assertFalse(self.pool.jobs)
+
+    def test_already_present_native_pcm_is_not_remapped(self):
+        base = copy.deepcopy(self.base)
+        base["arguments"].append("-fmodule-file=UEPanel=existing.pcm")
+        self.assertIs(base, self.request_pcm(base=base))
+        self.assertFalse(self.pool.jobs)
+
+    def test_prelinked_library_is_not_a_pcm_and_stateful_headers_are_skipped(self):
+        self.stub_worker()
+        self.base["script_modules"] = []
+        self.assertTrue(self.finish(self.request_pcm())["ok"])
+        self.assertEqual(self.request_pcm()["script_pcm"], "hit")
+        for body in ("int F();", "#pragma once\n// HEADER_UNIT_SKIP\n"):
+            self.header.write_text(body)
+            self.assertIs(self.base, self.request_pcm())
+
+    def test_never_wait_for_producer_and_retry_failure_with_text(self):
+        gate = Event()
+        def failed(*_):
+            gate.wait(10)
+            raise ValueError("incompatible module map")
+        with patch.object(imports, "_produce", side_effect=failed) as run:
+            try:
+                queued = self.request_pcm()
+                second = self.request_pcm()
+                self.assertEqual(queued["script_pcm_job"], second["script_pcm_job"])
+                self.assertEqual(second["script_pcm"], "pending")
+                self.assertEqual(second["arguments"], self.base["arguments"])
+            finally:
+                gate.set()
+            self.assertFalse(self.finish(queued)["ok"])
+            self.assertEqual(self.request_pcm()["script_pcm"], "cooldown")
+            self.assertEqual(run.call_count, 1)
+        self.assertFalse(list(self.pool.cache.rglob("current.json")))
+
+    def test_reopen_and_canonical_pins_leave_original_unchanged(self):
+        self.stub_worker()
+        original = copy.deepcopy(self.base)
+        queued = self.request_pcm()
+        self.assertEqual(queued["arguments"], original["arguments"])
+        first = self.finish(queued)
+        self.assertTrue(first["ok"], first)
+        self.pool.executor.shutdown()
+        self.pool = imports.Pool(self.project, self.session)
+        self.addCleanup(self.pool.executor.shutdown)
+        ready = self.request_pcm()
+        self.assertEqual(ready["script_pcm"], "hit", self.log)
+        self.assertNotEqual(self.base["identity"], ready["identity"])
+        self.assertEqual(ready["pcm"][:-1], self.base["pcm"])
+        self.assertTrue(Path(ready["pcm"][-1]).is_relative_to(self.pool.cache))
+        self.assertFalse(any(a.startswith("-fmodules-cache-path") for a in ready["arguments"]))
+        self.assertEqual(original, self.base)
+        rejected = self.request_pcm(dict(self.request, rejected=[ready["identity"]]))
+        self.assertEqual(rejected["script_pcm"], "rejected")
+        self.assertEqual(rejected["pcm"], original["pcm"])
+        self.assertEqual(self.request_pcm()["identity"], ready["identity"])
+
+    def test_invalidate_on_content_shadowing_damage_and_macro_change(self):
+        self.stub_worker()
+        self.assertTrue(self.finish(self.request_pcm())["ok"])
+        old = self.request_pcm()
+        self.assertEqual(old["script_pcm"], "hit")
+        # Preserve size and mtime, as with some source-control syncs.
+        stat = self.header.stat()
+        self.header.write_text("#pragma once\nint Other();\n")
+        os.utime(self.header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        for event in ("content", "new search directory", "pcm damage", "new macro", "new parent"):
+            if event == "new search directory":
+                (self.root / "Scripts").mkdir()
+                (self.root / "Scripts/Optional.h").touch()
+            elif event == "pcm damage":
+                Path(self.request_pcm()["pcm"][-1]).write_bytes(b"dirty")
+            elif event == "new macro":
+                self.base["arguments"].append("-DAPP_VERSION=2")
+            elif event == "new parent":
+                self.base["identity"] = "next-base"
+            result = self.request_pcm()
+            self.assertEqual(result["script_pcm"], "queued", event)
+            self.assertEqual(result["pcm"], self.base["pcm"])
+            self.assertTrue(self.finish(result)["ok"])
+            self.assertEqual(self.request_pcm()["script_pcm"], "hit")
+        self.assertTrue(Path(old["pcm"][-1]).exists())
+
+    def test_missing_module_input_never_publishes(self):
+        self.stub_worker()
+        with patch.object(Build, "module_inputs", side_effect=ValueError("invalid input")):
+            self.assertFalse(self.finish(self.request_pcm())["ok"])
+        self.assertFalse(list(self.pool.cache.rglob("current.json")))
+
+    def test_incomplete_cached_input_list_is_not_recertified(self):
+        self.stub_worker()
+        self.assertTrue(self.finish(self.request_pcm())["ok"])
+        index = next(self.pool.cache.rglob("current.json"))
+        record = json.loads(index.read_bytes())
+        del record["inputs"][str(self.header)]
+        index.write_text(json.dumps(record))
+        replacement = self.request_pcm()
+        self.assertEqual(replacement["script_pcm"], "queued")
+        self.assertTrue(self.finish(replacement)["ok"])
+
+    def test_custom_ubt_include_root_and_private_exclusion(self):
+        for area in ("API", "Private"):
+            root = self.module / area
+            root.mkdir()
+            header = root / "Test.hpp"
+            header.write_text("#pragma once\n")
+            self.index.modules["Panel"]["PublicIncludePaths"] = [str(root)]
+            surface = imports._surface(dict(bases=[], includes='#include "Test.hpp"'),
+                                       {"Test.hpp": ("Panel", header)}, self.index, [])
+            self.assertEqual(bool(surface), area == "API")
+
+    def test_preferred_native_uses_the_actual_generated_header_overlay(self):
+        self.stub_worker()
+        gen = self.root / "Saved/UECling/TypedActions-Game/typed-current/Generated"
+        gen.mkdir(parents=True)
+        extra = ["-iquote", str(gen), "-DGAME_API=", "-DGAME_NON_ATTRIBUTED_API="]
+        request = dict(self.request, generated_arguments=extra)
+        self.assertTrue(self.finish(self.request_pcm(request))["ok"])
+        with_headers = self.request_pcm(request)
+        self.assertEqual(with_headers["script_pcm"], "hit")
+        offset = with_headers["arguments"].index("-iquote")
+        self.assertEqual(with_headers["arguments"][offset:offset + 4], extra)
+        self.assertEqual(self.request_pcm()["script_pcm"], "queued")
+
+    def test_background_directory_reader_isolated(self):
+        search = imports.NativeSearch()
+        search.begin()
+        cache = self.session
+        search.paths[str(self.module), cache] = self.module
+        search.records[self.module, cache] = {}, ("fingerprint", frozenset())
+        reader = search.fork_inventories(cache)
+        reader.begin()
+        self.assertEqual(reader.get((self.module, cache))[0], "fingerprint")
+        reader.records.clear()
+        self.assertIn((self.module, cache), search.records)
+        self.assertEqual(search.epoch, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

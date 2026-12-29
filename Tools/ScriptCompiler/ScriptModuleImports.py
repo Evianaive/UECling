@@ -80,7 +80,7 @@ def _visible_owner(index, root, header):
     return None
 
 
-def bind(context, request, index, search, standard, report):
+def bind(context, request, index, search, standard, report, *, resolved_headers=None):
     """Add the missing public compile/link inputs to a copy of ONE validated environment.
 
     Keep the original PCM list, module map, flags and header order. In particular
@@ -133,6 +133,8 @@ def bind(context, request, index, search, standard, report):
         actual = next((root / spelling for root in expanded if (root / spelling).is_file()), None)
         if actual != expected:
             raise ValueError(f"SBP header conflict for {name}: {spelling} resolved to {actual}, expected {expected}")
+    if resolved_headers is not None:
+        resolved_headers.update(resolved)
     if not direct and args == context["arguments"]:
         return dict(context, script_modules=[])
     libraries = list(context["libraries"])

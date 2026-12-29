@@ -57,6 +57,13 @@ private:
 	friend class FClingMethodBuild;
 	friend class FClingRuntimeModule;
 	friend struct FClingConsoleQueue;
+	static FClingInterpreterSession CreateImpl(EClingInterpreterBackend Backend, FName Profile, FString& OutError,
+		bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace, const FClingMethodSource* Script,
+		bool bTextImports);
+#if WITH_EDITOR
+	bool CompileMethod(const FClingMethodSource& Source, FClingCompileTrace& Trace, FString& Error, FString& Messages,
+		struct FClingConsoleCall* Call = nullptr);
+#endif
 	FClingInterpreterExecutionResult ProcessTraced(const FString& Code, class FClingCompileTrace& Trace,
 		struct FClingConsoleCall* Call = nullptr) const;
 	FClingInterpreterExecutionResult CheckSource(const FString& Code) const;

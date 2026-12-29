@@ -75,9 +75,9 @@ def uses_win32_imports(target, build=None):
     return _cached_win32_imports(library, build.file_hash(library))
 
 
-def textual_reason(path):
+def textual_reason(path, *, extensions=(".h",)):
     name = path.name
-    if path.suffix.lower() != ".h" or name.endswith(".generated.h"):
+    if path.suffix.lower() not in extensions or name.endswith(".generated.h"):
         return "implementation or generated include"
     if re.match(r"^(Allow|Hide|PreWindows|PostWindows|Push|Pop)", name):
         return "preprocessor state"

@@ -6,7 +6,7 @@
 /** Advisory snapshots only. Never use these as permission to bind a PCM. */
 namespace ClingPcm
 {
-enum class EQueue : uint8 { Editor, Scripts };
+enum class EQueue : uint8 { Editor, Scripts, Imports };
 enum class EOffer : uint8 { None, Prebuild, BuildTarget, Python };
 enum class EPhase : uint8 { Idle, Checking, Building, Verifying, Ready, Failed, Cancelled };
 
