@@ -23,6 +23,7 @@ class SClingScriptViews : public SCompoundWidget, public FEditorUndoClient
 {
 public:
 	SLATE_BEGIN_ARGS(SClingScriptViews) {}
+		SLATE_ARGUMENT(TWeakPtr<class FTabManager>, TimelineHost)
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& Args, UClingScriptBlueprint* InAsset);
@@ -44,6 +45,7 @@ public:
 private:
 	friend class FClingScriptViewsTest;
 	friend class FClingTimelineInteractiveTest;
+	friend class FClingScriptTimelineTest;
 	bool StartDocumentCompile(bool bInteractive);
 	friend class FClingMethodKindsViewTest;
 	friend class FClingFragmentNavigation;

@@ -1,4 +1,6 @@
 #include "Asset/SClingScriptViews.h"
+#include "ClingCompileTimeline.h"
+#include "Framework/Docking/TabManager.h"
 #include "Asset/ClingScriptMCP.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/SClingMethodForm.h"
@@ -76,7 +78,7 @@ void SClingScriptViews::NotifyExternalEdit(const UClingScriptBlueprint& BP, bool
 	}
 }
 
-void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAsset)
+void SClingScriptViews::Construct(const FArguments& Args, UClingScriptBlueprint* InAsset)
 {
 	Asset = InAsset;
 	OpenScriptViews.Add(SharedThis(this));
@@ -206,6 +208,19 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 						.ToolTipText(LOCTEXT("RevertHint", "Restore the last accepted source. Undo to recover the draft."))
 						.OnClicked(this, &SClingScriptViews::Revert)
 						.IsEnabled_Lambda([this] { return !BasePage && !MethodForm && CanEdit(); })
+					]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
+					[
+						SNew(SButton).Text(ClingCompileTimeline::Title())
+						.Tag(TEXT("UECling.OpenCompileTimeline"))
+						.Visibility_Lambda([this] { return BasePage ? EVisibility::Collapsed : EVisibility::Visible; })
+						.ToolTipText(ClingCompileTimeline::AssetTooltip())
+						.OnClicked_Lambda([Weak = Args._TimelineHost]
+						{
+							if (auto Tabs = Weak.Pin()) Tabs->TryInvokeTab(ClingCompileTimeline::AssetTabId);
+							else ClingCompileTimeline::Open();
+							return FReply::Handled();
+						})
 					]
 					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 					[

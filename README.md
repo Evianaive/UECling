@@ -125,6 +125,8 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
+查看一次编译用了多久，可以点 **Compile C++** 左侧的 **编译时间线 / Compile Timeline**。在 SBP 内拖动这个标签到源码下方，就能边编辑边看各阶段的耗时。查看全项目时，打开主编辑器顶部的 **工具 / Tools** 菜单，在 **UECling** 分组点[编译时间线](Tools/ScriptCompiler/CompileTimeline.zh-CN.md)。
+
 在 **Members** 左侧依次点选多个函数，右侧会为每个函数打开一个标签。**Ctrl+Page Up / Page Down** 切换函数，**Ctrl+F4** 关闭当前标签。各标签记住自己的光标位置，共用一份资产草稿。关闭标签会保留函数及其修改。
 
 **Base Class** 可沿继承链浏览父脚本已发布的源码和原生头文件。**C++ Methods → Override** 在当前草稿生成覆写及 `Super::` 调用，例如 `void Tick(float DeltaSeconds) override`。也可点 **+** 勾选 **Virtual** 定义新的 C++ 虚函数。[查看基类并覆写原生虚函数](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#查看基类并覆写原生虚函数)。

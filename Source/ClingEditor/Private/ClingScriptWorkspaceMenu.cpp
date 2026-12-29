@@ -197,7 +197,7 @@ void RegisterMenu()
 		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&ClingFileScripts::RequestDebugReload),
 			FCanExecuteAction::CreateLambda([] { return ClingFileScripts::GetStatus().Phase == TEXT("active"); })));
 	Section.AddMenuEntry("UEClingCompileTimeline",
-		LOCTEXT("Timeline", "Compile Timeline"),
+		ClingCompileTimeline::Title(),
 		LOCTEXT("TimelineTip", "Follow a running compile or inspect a previous build."),
 		FSlateIcon(), FUIAction(FExecuteAction::CreateStatic(&ClingCompileTimeline::Open)));
 	Section.AddMenuEntry("UEClingScriptBuildStatus",

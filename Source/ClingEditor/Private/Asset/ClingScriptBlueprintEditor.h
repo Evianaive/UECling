@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Framework/Docking/TabManager.h"
 #include "Toolkits/AssetEditorToolkit.h"
 
 class UClingScriptBlueprint;
@@ -9,6 +10,9 @@ class SDockTab;
 class FSpawnTabArgs;
 
 extern const FName ClingScriptBlueprintSourceTabId;
+
+/** Seed the new toolkit layout from the user's existing source stack. */
+TSharedRef<FTabManager::FLayout> ClingScriptLayoutWithTimeline(const TSharedRef<FTabManager::FLayout>& Previous, FName Name);
 
 class FClingScriptBlueprintEditor : public FAssetEditorToolkit
 {

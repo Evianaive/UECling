@@ -15,6 +15,7 @@
 #endif
 #include "ClingScriptBlueprint.h"
 #include "ClingCompileTrace.h"
+#include "ClingCompileTimeline.h"
 #include "ClingMethodBuild.h"
 #include "Editor.h"
 #include "EditorUndoClient.h"
@@ -843,6 +844,8 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	TUniquePtr<FClingMethodBuild> Local;
 	if (!Build) Local = MakeUnique<FClingMethodBuild>(Asset.GetPathName());
 	auto& Trace = Build ? Build->Trace : Local->Trace;
+	if (!Build || !Build->HasStarted())
+		ClingCompileTimeline::ScriptStarted(Asset.GetPathName(), Trace.GetDirectory());
 	Trace.Step(Build && Build->HasStarted() ? TEXT("Revalidate inputs") : TEXT("Parse and validate"));
 	if (!Asset.CanCompileMethods(Error)) return false;
 	FClingScriptDocument Doc;

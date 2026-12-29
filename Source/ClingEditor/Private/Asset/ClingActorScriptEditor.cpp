@@ -7,6 +7,7 @@
 #include "Asset/SClingScriptViews.h"
 #include "BlueprintEditorModes.h"
 #include "BlueprintEditorTabs.h"
+#include "ClingCompileTimeline.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprint.h"
 #include "EdGraph/EdGraph.h"
@@ -57,6 +58,26 @@ public:
 	TSharedRef<SWidget> CreateTabBody(const FWorkflowTabSpawnInfo&) const override
 	{
 		return StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin())->CreateSourceView();
+	}
+};
+
+class FCompileTimelineTab final : public FWorkflowTabFactory
+{
+public:
+	explicit FCompileTimelineTab(const TSharedRef<FClingActorScriptEditor>& Editor)
+		: FWorkflowTabFactory(ClingCompileTimeline::AssetTabId, Editor)
+	{
+		bIsSingleton = true;
+		TabLabel = ClingCompileTimeline::Title();
+		TabIcon = FSlateIcon(FAppStyle::GetAppStyleSetName(), "Profiler.Tab");
+		ViewMenuDescription = TabLabel;
+		ViewMenuTooltip = ClingCompileTimeline::AssetTooltip();
+	}
+
+	TSharedRef<SWidget> CreateTabBody(const FWorkflowTabSpawnInfo&) const override
+	{
+		const auto Editor = StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin());
+		return ClingCompileTimeline::ForAsset(Cast<UClingScriptBlueprint>(Editor->GetBlueprintObj()));
 	}
 };
 
@@ -121,17 +142,21 @@ public:
 			Components->AddTab(PropertiesTab, ETabState::OpenedTab);
 		}
 		// Keep saved layouts independent. An inline document has no parent header tab.
+		auto Documents = FTabManager::NewStack()->SetSizeCoefficient(bInline ? 0.60f : 0.52f)
+			->AddTab(FBlueprintEditorTabs::SCSViewportID, ETabState::OpenedTab)
+			->AddTab(bInline ? ClingScriptBlueprintSourceTabId : SourceTab, ETabState::OpenedTab);
+		if (bInline)
+			BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FCompileTimelineTab>(Editor));
 		TabLayout = FTabManager::NewLayout(bInline ? TEXT("ClingActorInline_Components_v1") : TEXT("ClingActorScript_Components_v3"))
 			->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
 				->Split(Components->SetForegroundTab(FBlueprintEditorTabs::ConstructionScriptEditorID))
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(bInline ? 0.60f : 0.52f)
-					->AddTab(FBlueprintEditorTabs::SCSViewportID, ETabState::OpenedTab)
-					->AddTab(bInline ? ClingScriptBlueprintSourceTabId : SourceTab, ETabState::OpenedTab)
-					->SetForegroundTab(FBlueprintEditorTabs::SCSViewportID))
+				->Split(Documents->SetForegroundTab(FBlueprintEditorTabs::SCSViewportID))
 				->Split(FTabManager::NewStack()->SetSizeCoefficient(bInline ? 0.22f : 0.25f)
 					->AddTab(FBlueprintEditorTabs::DetailsID, ETabState::OpenedTab)
 					->AddTab(FBlueprintEditorTabs::DefaultEditorID, ETabState::OpenedTab)
 					->SetForegroundTab(FBlueprintEditorTabs::DetailsID)));
+		if (bInline)
+			TabLayout = ClingScriptLayoutWithTimeline(TabLayout.ToSharedRef(), TEXT("ClingActorInline_Components_v2"));
 	}
 };
 
@@ -212,7 +237,8 @@ TSharedRef<SWidget> FClingActorScriptEditor::CreateSourceView()
 {
 	if (Pane) return Pane->CreateSourceView();
 	if (!MethodViews)
-		MethodViews = SNew(SClingScriptViews, CastChecked<UClingScriptBlueprint>(GetBlueprintObj()));
+		MethodViews = SNew(SClingScriptViews, CastChecked<UClingScriptBlueprint>(GetBlueprintObj()))
+			.TimelineHost(GetTabManager());
 	return MethodViews.ToSharedRef();
 }
 

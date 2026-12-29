@@ -4,7 +4,7 @@ Script Blueprint methods and external Notebook sessions on the default profile c
 
 The optional [method compiler](MethodIncremental/README.md) builds one class-scoped baseline and can emit only the changed methods in later requests. Use `--project` for a verified native Editor environment or `--flags` for an existing read-only file profile. The host still owns linking, publication and retirement of the old implementation.
 
-Open **Tools → UECling → Compile Timeline** in the Editor to follow a build or inspect a previous run. See [编译时间线](CompileTimeline.zh-CN.md) for the timing conventions and on-disk format.
+In an inline Script Blueprint, choose **Compile Timeline** next to **Compile C++** to follow this asset. Drag the tab below the source to watch a build while editing. To inspect all builds, clear **This script only** or open **Tools** in the main Level Editor and choose **Compile Timeline** in the **UECling** section. See [编译时间线](CompileTimeline.zh-CN.md) for timing conventions and the on-disk format.
 
 The automatic Win64 Editor workflow supports header-only USTRUCTs. It reports successful type registration separately from migration of existing objects. See [accessing the latest types](TypedProfile.md#scope-and-maintenance) and [the Chinese authoring guide](ScriptClasses.zh-CN.md#取得刚编译的类和结构体) for the lookup API, lifetime rules and session-only paths.
 

@@ -2,11 +2,19 @@
 
 #include "CoreMinimal.h"
 
+class SWidget;
+class UClingScriptBlueprint;
+
 namespace ClingCompileTimeline
 {
 void Startup();
 void Shutdown();
 void Open();
+FText Title();
+FText AssetTooltip();
+extern const FName AssetTabId;
+TSharedRef<SWidget> ForAsset(UClingScriptBlueprint* Asset);
+void ScriptStarted(const FString& Target, const FString& Directory);
 
 struct FMarker
 {
