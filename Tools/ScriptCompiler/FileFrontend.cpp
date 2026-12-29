@@ -24,6 +24,7 @@
 #include "llvm/TargetParser/Host.h"
 #ifdef UECLING_FILE_PREFIX
 #include "PrefixAction.h"
+#include "MethodIncremental/HotAction.h"
 #endif
 
 namespace uecling {
@@ -132,8 +133,13 @@ bool emitMainFile(const CompilerInvocation &Plan, llvm::StringRef Source, llvm::
     std::string NativeSource = Source.str();
     std::replace(NativeSource.begin(), NativeSource.end(), '/', '\\');
     span::MainPath = NativeSource.c_str();
-    prefix::Action Action(*Prefix, Log, Observed, Output);
-    OK = CI.ExecuteAction(Action);
+    if (Prefix->Methods) {
+      methods::HotAction Action(*Prefix, Log, Observed, Output, Bytes);
+      OK = CI.ExecuteAction(Action);
+    } else {
+      prefix::Action Action(*Prefix, Log, Observed, Output);
+      OK = CI.ExecuteAction(Action);
+    }
     if (!Prefix->Accepted || Observed.Volatile || (OK && !span::DebugFileSeen)) {
       Prefix->Accepted = false;
       return false;

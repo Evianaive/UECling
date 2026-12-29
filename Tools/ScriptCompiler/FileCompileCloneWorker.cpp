@@ -322,14 +322,16 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 2 && std::wcscmp(argv[1], L"--dependency-scan-v1") == 0)
     return RunDependencyScanSession();
 #ifdef UECLING_FILE_PREFIX
-  const bool resumeFile = argc == 7 && std::wcscmp(argv[5], L"--file-prefix-v1") == 0;
+  const bool methods = argc == 7 && std::wcscmp(argv[5], L"--method-prefix-v1") == 0;
+  const bool resumeFile = methods || (argc == 7 && std::wcscmp(argv[5], L"--file-prefix-v1") == 0);
 #else
+  constexpr bool methods = false;
   constexpr bool resumeFile = false;
 #endif
   const bool mainFile = resumeFile || (argc == 6 && std::wcscmp(argv[5], L"--main-file-v1") == 0);
   if (argc != 5 && !mainFile) {
     std::fprintf(stderr, "usage: UEClingFileCompileCloneWorker session preamble owner-pid idle-ms "
-                         "[--main-file-v1 | --file-prefix-v1 source]\n");
+                         "[--main-file-v1 | --file-prefix-v1 source | --method-prefix-v1 source]\n");
     return 64;
   }
   const fs::path session(argv[1]);
@@ -385,7 +387,12 @@ int wmain(int argc, wchar_t **argv) {
     FileDiagnostics messages;
     const auto forced = preamble.generic_u8string();
     const auto placeholder = anchor.generic_u8string();
-    tokens.append({"-x", "c++", "-include", forced.c_str(), placeholder.c_str()});
+    // A method replay uses exactly the base invocation (including any
+    // forced includes already present in the response).
+    if (methods)
+      tokens.push_back(placeholder.c_str());
+    else
+      tokens.append({"-x", "c++", "-include", forced.c_str(), placeholder.c_str()});
     file.Plan = uecling::fileInvocation(tokens, messages);
     if (!file.Plan || file.Plan->getFrontendOpts().ProgramAction != clang::frontend::EmitObj ||
         file.Plan->getLangOpts().ImplicitModules) {
@@ -478,13 +485,14 @@ int wmain(int argc, wchar_t **argv) {
 
   const fs::path primary(argv[6]);
   uecling::FilePrefix prefix;
+  prefix.Methods = methods;
   // Bind what the child reads to the driver's approved edit without
   // leaving a copy of an authored source file in the parent directory.
-  auto read = [&](const char *receipt, std::string &dest) {
+  auto read = [&](const char *receipt, const fs::path &path, std::string &dest) {
     auto proof = llvm::MemoryBuffer::getFile((session / receipt).generic_u8string());
     if (!proof || (*proof)->getBufferSize() != 64)
       return false;
-    auto data = llvm::MemoryBuffer::getFile(primary.generic_u8string(), false, true, true);
+    auto data = llvm::MemoryBuffer::getFile(path.generic_u8string(), false, true, true);
     if (!data || (*data)->getBufferSize() > 65u * 1024u * 1024u)
       return false;
     auto hash = llvm::SHA256::hash(llvm::arrayRefFromStringRef((*data)->getBuffer()));
@@ -495,7 +503,8 @@ int wmain(int argc, wchar_t **argv) {
   };
   unsigned cut = 0;
   if (!(std::ifstream(session / "prefix.size") >> cut) || !cut ||
-      !read("prefix.sha256", prefix.Initial) || cut > prefix.Initial.size())
+      !read("prefix.sha256", methods ? session / "prefix.cpp" : primary, prefix.Initial) ||
+      cut > prefix.Initial.size())
     return PrefixRejected;
   prefix.Fixed = prefix.Initial.substr(0, cut);
   file.Prefix = &prefix;
@@ -504,7 +513,8 @@ int wmain(int argc, wchar_t **argv) {
     int status = serve();
     if (file.ChildObject.empty())
       ExitProcess(status); // A stopped parent never compiles the editable body.
-    if (file.ChildSource != primary || !read("edit.sha256", prefix.Edit))
+    const auto path = methods ? file.ChildObject.parent_path() / "fragment.cpp" : primary;
+    if (file.ChildSource != primary || !read("edit.sha256", path, prefix.Edit))
       FinishChild(terminate, PrefixRejected);
     prefix.Output = file.ChildObject.generic_u8string();
   };

@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 from BinaryReadSession import BinaryReadSession
+from EditorSurfaceCache import SurfaceCache
 from FilePrefix import read_stable
 from NativeEditorEnvironment import prepare
 from NativeSearch import NativeSearch
@@ -43,7 +44,8 @@ class ProjectSession:
     """
 
     def __init__(self, tool, project, worker, source, directory, *, engine_dir=None,
-                 fast_debug=True, lazy_headers=True, jobs=1, watch=(), report=lambda s: None):
+                 fast_debug=True, lazy_headers=True, jobs=1, watch=(), report=lambda s: None,
+                 clone_worker=None, learn=True, companions=True):
         self.tool = Path(tool).resolve(strict=True)
         self.source = Path(source).resolve(strict=True)
         self.project = Path(project).resolve(strict=True)
@@ -52,10 +54,13 @@ class ProjectSession:
         self.root.mkdir(parents=True, exist_ok=False)
         self.watch = tuple(watch)
         self.jobs = jobs
+        self.hot_options = dict(clone_worker=clone_worker, learn=learn, companions=companions)
         self.search = NativeSearch()
         self.binaries = BinaryReadSession()
+        self.surface = SurfaceCache()
         self.options = dict(engine_dir=engine_dir, fast_debug=fast_debug, lazy_headers=lazy_headers,
-                            method_codegen=True, report=report, search=self.search, binaries=self.binaries)
+                            method_codegen=True, report=report, search=self.search, binaries=self.binaries,
+                            reuse=self.surface)
         self.serial = 0
         self.active = self.pending = None
         self.closed = False
@@ -70,6 +75,7 @@ class ProjectSession:
             return Profile(env["identity"], tuple(args), tuple(env["pcm"]), tuple(env["libraries"]),
                            tuple(env["method_inputs"]))
         except BaseException:
+            self.surface.close()
             if self.search.epoch != epoch:
                 self.search.rollback()
             raise
@@ -89,7 +95,7 @@ class ProjectSession:
         try:
             # update() checks the scope and dependency proofs on both sides of
             # code generation. Compiler errors must not trigger a retry.
-            change = active.session.update()
+            change = active.session.update(defer_accept=True)
         except InputsChanged as error:
             return str(error)
         require(change.source == source, "source changed during compilation")
@@ -105,7 +111,8 @@ class ProjectSession:
         flags.write_text(subprocess.list2cmdline(["clang", *profile.arguments, "-c"]) + "\n",
                          encoding="utf-8")
         session = Session(self.tool, flags, self.source, folder / "objects", cwd=self.project.parent,
-                          watch=(*self.watch, self.worker, *profile.watch, *profile.pcm), jobs=self.jobs)
+                          watch=(*self.watch, self.worker, *profile.watch, *profile.pcm), jobs=self.jobs,
+                          **self.hot_options)
         if session.scope.source != source:
             session.close()
             raise Fallback("source changed during compilation")
@@ -150,6 +157,7 @@ class ProjectSession:
             if not reason and profile == active.profile:
                 active.session.verify(self.pending.revision)
                 self.active, self.pending = self.pending, None
+                self.active.session.accepted(self.active.revision)
                 return self.active
         except BaseException:
             if self.pending:
@@ -182,6 +190,7 @@ class ProjectSession:
             raise
         previous = self.active
         self.active, self.pending = candidate, None
+        candidate.session.accepted(candidate.revision)
         if previous and previous.session is not candidate.session:
             previous.session.close()
 
@@ -191,6 +200,7 @@ class ProjectSession:
         if self.active:
             self.active.session.close()
         self.binaries.close()
+        self.surface.close()
         self.closed = True
 
     def __enter__(self):

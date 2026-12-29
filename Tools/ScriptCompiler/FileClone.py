@@ -244,6 +244,8 @@ class FileClonePool:
         self.slots = [FileClone() for _ in range(limit)]
         self.available = list(self.slots)
         self.registration = FileClone()
+        self.method_session = None
+        self.method_restart = None
         self.prefix = None
         if os.environ.get("UECLING_FILE_PREFIX") == "1":
             from FilePrefix import PrefixService
@@ -260,6 +262,12 @@ class FileClonePool:
         return self
 
     def __exit__(self, *_):
+        if self.method_restart:
+            self.method_restart.close()
+            self.method_restart = None
+        if self.method_session:
+            self.method_session.close()
+            self.method_session = None
         if self.prefix:
             self.prefix.close()
         for slot in [self.registration, *self.slots]:

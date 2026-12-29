@@ -20,6 +20,9 @@ namespace uecling {
 // for work in the parent and returns only in a newly dispatched child.
 struct FilePrefix {
   std::string Initial, Fixed, Edit, Output;
+  // A private method parent resumes at the end of one class. Its immutable
+  // base resolver belongs to the original TU, not to the replayed prefix.
+  bool Methods = false;
   std::function<void()> AwaitChild;
   bool Accepted = false;
 };

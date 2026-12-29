@@ -527,6 +527,12 @@ def registration_compatibility(build, profile, consumer, header, generated, meta
             reload.layout = ScriptLayout.evidence(build, reload, tracked, generated, metadata,
                                                   context, inputs, modules)
     inputs[str(header)] = metadata["compatibility_header_sha256"]
+    # The Editor must invalidate its last-installed receipt when a tool that
+    # actually participates in this registration identity is upgraded offline.
+    # Keep unrelated CLI scripts and method bodies out of that decision.
+    tool_dir = Path(__file__).resolve().parent
+    build.registration_tools = sorted(p.name for p in map(Path, inputs)
+                                      if p.suffix.lower() == ".py" and p.parent == tool_dir)
     return fingerprint({"version": 1, "registration": context, "inputs": inputs, "modules": sorted(modules),
                         "header": build.file_hash(generated["header"]), "glue": metadata["glue_abi_sha256"]})
 
@@ -1249,6 +1255,8 @@ def build_candidate(build, profile, profile_path, result, compile_commands=None,
             if getattr(reload, "migration", None):
                 result["native_migration"] = reload.migration
         result["compatibility_scope"] = "registration" if managed_profile else "full-profile"
+        if managed_profile:
+            result["registration_tools"] = build.registration_tools
         generation = fingerprint({"links": links, "dll": build.file_hash(outputs["dll"])})
         save_caches(build)
         build.save_graph()

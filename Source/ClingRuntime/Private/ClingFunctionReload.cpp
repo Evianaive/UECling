@@ -7,6 +7,7 @@
 #include "HAL/PlatformProcess.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeRWLock.h"
+#include "Windows/WindowsHWrapper.h"
 #include <atomic>
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Async/Async.h"
@@ -67,6 +68,14 @@ struct FTransaction
 	TUniquePtr<FDomain> Fresh = MakeUnique<FDomain>();
 	TSharedPtr<FRevision, ESPMode::ThreadSafe> Next = MakeShared<FRevision, ESPMode::ThreadSafe>();
 	int32 Changed = 0;
+	FString ColdPatch;
+	void* StagedPatch = nullptr;
+
+	~FTransaction()
+	{
+		// A failed cold registration never hands ownership to a domain.
+		if (StagedPatch) FPlatformProcess::FreeDllHandle(StagedPatch);
+	}
 };
 
 // A native UE class, a vtable, a delegate or a destructor may continue to
@@ -135,6 +144,18 @@ static bool Hex(const FString& Value, int32 Length)
 	return true;
 }
 
+bool ReadChangesPath(const FJsonObject& Result, const FString& Dll, FString& Out)
+{
+	const TSharedPtr<FJsonObject>* Links = nullptr;
+	const TSharedPtr<FJsonObject>* Link = nullptr;
+	return Result.TryGetObjectField(TEXT("links"), Links) && (*Links)->Values.Num() == 1 &&
+		(*Links)->Values.CreateConstIterator().Value()->TryGetObject(Link) &&
+		(*Link)->TryGetStringField(TEXT("changes"), Out) && !FPaths::IsRelative(Out) &&
+		FPaths::IsSamePath(FPaths::GetPath(Out), FPaths::GetPath(Dll)) &&
+		FPaths::GetCleanFilename(Out).StartsWith(TEXT("UEClingChanges-")) &&
+		Out.EndsWith(TEXT(".dll")) && !FPaths::IsSamePath(Out, Dll) && FPaths::FileExists(Out);
+}
+
 bool FPlan::Read(const FJsonObject& Result, const FString& Dll, bool bCanUpdate, FString& Error)
 {
 	Image = Dll;
@@ -146,7 +167,7 @@ bool FPlan::Read(const FJsonObject& Result, const FString& Dll, bool bCanUpdate,
 	Pending = MakeShared<FTransaction>();
 	FDomain& Info = *Pending->Fresh;
 	if (!Result.TryGetObjectField(TEXT("function_reload"), Manifest) ||
-		!(*Manifest)->TryGetNumberField(TEXT("version"), Version) || Version != 1 ||
+		!(*Manifest)->TryGetNumberField(TEXT("version"), Version) || (Version != 1 && Version != 2) ||
 		!(*Manifest)->TryGetStringField(TEXT("anchor"), Info.Anchor) || !Hex(Info.Anchor, 64) ||
 		!(*Manifest)->TryGetArrayField(TEXT("units"), Entries) || Entries->IsEmpty() || Entries->Num() > 4096)
 		return false;
@@ -175,6 +196,9 @@ bool FPlan::Read(const FJsonObject& Result, const FString& Dll, bool bCanUpdate,
 		Pending->Changed += Unit.Changes.Num();
 		Info.Units.Add(MoveTemp(Unit));
 	}
+	// A v1 full DLL includes any edits. A v2 full DLL is the unchanged
+	// baseline. Its separate delta contains *all* edits relative to it.
+	if (Version == 2 && !Pending->Changed) return false;
 	if (bCanUpdate && Canonical && Canonical->Anchor == Info.Anchor)
 	{
 		if (Canonical->Units.Num() != Info.Units.Num()) return false;
@@ -186,27 +210,45 @@ bool FPlan::Read(const FJsonObject& Result, const FString& Dll, bool bCanUpdate,
 		bFunctionsOnly = true;
 		Pending->Active = Canonical;
 		Image.Reset();
-		if (Pending->Changed)
-		{
-			const TSharedPtr<FJsonObject>* Links = nullptr;
-			const TSharedPtr<FJsonObject>* Link = nullptr;
-			if (!Result.TryGetObjectField(TEXT("links"), Links) || (*Links)->Values.Num() != 1 ||
-				!(*Links)->Values.CreateConstIterator().Value()->TryGetObject(Link) ||
-				!(*Link)->TryGetStringField(TEXT("changes"), Image) || !FPaths::FileExists(Image) ||
-				!FPaths::IsSamePath(FPaths::GetPath(Image), FPaths::GetPath(Dll)) ||
-				!FPaths::GetCleanFilename(Image).StartsWith(TEXT("UEClingChanges-")) ||
-				!Image.EndsWith(TEXT(".dll")) || FPaths::IsRelative(Image)) return false;
-		}
+		if (Pending->Changed && !ReadChangesPath(Result, Dll, Image)) return false;
 	}
+	else if (Version == 2 && !ReadChangesPath(Result, Dll, Pending->ColdPatch)) return false;
 	Pending->Next->Bodies.Reserve(Slots);
 	Error.Reset();
 	return true;
+}
+
+// UE's Windows loader can return a borrowed GetModuleHandle result for
+// an already loaded path. A cached revision may be published twice, or
+// reselected while an older reader still holds it. Both revisions must
+// own their own reference, even when Windows gives them the same handle.
+// Loading and retirement of these private images are game-thread only.
+static void* AcquireImage(const FString& Path)
+{
+	check(IsInGameThread());
+	const FString FullPath = FPaths::ConvertRelativePathToFull(Path);
+	HMODULE Existing = nullptr;
+	if (::GetModuleHandleExW(0, *FullPath, &Existing)) return Existing;
+	return FPlatformProcess::GetDllHandle(*FullPath);
+}
+
+bool FPlan::Load(void*& Handle) const
+{
+	Handle = Image.IsEmpty() ? nullptr : AcquireImage(Image);
+	return Image.IsEmpty() || Handle != nullptr;
 }
 
 bool FPlan::Bind(void* Handle, FString& Error)
 {
 	if (!Pending) return true;
 	Error = TEXT("The DLL does not provide the expected native function table. The current code remains active.");
+	if (!Pending->ColdPatch.IsEmpty())
+	{
+		if (!Handle || Pending->StagedPatch) return false;
+		Pending->StagedPatch = AcquireImage(Pending->ColdPatch);
+		if (!Pending->StagedPatch) return false;
+	}
+	void* PatchImage = Pending->StagedPatch ? Pending->StagedPatch : Handle;
 	for (int32 I = 0; I < Pending->Fresh->Units.Num(); ++I)
 	{
 		FUnit& Unit = Pending->Fresh->Units[I];
@@ -224,7 +266,7 @@ bool FPlan::Bind(void* Handle, FString& Error)
 		FTable* Patch = nullptr;
 		if (!Unit.Changes.IsEmpty())
 		{
-			Patch = static_cast<FTable*>(FPlatformProcess::GetDllExport(Handle, *(TEXT("UEClingDelta_") + Unit.Name)));
+			Patch = static_cast<FTable*>(FPlatformProcess::GetDllExport(PatchImage, *(TEXT("UEClingDelta_") + Unit.Name)));
 			if (!Patch || !Patch->Matches(Unit.Count) || Patch->Domain || Patch->Enter || Patch->Leave ||
 				(Patch->Resolve && Patch->Resolve != Unit.Original->Resolve)) return false;
 			if (!Patch->Resolve) Patch->Resolve = Unit.Original->Resolve;
@@ -239,7 +281,7 @@ bool FPlan::Bind(void* Handle, FString& Error)
 			Pending->Next->Bodies.Add(Body ? Body : Unit.Original->Body(Index));
 		}
 	}
-	Pending->Next->CodeImage = bFunctionsOnly ? Handle : nullptr;
+	Pending->Next->CodeImage = bFunctionsOnly ? Handle : Pending->StagedPatch;
 	// A full DLL can include a verified delta for cold restoration. Prepare
 	// its private gates before calling its factory or constructing its CDOs.
 	// Never install these on the active domain before Commit.
@@ -286,6 +328,7 @@ void FPlan::Commit(bool bCanonical)
 	UE_LOG(LogCling, Display, TEXT("file_script functions anchor=%s units=%d slots=%d changes=%d only=%d retired=%d"),
 		*Domain->Anchor.Left(12), Domain->Units.Num(), Domain->Current->Bodies.Num(), Pending->Changed,
 		bFunctionsOnly ? 1 : 0, Retired.Num());
+	Pending->StagedPatch = nullptr; // Owned by Domain->Current until the last reader leaves.
 	Pending.Reset();
 	Collect();
 	if (!Retired.IsEmpty() && !bAwaitingReaders)

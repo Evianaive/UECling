@@ -3,6 +3,7 @@
 // for the translation unit.
 #include "clang/Frontend/CompilerInstance.h"
 #include "Gates.inc"
+#include "llvm/Support/SaveAndRestore.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/BackendUtil.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -18,9 +19,24 @@ struct Reference {
   unsigned Number;
   string ABI;
 };
+// One child, one immutable resolver and at most one companion. Never turn a
+// previous patch into the provider of a later patch's addresses.
+struct Helper {
+  string ABI, Export;
+};
+struct MethodEdit {
+  string Name, Slot, Logical;
+  std::optional<string> Source, Checksum;
+  std::map<string, Helper> Supplied, Offered;
+  unsigned Hits = 0;
+  bool Learn = false;
+  raw_ostream *Report = nullptr;
+};
+static raw_ostream *MethodReport = nullptr;
+static raw_ostream &methodLog() { return MethodReport ? *MethodReport : errs(); }
 using Index = std::map<string, Reference>;
 static bool reject(StringRef Why, StringRef Detail = {}) {
-  errs() << "reject " << Why << " " << Detail << "\n";
+  methodLog() << "reject " << Why << " " << Detail << "\n";
   return false;
 }
 // Named structs can be assigned different .NN suffixes by Clang when the import
@@ -89,8 +105,13 @@ static bool eligible(Function *F) {
   if (F->arg_size() == 2 && F->getReturnType()->isVoidTy() &&
       F->getArg(1)->hasStructRetAttr()) {
     auto *S = dyn_cast<StructType>(F->getArg(1)->getParamStructRetType());
-    return S && S->hasName() &&
-           (S->getName() == "class.FText" || S->getName() == "struct.FText");
+    if (!S || !S->hasName() || S->isOpaque())
+      return false;
+    auto N = S->getName();
+    auto Suffix = N.rsplit('.');
+    if (!Suffix.second.empty() && Suffix.second.find_first_not_of("0123456789") == StringRef::npos)
+      N = Suffix.first;
+    return N == "class.FText" || N == "struct.FText";
   }
   return false;
 }
@@ -168,7 +189,7 @@ static bool base(Module &M, StringRef Filename) {
     Refs.emplace(Symbol, F);
     Symbols Direct;
     if (!portable(*F, Direct)) {
-      F->print(errs());
+      F->print(methodLog());
       return reject("unsupported-base-edge", Name);
     }
     for (auto &Pair : Direct) {
@@ -178,7 +199,7 @@ static bool base(Module &M, StringRef Filename) {
         return reject("base-tls", Pair.first);
       Refs.emplace(Pair);
     }
-    errs() << "candidate " << Name << " refs=" << Direct.size() << "\n";
+    methodLog() << "candidate " << Name << " refs=" << Direct.size() << "\n";
   }
   auto Policy =
       sys::Process::GetEnv("UECLING_METHOD_BASE_REUSE").value_or("reachable");
@@ -216,7 +237,7 @@ static bool base(Module &M, StringRef Filename) {
         Refs.emplace(F.getName().str(), &F);
   } else if (Policy != "direct")
     return reject("unknown-policy", Policy);
-  errs() << "reuse policy=" << Policy << " added=" << (Refs.size() - Prior)
+  methodLog() << "reuse policy=" << Policy << " added=" << (Refs.size() - Prior)
          << "\n";
   std::error_code EC;
   raw_fd_ostream Out(Filename, EC);
@@ -246,7 +267,7 @@ static bool base(Module &M, StringRef Filename) {
 #endif
     ++Ordinal;
   }
-  errs() << "baseline slots=" << List.size() << " refs=" << Refs.size() << "\n";
+  methodLog() << "baseline slots=" << List.size() << " refs=" << Refs.size() << "\n";
   return true;
 }
 static bool load(StringRef Filename, StringRef Name, Method &S, Index &Refs) {
@@ -278,7 +299,8 @@ static bool load(StringRef Filename, StringRef Name, Method &S, Index &Refs) {
 // Materialize only newly reachable definitions. Reused calls, including other
 // edited methods, always go to the base resolver. Unknown non-imported
 // definitions never bind by guess.
-static bool change(Module &M, StringRef Filename, StringRef Name) {
+static bool change(Module &M, StringRef Filename, MethodEdit &EditInfo) {
+  StringRef Name = EditInfo.Name;
   Method S;
   Index Refs;
   if (!load(Filename, Name, S, Refs))
@@ -286,8 +308,12 @@ static bool change(Module &M, StringRef Filename, StringRef Name) {
   Function *Root = M.getFunction(S.Symbol);
   if (!eligible(Root) || contract(Root) != S.ABI)
     return reject("new-abi", S.Symbol);
-  if (!setEditedFile(*Root))
+  if (!setEditedFile(*Root, EditInfo.Source, EditInfo.Checksum, EditInfo.Logical))
     return reject("source-identity", Name);
+  if (!EditInfo.Supplied.empty() && (EditInfo.Slot != S.Key || EditInfo.Learn))
+    return reject("wrong-companion", Name);
+  EditInfo.Slot = S.Key;
+  std::map<Function *, string> Supplied;
   SmallPtrSet<Function *, 32> Keep;
   SmallPtrSet<GlobalValue *, 16> Imports;
   SmallPtrSet<GlobalVariable *, 16> Const;
@@ -301,7 +327,7 @@ static bool change(Module &M, StringRef Filename, StringRef Name) {
     if (Keep.size() > 128 || F->hasPersonalityFn())
       return reject("nontrivial-closure", F->getName());
     if (F != Root)
-      errs() << "new-local " << F->getName() << "\n";
+      methodLog() << "new-local " << F->getName() << "\n";
     Symbols Direct;
     if (!portable(*F, Direct))
       return reject("unsupported-edge", F->getName());
@@ -325,7 +351,7 @@ static bool change(Module &M, StringRef Filename, StringRef Name) {
         auto It = Refs.find(G->getName().str());
         if (It != Refs.end()) {
           if (It->second.ABI != contract(G)) {
-            errs() << "base " << It->second.ABI << " new " << contract(G)
+            methodLog() << "base " << It->second.ABI << " new " << contract(G)
                    << "\n";
             return reject("binding-abi", G->getName());
           }
@@ -335,32 +361,63 @@ static bool change(Module &M, StringRef Filename, StringRef Name) {
           continue;
         }
         if (!Fn) {
-          errs() << "data-edge " << I << "\n";
-          G->print(errs());
-          errs() << "\n";
+          methodLog() << "data-edge " << I << "\n";
+          G->print(methodLog());
+          methodLog() << "\n";
           return reject("new-data", G->getName());
+        }
+        auto Reuse = EditInfo.Supplied.find(Fn->getName().str());
+        if (Reuse != EditInfo.Supplied.end()) {
+          if (!isa<CallInst>(I) || cast<CallInst>(I).getCalledFunction() != Fn ||
+              Fn->hasDLLImportStorageClass() || Fn->isVarArg() ||
+              contract(Fn) != Reuse->second.ABI)
+            return reject("companion-abi", Fn->getName());
+          Supplied[Fn] = Reuse->second.Export;
+          Imports.insert(Fn);
+          ++EditInfo.Hits;
+          continue;
         }
         if (Fn->isDeclaration()) {
           if (!Fn->hasDLLImportStorageClass() ||
               Fn->getCallingConv() != CallingConv::C) {
-            Fn->print(errs());
+            Fn->print(methodLog());
             return reject("unknown-declaration", Fn->getName());
           }
           if (Imports.insert(Fn).second)
-            errs() << "new-import " << Fn->getName() << "\n";
+            methodLog() << "new-import " << Fn->getName() << "\n";
           continue;
         }
         // An imported UE function belongs to the already loaded engine DLL, not
         // to the short-lived patch. Never allow an address of new private code
         // to escape.
         if (!isa<CallInst>(I) || cast<CallInst>(I).getCalledFunction() != Fn) {
-          errs() << "address-operand " << I << "\n";
+          methodLog() << "address-operand " << I << "\n";
           return reject("escaping-new-code", G->getName());
         }
         if (!Fn->hasLinkOnceODRLinkage() && !Fn->hasInternalLinkage())
           return reject("new-nonlocal", Fn->getName());
         Work.push_back(Fn);
       }
+  }
+  if (EditInfo.Learn) {
+    for (auto *F : Keep) {
+      if (F == Root)
+        continue;
+      auto Key = F->getName();
+      if (!F->hasLinkOnceODRLinkage() || F->isVarArg() || Key.empty() ||
+          Key.contains('\t') || Key.contains('\n') || Key.contains('\r'))
+        return reject("private-companion", Key);
+      auto ABI = contract(F);
+      EditInfo.Offered.emplace(Key.str(), Helper{ABI, "UEClingHelper_" + hash(S.Key + Key.str() + ABI)});
+    }
+  }
+  for (const auto &[Fn, Export] : Supplied) {
+    Fn->deleteBody();
+    Fn->setComdat(nullptr);
+    Fn->setLinkage(GlobalValue::ExternalLinkage);
+    Fn->setName(Export);
+    if (Fn->getName() != Export)
+      return reject("duplicate-companion");
   }
   Item One{Root, 0, 0, {}};
   bool Edit = true;
@@ -466,16 +523,16 @@ static bool change(Module &M, StringRef Filename, StringRef Name) {
     if (auto *Meta = M.getNamedMetadata(N))
       M.eraseNamedMetadata(Meta);
   if (RetainLiterals)
-    errs() << "shared-literals " << SharedLiterals << "/" << Const.size()
+    methodLog() << "shared-literals " << SharedLiterals << "/" << Const.size()
            << "\n";
-  errs() << "patch " << Name << " id=" << S.Key << " locals=" << Keep.size() - 1
+  methodLog() << "patch " << Name << " id=" << S.Key << " locals=" << Keep.size() - 1
          << " imports=" << Imports.size() << " literals=" << Const.size()
          << " rebound=" << Rebound << "\n";
   return true;
 }
 } // namespace
 bool transfer(clang::CompilerInstance &CI, llvm::Module &M, bool Patch,
-              llvm::StringRef Filename) {
+              llvm::StringRef Filename, MethodEdit *Request = nullptr) {
   if (!M.getTargetTriple().isWindowsMSVCEnvironment() ||
       M.getTargetTriple().getArch() != llvm::Triple::x86_64 ||
       CI.getLangOpts().CXXExceptions ||
@@ -483,11 +540,15 @@ bool transfer(clang::CompilerInstance &CI, llvm::Module &M, bool Patch,
       !M.getModuleInlineAsm().empty() ||
       M.getDataLayout().getPointerSize() != 8)
     return false;
-  bool ok =
-      Patch ? change(M, Filename,
-                     llvm::sys::Process::GetEnv("UECLING_METHOD_REOPEN_MEMBER")
-                         .value_or(""))
-            : base(M, Filename);
-  return ok && !llvm::verifyModule(M, &llvm::errs());
+  MethodEdit Single;
+  if (Patch && !Request) {
+    Single.Name = llvm::sys::Process::GetEnv("UECLING_METHOD_REOPEN_MEMBER").value_or("");
+    Single.Source = llvm::sys::Process::GetEnv("UECLING_METHOD_EDITED_SOURCE");
+    Single.Checksum = llvm::sys::Process::GetEnv("UECLING_METHOD_EDITED_MD5");
+    Request = &Single;
+  }
+  llvm::SaveAndRestore<llvm::raw_ostream *> Restore(MethodReport, Request ? Request->Report : nullptr);
+  bool Ok = Patch ? change(M, Filename, *Request) : base(M, Filename);
+  return Ok && !llvm::verifyModule(M, &methodLog());
 }
 } // namespace uecling::reload

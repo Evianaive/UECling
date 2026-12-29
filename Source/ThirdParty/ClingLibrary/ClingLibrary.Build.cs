@@ -44,7 +44,7 @@ public class ClingLibrary : ModuleRules
 			if (Target.bBuildEditor)
 			{
 				RuntimeDependencies.Add(Path.Combine(LLVMBinDir, "UEClingScriptCompiler.exe"), StagedFileType.NonUFS);
-				foreach (string Companion in new[] { "UEClingFileCompileCloneWorker.exe", "UEClingMemoryLink.dll" })
+				foreach (string Companion in new[] { "UEClingFileCompileCloneWorker.exe", "UEClingMethodCompiler.exe", "UEClingMemoryLink.dll" })
 				{
 					string FilePath = Path.Combine(LLVMBinDir, Companion);
 					if (File.Exists(FilePath))

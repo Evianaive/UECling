@@ -14,9 +14,12 @@ ERRORS = (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired)
 def answer(session, change=None):
     if change is None:
         return dict(kind="base", object=str(session.base), slots=session.slots,
-                    source=str(session.source), flags=str(session.flags))
+                    source=str(session.source), flags=str(session.flags),
+                    scope="clone" if session.hot else "ast")
     return dict(kind="methods", compiled=change.compiled, cached=change.cached,
-                objects={o.slot: dict(path=str(o.path), sha256=o.sha256) for o in change.objects})
+                objects={o.slot: dict(path=str(o.path), sha256=o.sha256) for o in change.objects},
+                companions={o.slot: dict(path=str(o.companion.path), sha256=o.companion.sha256)
+                            for o in change.objects if o.companion})
 
 
 def run(build):
@@ -47,7 +50,14 @@ def main():
     parser.add_argument("--cwd", type=Path)
     parser.add_argument("--watch", type=Path, action="append", default=[])
     parser.add_argument("--jobs", type=int, default=1)
+    clones = parser.add_mutually_exclusive_group()
+    clones.add_argument("--clone-worker", type=Path, help="Matching Win64 file clone worker, defaults to sibling")
+    clones.add_argument("--no-clone", action="store_true", help="Use a serialized scope AST")
+    parser.add_argument("--no-learning", action="store_true", help="Keep just the primary class scope")
+    parser.add_argument("--no-companions", action="store_true", help="Keep patch objects self-contained")
     args = parser.parse_args()
+    common = dict(clone_worker=False if args.no_clone else args.clone_worker, learn=not args.no_learning,
+                  companions=not args.no_companions, jobs=args.jobs, watch=args.watch)
     if args.project and (not args.worker or args.cwd):
         parser.error("--project requires --worker and runs in the project directory")
     if not args.project and (args.worker or args.engine_dir or args.full_debug):
@@ -57,7 +67,7 @@ def main():
             from .Project import ProjectSession
             with ProjectSession(args.compiler, args.project, args.worker, args.source, args.output,
                                 engine_dir=args.engine_dir, fast_debug=not args.full_debug,
-                                jobs=args.jobs, watch=args.watch) as project:
+                                **common) as project:
                 def build():
                     candidate = project.build()
                     change = None if candidate.replace_base else candidate.revision
@@ -67,7 +77,7 @@ def main():
                 run(build)
         else:
             with Session(args.compiler, args.flags, args.source, args.output,
-                         cwd=args.cwd, jobs=args.jobs, watch=args.watch) as session:
+                         cwd=args.cwd, **common) as session:
                 first = True
 
                 def build():

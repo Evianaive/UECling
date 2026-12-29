@@ -34,73 +34,16 @@
 #include "llvm/TargetParser/Host.h"
 using namespace clang;
 #include "Index.inc"
-#include "clang/Lex/PPCallbacks.h"
-#include "clang/Lex/Preprocessor.h"
-// Shifts in the displayed source are safe only if they do not move a
-// line-dependent expansion. Ordinary multiline body edits need not perturb
-// unrelated object files.
-struct LineUses final : PPCallbacks {
-  SourceManager &SM;
-  explicit LineUses(SourceManager &S) : SM(S) {}
-  void MacroExpands(const Token &Tok, const MacroDefinition &,
-                    clang::SourceRange R, const MacroArgs *) override {
-    const auto L = SM.getExpansionLoc(R.getBegin());
-    if (!L.isValid() || !SM.isWrittenInMainFile(L) || !Tok.getIdentifierInfo())
-      return;
-    auto Name = Tok.getIdentifierInfo()->getName();
-    if (Name == "__LINE__" || Name == "__COUNTER__" ||
-        Name == "__TIMESTAMP__" || Name == "__DATE__" || Name == "__TIME__" ||
-        Name == "__FILE__" || Name == "__BASE_FILE__" ||
-        Name == "__FILE_NAME__" || Name == "__INCLUDE_LEVEL__")
-      llvm::errs() << "source-sensitive " << Name << " "
-                   << SM.getSpellingLineNumber(L) << "\n";
-  }
-};
+#include "Member.h"
+using uecling::methods::LineUses;
+using uecling::methods::openMember;
 #include "../FileFrontend.h"
 #include "../CompileTrace.h"
 #include "../FilePrefix/PrefixAction.h"
 using uecling::fileContainers;
 using uecling::fileInvocation;
 
-#include "clang/AST/RecordLayout.h"
-// A restricted C++ frontend probe for method-only edits. Never mutate a
-// shared AST. The inherited definition is removed in this new invocation only.
-static bool openMember(CompilerInstance &CI, llvm::StringRef Owner,
-                       llvm::StringRef Member) {
-  ASTContext &C = CI.getASTContext();
-  if (!C.getExternalSource())
-    return false;
-  auto Result = C.getTranslationUnitDecl()->lookup(&C.Idents.get(Owner));
-  CXXRecordDecl *Record = nullptr;
-  for (NamedDecl *ND : Result) {
-    auto *RD = dyn_cast<CXXRecordDecl>(ND);
-    if (!RD || !RD->isFromASTFile() || !RD->hasDefinition())
-      return false;
-    if (Record && Record != RD->getDefinition())
-      return false;
-    Record = RD->getDefinition();
-  }
-  if (!Record || !Record->getDeclContext()->isTranslationUnit())
-    return false;
-  auto M = Record->lookup(&C.Idents.get(Member));
-  if (!M.isSingleResult())
-    return false;
-  auto *D = dyn_cast<CXXMethodDecl>(M.front());
-  if (!D || !D->isFromASTFile() || !D->doesThisDeclarationHaveABody() ||
-      D->isStatic() || D->isVirtual() || !D->isConst() || D->isConstexpr() ||
-      D->isLateTemplateParsed() || D->getNumParams() != 0 ||
-      D->getTemplatedKind() != FunctionDecl::TK_NonTemplate ||
-      D->getPreviousDecl() || D->isDeleted() || D->isDefaulted() ||
-      !D->isInlined())
-    return false;
-  const auto &Layout = C.getASTRecordLayout(Record);
-  llvm::errs() << "method " << D->getQualifiedNameAsString()
-               << " type=" << D->getType().getAsString()
-               << " layout=" << Layout.getSize().getQuantity() << "/"
-               << Layout.getAlignment().getQuantity() << "\n";
-  D->setBody(nullptr);
-  return !D->isThisDeclarationADefinition();
-}
+
 // Limit code generation to a fresh top-level member definition plus what
 // Clang emits for its callees. We still use the ordinary Sema and ASTReader.
 #include "clang/AST/Attr.h"

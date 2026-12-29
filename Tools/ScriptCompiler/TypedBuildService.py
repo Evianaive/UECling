@@ -693,6 +693,11 @@ def _attempt(project, job_root, job, parent, fast, native_search, linker, uht_ho
     # The filename can become visible to the Editor while the Win32 rename
     # still holds the destination open. Publish readiness only after it returns.
     (directory / "result.ready").touch(exist_ok=False)
+    if result["ok"] and (reload := getattr(build, "script_reload", None)) and getattr(reload, "method_tool", None):
+        # The file service acknowledges a verified link. The UE host still
+        # independently checks the image and owns activation and retirement.
+        from MethodIncremental.Service import published
+        published(reload)
     if result["ok"] and getattr(build, "file_prefix", None):
         build.file_prefix.schedule(build)
     return result

@@ -218,9 +218,8 @@ void primary(Module &M, StringRef Id, ArrayRef<Item> Items, Symbols &Refs,
 // #line has the right path but the tiny replacement buffer has different bytes.
 // Attach CodeView's normal source checksum only for the validated edit
 // snapshot.
-static bool setEditedFile(llvm::Function &F) {
-  auto Path = llvm::sys::Process::GetEnv("UECLING_METHOD_EDITED_SOURCE");
-  auto Wanted = llvm::sys::Process::GetEnv("UECLING_METHOD_EDITED_MD5");
+static bool setEditedFile(llvm::Function &F, std::optional<std::string> Path,
+                          std::optional<std::string> Wanted, llvm::StringRef Logical) {
   auto *SP = F.getSubprogram();
   if (!SP || !SP->isDistinct() || !SP->getFile() || !Path || !Wanted)
     return false;
@@ -230,7 +229,7 @@ static bool setEditedFile(llvm::Function &F) {
     Name = Old->getDirectory();
     llvm::sys::path::append(Name, Old->getFilename());
   }
-  if (llvm::sys::path::convert_to_slash(Name) != *Path) {
+  if (llvm::sys::path::convert_to_slash(Name) != (Logical.empty() ? llvm::StringRef(*Path) : Logical)) {
     llvm::errs() << "debug file differs " << Name << " vs " << *Path << "\n";
     return false;
   }
@@ -242,7 +241,7 @@ static bool setEditedFile(llvm::Function &F) {
   if (MD != *Wanted)
     return false;
   auto *New = llvm::DIFile::get(
-      F.getContext(), Old->getFilename(), Old->getDirectory(),
+      F.getContext(), Logical.empty() ? Old->getFilename() : llvm::StringRef(*Path), Old->getDirectory(),
       llvm::DIFile::ChecksumInfo<llvm::StringRef>(llvm::DIFile::CSK_MD5, MD));
   auto Replace = [&](llvm::MDNode *N) {
     if (!N || !N->isDistinct())

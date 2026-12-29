@@ -2,6 +2,7 @@
 #include "ClingFileScriptWorkspace.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+#include "ClingFunctionReload.h"
 #include "ClingLog/ClingLog.h"
 #include "ClingSetting.h"
 #include "HAL/PlatformMisc.h"
@@ -9,6 +10,7 @@
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "Hash/Blake3.h"
+#include "Interfaces/IPluginManager.h"
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -156,6 +158,26 @@ bool AddModule(FBlake3& Hash, FName Name)
 	return FModuleManager::Get().QueryModule(Name, ModuleStatus) && Stamp(Hash, ModuleStatus.FilePath);
 }
 
+// registration_compatibility includes the contents of the driver and the
+// actual generator dependencies. Installing an obsolete generation first
+// can leave the new class in a session-only package after an offline update.
+bool AddRegistrationTools(FBlake3& Hash, const FJsonObject& Result)
+{
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UECling"));
+	TArray<FString> Names;
+	if (!Plugin || !Result.TryGetStringArrayField(TEXT("registration_tools"), Names) ||
+		!Names.Contains(FString(TEXT("BuildIncremental.py")))) return false;
+	const FString Root = Plugin->GetBaseDir() / TEXT("Tools/ScriptCompiler");
+	for (const FString& Name : Names)
+	{
+		if (!Name.EndsWith(TEXT(".py")) || Name.Len() <= 3) return false;
+		for (const TCHAR C : FStringView(Name).LeftChop(3))
+			if (!FChar::IsAlnum(C) && C != TEXT('_')) return false;
+		if (!AddContents(Hash, Root / Name)) return false;
+	}
+	return true;
+}
+
 // A receipt is local build state. It is not a portable package or a substitute
 // for the Worker's full dependency checks. Never follow a DLL path from a
 // loose result.json or select the newest successful compilation by timestamp.
@@ -195,12 +217,19 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 	Append(Hash, bManual ? TEXT("manual") : TEXT("managed"));
 	if (!bManual)
 	{
+		if (!AddRegistrationTools(Hash, Result)) return {};
 		// Offline changes to the entry policy must take effect on the first
 		// live image. A restored DLL without gates cannot grow them later.
 		const UClingSetting* Settings = GetDefault<UClingSetting>();
 		Append(Hash, Settings->bReloadScriptFunctions ? TEXT("reload-v1") :
 			Settings->bReloadScriptStructMethods ? TEXT("struct-methods-v1") : TEXT("ordinary"));
 		Append(Hash, FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_FUNCTION_RELOAD")));
+		const FString MethodSource = FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_METHOD_SOURCE"));
+		if (!MethodSource.IsEmpty())
+		{
+			Append(Hash, TEXT("method-source-v1"));
+			Append(Hash, MethodSource);
+		}
 		Append(Hash, FPlatformMisc::GetEnvironmentVariable(TEXT("UECLING_SCRIPT_LAYOUT")));
 	}
 	// An offline config edit affecting UHT needs a fresh initial registration.
@@ -260,6 +289,18 @@ FString HostAndImage(const FJsonObject& Profile, const FJsonObject& Result)
 		}
 	}
 	if (!AddContents(Hash, Dll)) return {};
+	const TSharedPtr<FJsonObject>* Routes = nullptr;
+	if (Result.HasField(TEXT("function_reload")))
+	{
+		int32 Version = 0;
+		if (!Result.TryGetObjectField(TEXT("function_reload"), Routes) ||
+			!(*Routes)->TryGetNumberField(TEXT("version"), Version) || (Version != 1 && Version != 2)) return {};
+		if (Version == 2)
+		{
+			FString Changes;
+			if (!Functions::ReadChangesPath(Result, Dll, Changes) || !AddContents(Hash, Changes)) return {};
+		}
+	}
 	return LexToString(Hash.Finalize());
 }
 }

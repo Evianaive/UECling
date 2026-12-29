@@ -260,6 +260,9 @@ class EarlyClones:
                       and (not s.previous_tu or s.previous_tu.name not in requested))
         spare = next(spares, None)
         for node in sorted(misses, key=lambda n: n["id"] + ".obj" not in available):
+            if (getattr(build, "method_source", None) is not None and
+                    build.path(node["source"]) == build.method_source):
+                continue  # Never compile the whole TU speculatively for a method edit.
             name = node["id"] + ".obj"
             slot = available.get(name)
             if len(self.pending) >= limit:

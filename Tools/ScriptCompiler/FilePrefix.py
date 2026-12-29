@@ -230,9 +230,18 @@ class Guard:
             self.dirs[candidate.drive].setdefault(info.st_ino, set()).add(candidate)
         self.check()
 
-    def check(self):
+    def check(self, *, observations=None):
+        # The baseline and the class-scope parent can observe a header in
+        # the same verification pass. Require agreement with both snapshots
+        # while opening its bytes only once. Journal cursors stay independent.
         for path, expected in self.mutable.items():
-            require(hashlib.sha256(read_stable(path)).digest() == expected, f"header changed {path}")
+            if observations is None or path not in observations:
+                actual = hashlib.sha256(read_stable(path)).digest()
+                if observations is not None:
+                    observations[path] = actual
+            else:
+                actual = observations[path]
+            require(actual == expected, f"header changed {path}")
         updated = {}
         for drive, old in self.cursors.items():
             stamp, (files, parents) = journal(drive, old)

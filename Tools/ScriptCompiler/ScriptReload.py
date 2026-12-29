@@ -110,8 +110,19 @@ class Reload:
         self.conflicts = set()
         self.cuts = {}
         self.companions = []
+        self.method_tool = self.method_candidate = None
+        self.method_restart = None
+        self.method_base = None
+        self.separate_image = False
+        self.method_patches = []
 
     def configure(self, nodes):
+        source = os.getenv("UECLING_METHOD_SOURCE")
+        if source and self.pool is not None and not self.retry:
+            from MethodIncremental.Service import select
+            self.method_tool = select(self.build, nodes, source)
+            if not self.method_tool:
+                self.build.report("Method source or matching tools unavailable. Using normal file compilation.")
         if self.enabled:
             def exceptions(node):
                 return set(node.get("arguments", ())) & {"-fexceptions", "-fcxx-exceptions"}
@@ -127,7 +138,8 @@ class Reload:
                     self.stamps[source] = stamp
                 elif self.struct_only:
                     continue
-                n["arguments"] = [*n.get("arguments", ()), "-fno-exceptions"]
+                if "-fno-exceptions" not in n.get("arguments", ()):
+                    n["arguments"] = [*n.get("arguments", ()), "-fno-exceptions"]
 
     def enabled_for(self, source):
         return self.enabled and (not self.struct_only or source in self.stamps)
@@ -246,6 +258,10 @@ class Reload:
             source = build.path(node['source'])
             action = build.actions['obj-'+name]
             outputs = action['outputs']
+            if "methods" in outputs:
+                from MethodIncremental.Service import inspect
+                inspect(self, source, obj, outputs)
+                continue
             if 'script_layout' not in outputs:
                 continue
             path = Path(outputs['script_layout'])
@@ -283,6 +299,9 @@ class Reload:
                 self.anchors[source] = Base(key, obj, build.file_hash(obj), build.snapshot(inputs), base)
 
     def finish(self, link, objects, result):
+        if self.method_candidate:
+            from MethodIncremental.Service import verify
+            verify(self)
         if self.units:
             # Any unaccounted object (even in another TU) changes this identity.
             # In that case the Editor cannot substitute a partial update.
@@ -293,23 +312,30 @@ class Reload:
                                     self.build.snapshot([*self.companions, *self.build.global_inputs,
                                         *(self.build.path(x) for x in link.get("inputs", [])),
                                         *(self.build.path(x) for x in link.get("libraries", []))])])
-            result['function_reload'] = dict(version=1, anchor=identity, units=self.units)
+            result['function_reload'] = dict(version=2 if self.separate_image else 1,
+                                             anchor=identity, units=self.units)
         if self.pool is not None:
             self.pool.script_bases = self.anchors
 
-    def link(self, destination, suffix):
+    def link(self, destination, suffix, *, image_dir=None):
         if not self.extra:
             return {}
-        dll = destination / ('UEClingChanges' + suffix + '.dll')
+        dll = (image_dir or destination) / ('UEClingChanges' + suffix + '.dll')
         pdb = dll.with_suffix('.pdb')
         response = destination / 'changes.rsp'
         flags = ['/NOLOGO', '/DLL', '/NOENTRY', '/MACHINE:X64', '/DEBUG:FULL', '/NODEFAULTLIB',
                  '/INCREMENTAL:NO', '/OPT:NOICF', '/LLDIGNOREENV', '/threads:1', '/MANIFEST:NO',
                  '/PDBALTPATH:%_PDB%', '/OUT:'+dll.as_posix(), '/PDB:'+pdb.as_posix(),
                  *(p.as_posix() for p in self.extra)]
-        response.write_text(subprocess.list2cmdline(flags)+'\n', encoding='utf-8')
         try:
+            if self.method_patches:
+                from MethodIncremental.Link import bind, verify_image
+                paths, imports = bind(self.build, self.method_patches, self.method_libraries)
+                flags.extend(path.as_posix() for path in paths)
+            response.write_text(subprocess.list2cmdline(flags)+'\n', encoding='utf-8')
             self.build.run_worker('--link', response, destination / 'changes.log')
-        except ValueError as error:
+            if self.method_patches:
+                verify_image(dll, imports, {u["id"] for u in self.units if u["edits"]})
+        except (OSError, ValueError) as error:
             raise RetryDiscovery(f"change image requires a full build: {error}") from error
         return dict(changes=dll, changes_pdb=pdb)

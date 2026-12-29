@@ -1598,8 +1598,8 @@ void Adopt(const TSharedRef<FJsonObject>& Candidate, const FString& ProfileText,
 			return;
 		}
 	}
-	void* Handle = Routes.Image.IsEmpty() ? nullptr : FPlatformProcess::GetDllHandle(*Routes.Image);
-	if (!Handle && !Routes.Image.IsEmpty())
+	void* Handle = nullptr;
+	if (!Routes.Load(Handle))
 	{
 		SetStatus(TEXT("load_failed"), TEXT("Could not load the candidate DLL. See the Output Log for missing dependencies."));
 		return;

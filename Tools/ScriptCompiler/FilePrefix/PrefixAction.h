@@ -101,8 +101,12 @@ public:
   }
 };
 
-class Action final : public EmitObjAction {
+template <typename Frontend = EmitObjAction> class Suspension : public Frontend {
+protected:
   FilePrefix &Job;
+  virtual bool prepare(CompilerInstance &) { return true; }
+  virtual bool resume(CompilerInstance &) { return true; }
+private:
   trace::Record &Log;
   Observed &Seen;
   llvm::StringRef Output;
@@ -133,6 +137,8 @@ class Action final : public EmitObjAction {
         Lex->getBuffer().size() != Old.size() || Lex->getCurrentBufferOffset() != Offset)
       return;
 
+    if (!prepare(CI) || CI.getDiagnostics().hasErrorOccurred())
+      return;
     // File handles opened during prewarming are local to the owner process.
     llvm::SmallVector<OptionalFileEntryRef, 128> Entries;
     CI.getFileManager().GetUniqueIDMapping(Entries);
@@ -142,6 +148,8 @@ class Action final : public EmitObjAction {
     if (!Seen.freeze(Log, Output))
       return;
     Job.AwaitChild();
+    if (!resume(CI))
+      return;
     // Only the child gets here. Do not change the saved token, its following
     // whitespace, or the address of the buffer held by the active lexer.
     llvm::StringRef Next(Job.Edit);
@@ -163,8 +171,9 @@ class Action final : public EmitObjAction {
     span::ObjectPath = Job.Output.c_str();
   }
 
+protected:
   bool BeginSourceFileAction(CompilerInstance &CI) override {
-    if (!EmitObjAction::BeginSourceFileAction(CI))
+    if (!Frontend::BeginSourceFileAction(CI))
       return false;
     auto &PP = CI.getPreprocessor();
     PP.addPPCallbacks(std::make_unique<trace::Includes>(CI.getSourceManager(), Log));
@@ -173,7 +182,8 @@ class Action final : public EmitObjAction {
     return true;
   }
 public:
-  Action(FilePrefix &Job, trace::Record &Log, Observed &Seen, llvm::StringRef Output)
+  Suspension(FilePrefix &Job, trace::Record &Log, Observed &Seen, llvm::StringRef Output)
       : Job(Job), Log(Log), Seen(Seen), Output(Output) {}
 };
+using Action = Suspension<>;
 } // namespace uecling::prefix

@@ -962,6 +962,9 @@ class Build:
         dependencies = [*self.global_inputs, *local_inputs]
         if clone:
             dependencies.append(self.clone_worker)
+        methods = (clone and module_map and source == getattr(self, "method_source", None))
+        if methods:
+            dependencies.append(self.script_reload.method_tool)
         if parent:
             dependencies.append(parent)
         checkpoint = self.checkpoint if suffix == "obj" and node.get("_notebook_warm") else None
@@ -977,6 +980,8 @@ class Build:
         }
         if quotes:
             key["script_quotes"] = list(map(str, quotes))
+        if methods:
+            key["method_compiler"] = [2, str(self.script_reload.method_tool)]
         if untracked_file_arguments(key["arguments"], quote_roots=quotes):
             key["untracked_search"] = True
             self.report(f'Checking {node["id"]} without reuse because compiler options may add file inputs.')
@@ -1015,6 +1020,7 @@ class Build:
             output = destination / f'{node["id"]}.{suffix}'
             depfile = destination / "dependencies.d"
             authoritative_clone = cold_writer = False
+            method_outputs = {}
             response = destination / "compile.rsp"
             language = "c++-header" if suffix == "pch" else "c++"
             arguments = compiler_arguments(key)
@@ -1044,10 +1050,14 @@ class Build:
                         clone_args = arguments
                         if typed_clone:
                             clone_args = readonly_module_args(arguments, module_inputs)
-                        discovered = self.file_parent.compile(
-                            self, self.clone_worker, self.clone_header, clone_args, key["inventory"],
-                            source, output, depfile, write_clone_response, read_dependencies)
-                        authoritative_clone = discovered is not None
+                        if methods and typed_clone:
+                            from MethodIncremental.Service import compile_source
+                            method_outputs, discovered = compile_source(reload, clone_args, key, output)
+                        if discovered is None:
+                            discovered = self.file_parent.compile(
+                                self, self.clone_worker, self.clone_header, clone_args, key["inventory"],
+                                source, output, depfile, write_clone_response, read_dependencies)
+                            authoritative_clone = discovered is not None
                     if discovered is None:
                         ordinary = list(arguments)
                         if clone:
@@ -1105,7 +1115,7 @@ class Build:
                     write_json(context, record)
             if any(digest(path) != predefined[str(path)] for path in local_inputs):
                 raise ValueError(f"A compiler input changed while building {source}")
-            outputs = {suffix: output}
+            outputs = {suffix: output, **method_outputs}
             if (authoritative_clone or cold_writer) and (reload := getattr(self, "script_reload", None)):
                 if cold_writer and reload.enabled_for(source):
                     reload.remember_cold(source, readonly_module_args(arguments, module_inputs or {}), key["inventory"])
@@ -1157,7 +1167,11 @@ class Build:
     def link(self, node, objects):
         members = [objects[name] for name in node["objects"]]
         reload = getattr(self, "script_reload", None)
-        if reload:
+        # A method-only delta is a complete, entry-less image independent
+        # of the base. Mixed legacy partitions keep the original cold link.
+        separate = bool(self.versioned_images and getattr(reload, "method_base", None)
+                        and reload.method_base in members and reload.extra == reload.method_patches)
+        if reload and not separate:
             members.extend(reload.extra)
         if not members:
             raise ValueError(f'Link {node["id"]} needs at least one object')
@@ -1186,6 +1200,16 @@ class Build:
         }
         if self.versioned_images:
             key["versioned_images"] = True
+        if separate:
+            # Method receipts own a copy of the exact same base OBJ in
+            # different action directories. Only relax that one path, with
+            # the digest and position in the link still part of the key.
+            obj = reload.method_base
+            key["members"][members.index(obj)] = {"method_base": key["inputs"].pop(str(obj))}
+            key["method_base_version"] = 1
+        elif getattr(reload, "method_patches", None):
+            key["method_link"] = 1
+            reload.method_libraries = libraries
 
         def link_action(destination):
             # VS can keep multiple generations loaded at one source path.
@@ -1210,7 +1234,13 @@ class Build:
                 flags.append("/OPT:NOREF")
             log = destination / "worker.log"
             response.write_text(subprocess.list2cmdline(flags) + "\n", encoding="utf-8")
-            self.run_worker("--link", response, log)
+            try:
+                self.run_worker("--link", response, log)
+            except ValueError as error:
+                if getattr(reload, "method_patches", None):
+                    from CompileDiscovery import RetryDiscovery
+                    raise RetryDiscovery(f"method link needs a complete translation unit: {error}") from error
+                raise
             gc = [option for arg in arguments if arg.lower().lstrip("-/").startswith("opt:")
                   for option in arg.lower().split(":", 1)[1].split(",") if option in ("ref", "noref")]
             if not suppressed and gc[-1:] != ["noref"] and b"[LNK4217]" in log.read_bytes():
@@ -1220,11 +1250,20 @@ class Build:
                 self.run_worker("--link", retry, destination / "worker-noref.log")
             if companions:
                 companions.verify()  # Before publishing a new action in the locked cache.
-            extra = reload.link(destination, suffix) if reload else {}
+            extra = reload.link(destination, suffix) if reload and not separate else {}
             return {"dll": dll, "pdb": pdb, **extra}, dependencies
 
         try:
-            return self.action(f'link-{node["id"]}', key, link_action)
+            name = f'link-{node["id"]}'
+            base = self.action(name, key, link_action)
+            if separate:
+                # Report this request's source edge even when the cached
+                # baseline was originally linked from another OBJ directory.
+                self.actions[name]["inputs"] = list(map(str, dependencies))
+                if reload.method_patches:
+                    from MethodIncremental.Link import link_changes
+                    return link_changes(reload, node["id"], base, libraries)
+            return base
         finally:
             if companions:
                 companions.verify()  # Also cover cache hits and provider loss during LLD.
