@@ -5,6 +5,7 @@
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingTypedScriptEditor.h"
 #include "Asset/SClingScriptViews.h"
+#include "Asset/SClingScriptResults.h"
 #include "BlueprintEditorModes.h"
 #include "BlueprintEditorTabs.h"
 #include "ClingCompileTimeline.h"
@@ -81,6 +82,25 @@ public:
 	}
 };
 
+class FScriptResultsTab final : public FWorkflowTabFactory
+{
+	const FName Id;
+public:
+	FScriptResultsTab(const TSharedRef<FClingActorScriptEditor>& Editor, FName InId)
+		: FWorkflowTabFactory(InId, Editor), Id(InId)
+	{
+		bIsSingleton = true;
+		ViewMenuDescription = TabLabel = ClingScriptResults::Title(Id);
+		TabIcon = FSlateIcon(FAppStyle::GetAppStyleSetName(), Id == ClingScriptResults::Compiler ? "Kismet.Tabs.CompilerResults" : "Kismet.Tabs.FindResults");
+	}
+
+	TSharedRef<SWidget> CreateTabBody(const FWorkflowTabSpawnInfo&) const override
+	{
+		auto Editor = StaticCastSharedPtr<FClingActorScriptEditor>(HostingApp.Pin());
+		return StaticCastSharedRef<SClingScriptViews>(Editor->CreateSourceView())->ResultPanel(Id);
+	}
+};
+
 class FParentPropertiesTab final : public FWorkflowTabFactory
 {
 public:
@@ -146,7 +166,11 @@ public:
 			->AddTab(FBlueprintEditorTabs::SCSViewportID, ETabState::OpenedTab)
 			->AddTab(bInline ? ClingScriptBlueprintSourceTabId : SourceTab, ETabState::OpenedTab);
 		if (bInline)
+		{
 			BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FCompileTimelineTab>(Editor));
+			BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FScriptResultsTab>(Editor, ClingScriptResults::Compiler));
+			BlueprintComponentsTabFactories.RegisterFactory(MakeShared<FScriptResultsTab>(Editor, ClingScriptResults::References));
+		}
 		TabLayout = FTabManager::NewLayout(bInline ? TEXT("ClingActorInline_Components_v1") : TEXT("ClingActorScript_Components_v3"))
 			->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Horizontal)
 				->Split(Components->SetForegroundTab(FBlueprintEditorTabs::ConstructionScriptEditorID))

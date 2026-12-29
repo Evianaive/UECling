@@ -125,6 +125,8 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
+编译失败会自动打开 **编译结果**。点击消息或按 **F8 / Shift+F8** 定位错误。在成员列表里右击变量或函数，可[查找类内引用和全局引用](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#查找引用)。在代码里也能把光标放在名字上，按 **Alt+Shift+F** 查当前类，按 **Shift+F12** 查项目。
+
 查看一次编译用了多久，可以点 **Compile C++** 左侧的 **编译时间线 / Compile Timeline**。在 SBP 内拖动这个标签到源码下方，就能边编辑边看各阶段的耗时。查看全项目时，打开主编辑器顶部的 **工具 / Tools** 菜单，在 **UECling** 分组点[编译时间线](Tools/ScriptCompiler/CompileTimeline.zh-CN.md)。
 
 在 **Members** 左侧依次点选多个函数，右侧会为每个函数打开一个标签。**Ctrl+Page Up / Page Down** 切换函数，**Ctrl+F4** 关闭当前标签。各标签记住自己的光标位置，共用一份资产草稿。关闭标签会保留函数及其修改。

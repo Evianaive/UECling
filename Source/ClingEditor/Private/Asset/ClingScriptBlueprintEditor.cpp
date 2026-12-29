@@ -4,6 +4,7 @@
 #include "ClingCompileTimeline.h"
 #include "ClingScriptBlueprint.h"
 #include "Asset/SClingScriptViews.h"
+#include "Asset/SClingScriptResults.h"
 #include "Framework/Docking/LayoutExtender.h"
 #include "Framework/Docking/LayoutService.h"
 #include "SlateWidgets/ClingCodeEditor.h"
@@ -26,7 +27,27 @@ TSharedRef<FTabManager::FLayout> ClingScriptLayoutWithTimeline(const TSharedRef<
 	Extender.ExtendLayout(ClingScriptBlueprintSourceTabId, ELayoutExtensionPosition::After,
 		FTabManager::FTab(ClingCompileTimeline::AssetTabId, ETabState::OpenedTab));
 	Layout->ProcessExtensions(Extender);
-	return Layout;
+	// Respect a timeline moved by the user. Wrap the existing primary layout
+	// in a vertical split with a closed bottom stack, as in Blueprint editors.
+	auto Current = FLayoutSaveRestore::LoadFromConfig(GEditorLayoutIni, Layout);
+	auto WithResults = FTabManager::NewLayout(FName(*(Name.ToString() + TEXT("_Results_v1"))));
+	const auto Primary = Current->GetPrimaryArea().Pin();
+	for (const auto& Area : Current->GetAreas())
+	{
+		if (Primary ? Area != Primary : Area != Current->GetAreas()[0])
+		{
+			WithResults->AddArea(Area);
+			continue;
+		}
+		auto Top = FTabManager::NewSplitter()->SetOrientation(Area->GetOrientation())->SetSizeCoefficient(.73f);
+		for (const auto& Child : Area->GetChildNodes()) Top->Split(Child);
+		WithResults->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Vertical)
+			->Split(Top)
+			->Split(FTabManager::NewStack()->SetSizeCoefficient(.27f)
+				->AddTab(ClingScriptResults::Compiler, ETabState::ClosedTab)
+				->AddTab(ClingScriptResults::References, ETabState::ClosedTab)));
+	}
+	return WithResults;
 }
 
 void FClingScriptBlueprintEditor::InitEditor(const EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& EditWithinLevelEditor, UClingScriptBlueprint* InBlueprint)
@@ -89,6 +110,17 @@ void FClingScriptBlueprintEditor::RegisterTabSpawners(const TSharedRef<FTabManag
 			.SetTooltipText(ClingCompileTimeline::AssetTooltip())
 			.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Profiler.Tab"))
 			.SetGroup(WorkspaceMenuCategory.ToSharedRef());
+		for (const FName Id : {ClingScriptResults::Compiler, ClingScriptResults::References})
+		{
+			InTabManager->RegisterTabSpawner(Id, FOnSpawnTab::CreateSPLambda(this, [this, Id](const FSpawnTabArgs&)
+			{
+				if (!MethodViews) MethodViews = SNew(SClingScriptViews, BlueprintAsset).TimelineHost(GetTabManager());
+				return SNew(SDockTab).TabRole(ETabRole::PanelTab)[MethodViews->ResultPanel(Id)];
+			}))
+				.SetDisplayName(ClingScriptResults::Title(Id))
+				.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), Id == ClingScriptResults::Compiler ? "Kismet.Tabs.CompilerResults" : "Kismet.Tabs.FindResults"))
+				.SetGroup(WorkspaceMenuCategory.ToSharedRef());
+		}
 	}
 }
 
@@ -97,13 +129,16 @@ void FClingScriptBlueprintEditor::UnregisterTabSpawners(const TSharedRef<FTabMan
 	FAssetEditorToolkit::UnregisterTabSpawners(InTabManager);
 	InTabManager->UnregisterTabSpawner(ClingScriptBlueprintSourceTabId);
 	InTabManager->UnregisterTabSpawner(ClingCompileTimeline::AssetTabId);
+	InTabManager->UnregisterTabSpawner(ClingScriptResults::Compiler);
+	InTabManager->UnregisterTabSpawner(ClingScriptResults::References);
 }
 
 TSharedRef<SDockTab> FClingScriptBlueprintEditor::SpawnTab_Source(const FSpawnTabArgs& Args)
 {
 	if (BlueprintAsset && BlueprintAsset->bNativeMethod)
 	{
-		return SNew(SDockTab)[SAssignNew(MethodViews, SClingScriptViews, BlueprintAsset).TimelineHost(GetTabManager())];
+		if (!MethodViews) MethodViews = SNew(SClingScriptViews, BlueprintAsset).TimelineHost(GetTabManager());
+		return SNew(SDockTab)[MethodViews.ToSharedRef()];
 	}
 	return SNew(SDockTab)
 	[

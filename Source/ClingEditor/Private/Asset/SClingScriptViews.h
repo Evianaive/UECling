@@ -12,6 +12,8 @@ class SBox;
 class SEditableTextBox;
 class SClingCodeEditor;
 class SClingMethodForm;
+class SClingScriptResults;
+namespace ClingScriptReferences { struct FHit; }
 class SGraphActionMenu;
 struct FAssetData;
 struct FCreateWidgetForActionData;
@@ -38,6 +40,7 @@ public:
 	virtual FReply OnKeyDown(const FGeometry& Geometry, const FKeyEvent& Event) override;
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
 	bool CompileDocument();
+	TSharedRef<SClingScriptResults> ResultPanel(FName Tab);
 	static bool CanApplyExternalEdit(const UClingScriptBlueprint& BP);
 	static void NotifyExternalEdit(const UClingScriptBlueprint& BP, bool bCompiled = false, const FString& Error = {});
 	bool HasOpenMemberForm() const { return MethodForm.IsValid() || Adding != 0; }
@@ -46,6 +49,16 @@ private:
 	friend class FClingScriptViewsTest;
 	friend class FClingTimelineInteractiveTest;
 	friend class FClingScriptTimelineTest;
+	friend class SClingScriptResults;
+	friend class FClingScriptResultsTest;
+	friend class FClingScriptReferencesTest;
+	TWeakPtr<FTabManager> HostTabs;
+	TSharedPtr<SClingScriptResults> CompilerPanel, ReferencePanel;
+	TSharedRef<SClingScriptResults> ShowPanel(FName Tab);
+	FReply FindReferences(bool bGlobal, FString Explicit = {});
+	bool RevealResult(const ClingScriptReferences::FHit& Hit);
+	bool RevealHere(const ClingScriptReferences::FHit& Hit);
+	FReply NextError(int32 Step);
 	bool StartDocumentCompile(bool bInteractive);
 	friend class FClingMethodKindsViewTest;
 	friend class FClingFragmentNavigation;
@@ -206,6 +219,9 @@ private:
 	EView View = EView::Members;
 	FText Status;
 	bool bError = false;
+	bool bCompileFailure = false;
+	TMap<FString, FText> MethodErrors;
+	TSharedRef<SWidget> MemberIcon(const FString& Name, const FSlateBrush* Icon, FSlateColor Color) const;
 	int32 ErrorLine = 0;
 	int32 ErrorColumn = 0;
 	bool bUpdating = false;

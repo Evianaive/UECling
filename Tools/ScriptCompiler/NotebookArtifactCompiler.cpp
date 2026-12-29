@@ -74,8 +74,12 @@ public:
         {
             const auto Location = Info.getSourceManager().getPresumedLoc(Info.getLocation());
             if (Location.isValid())
-                Text += std::string(Location.getFilename()) + ":" + std::to_string(Location.getLine()) + ": ";
+                Text += std::string(Location.getFilename()) + ":" + std::to_string(Location.getLine()) +
+                        ":" + std::to_string(Location.getColumn()) + ": ";
         }
+        Text += Level == clang::DiagnosticsEngine::Fatal ? "fatal error: " :
+                Level == clang::DiagnosticsEngine::Error ? "error: " :
+                Level == clang::DiagnosticsEngine::Warning ? "warning: " : "note: ";
         Text += Message.str().str();
         Text += '\n';
     }

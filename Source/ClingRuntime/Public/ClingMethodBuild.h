@@ -19,7 +19,7 @@ public:
 	bool HasStarted() const { return Work.IsValid(); }
 	bool Poll(bool bCancel);
 	bool WasCancelled() const;
-	bool Take(const FString& Code, FClingInterpreterSession& Out, FString& Error);
+	bool Take(const FString& Code, FClingInterpreterSession& Out, FString& Error, FString* OutDiagnostics = nullptr);
 
 	FClingCompileTrace Trace;
 

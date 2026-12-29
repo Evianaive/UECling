@@ -7,6 +7,7 @@
 struct FClingMethodBuild::FWork
 {
 	FString Source;
+	FString Diagnostics;
 	FClingConsoleCall Call;
 	TFuture<FString> Result;
 	FClingInterpreterSession Session;
@@ -43,7 +44,11 @@ void FClingMethodBuild::Launch(FString Code)
 			TEXT("Default"), Error, false, TEXT("Script Blueprint"), Log);
 		if (!Job->Session.IsValid() || Job->Call.IsCancelled()) return Error;
 		auto Result = Job->Session.ProcessTraced(Job->Source, *Log, &Job->Call);
-		if (Result.bSuccess) return {};
+		if (Result.bSuccess)
+		{
+			Job->Diagnostics = MoveTemp(Result.Diagnostics);
+			return {};
+		}
 		return Result.Diagnostics.IsEmpty() ? FString(TEXT("C++ compilation failed.")) : MoveTemp(Result.Diagnostics);
 	});
 }
@@ -60,7 +65,7 @@ bool FClingMethodBuild::WasCancelled() const
 	return Work && Work->Call.IsCancelled();
 }
 
-bool FClingMethodBuild::Take(const FString& Code, FClingInterpreterSession& Out, FString& Error)
+bool FClingMethodBuild::Take(const FString& Code, FClingInterpreterSession& Out, FString& Error, FString* OutDiagnostics)
 {
 	check(IsInGameThread() && Work && Work->Result.IsReady());
 	Error = Work->Result.Get();
@@ -78,6 +83,7 @@ bool FClingMethodBuild::Take(const FString& Code, FClingInterpreterSession& Out,
 		return false;
 	}
 	Out = MoveTemp(Work->Session);
+	if (OutDiagnostics) *OutDiagnostics = MoveTemp(Work->Diagnostics);
 	return true;
 }
 #endif

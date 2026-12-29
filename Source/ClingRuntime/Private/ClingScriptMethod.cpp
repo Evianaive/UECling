@@ -612,19 +612,20 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	FClingInterpreterSession Session;
 	if (Prepared)
 	{
-		if (!Prepared->Take(Source.Code, Session, Error)) return false;
+		if (!Prepared->Take(Source.Code, Session, Error, &Candidate.CompilerMessages)) return false;
 	}
 	else
 	{
 		Trace->Step(TEXT("Prepare interpreter and Worker"));
 		Session = FClingInterpreterSession::Create(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false, TEXT("Script Blueprint"), Trace);
 		if (!Session.IsValid()) return false;
-		const auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
+		auto Compiled = Session.ProcessTraced(Source.Code, *Trace);
 		if (!Compiled.bSuccess)
 		{
 			Error = Compiled.Diagnostics.IsEmpty() ? TEXT("C++ compilation failed.") : Compiled.Diagnostics;
 			return false;
 		}
+		Candidate.CompilerMessages = MoveTemp(Compiled.Diagnostics);
 	}
 	Candidate.CompilerLabel = Session.GetCompilerLabel();
 	Candidate.CompilerDetail = Session.GetCompilerDetail();

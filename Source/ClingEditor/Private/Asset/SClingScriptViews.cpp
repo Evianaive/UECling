@@ -1,5 +1,9 @@
 #include "Asset/SClingScriptViews.h"
 #include "ClingCompileTimeline.h"
+#include "Asset/SClingScriptResults.h"
+#include "Asset/ClingScriptBlueprintEditor.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "Misc/Crc.h"
 #include "Framework/Docking/TabManager.h"
 #include "Asset/ClingScriptMCP.h"
 #include "Asset/ClingScriptDefaults.h"
@@ -81,6 +85,7 @@ void SClingScriptViews::NotifyExternalEdit(const UClingScriptBlueprint& BP, bool
 void SClingScriptViews::Construct(const FArguments& Args, UClingScriptBlueprint* InAsset)
 {
 	Asset = InAsset;
+	HostTabs = Args._TimelineHost;
 	OpenScriptViews.Add(SharedThis(this));
 	FString RestoreError;
 	if (InAsset && CanEdit()) FClingScriptDocument::RestoreAccepted(*InAsset, RestoreError);
@@ -211,6 +216,24 @@ void SClingScriptViews::Construct(const FArguments& Args, UClingScriptBlueprint*
 					]
 					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
 					[
+						SNew(SButton).Text(ClingScriptResults::Title(ClingScriptResults::References))
+						.Tag(TEXT("UECling.FindReferences"))
+						.IsFocusable(false)
+						.IsEnabled_Lambda([this] { return !HasOpenMemberForm(); })
+						.Visibility_Lambda([this] { return BasePage ? EVisibility::Collapsed : EVisibility::Visible; })
+						.ToolTipText(ClingScriptResults::Label(TEXT("Find references in this class (Alt+Shift+F) or across the project (Shift+F12)."),
+							TEXT("查找类内引用 (Alt+Shift+F) 或全局引用 (Shift+F12)")))
+						.OnClicked_Lambda([this] { return FindReferences(false); })
+					]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
+					[
+						SNew(SButton).Text(ClingScriptResults::Title(ClingScriptResults::Compiler))
+						.Tag(TEXT("UECling.OpenCompilerResults"))
+						.Visibility_Lambda([this] { return BasePage ? EVisibility::Collapsed : EVisibility::Visible; })
+						.OnClicked_Lambda([this] { ShowPanel(ClingScriptResults::Compiler); return FReply::Handled(); })
+					]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
+					[
 						SNew(SButton).Text(ClingCompileTimeline::Title())
 						.Tag(TEXT("UECling.OpenCompileTimeline"))
 						.Visibility_Lambda([this] { return BasePage ? EVisibility::Collapsed : EVisibility::Visible; })
@@ -280,9 +303,11 @@ void SClingScriptViews::Construct(const FArguments& Args, UClingScriptBlueprint*
 						SNew(SScrollBox) + SScrollBox::Slot()
 						[
 							SNew(STextBlock).AutoWrapText(true)
+							.ToolTipText_Lambda([this] { return bError ? Status : FText::GetEmpty(); })
 							.ColorAndOpacity_Lambda([this] { return bError ? FSlateColor(FStyleColors::Error) : FSlateColor::UseForeground(); })
 							.Text_Lambda([this] { return BasePage && !bError ?
-								LOCTEXT("BaseStatus", "Override adds a Super call to your draft. Compile to check the signature.") : Status; })
+								LOCTEXT("BaseStatus", "Override adds a Super call to your draft. Compile to check the signature.") :
+								(bCompileFailure ? ClingScriptResults::Label(TEXT("See Compiler Results for details."), TEXT("编译结果中可查看详细信息。")) : Status); })
 						]
 					]
 				]
@@ -374,24 +399,12 @@ void SClingScriptViews::SetStatus(const FText& Message, bool bFailure)
 {
 	Status = Message;
 	bError = bFailure;
+	bCompileFailure = false;
+	MethodErrors.Reset();
 	ErrorLine = ErrorColumn = 0;
 	if (!bFailure || !Asset.IsValid()) return;
 	const FString Details = Message.ToString();
 	if (Details.StartsWith(TEXT("Line "))) ErrorLine = FCString::Atoi(*Details + 5);
-	// The Worker uses a #line directive per method. Do not jump to a line
-	// belonging to some included UE header or to the generated wrapper.
-	for (const auto& M : Doc.Members)
-	{
-		if (!M.bMethod || ErrorLine > 0) continue;
-		const FString File = Asset->GetName() + TEXT(".") + M.Name + TEXT(".cpp");
-		const int32 Index = Details.Find(File);
-		if (Index < 0) continue;
-		const TCHAR* Location = *Details + Index + File.Len();
-		if (*Location != ':' && *Location != '(') continue;
-		ErrorLine = FCString::Atoi(++Location);
-		while (FChar::IsDigit(*Location)) ++Location;
-		if (*Location == ':' || *Location == ',') ErrorColumn = FCString::Atoi(Location + 1);
-	}
 }
 
 FReply SClingScriptViews::GoToError()
@@ -473,6 +486,12 @@ FReply SClingScriptViews::OnPreviewKeyDown(const FGeometry& Geometry, const FKey
 	}
 	const FReply TabKey = HandleTabKey(Event);
 	if (TabKey.IsEventHandled()) return TabKey;
+	if (Level == ELevel::Source && !HasOpenMemberForm())
+	{
+		if (Event.GetKey() == EKeys::F8) return NextError(Event.IsShiftDown() ? -1 : 1);
+		if (Event.IsShiftDown() && Event.IsAltDown() && Event.GetKey() == EKeys::F) return FindReferences(false);
+		if (Event.IsShiftDown() && Event.GetKey() == EKeys::F12) return FindReferences(true);
+	}
 	if (Level != ELevel::Source && Event.GetKey() == EKeys::F12) return RevealSource();
 	const FReply Assistance = Level == ELevel::Source ? HandleAssistKey(Event) : FReply::Unhandled();
 	if (Assistance.IsEventHandled()) return Assistance;
@@ -829,6 +848,17 @@ void SClingScriptViews::Collect(FGraphActionListBuilderBase& Actions)
 	}
 }
 
+TSharedRef<SWidget> SClingScriptViews::MemberIcon(const FString& Name, const FSlateBrush* Icon, FSlateColor Color) const
+{
+	return SNew(SImage)
+		.Image_Lambda([this, Name, Icon]
+		{
+			return MethodErrors.Contains(Name) ? FAppStyle::GetBrush("Icons.ErrorWithColor") : Icon;
+		})
+		.ColorAndOpacity_Lambda([this, Name, Color] { return MethodErrors.Contains(Name) ? FSlateColor(FLinearColor::White) : Color; })
+		.ToolTipText_Lambda([this, Name] { return MethodErrors.FindRef(Name); });
+}
+
 TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const Data)
 {
 	const FText Name = Data->Action->GetMenuDescription();
@@ -842,7 +872,7 @@ TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const
 	const auto Color = bPin ? GetDefault<UEdGraphSchema_K2>()->GetPinTypeColor(Pin) : FLinearColor::White;
 	return SNew(SHorizontalBox).ToolTipText(FText::FromString(M->Signature()))
 	+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 3, 6, 3)
-	[SNew(SBox).WidthOverride(16).HeightOverride(16)[SNew(SImage).Image(Icon).ColorAndOpacity(Color)]]
+	[SNew(SBox).WidthOverride(16).HeightOverride(16)[MemberIcon(M->Name, Icon, Color)]]
 	+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
 	[SNew(STextBlock).Text(Name).HighlightText(Data->HighlightText).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]
 	+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4, 0, 7, 0)
@@ -972,8 +1002,18 @@ bool SClingScriptViews::HasSelectedMethod() const
 
 TSharedPtr<SWidget> SClingScriptViews::OpenMemberMenu()
 {
-	if (!HasSelectedMethod()) return nullptr;
+	if (HasOpenMemberForm() || !Doc.Find(Selected)) return nullptr;
 	FMenuBuilder Menu(true, nullptr);
+	for (const bool bGlobal : {false, true})
+	{
+		const FText Label = bGlobal ?
+			ClingScriptResults::Label(TEXT("Find References in Project  (Shift+F12)"), TEXT("查找全局引用  (Shift+F12)")) :
+			ClingScriptResults::Label(TEXT("Find References in Class  (Alt+Shift+F)"), TEXT("查找类内引用  (Alt+Shift+F)"));
+		Menu.AddMenuEntry(Label, Label, FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Search"),
+			FUIAction(FExecuteAction::CreateSPLambda(this, [this, Name = Selected, bGlobal] { FindReferences(bGlobal, Name); })));
+	}
+	if (!HasSelectedMethod()) return Menu.MakeWidget();
+	Menu.AddMenuSeparator();
 	Menu.AddMenuEntry(LOCTEXT("DeleteFunction", "Delete function"), LOCTEXT("RemoveFromDraft", "Remove this function from the draft. Compile to publish."),
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Delete"),
 		FUIAction(FExecuteAction::CreateSPLambda(this, [this, Name = Selected]
@@ -1425,7 +1465,14 @@ bool SClingScriptViews::StartDocumentCompile(bool bInteractive)
 		SetStatus(LOCTEXT("ApplyMemberFirst", "Apply or cancel the member edit before compiling."), true);
 		return false;
 	}
-	if (!CanEdit() || !ReadDraft()) return false;
+	if (!CanEdit()) return false;
+	if (!ReadDraft())
+	{
+		// ShowCompileResult replaces Status. FText::ToString returns a reference.
+		const FString ParseError = Status.ToString();
+		ShowCompileResult(false, ParseError);
+		return false;
+	}
 	FString Error;
 	bEditing = false;
 	// Programmatic callers depend on the synchronous return value. A toolbar
@@ -1437,6 +1484,7 @@ bool SClingScriptViews::StartDocumentCompile(bool bInteractive)
 		if (bAccepted && PendingCompile->Build.HasStarted())
 		{
 			SetStatus(LOCTEXT("Compiling", "Compiling C++ methods…"));
+			ResultPanel(ClingScriptResults::Compiler)->Pending();
 			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(SharedThis(this), &SClingScriptViews::PollCompile));
 			return true;
 		}
@@ -1461,7 +1509,11 @@ bool SClingScriptViews::PollCompile(float)
 	{
 		Build.Trace.Finish(bExit ? TEXT("cancelled") : TEXT("superseded"));
 		PendingCompile.Reset();
-		if (!bExit && Asset.IsValid()) SetStatus(LOCTEXT("ChangedDuringCompile", "Compile inputs changed. The result was discarded."));
+		if (!bExit && Asset.IsValid())
+		{
+			SetStatus(LOCTEXT("ChangedDuringCompile", "Compile inputs changed. The result was discarded."));
+			if (CompilerPanel) CompilerPanel->Superseded();
+		}
 		return false;
 	}
 	FString Error;
@@ -1478,6 +1530,129 @@ void SClingScriptViews::ShowCompileResult(bool bCompiled, const FString& Error)
 	if (bCompiled)
 		SetStatus(LOCTEXT("Success", "Compiled. Blueprint variables and C++ methods are up to date."));
 	else SetStatus(FText::FromString(Error), true);
+	if (!Asset.IsValid()) return;
+	const FString Source = FClingScriptDocument::Read(*Asset);
+	const FString Output = bCompiled ? Asset->GetCompilerMessages() : Error;
+	const auto Messages = ClingScriptDiagnostics::Parse(Output, Asset->GetName(), Doc, Source, bCompiled);
+	ResultPanel(ClingScriptResults::Compiler)->Publish(Source, Output, Messages, bCompiled);
+	bCompileFailure = !bCompiled;
+	if (!bCompiled)
+	{
+		for (const auto& Item : Messages)
+		{
+			if (Item->IsError() && Item->bInScript)
+			{
+				if (!Item->Method.IsEmpty() && !MethodErrors.Contains(Item->Method))
+					MethodErrors.Add(Item->Method, FText::FromString(Item->Message));
+				if (ErrorLine == 0)
+				{
+					ErrorLine = Item->Line;
+					ErrorColumn = Item->Column;
+				}
+			}
+		}
+		ShowPanel(ClingScriptResults::Compiler);
+	}
+}
+
+TSharedRef<SClingScriptResults> SClingScriptViews::ResultPanel(FName Tab)
+{
+	auto& Panel = Tab == ClingScriptResults::Compiler ? CompilerPanel : ReferencePanel;
+	if (!Panel) Panel = SNew(SClingScriptResults, TWeakPtr<SClingScriptViews>(SharedThis(this)), Tab);
+	return Panel.ToSharedRef();
+}
+
+TSharedRef<SClingScriptResults> SClingScriptViews::ShowPanel(FName Tab)
+{
+	const auto Panel = ResultPanel(Tab);
+	if (auto Tabs = HostTabs.Pin()) Tabs->TryInvokeTab(Tab);
+	return Panel;
+}
+
+FReply SClingScriptViews::NextError(int32 Step)
+{
+	return ShowPanel(ClingScriptResults::Compiler)->Move(Step);
+}
+
+FReply SClingScriptViews::FindReferences(bool bGlobal, FString Name)
+{
+	if (HasOpenMemberForm() || !Asset.IsValid()) return FReply::Handled();
+	if (Name.IsEmpty() && Code && Code->GetTextWidget()->HasKeyboardFocus())
+	{
+		Name = Code->GetSelectedText().ToString().TrimStartAndEnd();
+		if (Name.IsEmpty())
+		{
+			FString Line;
+			const auto At = Code->GetCursorLocation();
+			Code->GetTextWidget()->GetTextLine(At.GetLineIndex(), Line);
+			Name = ClingScriptReferences::WordAt(Line, At.GetOffset());
+		}
+	}
+	if (Name.IsEmpty()) Name = Selected;
+	ShowPanel(ClingScriptResults::References)->Find(Name, bGlobal);
+	return FReply::Handled();
+}
+
+bool SClingScriptViews::RevealResult(const ClingScriptReferences::FHit& Hit)
+{
+	if (!Asset.IsValid()) return false;
+	if (Hit.Target == Asset->GetPathName()) return RevealHere(Hit);
+	if (!GEditor || IsGarbageCollecting() || UE::IsSavingPackage()) return false;
+	// The only package resolved by navigation is the result the user chose.
+	auto* Peer = Cast<UClingScriptBlueprint>(FSoftObjectPath(Hit.Target).TryLoad());
+	if (!Peer || !Peer->bNativeMethod) return false;
+	auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	if (!Editors->FindEditorForAsset(Peer, true) && !Editors->OpenEditorForAsset(Peer)) return false;
+	auto* Editor = Editors->FindEditorForAsset(Peer, true);
+	const auto Tabs = Editor ? Editor->GetAssociatedTabManager() : nullptr;
+	if (!Tabs || !Tabs->TryInvokeTab(ClingScriptBlueprintSourceTabId)) return false;
+	for (const auto& Weak : OpenScriptViews)
+		if (const auto V = Weak.Pin(); V && V->Asset.Get() == Peer && V->HostTabs.Pin() == Tabs)
+			return V->RevealHere(Hit);
+	return false;
+}
+
+bool SClingScriptViews::RevealHere(const ClingScriptReferences::FHit& Hit)
+{
+	if (!Asset.IsValid() || HasOpenMemberForm() || Hit.Line < 1) return false;
+	const FString Source = FClingScriptDocument::Read(*Asset);
+	if (FCrc::StrCrc32(*Source) != Hit.Revision) return false;
+	if (auto Tabs = HostTabs.Pin()) Tabs->TryInvokeTab(ClingScriptBlueprintSourceTabId);
+	CloseBase();
+	const int32 Line = Hit.Line - 1, Column = FMath::Max(0, Hit.Column - 1);
+	// Prefer a real member editor. A broken declaration or an error in a
+	// signature must remain reachable in the full, possibly invalid draft.
+	bool bInBody = false;
+	if (View == EView::Members && !Hit.Member.IsEmpty() && ReadForNavigation())
+	{
+		if (const auto* M = Doc.Find(Hit.Member); M && M->bMethod && Hit.Line >= M->Line)
+		{
+			int32 Start = M->Begin;
+			while (Start > 0 && Source[Start - 1] != '\n') --Start;
+			const int32 Prefix = Hit.Line == M->Line ? M->Begin - Start : 0;
+			const int32 BodyRow = Hit.Line - M->Line;
+			if (Column >= Prefix)
+			{
+				Selected = M->Name;
+				SelectInTree();
+				ShowSelection();
+				if (Code && BodyRow < static_cast<const SMultiLineEditableText&>(*Code->GetTextWidget()).GetTextLineCount())
+				{
+					JumpTo(BodyRow, Column - Prefix);
+					bInBody = true;
+				}
+			}
+		}
+	}
+	if (!bInBody)
+	{
+		if (View != EView::Text) ShowText();
+		else SetLevel(ELevel::Source);
+		if (!Code) return false;
+		JumpTo(Line, Column);
+	}
+	FSlateApplication::Get().SetKeyboardFocus(Code->GetTextWidget(), EFocusCause::SetDirectly);
+	return true;
 }
 
 FReply SClingScriptViews::Revert()

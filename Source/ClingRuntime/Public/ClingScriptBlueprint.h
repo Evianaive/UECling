@@ -49,6 +49,9 @@ struct FClingMethodBinding
 	TMap<FString, TSharedPtr<const FClingScriptClassLayout>> ImportedLayouts;
 	FString CompilerLabel;
 	FString CompilerDetail;
+	// Successful builds may still have warnings. Keep them with this publication,
+	// separate from failure status and the serialized script document.
+	FString CompilerMessages;
 	FGuid Revision;
 
 private:
@@ -167,6 +170,7 @@ public:
 	bool HasCompiledMethod() const { return ActiveBinding() != nullptr; }
 	FString GetCompilerLabel() const { const auto* B = ActiveBinding(); return B ? B->CompilerLabel : FString(); }
 	FString GetCompilerDetail() const { const auto* B = ActiveBinding(); return B ? B->CompilerDetail : FString(); }
+	FString GetCompilerMessages() const { const auto* B = ActiveBinding(); return B ? B->CompilerMessages : FString(); }
 
 	virtual UClass* GetBlueprintClass() const override;
 

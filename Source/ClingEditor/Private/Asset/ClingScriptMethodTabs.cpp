@@ -180,8 +180,8 @@ void SClingScriptViews::RefreshTabs()
 						[
 							SNew(SHorizontalBox)
 							+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 5, 0)
-							[SNew(SImage).Image(FAppStyle::GetBrush("GraphEditor.Function_16x"))
-								.ColorAndOpacity(M->IsCppOnly() ? FStyleColors::AccentGreen : FStyleColors::AccentBlue)]
+							[MemberIcon(Tab.Name, FAppStyle::GetBrush("GraphEditor.Function_16x"),
+								M->IsCppOnly() ? FStyleColors::AccentGreen : FStyleColors::AccentBlue)]
 							+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 							[SNew(SBox).MaxDesiredWidth(166)
 								[SNew(STextBlock).Text(FText::FromString(Tab.Name)).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]]

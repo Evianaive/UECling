@@ -1,5 +1,6 @@
 #include "ClingScriptWorkspaceMenu.h"
 #include "ClingCompileTimeline.h"
+#include "Asset/ClingScriptReferences.h"
 #include "ClingPcmNotifications.h"
 
 #include "Asset/ClingScriptBlueprintFactory.h"
@@ -220,6 +221,7 @@ void RegisterMenu()
 void Startup()
 {
 	ClingCompileTimeline::Startup();
+	ClingScriptReferences::Startup();
 	ClingPcmNotifications::Startup();
 	MenuStartupHandle = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateStatic(&RegisterMenu));
 }
@@ -227,6 +229,7 @@ void Startup()
 void Shutdown()
 {
 	ClingPcmNotifications::Shutdown();
+	ClingScriptReferences::Shutdown();
 	ClingCompileTimeline::Shutdown();
 	if (MenuStartupHandle.IsValid())
 	{
