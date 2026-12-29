@@ -1,8 +1,40 @@
 # 单个 C++ 方法的增量编译
 
-这是可独立构建的 Win64 编译器和 Python 接口。它为一个 CPP 生成基线 OBJ，之后只为内容变化的可支持方法生成 OBJ。调用方保留原有表入口，将本次有效的全部增量 OBJ 链接为一份新代码 DLL。普通插件构建、TypedScript、Script Blueprint 和 Notebook 的默认行为保持不变。
+Win64 文件脚本服务可以选用这组编译工具，也可以单独使用 Python 接口。一个 CPP 先生成完整的基线 OBJ，后续符合条件的修改只生成受影响的方法。调用者通过原有入口访问新实现。文件服务需要显式选择一个 CPP。Script Blueprint 的方法槽位独立启用，详见[缓存分层与适用范围](../CacheLayers.zh-CN.md)。
 
 ## 从源码构建
+
+### 与文件脚本服务配套构建
+
+在 `Tools/ScriptCompiler` 下执行。设置 `LLVM_BUILD` 指向配套 LLVM 构建根，`LLVM_SRC` 指向含 `clang` 和 `llvm` 的源码根。下面的两个目标共享同一套编译器库。文件方法模式需要带类作用域暂停协议的克隆 Worker。
+
+```powershell
+cmake -S . -B build-file-methods -G "Visual Studio 17 2022" -A x64 `
+    "-DLLVM_DIR=$env:LLVM_BUILD/lib/cmake/llvm" "-DClang_DIR=$env:LLVM_BUILD/lib/cmake/clang" `
+    "-DUECLING_CLANG_SOURCE=$env:LLVM_SRC/clang" "-DUECLING_LLVM_SOURCE=$env:LLVM_SRC/llvm" `
+    -DUECLING_FILE_WORKERS_ONLY=ON -DUECLING_BUILD_FILE_PREFIX=ON `
+    -DUECLING_BUILD_SCRIPT_RELOAD=ON -DUECLING_BUILD_PCM_COMPANIONS=ON
+cmake --build build-file-methods --config Release --target UEClingFileMethods --parallel 1
+$env:UECLING_TEST_METHOD_COMPILER = (Resolve-Path build-file-methods/Release/UEClingMethodCompiler.exe).Path
+$env:UECLING_TEST_CLONE_WORKER = (Resolve-Path build-file-methods/Release/UEClingFileCompileCloneWorker.exe).Path
+$env:UECLING_TEST_WORKER = (Resolve-Path ../../Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe).Path
+$env:PYTHONPATH = (Get-Location).Path
+python -B -m unittest discover -s tests -p test_method_hot.py -v
+```
+
+把同批的 `UEClingMethodCompiler.exe` 和 `UEClingFileCompileCloneWorker.exe` 放到测试插件的 `Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo`，与匹配的普通 Worker 同目录。保留现有的 `UEClingScriptCompiler.exe`、Clang 库和链接工具。重新构建插件和编辑器目标。仅构建独立方法工具不会更新已安装的插件。
+
+在启动编辑器前为进程指定一个相对脚本根目录的真实 CPP 路径。要恢复默认，清除该进程环境变量并重新启动。
+
+```powershell
+$env:UECLING_METHOD_SOURCE = "SplinePlacement/SplinePlacementToolkit.cpp"
+```
+
+文件服务必须有可用的克隆池、显式 PCM 和兼容的 Win64 配置。生成代码、越界路径、链接别名、PCH、无法验证的命令行和显式开启 C++ 异常的文件不走这条路径。请查看 `Saved/UECling/FileScripts/<job>/compiler.log` 中的 `method service`、`parent=primary`、`parent=replay`、`compiled`、`cached` 和 `companions`。`method fallback` 表示已退回常规编译。`cached` 表示命中的方法 OBJ 个数，`companions` 表示本次链接另外需要几个辅助 OBJ。没有产生新方法的请求不应据此推断启动了克隆。
+
+在一次性工程中可将 [MethodServiceFixture](../tests/fixtures/MethodServiceFixture) 整个目录复制到项目根目录。令 `UECLING_METHOD_SOURCE=MethodPanel.cpp`，在开发编辑器中指定 `-UEClingTestFileMethods` 和 `-ini:Cling:[/Script/ClingRuntime.ClingSetting]:ScriptSourceDirectory=MethodServiceFixture`，运行 `UECling.FileScripts.MethodService`。第二次启动相同工程时再加 `-UEClingTestFileMethodsRestore`。测试会写这份示例源码，需要开启文件监听，不能加 `-ClingScriptMethodTest`。
+
+### 独立工具
 
 使用与编译参数和 PCM 一致的 Clang、LLVM 22.1.1 及 Win64 MSVC 开发环境。在 `Tools/ScriptCompiler` 目录运行。下列两个 CMake 目录应指向实际的 LLVM 构建树。
 
@@ -38,7 +70,7 @@ python -B -m MethodIncremental --compiler "$env:UECLING_TEST_METHOD_COMPILER" `
     --output C:/Example/new-session --jobs 2
 ```
 
-先收到一行 JSON，包含基线 OBJ 和每个方法的槽位 ID。在原路径修改 First 的返回值，保存后从标准输入发送一行 `build`。再改 Second 并发送 `build`，查看 `compiled`、`cached` 和 `objects`。发送 `quit` 结束。每次新会话使用独立的空输出路径。默认一个编译任务，调用者按 CPU、内存及同时执行的其他构建设置预算。
+先收到一行 JSON，包含基线 OBJ 和每个方法的槽位 ID。在原路径修改 First 的返回值，保存后从标准输入发送一行 `build`。再改 Second 并发送 `build`，查看 `compiled`、`cached`、`objects` 和 `companions`。当出现 `companions` 时也要把对应的辅助 OBJ 传给链接器。发送 `quit` 结束。每次新会话使用独立的空输出路径。默认一个编译任务，调用者按 CPU、内存及同时执行的其他构建设置预算。
 
 ## 从已构建的 UE 项目获取 PCM
 
@@ -61,12 +93,12 @@ python -B -m MethodIncremental --compiler "$env:UECLING_TEST_METHOD_COMPILER" `
 ## 宿主集成边界
 
 - 使用前由上层正常验证编译器、目标、宏、头文件搜索顺序及完整 PCM 代次。传入固定参数、只读的显式 PCM 和原编译工作目录。通过 `--watch` 或 `watch` 加入额外的配置文件。禁止把仍在生成的 PCM 当成只读输入。
-- Python 接口为 `with Session(compiler, flags, source, output, cwd=..., watch=..., jobs=...) as session`。基线对象在 `session.base`，`session.slots` 按顺序给出限定名和 ID。每个 ID 对应现有 FPlan 的一个单槽单元。编译通过后使用 `revision = session.update()`，按 `revision.objects` 链接本代所有仍生效的变化。空列表表示回到全部基线实现。恢复较早的内容可以复用已核对的 OBJ。
+- Python 接口为 `with Session(compiler, flags, source, output, cwd=..., watch=..., jobs=...) as session`。基线对象在 `session.base`，`session.slots` 按顺序给出限定名和 ID。每个 ID 对应现有 FPlan 的一个单槽单元。编译通过后使用 `revision = session.update()`，按 `revision.link_objects` 链接本代所有仍生效的变化。空列表表示回到全部基线实现。恢复较早的内容可以复用已核对的 OBJ。
 - 在宿主发布前再次调用 `session.verify(revision)`，检查源码、依赖、快照、OBJ 和仍然有效的宿主代次。主 DLL 的身份、导入库、链接检查、在途调用保护及旧代回收仍由宿主负责。见 [ClingFunctionReload.cpp](../../../Source/ClingRuntime/Private/ClingFunctionReload.cpp)。CLI 只产出对象和诊断，不加载 DLL。
-- 输入变化、失败或 `full-build-required` 时丢弃本次候选，维持现有版本。重新发现环境、走常规整文件编译或修正错误后重试。不要把新增特化或重载叠加到已经产生旧实例的快照。磁盘上的对象仅在当前会话内复用。
+- 输入变化、失败或 `full-build-required` 时丢弃本次候选，维持现有版本。重新发现环境、走常规整文件编译或修正错误后重试。不要把新增特化或重载叠加到已经产生旧实例的快照。独立会话的内存索引不会跨进程保存。文件服务会将基线、修改和辅助 OBJ 一起写入构建记录，重启可以校验并加载上次成功发布的一代。新的编辑可能需要重新建立类作用域。
 
 ## 为什么限定到类的结尾
 
-基线由 Clang 输出类及方法的源码范围。另一次准备只解析到类声明结束，避免文件末尾才出现的函数、特化和宏影响类内方法。旧快照只在独立编译进程里打开。方法识别依赖实际字节区间，类外声明、签名、上下文或不支持的预处理变化会退出增量路径。头文件和未命中的查找通过文件系统记录复核，NTFS 日志不可用时检查文件内容。宏、布局和工具变化需要新一代环境。
+基线由 Clang 输出类及方法的源码范围。另一次准备只解析到类声明结束，避免文件末尾才出现的函数、特化和宏影响类内方法。显式 PCM 和配套的克隆 Worker 可用时，子进程直接继承暂停的类作用域。没有配套条件时使用独立编译进程读取 Clang 序列化的作用域 AST。命令行可用 `--no-clone`、`--no-learning`、`--no-companions` 分别禁用克隆、后台预热和辅助 OBJ 复用。方法识别依赖实际字节区间，类外声明、签名、上下文或不支持的预处理变化会退出增量路径。头文件和未命中的查找通过文件系统记录复核，NTFS 日志不可用时检查文件内容。宏、布局和工具变化需要新一代环境。
 
 当前限单个全局作用域类中直接写出的类内定义，非静态、非虚、无参、无重载的 const 方法，返回 bool、32 位整数、指针或匹配的 FText。要求 x64 MSVC ABI、CodeView、关闭 C++ 异常和优化。局部静态、TLS、Lambda、局部类型、复杂宏、未知数据依赖等会被保守拒绝。不能依靠本工具更新跨 CPP 内联副本、已捕获的私有实现地址或任意对象布局。

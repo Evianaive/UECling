@@ -236,6 +236,12 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 | `lib/clang/22/include/` | 同版本 Clang 内置头文件 |
 | `bin/RelWithDebInfo/` | `clangCppInterOp.dll`、`UEClingScriptCompiler.exe`、`UEClingFileCompileCloneWorker.exe` 和可选的 `UEClingMemoryLink.dll` |
 
+## 编译缓存与脚本调用
+
+默认情况下，连续使用相同原生编译环境的 Script Blueprint 可以复用已经验证的 PCM 准备结果。可安全分派的脚本内部和跨实例方法会复用当前接收类的方法槽位。普通蓝图覆写保留 UE 的事件分派。用控制台命令 `UECling.SBP.UseSlots 0` 可关闭槽位优化，`UECling.SBP.UseSlots 1` 重新启用。
+
+文件脚本可以选择一个 CPP 试用类作用域热父、后台模板预热和方法 OBJ 复用，默认关闭。详见[缓存分层与适用范围](Tools/ScriptCompiler/CacheLayers.zh-CN.md)和[配套工具构建与试用](Tools/ScriptCompiler/MethodIncremental/README.md)。
+
 ## 文件脚本热更新
 
 [更新已有实例与注册服务](Tools/ScriptCompiler/NativeReload.zh-CN.md)说明了普通成员、按值结构体和独立脚本模块的处理范围。项目设置中的 **Reload Script Functions** 和 **Prewarm Script Definitions** 可以分别试用稳定函数入口和后台预热。两项默认关闭，需配套的 Win64 文件编译器。
