@@ -15,6 +15,7 @@
 双击现有的 **Cling Script Struct**，可以在 **Fields** 和 **C++ Source** 之间切换。前者沿用 UE 的 Details 面板，后者显示资产的 `USTRUCT` 声明和实际使用的编辑器。普通 UE Structure 资产仍由引擎原来的编辑器处理。
 
 - 从 **Fields** 进入源码时，编辑器将字段投影为可编辑的声明，保留此前写在资产里的注释和格式。已有定义保持原来的字段、类型名与依赖引用。
+- 字段可使用 `UPROPERTY()` 或 [属性说明符和元数据](../../ScriptBlueprint.zh-CN.md#uproperty-与默认值)。调整顺序或在原位置改名时，已应用的说明符会随字段导出到 UHT 头文件。类型和默认值仍由字段模型校验。`DuplicateTransient`、`NonPIEDuplicateTransient`、`TextExportTransient` 只适用于类成员。
 - 从源码回到 **Fields** 时应用有效的声明。未结束的注释、未知嵌套类型、重复字段和无法映射的成员会留在源码视图。可以保存草稿，也可以点 **Discard draft** 返回已有字段。
 - 只切换视图不会生成磁盘文件。点 **Compile Script Struct** 才会走原来的项目查重、镜像头导出、UHT 和 Worker 流程。自身或依赖资产存在待应用的草稿时会停止导出，并标明具体资产。
 - 头文件路径、依赖 include 和 `generated.h` 由导出器管理。源码视图只编辑结构体定义，资产中的注释无需写进生成文件。不要手动编辑 `Scripts/Game` 下由插件生成的头。

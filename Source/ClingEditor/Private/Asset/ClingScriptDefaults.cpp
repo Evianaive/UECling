@@ -109,6 +109,17 @@ bool FClingScriptDefault::Parse(const FString& Type, const FString& Literal)
 {
 	using namespace ClingScriptDefaults;
 	FString Token = Literal.TrimStartAndEnd();
+	if (Type == TEXT("FName") && Token == TEXT("NAME_None")) { String = FName().ToString(); return true; }
+	if (Type == TEXT("FText") && Token == TEXT("FText::GetEmpty()")) { String.Reset(); return true; }
+	if ((Type == TEXT("FVector") && Token == TEXT("FVector::ZeroVector")) ||
+		(Type == TEXT("FVector2D") && Token == TEXT("FVector2D::ZeroVector")) ||
+		(Type == TEXT("FRotator") && Token == TEXT("FRotator::ZeroRotator")) ||
+		(Type == TEXT("FLinearColor") && Token == TEXT("FLinearColor::Black")))
+	{
+		*this = {};
+		if (Type == TEXT("FLinearColor")) Number[3] = 1.0;
+		return true;
+	}
 	if (Type == TEXT("bool"))
 	{
 		Number[0] = Token == TEXT("true");

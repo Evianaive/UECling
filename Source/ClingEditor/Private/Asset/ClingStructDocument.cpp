@@ -60,7 +60,8 @@ struct FRange
 
 struct FFieldRange
 {
-	FRange Whole, Type, Name, Initializer;
+	FRange Whole, PropertyMacro, Type, Name, Initializer;
+	int32 AfterInitializer = 0;
 	FString Element;
 	bool bArray = false;
 	bool bDefault = false;
@@ -73,13 +74,7 @@ struct FFieldRange
 static bool ParseLiteral(const FString& Type, const FString& Text, FClingScriptDefault& Out)
 {
 	Out = {};
-	if (Text.IsEmpty() || (Type == TEXT("FVector") && Text == TEXT("FVector::ZeroVector")) ||
-		(Type == TEXT("FRotator") && Text == TEXT("FRotator::ZeroRotator")) ||
-		(Type == TEXT("FLinearColor") && Text == TEXT("FLinearColor::Black")))
-	{
-		if (Type == TEXT("FLinearColor")) Out.Number[3] = 1.0;
-		return true;
-	}
+	if (Text.IsEmpty()) return true;
 	if (Type == TEXT("int64") && Text == TEXT("MIN_int64"))
 	{
 		Out.Integer = MIN_int64;
@@ -183,10 +178,11 @@ struct FReader : FClingMethodDeclarationReader
 	bool ReadField(FFieldRange& Field)
 	{
 		Field.Whole.Start = At;
-		if (!Expect(TEXT("UPROPERTY")) || !Expect(TEXT("(")) || !Expect(TEXT("EditAnywhere")) ||
-			!Expect(TEXT(",")) || !Expect(TEXT("BlueprintReadWrite"))) return false;
-		if (Accept(TEXT(",")) && (!Expect(TEXT("Category")) || !Expect(TEXT("=")) || !Expect(TEXT("\"Script\"")))) return false;
-		if (!Expect(TEXT(")"))) return false;
+		Skip();
+		Field.PropertyMacro.Start = At;
+		FClingPropertySpecifiers Options;
+		if (!Expect(TEXT("UPROPERTY")) || !Options.Read(*this, FClingPropertySpecifiers::EOwner::ScriptStruct)) return false;
+		Field.PropertyMacro.End = At;
 		Skip();
 		Field.Type.Start = At;
 		Field.bArray = Accept(TEXT("TArray"));
@@ -199,13 +195,8 @@ struct FReader : FClingMethodDeclarationReader
 		Field.Name.Start = At;
 		Identifier();
 		Field.Name.End = At;
-		Field.bDefault = Accept(TEXT("="));
-		if (Field.bDefault)
-		{
-			Skip();
-			Field.Initializer.Start = At;
-			if (!ScanUntil(';', &Field.Initializer.End)) return false;
-		}
+		if (!FClingPropertySpecifiers::ReadInitializer(*this, Field.bDefault, Field.Initializer.Start, Field.Initializer.End)) return false;
+		Field.AfterInitializer = Peek(-1) == '}' ? At : Field.Initializer.End;
 		if (!Expect(TEXT(";"))) return false;
 		// Keep a trailing line comment with the preceding member on a reorder.
 		int32 I = At;
@@ -331,12 +322,12 @@ struct FReader : FClingMethodDeclarationReader
 			const FString Literal = Item.Initializer.Value(Source);
 			if (Value.bArray || Value.Type == EClingStructField::ScriptStruct)
 			{
-				if (Item.bDefault) return Fail(TEXT("Arrays and nested structures use their native defaults: ") + Name);
+				if (!Literal.IsEmpty()) return Fail(TEXT("Arrays and nested structures use their native defaults: ") + Name);
 			}
 			else
 			{
 				FClingScriptDefault Parsed;
-				if ((Item.bDefault && Literal.IsEmpty()) || !ParseLiteral(Item.Element, Literal, Parsed))
+				if (!ParseLiteral(Item.Element, Literal, Parsed))
 					return Fail(TEXT("Expected a ") + Item.Element + TEXT(" literal for ") + Name);
 				const double* N = Parsed.Number;
 				switch (Value.Type)
@@ -362,8 +353,27 @@ struct FReader : FClingMethodDeclarationReader
 	}
 };
 
-// Reconcile the Details array with the last source view. Match whole fields by
-// name on reorders, then replace only changed token ranges in the original.
+// Both the text view and UHT mirror must associate the same macro with a
+// Details edit. Prefer names on reorder, then the old slot on a rename.
+static TArray<int32> MatchFields(const UClingScriptStruct& Asset, const FReader& Previous)
+{
+	TSet<FString> Names;
+	for (const auto& Field : Asset.Fields) Names.Add(Field.Name);
+	TMap<FString, int32> ByName;
+	for (int32 I = 0; I < Previous.Fields.Num(); ++I)
+		ByName.Add(Previous.Fields[I].Name.Value(Previous.Source), I);
+	TArray<int32> Matches;
+	for (int32 Index = 0; Index < Asset.Fields.Num(); ++Index)
+	{
+		int32 Slot = INDEX_NONE;
+		if (!ByName.RemoveAndCopyValue(Asset.Fields[Index].Name, Slot) && Previous.Fields.IsValidIndex(Index) &&
+			!Names.Contains(Previous.Fields[Index].Name.Value(Previous.Source))) Slot = Index;
+		Matches.Add(Slot);
+	}
+	return Matches;
+}
+
+// Replace only changed token ranges in the original.
 static FString ProjectField(const FString& Old, const FFieldRange& Before, const FString& New, const FFieldRange& After)
 {
 	const int32 Base = Before.Whole.Start;
@@ -390,7 +400,7 @@ static FString ProjectField(const FString& Old, const FFieldRange& Before, const
 			FReader Position(Old, Unused);
 			Position.At = Before.Name.End;
 			Position.Skip();
-			Patch({Position.At, Before.Initializer.End}, FString());
+			Patch({Position.At, Before.AfterInitializer}, FString());
 		}
 		else Patch({Before.Name.End, Before.Name.End}, TEXT(" = ") + After.Initializer.Value(New));
 	}
@@ -494,9 +504,7 @@ bool FClingStructDocument::Read(const UClingScriptStruct& Asset, FString& Text, 
 	// Reconcile only the old field slots. Method bodies and their comments
 	// between slots stay in the document even when fields move or disappear.
 	int32 Cursor = Previous.FirstField;
-	TSet<FString> Names;
-	for (const auto& Field : Asset.Fields) Names.Add(Field.Name);
-	TSet<int32> Used;
+	const TArray<int32> Matches = MatchFields(Asset, Previous);
 	for (int32 Index = 0; Index < Asset.Fields.Num(); ++Index)
 	{
 		if (Previous.Fields.IsValidIndex(Index))
@@ -518,16 +526,13 @@ bool FClingStructDocument::Read(const UClingScriptStruct& Asset, FString& Text, 
 			Element = TypeName(*Child);
 		}
 		const FString Canonical = FieldDeclaration(Field, Element);
-		int32 I = Previous.Fields.IndexOfByPredicate([&](const auto& F) { return F.Name.Value(Original) == Field.Name; });
-		if (I == INDEX_NONE && Previous.Fields.IsValidIndex(Index) && !Names.Contains(Previous.Fields[Index].Name.Value(Original)))
-			I = Index;
-		if (I != INDEX_NONE && !Used.Contains(I))
+		const int32 I = Matches[Index];
+		if (I != INDEX_NONE)
 		{
 			FReader Single(Canonical, Error);
 			FFieldRange New;
 			if (!Single.ReadField(New)) return false;
 			Text += ProjectField(Original, Previous.Fields[I], Canonical, New);
-			Used.Add(I);
 		}
 		else Text += TEXT("\n") + Canonical.TrimEnd();
 	}
@@ -576,7 +581,7 @@ static FString MakeStructFunction(const FString& Type, FClingMethodSignature Met
 		+ TEXT("(") + FString::Join(Args, TEXT(", ")) + TEXT(");\n    }\n");
 }
 
-bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, const FString& Type, FMethods& Out, FString& Error)
+bool FClingStructDocument::ExportDeclaration(const UClingScriptStruct& Asset, const FString& Type, FExport& Out, FString& Error)
 {
 	if (Asset.Declaration.IsEmpty()) return true;
 	ClingStructText::FReader Reader(Asset.Declaration, Error);
@@ -584,6 +589,12 @@ bool FClingStructDocument::ExportMethods(const UClingScriptStruct& Asset, const 
 	Out.Includes = MoveTemp(Reader.Includes);
 	Out.Names = MoveTemp(Reader.MethodNames);
 	Out.SignatureTypes = MoveTemp(Reader.SignatureTypes);
+	const TArray<int32> Matches = ClingStructText::MatchFields(Asset, Reader);
+	for (int32 Index = 0; Index < Matches.Num(); ++Index)
+	{
+		if (Matches[Index] != INDEX_NONE)
+			Out.PropertyMacros.Add(FName(*Asset.Fields[Index].Name), Reader.Fields[Matches[Index]].PropertyMacro.Value(Asset.Declaration));
+	}
 	for (const auto& Method : Reader.Methods)
 	{
 		const FString& Source = Asset.Declaration;

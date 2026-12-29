@@ -502,7 +502,29 @@ Win64 Development Editor 下，原生父类的 `/Script/模块.类名` 和源码
 | `TArray<T>`、`TSet<T>`、`TMap<K, V>` | 单层容器。集合元素和映射键要可哈希。对象元素用 `TObjectPtr<T>`，如 `TArray<TObjectPtr<AActor>>` |
 | 另一脚本类 | 作为带具体蓝图类型的指针输入，在当前同步调用中访问它的字段和方法 |
 
-反射字段使用 `UPROPERTY(EditAnywhere, BlueprintReadWrite)`。上表第一行的九种类型和 `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor` 共 14 种提供字面默认值与属性编辑控件。其他字段省略初值，由 UE 初始化，可在实例的 Details 面板或方法内赋值。文本字面量按字符串处理，不能用来声明本地化键。普通蓝图用户定义结构体没有对应的原生 C++ 布局。另见 [Script Struct 镜像和注册](examples/StructMirror/README.zh-CN.md)，文件脚本类型需单独确认其注册、头文件和 Worker 可见性。
+### UPROPERTY 与默认值
+
+在 `public:` 下写字段。新建字段默认使用 `EditAnywhere, BlueprintReadWrite`，也可以留空、调换顺序、跨行书写或穿插注释。
+
+```cpp
+UPROPERTY(BlueprintReadOnly, Category = "Combat|Stats", EditDefaultsOnly,
+          meta = (DisplayName = "Player score", ClampMin = "0", UIMax = 50))
+int32 Score{7};
+
+UPROPERTY(VisibleAnywhere, Transient)
+int32 LastTick = 0;
+
+UPROPERTY()
+TObjectPtr<UObject> Focus = nullptr;
+```
+
+- `Score` 可在类默认值中修改，蓝图节点只读，本类的 C++ 方法仍能写入。`LastTick` 在详情面板可见且只读，不向蓝图节点开放。`Focus` 保留 UE 反射及引用追踪，不自动开放编辑或蓝图读写。
+- 编辑范围最多选一项。可用 `EditAnywhere`、`EditDefaultsOnly`、`EditInstanceOnly`，或把前缀换成 `Visible` 以显示只读值。蓝图权限独立选择 `BlueprintReadOnly` 或 `BlueprintReadWrite`。引用关卡 Actor 时仍保留 UE 的模板编辑限制。
+- 还支持 `SaveGame`、`Transient`、`DuplicateTransient`、`NonPIEDuplicateTransient`、`TextExportTransient`、`SkipSerialization`、`NonTransactional`、`AssetRegistrySearchable`、`NoClear`、`EditFixedSize`、`Interp`、`SimpleDisplay` 和 `AdvancedDisplay`。`Interp` 同时开启编辑和蓝图可见性。
+- `Category`、`DisplayName` 和 `meta=(...)` 会写入生成的属性。裸键、带引号的字符串和数值均可使用。脚本的单字段初值控件读取数值范围等提示，依赖同一实例其他字段的 `EditCondition` 由 UE 实例详情面板解释。自定义元数据需要有相应的使用方。
+- 修改说明符保留已有字段的名称、类型和 GUID。冲突、拼写错误及需要额外生成代码的 `ReplicatedUsing`、`BlueprintGetter`、`FieldNotify` 等会报告行号，并保留上次成功的版本。脚本资产编译不启动 UHT。
+
+上表第一行的九种类型和 `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor` 共 14 种提供字面默认值与属性编辑控件。可使用 `= 7`、`{7}` 或 `= {7}` 这样的单值写法，以及 `NAME_None`、`FVector::ZeroVector` 等已识别的常量。对象和类的硬引用可显式设为 `nullptr`。其他类型可省略初值，由 UE 初始化。编辑器不执行任意初始化表达式。文本字面量按字符串处理，不能用来声明本地化键。普通蓝图用户定义结构体没有对应的原生 C++ 布局。另见 [Script Struct 镜像和注册](examples/StructMirror/README.zh-CN.md)，文件脚本类型需单独确认其注册、头文件和 Worker 可见性。
 
 ## 玩家和武器互相调用
 

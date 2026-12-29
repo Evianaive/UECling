@@ -106,7 +106,7 @@ FString Stamp(const FGuid& Owner, const FString& Body)
 		+ TEXT(" ") + FMD5::HashBytes(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
 }
 
-FString FieldDeclaration(const FClingStructField& Field, FString& Type)
+FString FieldDeclaration(const FClingStructField& Field, FString& Type, const FString* PropertyMacro)
 {
 	FString Default;
 	FClingScriptDefault Literal;
@@ -169,7 +169,8 @@ FString FieldDeclaration(const FClingStructField& Field, FString& Type)
 		Type = TEXT("TArray<") + Type + TEXT(">");
 		Default.Reset();
 	}
-	return TEXT("    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category=\"Script\")\n    ") + Type
+	const FString Macro = PropertyMacro ? *PropertyMacro : TEXT("UPROPERTY(EditAnywhere, BlueprintReadWrite, Category=\"Script\")");
+	return TEXT("    ") + Macro + TEXT("\n    ") + Type
 		+ TEXT(" ") + Field.Name + (Default.IsEmpty() ? FString() : TEXT(" = ") + Default) + TEXT(";\n");
 }
 }
@@ -441,18 +442,18 @@ struct FClingStructExport
 		if (Asset.Fields.IsEmpty() && Asset.ParentStruct.Kind == EClingStructParent::None)
 			return Fail(Package + TEXT(" needs at least one field or a base struct."));
 		TMap<FName, FString> FieldTypes;
-		FClingStructDocument::FMethods Methods;
+		FClingStructDocument::FExport Source;
 		FString Reason;
-		if (!FClingStructDocument::ExportMethods(Asset, Type, Methods, Reason)) return Fail(Reason);
-		if (Methods.Names.Contains(FName(*Type))) return Fail(TEXT("A method cannot be named after ") + Type);
-		TArray<FString>& Includes = Methods.Includes;
+		if (!FClingStructDocument::ExportDeclaration(Asset, Type, Source, Reason)) return Fail(Reason);
+		if (Source.Names.Contains(FName(*Type))) return Fail(TEXT("A method cannot be named after ") + Type);
+		TArray<FString>& Includes = Source.Includes;
 		FString Members;
 		for (const FClingStructField& Field : Asset.Fields)
 		{
 			if (!IsIdentifier(Field.Name)) return Fail(Package + TEXT(" has an invalid field: ") + Field.Name);
 			const FName Name(*Field.Name);
 			if (Name.IsNone() || FieldTypes.Contains(Name) || Field.Name == Type || Field.Name == TEXT("StaticStruct") ||
-				Field.Name == TEXT("Super") || Methods.Names.Contains(Name))
+				Field.Name == TEXT("Super") || Source.Names.Contains(Name))
 			{
 				return Fail(Package + TEXT(" has a duplicate or invalid field: ") + Field.Name);
 			}
@@ -470,7 +471,7 @@ struct FClingStructExport
 				MemberType = Output.Type;
 				Includes.AddUnique(Output.Include);
 			}
-			const FString Declaration = FieldDeclaration(Field, MemberType);
+			const FString Declaration = FieldDeclaration(Field, MemberType, Source.PropertyMacros.Find(Name));
 			if (Declaration.IsEmpty()) return Fail(Package + TEXT(" has an unsupported field: ") + Field.Name);
 			FieldTypes.Add(Name, MemberType);
 			Members += Declaration;
@@ -487,8 +488,8 @@ struct FClingStructExport
 
 		FString Forward, Implementation = TEXT("#include \"") + Include + TEXT("\"\n");
 		TArray<FString> SignatureIncludes;
-		Methods.SignatureTypes.KeySort([](const FString& A, const FString& B) { return A < B; });
-		for (const auto& Pair : Methods.SignatureTypes)
+		Source.SignatureTypes.KeySort([](const FString& A, const FString& B) { return A < B; });
+		for (const auto& Pair : Source.SignatureTypes)
 		{
 			auto* Peer = Pair.Value.LoadSynchronous();
 			if (!Peer || Peer == &Asset) return Fail(Package + TEXT(" has an invalid method type: ") + Pair.Key);
@@ -507,14 +508,14 @@ struct FClingStructExport
 		for (const FString& Child : Includes) Native += TEXT("#include \"") + Child + TEXT("\"\n");
 		Native += TEXT("#include \"") + Asset.GetName() + TEXT(".generated.h\"\n\n") + Forward + TEXT("USTRUCT(BlueprintType)\nstruct ")
 			+ Type + (Parent.Type.IsEmpty() ? FString() : TEXT(" : public ") + Parent.Type)
-			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Methods.Declarations + TEXT("};\n");
+			+ TEXT("\n{\n    GENERATED_BODY()\n\n") + Members + Source.Declarations + TEXT("};\n");
 		if (!Stage(Asset.DefinitionId, ClingFileScripts::SourceDirectory() / Include, Native)) return false;
 		// A fixed type-based path avoids duplicate source stems after moving
 		// an asset. Never leave definitions behind when the last method goes.
 		const FString Unit = ClingFileScripts::SourceDirectory() / TEXT("UEClingGenerated/ClingMethods_") + Type + TEXT(".cpp");
-		if (!Methods.Definitions.IsEmpty())
+		if (!Source.Definitions.IsEmpty())
 		{
-			if (!Stage(Asset.DefinitionId, Unit, Implementation + Methods.Definitions)) return false;
+			if (!Stage(Asset.DefinitionId, Unit, Implementation + Source.Definitions)) return false;
 		}
 		else if (Asset.bPublished && !Stage(Asset.DefinitionId, Unit, TEXT("// No out-of-line methods.\n"), true)) return false;
 		if (Asset.bPublished)
@@ -530,7 +531,7 @@ struct FClingStructExport
 			if (!Stage(Asset.DefinitionId, ClingFileScripts::SourceDirectory() / TEXT("UEClingStructs/Cling_") + Type + TEXT(".h"), Alias, true)) return false;
 		}
 		Finished.Add(&Asset, FOutput{Type, Include, MoveTemp(FieldTypes), MoveTemp(Parent.Identity),
-			MoveTemp(Methods.Wrappers), MoveTemp(SignatureIncludes)});
+			MoveTemp(Source.Wrappers), MoveTemp(SignatureIncludes)});
 		Visiting.Remove(&Asset);
 		return true;
 	}

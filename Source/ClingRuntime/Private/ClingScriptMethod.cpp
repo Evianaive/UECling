@@ -81,7 +81,8 @@ static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bo
 
 static FString NativeField(const FProperty* P, const FClingMethodBinding* Binding = nullptr)
 {
-	if (!P || !P->HasAnyPropertyFlags(CPF_BlueprintVisible) || P->HasAnyPropertyFlags(CPF_BlueprintReadOnly)) return {};
+	// These are C++ fields in a checked script layout. BlueprintReadOnly and
+	// BlueprintVisible govern graph access, not access from native methods.
 	return TypeOf(P, Binding, true);
 }
 

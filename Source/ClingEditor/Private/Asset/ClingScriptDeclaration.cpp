@@ -166,23 +166,22 @@ struct FReader : FClingMethodDeclarationReader
 
 	bool ReadField(FClingScriptDocument::FMember& Member)
 	{
-		if (!Expect(TEXT("(")) || !Expect(TEXT("EditAnywhere")) || !Expect(TEXT(",")) ||
-			!Expect(TEXT("BlueprintReadWrite")) || !Expect(TEXT(")"))) return false;
+		if (!Member.Property.Read(*this, FClingPropertySpecifiers::EOwner::ScriptBlueprint)) return false;
+		Member.SpecifiersEnd = At;
 		if (!TypeSpelling(Member.Type)) return false;
 		FEdGraphPinType Pin;
 		FString Reason;
 		if (!ClingScriptMethodEditor::MakeFieldPin(Member.Type, Pin, Reason)) return Fail(Reason);
 		Member.Name = Identifier();
 		Member.Line = Line(At);
-		Member.Begin = Member.End = At;
-		if (Accept(TEXT("=")))
+		if (!FClingPropertySpecifiers::ReadInitializer(*this, Member.bHasInitializer, Member.Begin, Member.End)) return false;
+		if (Member.bHasInitializer && Member.Begin != Member.End)
 		{
-			Member.bHasInitializer = true;
-			Skip();
-			Member.Begin = At;
-			if (!ScanUntil(';', &Member.End)) return false;
 			FClingScriptDefault Initial;
-			if (!Initial.Parse(Member.Type, Source.Mid(Member.Begin, Member.End - Member.Begin)))
+			const FString Literal = Source.Mid(Member.Begin, Member.End - Member.Begin);
+			const bool bNull = !Pin.IsContainer() && Literal == TEXT("nullptr") &&
+				(Pin.PinCategory == UEdGraphSchema_K2::PC_Object || Pin.PinCategory == UEdGraphSchema_K2::PC_Class);
+			if (!bNull && !Initial.Parse(Member.Type, Literal))
 				return Fail(TEXT("Expected a literal default for ") + Member.Type + TEXT(" ") + Member.Name + TEXT("."));
 		}
 		return Expect(TEXT(";"));
@@ -281,6 +280,7 @@ struct FReader : FClingMethodDeclarationReader
 		{
 			Skip();
 			if (Peek() == '}') break;
+			if (Accept(TEXT(";"))) continue;
 			FClingScriptDocument::FMember Member;
 			Member.DeclarationLine = Line(At);
 			Member.DeclarationOffset = At;

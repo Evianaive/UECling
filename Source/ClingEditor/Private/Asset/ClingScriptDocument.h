@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "ClingMethodSignature.h"
+#include "Asset/ClingPropertySpecifiers.h"
 
 class UClingScriptBlueprint;
 struct FBPVariableDescription;
@@ -18,6 +19,7 @@ struct FClingScriptDocument
 	{
 		bool bMethod = false;
 		bool bCppField = false;
+		FClingPropertySpecifiers Property;
 		int32 Begin = 0;
 		int32 End = 0;
 		int32 Line = 1;

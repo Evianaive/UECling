@@ -1118,7 +1118,8 @@ void SClingScriptViews::ShowSelection()
 			[SNew(SBox).MinDesiredWidth(440)[MakeDefaultValue(*M)]]
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(16, 6)
-		[SNew(STextBlock).Text(LOCTEXT("PropertyHint", "EditAnywhere   /   BlueprintReadWrite")).ColorAndOpacity(FSlateColor::UseSubduedForeground())]
+		[SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(Doc.Text.Mid(M->DeclarationOffset, M->SpecifiersEnd - M->DeclarationOffset)))
+			.ColorAndOpacity(FSlateColor::UseSubduedForeground())]
 		+ SVerticalBox::Slot().AutoHeight().Padding(16, 22, 16, 4)
 		[SNew(STextBlock).Text(LOCTEXT("Declaration", "C++ declaration"))]
 		+ SVerticalBox::Slot().AutoHeight().Padding(16, 4)
@@ -1168,12 +1169,19 @@ TSharedRef<SWidget> SClingScriptViews::MakeDefaultValue(const FClingScriptDocume
 	{
 		return SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("UseDefault", "Uses the UE default. Set instance values in Details or assign them from a method."));
 	}
-	const FPropertyBagPropertyDesc Desc(Key, Kinds.FindChecked(Type), Pin.PinSubCategoryObject.Get());
+	FPropertyBagPropertyDesc Desc(Key, Kinds.FindChecked(Type), Pin.PinSubCategoryObject.Get());
+	// This bag holds one initializer. Forward value-widget hints only. An
+	// EditCondition or GetOptions function needs the actual owning instance.
+	for (const TCHAR* Hint : {TEXT("ClampMin"), TEXT("ClampMax"), TEXT("UIMin"), TEXT("UIMax"), TEXT("Delta"),
+		TEXT("SliderExponent"), TEXT("NoSpinbox"), TEXT("Units"), TEXT("ForceUnits"), TEXT("MultiLine"), TEXT("ToolTip")})
+	{
+		if (const FString* Value = Field.Property.Metadata.Find(Hint)) Desc.MetaData.Emplace(FName(Hint), *Value);
+	}
 	const auto* Schema = UPropertyBag::GetOrCreateFromDescs(MakeArrayView(&Desc, 1));
 	auto Data = MakeShared<FValueScope>(Schema);
 	FProperty* Property = FindFProperty<FProperty>(Schema, Key);
 	FClingScriptDefault Initial;
-	if ((!Field.bHasInitializer || Initial.Parse(Type, DefaultLiteral)) &&
+	if ((DefaultLiteral.IsEmpty() || Initial.Parse(Type, DefaultLiteral)) &&
 		Initial.WriteValue(Property, Data->GetStructMemory(), Type))
 	{
 		FSinglePropertyParams Args;

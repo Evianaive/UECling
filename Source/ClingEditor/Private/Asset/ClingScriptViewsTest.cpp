@@ -19,6 +19,7 @@
 #include "Asset/ClingViewTestUtils.h"
 #include "GameFramework/Actor.h"
 #include "ISinglePropertyView.h"
+#include "PropertyHandle.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/PackageName.h"
@@ -351,6 +352,8 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 		const FString Key = TEXT("Draft_") + Pair.Key;
 		if (!Parse(Doc.AppendField(Pair.Key, Key)) || !Parse(Doc.Replace(*Doc.Find(Key), Pair.Value))) return false;
 	}
+	if (!Parse(Doc.Text.Replace(TEXT("UPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Draft_int32"),
+		TEXT("UPROPERTY(BlueprintReadOnly, meta=(ClampMin=\"-100\", UIMax=50), EditDefaultsOnly)\n\tint32 Draft_int32")))) return false;
 	if (!Parse(Doc.Text.Left(Doc.InsertAt) + TEXT(
 		"\tUFUNCTION(BlueprintPure)\n"
 		"\tint32 ReadDefaults(int32 Value) const { return Draft_bool && Draft_int64 == 9007199254740995LL\n"
@@ -363,6 +366,12 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 		const FName Key(*(TEXT("Draft_") + Pair.Key));
 		if (!TestTrue(*Pair.Key, Views->Tree && Views->Tree->SelectItemByName(Key, ESelectInfo::OnMouseClick) &&
 			Views->PropertyView && Views->PropertyView->HasValidProperty() && Views->DefaultLiteral == Pair.Value)) return false;
+		if (Pair.Key == TEXT("int32"))
+		{
+			const auto Handle = Views->PropertyView->GetPropertyHandle();
+			TestTrue(TEXT("Default editor receives field limits"), Handle && Handle->GetMetaData(TEXT("ClampMin")) == TEXT("-100") &&
+				Handle->GetMetaData(TEXT("UIMax")) == TEXT("50"));
+		}
 	}
 	TestTrue(TEXT("Inspecting widgets leaves text and Blueprint alone"), BP->MethodDraft == Doc.Text && BP->NewVariables.IsEmpty());
 	Views->Compile();

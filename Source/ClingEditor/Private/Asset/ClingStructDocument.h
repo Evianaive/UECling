@@ -9,7 +9,7 @@ namespace ClingScriptStructPrivate
 	bool IsIdentifier(const FString& Value);
 	FString SuggestedType(const FString& Package);
 	FString DisplayType(const FClingStructField& Field);
-	FString FieldDeclaration(const FClingStructField& Field, FString& Type);
+	FString FieldDeclaration(const FClingStructField& Field, FString& Type, const FString* PropertyMacro = nullptr);
 	// The text editor, validation and UHT exporter use the same resolved base.
 	struct FResolvedParent
 	{
@@ -39,10 +39,11 @@ struct FClingStructDocument
 	static void Edit(UClingScriptStruct& Asset, const FString& Text);
 	static void Discard(UClingScriptStruct& Asset);
 	static bool Apply(UClingScriptStruct& Asset, FString& Error);
-	// Only declared methods are copied into the mirror. Data always goes
-	// through the reflected field model and its saved-schema checks.
-	struct FMethods
+	// Preserve validated property macros. Field names, types and defaults
+	// still go through the reflected field model and its saved-schema checks.
+	struct FExport
 	{
+		TMap<FName, FString> PropertyMacros;
 		TSet<FName> Names;
 		TArray<FString> Includes;
 		TMap<FString, TSoftObjectPtr<UClingScriptStruct>> SignatureTypes;
@@ -50,5 +51,5 @@ struct FClingStructDocument
 		FString Definitions;
 		FString Wrappers;
 	};
-	static bool ExportMethods(const UClingScriptStruct& Asset, const FString& Type, FMethods& Out, FString& Error);
+	static bool ExportDeclaration(const UClingScriptStruct& Asset, const FString& Type, FExport& Out, FString& Error);
 };

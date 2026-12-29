@@ -1418,7 +1418,7 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	FString Error;
 	const FString WeaponSource = TEXT(
 		"UCLASS()\nclass AScript : public AActor\n{\n\tGENERATED_BODY()\npublic:\n"
-		"\tUPROPERTY(EditAnywhere, BlueprintReadWrite)\n\tint32 Power = 20;\n"
+		"\tUPROPERTY(BlueprintReadOnly, EditAnywhere)\n\tint32 Power = 20;\n"
 		"\tTOptional<int32> NativeDamage(const TOptional<int32>& Bonus, int32& Calls) const\n"
 		"\t{\n\t\t++Calls;\n\t\treturn Power + Bonus.Get(0) + 100;\n\t}\n"
 		"\tUFUNCTION(BlueprintCallable)\n\tint32 Damage(int32 Bonus) { return Power + Bonus; }\n"
@@ -1431,6 +1431,9 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 		return false;
 	};
 	if (!Build(*Weapon, WeaponSource)) return false;
+	const FProperty* Power = FindFProperty<FProperty>(Weapon->GeneratedClass, TEXT("Power"));
+	if (!TestTrue(TEXT("The peer is read-only to graphs"), Power && Power->HasAllPropertyFlags(CPF_BlueprintVisible | CPF_BlueprintReadOnly)))
+		return false;
 	const FString Include = TEXT("ScriptBlueprint") + Weapon->GetOutermost()->GetName() + TEXT(".h");
 	const FString HeaderPath = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Include;
 	FString Header;
@@ -1483,7 +1486,7 @@ bool FClingScriptPeerTest::RunTest(const FString&)
 	TestEqual(TEXT("Null script argument"), Attack.Ref<int32>(), -1);
 	Attack.Ref<TObjectPtr<AActor>>(TEXT("Weapon")) = Item;
 	Attack.Run();
-	TestEqual(TEXT("Native call and direct property write"), Attack.Ref<int32>(), 25);
+	TestEqual(TEXT("C++ peer can write a BlueprintReadOnly property"), Attack.Ref<int32>(), 25);
 	TestEqual(TEXT("Cross-script string return"), Attack.Ref<FString>(TEXT("Label")), FString(TEXT("Damage 22")));
 	FCall Native(Owner, TEXT("AttackNative"));
 	Native.Ref<TObjectPtr<AActor>>(TEXT("Weapon")) = Item;

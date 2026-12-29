@@ -99,7 +99,8 @@ bool IsMemberName(const FString& Name)
 		Name != TEXT("UEClingCalls") && !Name.StartsWith(TEXT("UEClingBody_")) && !LegacyFieldTypes().Contains(Name);
 }
 
-bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error)
+bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error,
+	const FClingPropertySpecifiers* Property)
 {
 	FEdGraphPinType Pin;
 	if (!Asset.bNativeMethod || !MakeFieldPin(Type, Pin, Error))
@@ -122,9 +123,10 @@ bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& 
 		Error = TEXT("Could not add this Blueprint variable.");
 		return false;
 	}
-	// The trimmed editor has no Blueprint Defaults tab. Make instance values
-	// available in the normal Actor Details panel as well as to other graphs.
-	FBlueprintEditorUtils::SetBlueprintOnlyEditableFlag(&Asset, FName(*Name), false);
+	// The document batches the structural refresh after all fields are ready.
+	// Keep the original instance-editable default for programmatic callers.
+	if (Property) Property->ApplyTo(Asset.NewVariables.Last(), nullptr);
+	else FBlueprintEditorUtils::SetBlueprintOnlyEditableFlag(&Asset, FName(*Name), false);
 	return true;
 }
 

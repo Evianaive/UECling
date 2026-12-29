@@ -11,6 +11,7 @@ class UEdGraphNode;
 struct FEdGraphPinType;
 struct FClingMethodSignature;
 struct FClingMethodParameter;
+struct FClingPropertySpecifiers;
 
 namespace ClingScriptMethodEditor
 {
@@ -23,7 +24,8 @@ namespace ClingScriptMethodEditor
 	bool SetMethodDefault(FClingMethodParameter& Parameter);
 	bool IsParameterName(const FString& Name);
 	bool IsMemberName(const FString& Name);
-	bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error);
+	bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error,
+		const FClingPropertySpecifiers* Property = nullptr);
 	struct FGraphEdits
 	{
 		TMap<UEdGraph*, TArray<TObjectPtr<UEdGraphNode>>> Replaced;

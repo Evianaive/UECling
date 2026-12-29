@@ -884,12 +884,21 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	const FString OldToolTip = Asset.BlueprintDescription;
 	// Older assets may have settings supplied by UE or by another editor.
 	// Removing an option clears it only if the accepted source owned it.
-	if ((bWasAbstract && !Doc.bAbstract) || (!OldDisplayName.IsEmpty() && Doc.DisplayName.IsEmpty()) ||
-		(!OldToolTip.IsEmpty() && Doc.ToolTip.IsEmpty()))
+	FClingScriptDocument Accepted;
+	const bool bCheckClassOptions = (bWasAbstract && !Doc.bAbstract) ||
+		(!OldDisplayName.IsEmpty() && Doc.DisplayName.IsEmpty()) || (!OldToolTip.IsEmpty() && Doc.ToolTip.IsEmpty());
+	const bool bTextChanged = !Doc.Text.Equals(Asset.MethodDocument, ESearchCase::CaseSensitive);
+	const bool bCheckPropertyMetadata = bTextChanged && Asset.NewVariables.ContainsByPredicate([&](const FBPVariableDescription& Var)
 	{
-		FClingScriptDocument Accepted;
+		return Doc.Find(Var.VarName.ToString())->Property.MayRemoveMetadata(Var, Asset.MethodDocument);
+	});
+	if ((bCheckClassOptions || bCheckPropertyMetadata) && !Asset.MethodDocument.IsEmpty())
+	{
 		FString Ignored;
-		if (!Asset.MethodDocument.IsEmpty()) Parse(Asset, Asset.MethodDocument, Accepted, Ignored);
+		Parse(Asset, Asset.MethodDocument, Accepted, Ignored);
+	}
+	if (bCheckClassOptions)
+	{
 		if (!Accepted.bAbstract && bWasAbstract) Doc.bAbstract = true;
 		if (Accepted.DisplayName.IsEmpty() && Doc.DisplayName.IsEmpty()) Doc.DisplayName = OldDisplayName;
 		if (Accepted.ToolTip.IsEmpty() && Doc.ToolTip.IsEmpty()) Doc.ToolTip = OldToolTip;
@@ -897,7 +906,19 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	const bool bChangesClass = bWasAbstract != Doc.bAbstract || bWasBlueprintable != Doc.bBlueprintable ||
 		OldPlacement != Doc.Placement || !OldDisplayName.Equals(Doc.DisplayName, ESearchCase::CaseSensitive) ||
 		!OldToolTip.Equals(Doc.ToolTip, ESearchCase::CaseSensitive);
-	const bool bStructural = bLayoutChange || bChangesClass || bChangesGraphs || ExistingCount != Program.Fields.Num();
+	// Stage edits by existing slot, not declaration order. Changing just a
+	// specifier must update both K2 classes without replacing the field GUID.
+	TMap<int32, FBPVariableDescription> PropertyEdits;
+	for (int32 Index = 0; Index < ExistingCount; ++Index)
+	{
+		const auto& Name = Program.Fields[Index].Key;
+		const FMember* PreviousField = Accepted.Find(Name);
+		FBPVariableDescription Variable = Asset.NewVariables[Index];
+		if (Doc.Find(Name)->Property.ApplyTo(Variable, PreviousField ? &PreviousField->Property : nullptr))
+			PropertyEdits.Add(Index, MoveTemp(Variable));
+	}
+	const bool bStructural = bLayoutChange || bChangesClass || bChangesGraphs || !PropertyEdits.IsEmpty() ||
+		ExistingCount != Program.Fields.Num();
 	FClingScriptInstanceState Preserve(bStructural ? ExistingClass : nullptr);
 	FScopedTransaction Edit(ClingScriptDocument::EditContext(bStructural),
 		INVTEXT("Compile Script Blueprint"), &Asset, Asset.bHasMethodDraft);
@@ -919,9 +940,12 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 				Asset.BlueprintDisplayName = OldDisplayName;
 				Asset.BlueprintDescription = OldToolTip;
 			}
+			for (auto& Pair : PropertyEdits) Swap(Asset.NewVariables[Pair.Key], Pair.Value);
 			GraphEdits.Restore(Asset);
 			if (!Added.IsEmpty()) FBlueprintEditorUtils::BulkRemoveMemberVariables(&Asset, Added);
-			if (bLayoutChange || bChangesClass || GraphEdits.Changed() || !Added.IsEmpty()) FKismetEditorUtilities::CompileBlueprint(&Asset);
+			if (!PropertyEdits.IsEmpty()) FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
+			if (bLayoutChange || bChangesClass || !PropertyEdits.IsEmpty() || GraphEdits.Changed() || !Added.IsEmpty())
+				FKismetEditorUtilities::CompileBlueprint(&Asset);
 			for (const auto& Pair : Previous)
 				Pair.Value.Write(Asset, Pair.Key, Doc.Find(Pair.Key.ToString())->Type);
 			Edit.Cancel();
@@ -930,22 +954,24 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 
 	// PrepareMethods has succeeded. Apply class options in the same transaction
 	// as the graphs, including a class-only edit with no signature changes.
+	if (bChangesClass || !PropertyEdits.IsEmpty()) Asset.Modify();
+	for (auto& Pair : PropertyEdits) Swap(Asset.NewVariables[Pair.Key], Pair.Value);
 	if (bChangesClass)
 	{
-		Asset.Modify();
 		Asset.bGenerateAbstractClass = Doc.bAbstract;
 		Asset.bScriptBlueprintable = Doc.bBlueprintable;
 		Asset.ScriptPlacement = Doc.Placement;
 		Asset.BlueprintDisplayName = Doc.DisplayName;
 		Asset.BlueprintDescription = Doc.ToolTip;
-		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
 	}
 	for (int32 Index = ExistingCount; Index < Program.Fields.Num(); ++Index)
 	{
 		const auto& Field = Program.Fields[Index];
-		if (!ClingScriptMethodEditor::AddField(Asset, Field.Key, Field.Value, Error)) return false;
+		if (!ClingScriptMethodEditor::AddField(Asset, Field.Key, Field.Value, Error, &Doc.Find(Field.Key)->Property)) return false;
 		Added.Add(FName(*Field.Key));
 	}
+	if (bChangesClass || !PropertyEdits.IsEmpty() || !Added.IsEmpty())
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
 	Trace.Step(TEXT("K2 graphs"));
 	if (!ClingScriptMethodEditor::EnsureGraphs(Asset, Functions, GraphEdits, Error)) return false;
 	if (bLayoutChange)
@@ -958,12 +984,33 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 			FKismetEditorUtilities::CompileBlueprint(&Asset, EBlueprintCompileOptions::SkipSave);
 		}
 	}
+	TArray<FProperty*> ResetDefaults;
 	for (const FMember& Member : Doc.Members)
 	{
-		if (Member.bMethod || Member.bCppField || !FClingScriptDefault::HasLiteral(Member.Type)) continue;
+		if (Member.bMethod || Member.bCppField) continue;
 		const FName Name(*Member.Name);
+		if (!FClingScriptDefault::HasLiteral(Member.Type))
+		{
+			// The reader only accepts {} or a checked nullptr here. Defer
+			// clearing a non-literal value until publication cannot fail.
+			if (Member.bHasInitializer)
+			{
+				FProperty* Field = FindFProperty<FProperty>(Asset.GeneratedClass, Name);
+				if (!Field || Field->GetOwnerClass() != Asset.GeneratedClass)
+				{
+					Error = TEXT("Cannot apply the default for ") + Member.Name;
+					return false;
+				}
+				if (!Field->Identical_InContainer(Asset.GeneratedClass->GetDefaultObject(), nullptr))
+				{
+					ClingScriptDocument::CollectInheritedDefaults(Asset.GeneratedClass, Field, Inherited);
+					ResetDefaults.Add(Field);
+				}
+			}
+			continue;
+		}
 		FClingScriptDefault Initial, Old;
-		if ((Member.bHasInitializer && !Initial.Parse(Member.Type, Doc.Content(Member))) || !Old.Read(Asset, Name, Member.Type))
+		if ((Member.Begin != Member.End && !Initial.Parse(Member.Type, Doc.Content(Member))) || !Old.Read(Asset, Name, Member.Type))
 		{
 			Error = TEXT("Cannot apply the default for ") + Member.Name;
 			return false;
@@ -979,13 +1026,19 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 			return false;
 		}
 	}
-	const bool bSameDocument = Asset.MethodRevision.IsValid() && Asset.MethodDocument.Equals(Doc.Text, ESearchCase::CaseSensitive);
+	const bool bSameDocument = Asset.MethodRevision.IsValid() && !bTextChanged;
 	const FGuid Revision = bSameDocument ? Asset.MethodRevision : FGuid::NewGuid();
 	Candidate.Revision = Revision;
 	Trace.Step(TEXT("Publish and refresh"));
 	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
 	GraphEdits.CommitRemovals(Asset);
 	bPublished = true;
+	if (!ResetDefaults.IsEmpty())
+	{
+		UObject* Defaults = Asset.GeneratedClass->GetDefaultObject();
+		Defaults->Modify();
+		for (FProperty* Field : ResetDefaults) Field->ClearValue_InContainer(Defaults);
+	}
 	ClingScriptDocument::ApplyInheritedDefaults(Asset.GeneratedClass, Inherited);
 	const FString Published = FClingScriptCatalog::Describe(ClingScriptDocument::Interface(Doc, Asset));
 	if (Asset.bHasMethodDraft || !bSameDocument || !Asset.PublishedScriptAPI.Equals(Published, ESearchCase::CaseSensitive))

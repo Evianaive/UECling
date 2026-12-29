@@ -1201,6 +1201,44 @@ bool FClingStructSignatureTypesTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructPropertySyntaxTest, "UECling.ScriptStruct.PropertySpecifiers",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingStructPropertySyntaxTest::RunTest(const FString&)
+{
+	const FString Key = TEXT("ClingProps") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12);
+	auto* Asset = ClingStructTest::Make(*(TEXT("/Game/Ability/") + Key));
+	if (!TestNotNull(TEXT("Struct fixture"), Asset)) return false;
+	const FString Macro = TEXT("UPROPERTY(BlueprintReadOnly, Category=\"Stats|Combat\",\n")
+		TEXT("        EditDefaultsOnly, meta=(ToolTip=\"Points, (base)\", ClampMin=\"0\"))");
+	const FString Input = TEXT("USTRUCT(BlueprintType)\nstruct F") + Key + TEXT("\n{\n    GENERATED_BODY()\n    ") +
+		Macro + TEXT("\n    int32 Points{7};\n    UPROPERTY()\n    float Ratio = {0.5f};\n};\n");
+	FString Error, Projected;
+	FClingStructDocument::Edit(*Asset, Input);
+	if (!FClingStructDocument::Apply(*Asset, Error)) { AddError(Error); return false; }
+	Asset->Fields.Swap(0, 1);
+	if (!FClingStructDocument::Read(*Asset, Projected, Error)) { AddError(Error); return false; }
+	TestTrue(TEXT("Details reorder preserves the two macros"), Projected.Contains(Macro + TEXT("\n    int32 Points")) &&
+		Projected.Contains(TEXT("UPROPERTY()\n    float Ratio")));
+	TArray<FString> Files;
+	FText Issue;
+	if (!Asset->PreviewHeadersForTest(Files, Issue)) { AddError(Issue.ToString()); return false; }
+	TestTrue(TEXT("The UHT mirror preserves both declarations"), Files.ContainsByPredicate([&](const FString& Text)
+	{
+		return Text.Contains(Macro + TEXT("\n    int32 Points")) && Text.Contains(TEXT("UPROPERTY()\n    float Ratio"));
+	}));
+	Asset->Fields.Swap(0, 1);
+	Asset->Fields[0].Name = TEXT("BasePoints");
+	Files.Reset();
+	if (!Asset->PreviewHeadersForTest(Files, Issue)) { AddError(Issue.ToString()); return false; }
+	TestTrue(TEXT("A Details rename preserves its macro in the UHT mirror"),
+		Files.ContainsByPredicate([&](const FString& Text) { return Text.Contains(Macro + TEXT("\n    int32 BasePoints")); }));
+	FClingStructDocument::Edit(*Asset, Input.Replace(TEXT("UPROPERTY()"), TEXT("UPROPERTY(DuplicateTransient)")));
+	TestTrue(TEXT("A class-only specifier cannot be published on a struct"),
+		!FClingStructDocument::Apply(*Asset, Error) && Error.Contains(TEXT("DuplicateTransient")));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingStructLiteralTest, "UECling.ScriptStruct.FieldDefaults",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

@@ -1,0 +1,22 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+struct FBPVariableDescription;
+struct FClingMethodDeclarationReader;
+
+/** The UPROPERTY declaration, independent of the C++ storage type and initializer. */
+struct FClingPropertySpecifiers
+{
+	uint64 Flags = 0;
+	TMap<FName, FString> Metadata;
+
+	enum class EOwner { ScriptBlueprint, ScriptStruct };
+	bool Read(FClingMethodDeclarationReader& Reader, EOwner Owner);
+	static bool ReadInitializer(FClingMethodDeclarationReader& Reader, bool& bPresent, int32& Begin, int32& End);
+
+	// Only change flags we implement and metadata owned by the source. K2 owns
+	// the identity, pin type, object-specific flags and other editor metadata.
+	bool MayRemoveMetadata(const FBPVariableDescription& Variable, const FString& AcceptedText) const;
+	bool ApplyTo(FBPVariableDescription& Variable, const FClingPropertySpecifiers* Previous) const;
+};
