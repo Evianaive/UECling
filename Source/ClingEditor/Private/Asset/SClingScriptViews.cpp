@@ -79,6 +79,14 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 	OpenScriptViews.Add(SharedThis(this));
 	FString RestoreError;
 	if (InAsset && CanEdit()) FClingScriptDocument::RestoreAccepted(*InAsset, RestoreError);
+	if (InAsset)
+	{
+		// SCS edits can arrive during a Kismet compile. Read the settled tree
+		// on the next Slate tick, without reopening or saving the user's draft.
+		auto TreeChanged = [this](UBlueprint*) { bComponentsDirty = true; };
+		InAsset->OnChanged().AddSPLambda(this, TreeChanged);
+		InAsset->OnCompiled().AddSPLambda(this, TreeChanged);
+	}
 	RefreshCompilerHint();
 	ClingFileScripts::OnBuildStatusChanged().AddSP(this, &SClingScriptViews::RefreshCompilerHint);
 	if (auto* Registry = IAssetRegistry::Get())
@@ -214,6 +222,8 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 					Code->GetTextWidget()->GetNumSearchResults()) : FText::GetEmpty();
 			})]
 		]
+		+ SVerticalBox::Slot().AutoHeight()
+		[MakeComponentDeclarations()]
 		+ SVerticalBox::Slot().FillHeight(1).Padding(0, 2)
 		[MakeEditorArea()]
 		+ SVerticalBox::Slot().AutoHeight()
@@ -289,6 +299,11 @@ void SClingScriptViews::Construct(const FArguments&, UClingScriptBlueprint* InAs
 SClingScriptViews::~SClingScriptViews()
 {
 	OpenScriptViews.RemoveAll([](const auto& View) { return !View.IsValid(); });
+	if (Asset.IsValid())
+	{
+		Asset->OnChanged().RemoveAll(this);
+		Asset->OnCompiled().RemoveAll(this);
+	}
 	ClingFileScripts::OnBuildStatusChanged().RemoveAll(this);
 	if (GEditor) GEditor->UnregisterForUndo(this);
 }
@@ -378,6 +393,7 @@ void SClingScriptViews::OpenDocument()
 	if (bParsed) Doc.RefreshEditorImports();
 	if (!bParsed || View == EView::Text) ShowText();
 	else ShowMembers();
+	RefreshComponentDeclarations();
 }
 
 void SClingScriptViews::PostUndo(bool bSuccess)
@@ -486,7 +502,7 @@ namespace
 {
 	// The asset has no generated.h. These lines are private to the language
 	// server. Self has the same type as in the method compiler.
-	FString ScriptAnalysisPrelude(const UClingScriptBlueprint& Asset, const FString& ParentPrelude)
+	FString ScriptAnalysisPrelude(const UClingScriptBlueprint& Asset, const FString& ParentPrelude, bool bExpanded)
 	{
 		FString Include;
 		if (const UClass* Parent = Asset.ParentClass) Include = Parent->GetMetaData(TEXT("IncludePath"));
@@ -498,8 +514,11 @@ namespace
 		Prelude += TEXT("#undef UCLASS\n#define UCLASS(...)\n#undef GENERATED_BODY\n#define GENERATED_BODY(...) public: ");
 		if (ParentPrelude.IsEmpty()) Prelude += TEXT("UObject* Self; using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
 		else Prelude += TEXT("using Super = ") + FClingScriptDocument::BaseName(Asset.ParentClass) + TEXT(";");
-		for (const auto& Field : Components.Fields)
-			Prelude += TEXT(" ") + Field.Type + TEXT(" ") + Field.Name + TEXT(";");
+		// Expanded already spells out the fields. Source and method fragments
+		// need the declarations in GENERATED_BODY to keep their line numbers.
+		if (!bExpanded)
+			for (const auto& Field : Components.Fields)
+				Prelude += TEXT(" ") + Field.Type + TEXT(" ") + Field.Name + TEXT(";");
 		Prelude += TEXT(" static UClass* StaticClass(); template<class T> TSoftObjectPtr<T> ScriptAsset(const TCHAR*) const;"
 			" template<class T> TSoftClassPtr<T> ScriptClass(const TCHAR*) const;\n");
 		// Match the forward-declared receiver type in other scripts' headers.
@@ -519,10 +538,15 @@ namespace
 	}
 }
 
+void SClingScriptViews::BuildExpandedContext(FString& Before, FString&) const
+{
+	if (Asset.IsValid()) Before = ScriptAnalysisPrelude(*Asset, ParentPrelude, true);
+}
+
 void SClingScriptViews::BuildContext(FString& Before, FString& After) const
 {
 	if (!Asset.IsValid()) return;
-	Before = ScriptAnalysisPrelude(*Asset, ParentPrelude);
+	Before = ScriptAnalysisPrelude(*Asset, ParentPrelude, false);
 	if (View == EView::Members)
 	{
 		if (MethodForm)
@@ -553,7 +577,7 @@ bool SClingScriptViews::OnContextLocation(int32 Line, int32 Column)
 	if (!Asset.IsValid() || !Code || View != EView::Members) return false;
 	const auto* M = Doc.Find(Selected);
 	if (!M || !M->bMethod) return false;
-	Line -= SourceRows(ScriptAnalysisPrelude(*Asset, ParentPrelude));
+	Line -= SourceRows(ScriptAnalysisPrelude(*Asset, ParentPrelude, false));
 	if (Line < 0) return false;
 	// A one-line declaration may have acquired virtual line breaks on either
 	// side. Translate the suffix position back to the original document.
@@ -618,7 +642,7 @@ void SClingScriptViews::ShowText()
 					.ToolTip(LOCTEXT("EditTip", "Edit the only document saved in the asset."))
 				+ SSegmentedControl<ELevel>::Slot(ELevel::Expanded)
 					.Text(LOCTEXT("Impl", "Expanded"))
-					.ToolTip(LOCTEXT("ImplTip", "Preview the public declaration and virtual implementation of each Blueprint function."))
+					.ToolTip(LOCTEXT("ImplTip", "Preview generated component members and Blueprint function declarations and implementations."))
 				+ SSegmentedControl<ELevel>::Slot(ELevel::Worker)
 					.Text(LOCTEXT("WorkerInput", "Worker C++"))
 					.ToolTip(LOCTEXT("WorkerTip", "Generate the C++ for this draft using the compiler's source generator. Does not run or publish it."))

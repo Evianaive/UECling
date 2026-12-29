@@ -143,6 +143,7 @@ bool SClingScriptViews::ShowAssistPanel() const
 void SClingScriptViews::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
 {
 	SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
+	if (bComponentsDirty) RefreshComponentDeclarations();
 	if (Level != ELevel::Source) return;
 	// The service can connect or fail while the caret is stationary. Watch the
 	// current fragment, never a process-wide "plugin installed" flag.

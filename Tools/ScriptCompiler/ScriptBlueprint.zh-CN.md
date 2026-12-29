@@ -160,7 +160,16 @@ void ConfigureWeapon(float Radius)
 }
 ```
 
-不用另写 `UPROPERTY` 或组件头文件。切换到 **Worker C++** 可查看自动生成的 `TObjectPtr<UStaticMeshComponent> WeaponMesh` 等成员。Kismet 创建属性，SCS 在执行构造脚本时把实际组件引用填进去。Clang 使用同一位置，实例中只占一份引用。在类默认对象和组件尚未创建的阶段，这个引用可能为空。
+在 **Members** 或 **Source** 中展开 **Component members**，可以复制本类由组件树生成的只读声明。**Expanded** 在类内展示同一组声明。
+
+```cpp
+UPROPERTY() TObjectPtr<USphereComponent> HitSphere;
+UPROPERTY() TObjectPtr<UStaticMeshComponent> WeaponMesh;
+```
+
+这里的 `UPROPERTY()` 表示 UE 已为该组件生成反射属性。请在 **Components** 树中增删和改名，不要把声明再写进源码。编辑器会刷新显示，保留手写代码和行号。脚本无需另加组件头文件，也无需运行脚本 UHT。切换到 **Worker C++** 可以查看真正交给 Clang 的字段声明。
+
+Kismet 创建属性，SCS 在执行构造脚本时把实际组件引用填进去。Clang 使用同一位置，实例中只占一份引用。在类默认对象和组件尚未创建的阶段，这个引用可能为空。
 
 - 可以使用本类和脚本父类的组件。父类代码看不到只在子类中新增的组件。`DefaultSceneRoot` 仅在树中存在同名节点时可用。如果只关心当前根组件，用 `GetRootComponent()`。
 - 直接访问要求组件类型是具有可用头文件的原生 C++ 类，变量名是脚本支持的 C++ 标识符。采用英文字母开头的名字，避免关键字和保留名称。没有可用声明的节点仍由 UE 管理。

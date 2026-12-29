@@ -56,6 +56,7 @@ static bool Slot(FAutomationTestBase& Test, const UClingScriptBlueprint& BP, FNa
 	const auto* Field = Layout ? Layout->Fields.FindByPredicate([&](const auto& F) { return F.Name == Name; }) : nullptr;
 	if (!Test.TestTrue(*FString::Printf(TEXT("One Kismet and C++ slot for %s"), *Name.ToString()),
 		Field && P && P->GetOwnerClass() == Class && P->PropertyClass == Type && Field->ComponentClassPath == Type->GetPathName() &&
+		P->HasAllPropertyFlags(CPF_BlueprintVisible | CPF_NonTransactional) &&
 		P->GetOffset_ForInternal() == Field->Offset && P->GetSize() == Field->Size && Field->Offset >= Layout->BaseSize &&
 		Class->GetStructureSize() == Layout->Size && Class->UsesLayout(*Layout))) return false;
 	Test.AddInfo(FString::Printf(TEXT("SCS %s::%s K2=%d C++=%d bytes=%d base=%d C++/UE=%d/%d"),

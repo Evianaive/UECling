@@ -3,6 +3,7 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingViewTestUtils.h"
+#include "Asset/SClingScriptViews.h"
 #include "BlueprintEditorModes.h"
 #include "BlueprintEditorTabs.h"
 #include "ClingFileScriptWorkspace.h"
@@ -30,6 +31,7 @@
 #include "Misc/PackageName.h"
 #include "Misc/ScopeExit.h"
 #include "SKismetInspector.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "SSubobjectEditor.h"
 #include "SubobjectDataSubsystem.h"
 #include "SubobjectEditorMenuContext.h"
@@ -287,22 +289,35 @@ bool FClingInlineActorTest::RunTest(const FString&)
 	{
 		FString Error;
 		if (!AddComponents(*BP, *Tree, Error)) { AddError(TEXT("SCS components: ") + Error); return false; }
+		// Drive the visible source editor. Writing the asset behind the panel's
+		// back would leave its initial empty member list on screen.
+		auto View = Ed->OpenInlineSource();
+		if (!View) return false;
+		View->SwitchTo(SClingScriptViews::EView::Text);
+		if (!View->Code) return false;
 		const auto Compile = FInputBindingManager::Get().FindCommandInContext(TEXT("FullBlueprintEditor"), TEXT("Compile"));
 		auto CompileFromToolbar = [&]
 		{
 			return Compile && Ed->GetToolkitCommands()->TryExecuteAction(Compile.ToSharedRef());
 		};
-		FClingScriptDocument::SetDraft(*BP, Source.Replace(TEXT("UCLASS("), TEXT("UCLASS(Abstract, ")));
+		View->Code->SetText(FText::FromString(Source.Replace(TEXT("UCLASS("), TEXT("UCLASS(Abstract, "))));
 		if (!TestTrue(TEXT("Compile an abstract Actor in the open components editor"), CompileFromToolbar() &&
 			BP->GeneratedClass && BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract) && !BP->bHasMethodDraft)) return false;
 		const FGuid Accepted = BP->MethodRevision;
-		FClingScriptDocument::SetDraft(*BP, Source.Replace(TEXT("Blueprintable,"), TEXT("Misspelled,")));
+		View->Code->SetText(FText::FromString(Source.Replace(TEXT("Blueprintable,"), TEXT("Misspelled,"))));
 		if (!TestTrue(TEXT("Bad class draft leaves the last usable class in place"), CompileFromToolbar() &&
 			BP->bHasMethodDraft && BP->MethodRevision == Accepted && BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract))) return false;
-		FClingScriptDocument::SetDraft(*BP, Source);
+		View->Code->SetText(FText::FromString(Source));
 		if (!TestTrue(TEXT("Toolbar published the repaired draft"), CompileFromToolbar() && !BP->bHasMethodDraft &&
 			BP->MethodDocument == Source && !BP->GeneratedClass->HasAnyClassFlags(CLASS_Abstract))) return false;
 		if (!TestTrue(TEXT("The next toolbar compile runs Kismet"), CompileFromToolbar() && BP->Status != BS_Error)) return false;
+		const auto* Method = View->Doc.Find(TEXT("Amplify"));
+		if (!TestNotNull(TEXT("Method parsed from the source editor"), Method)) return false;
+		View->JumpTo(Method->Line - 1, 0);
+		View->SwitchTo(SClingScriptViews::EView::Members);
+		if (!TestTrue(TEXT("Authored members and generated component access share the open editor"),
+			View->Doc.Find(TEXT("Power")) && View->Selected == TEXT("Amplify") && View->Code &&
+			View->Code->GetText().ToString().Contains(TEXT("Sphere->SetSphereRadius(Input * Power)")))) return false;
 	}
 	if (!TestTrue(TEXT("Class settings after native compile or reload"), BP->GeneratedClass &&
 		BP->GeneratedClass->HasAnyClassFlags(CLASS_NotPlaceable) && BP->GeneratedClass->GetBoolMetaData(TEXT("IsBlueprintBase")) &&
@@ -355,8 +370,14 @@ bool FClingInlineActorTest::RunTest(const FString&)
 		{
 			auto Window = FSlateApplication::Get().FindWidgetWindow(Ed->GetSubobjectEditor().ToSharedRef());
 			TestTrue(TEXT("Preview capture"), Window && ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("viewport.png")));
-			TestTrue(TEXT("Inline capture"), Ed->OpenInlineSource() && Window &&
-				ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("source.png")));
+			auto View = Ed->OpenInlineSource();
+			if (!TestTrue(TEXT("Inline editor ready for capture"), Window && View)) return true;
+			TestTrue(TEXT("Member capture"), ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("members.png")));
+			View->SwitchTo(SClingScriptViews::EView::Text);
+			TestTrue(TEXT("Inline capture"), ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("source.png")));
+			View->SetLevel(SClingScriptViews::ELevel::Expanded);
+			TestTrue(TEXT("Expanded capture"), View->Level == SClingScriptViews::ELevel::Expanded &&
+				ClingViewTest::Capture(Window->GetContent(), Screens, TEXT("expanded.png")));
 		}
 		AddInfo(FString::Printf(TEXT("INLINE_ACTOR reload=%d preview=%d path=%s"), bReload, Preview != nullptr, *BP->GetPathName()));
 		return true;

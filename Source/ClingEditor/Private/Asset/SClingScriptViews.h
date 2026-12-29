@@ -55,6 +55,7 @@ private:
 	friend class FClingScriptAssistTest;
 	friend class FClingScriptInputTest;
 	friend class FClingScriptCodeViewsTest;
+	friend class FClingInlineActorTest;
 	friend class FClingScriptAssetReferenceTest;
 	friend class FClingScriptMCPTest;
 	TMap<FName, FClingScriptAssetReference> FormAssets;
@@ -75,6 +76,13 @@ private:
 	TSharedPtr<SClingCodeEditor> SourceEditor;
 	FString PreviewText;
 	TMap<FString, int32> BodyOffsets;
+	FText ComponentTitle;
+	FText ComponentDeclarations;
+	bool bComponentsDirty = false;
+	TSharedRef<SWidget> MakeComponentDeclarations();
+	void RefreshComponentDeclarations();
+	void BuildExpandedContext(FString& Before, FString& After) const;
+	bool BuildPreview(ELevel Target, FClingMethodSource& Out, FString& Error) const;
 	void SetLevel(ELevel Target);
 	FReply RevealSource();
 	void ResetPreview();
