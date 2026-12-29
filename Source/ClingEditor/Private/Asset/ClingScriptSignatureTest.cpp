@@ -2467,4 +2467,95 @@ bool FClingScriptPairTest::RunTest(const FString&)
 	UE_LOG(LogTemp, Display, TEXT("ClingPair reload=%d forward=27 reverse=27 player=30 weapon=40 nested=43 nestedV2=%d"), bReload, Forward.Ref<int32>());
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingMixedSlateTest, "UECling.ScriptBlueprint.MixedSlate",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingMixedSlateTest::RunTest(const FString&)
+{
+	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest"))) return true;
+
+	// Link an actual native widget override, reflected UObject fields and a peer
+	// script in one translation unit. No package is saved by this test.
+	auto Make = [](UClass* Base, const FString& Name, bool bAsset)
+	{
+		auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+		Factory->ParentClass = Base;
+		return Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+			bAsset ? CreatePackage(*(TEXT("/Game/") + Name)) : GetTransientPackage(), FName(*Name),
+			bAsset ? RF_Public | RF_Standalone | RF_Transactional : RF_Transient | RF_Transactional, nullptr, GWarn));
+	};
+	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(12);
+	auto* Host = LoadClass<UObject>(nullptr, TEXT("/Script/UMG.NativeWidgetHost"));
+	if (!TestNotNull(TEXT("Native widget host"), Host)) return false;
+	TStrongObjectPtr<UClingScriptBlueprint> Model(Make(UObject::StaticClass(), TEXT("BP_Model_") + Suffix, true));
+	TStrongObjectPtr<UClingScriptBlueprint> Panel(Make(Host, TEXT("BP_MixedPanel_") + Suffix, false));
+	if (!Model || !Panel) return false;
+	auto Publish = [&](UClingScriptBlueprint& Asset, const FString& Source)
+	{
+		FClingScriptDocument::SetDraft(Asset, Source);
+		FString Error;
+		if (FClingScriptDocument::Compile(Asset, Error)) return true;
+		AddError(Error);
+		return false;
+	};
+	if (!Publish(*Model, FClingScriptDocument::EmptyClass(*Model).Replace(TEXT("};"), TEXT(
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) int32 Score = 40;\n"
+		"UFUNCTION(BlueprintCallable) int32 GetScore(int32 Bonus) { return Score + Bonus; }\n};")))) return false;
+	TStrongObjectPtr<UObject> Data(NewObject<UObject>(GetTransientPackage(), Model->GeneratedClass));
+	const FString Prefix = FString::Printf(TEXT(
+		"#include \"ScriptBlueprint%s.h\"\n"
+		"#include \"Widgets/SBoxPanel.h\"\n"
+		"#include \"Widgets/Layout/SBox.h\"\n"
+		"#include \"Widgets/Layout/SBorder.h\"\n"
+		"#include \"Widgets/Input/SButton.h\"\n"
+		"#include \"Widgets/Input/SCheckBox.h\"\n"
+		"#include \"Widgets/Input/SEditableTextBox.h\"\n"
+		"#include \"Widgets/Notifications/SProgressBar.h\"\n"
+		"#include \"Widgets/Text/STextBlock.h\"\n"), *Model->GetOutermost()->GetName());
+	const FString Source = Prefix + FClingScriptDocument::EmptyClass(*Panel).Replace(TEXT("};"), *FString::Printf(TEXT(
+		"UPROPERTY(EditAnywhere, BlueprintReadWrite) TObjectPtr<UObject> Context;\n"
+		"TSharedRef<SWidget> RebuildWidget() override\n"
+		"{\n"
+		"    return SNew(SBorder)[SNew(SVerticalBox)\n"
+		"      + SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(FText::FromString(GetNameSafe(Context.Get())))]\n"
+		"      + SVerticalBox::Slot().AutoHeight()[SNew(SHorizontalBox)\n"
+		"        + SHorizontalBox::Slot().AutoWidth()[SNew(SCheckBox)]\n"
+		"        + SHorizontalBox::Slot().FillWidth(1.f)[SNew(SEditableTextBox)]]\n"
+		"      + SVerticalBox::Slot().AutoHeight()[SNew(SProgressBar).Percent(0.75f)]\n"
+		"      + SVerticalBox::Slot().AutoHeight()[SNew(SBox).MinDesiredWidth(100.f)\n"
+		"        [SNew(SButton).Text(FText::FromString(TEXT(\"Apply\")))]]];\n"
+		"}\n"
+		"UFUNCTION(BlueprintCallable) int32 Inspect(U%s* Model)\n"
+		"{\n"
+		"    Context = Model;\n"
+		"    if (!Context || !Context->GetClass() || RebuildWidget()->GetType() != FName(TEXT(\"SBorder\"))) return -1;\n"
+		"    return Model->GetScore(2);\n"
+		"}\n};"), *Model->GetName()));
+	TStrongObjectPtr<UObject> Instance;
+	const int32 Repeats = FParse::Param(FCommandLine::Get(), TEXT("ClingRepeatMixedSlate")) ? 5 : 2;
+	// Only require this exact set on the warmed lab fixture. Other targets
+	// may cover the same headers in a different base module graph.
+	const bool bWarm = FParse::Param(FCommandLine::Get(), TEXT("ClingExpectMixedPCM"));
+	for (int32 I = 0; I < Repeats; ++I)
+	{
+		const FString Edit = Source.Replace(TEXT("GetScore(2)"), *FString::Printf(TEXT("GetScore(%d)"), 2 + I));
+		const double Start = FPlatformTime::Seconds();
+		if (!Publish(*Panel, Edit)) return false;
+		if (bWarm && !TestTrue(TEXT("Warm mixed panel uses all supplemental PCMs"),
+			Panel->GetCompilerDetail().Contains(TEXT("SBP PCM hit (Slate,SlateCore,UMG)")))) return false;
+		if (!Instance) Instance.Reset(NewObject<UObject>(GetTransientPackage(), Panel->GeneratedClass));
+		if (!TestTrue(TEXT("Original instance remains valid"), Instance->GetClass() == Panel->GeneratedClass.Get())) return false;
+		ClingSignatureTest::FCall Call(Instance.Get(), TEXT("Inspect"));
+		if (!TestNotNull(TEXT("Callable with typed peer"), Call.Function)) return false;
+		Call.Ref<TObjectPtr<UObject>>(TEXT("Model")) = Data.Get();
+		Call.Run();
+		const int32 Score = Call.Ref<int32>();
+		UE_LOG(LogTemp, Display, TEXT("ClingMixedSlate edit=%d score=%d elapsed_ms=%.2f %s"), I, Score,
+			(FPlatformTime::Seconds() - Start) * 1000., *Panel->GetCompilerDetail());
+		if (!TestEqual(TEXT("Updated method builds the view and calls the other script"), Score, 42 + I)) return false;
+	}
+	return true;
+}
+
 #endif

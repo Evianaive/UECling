@@ -5,6 +5,7 @@ can write new PCMs. Editor consumers may observe a complete generation or use
 the very same headers textually while it is missing, stale or unsuitable.
 """
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -27,6 +28,35 @@ def _key(value):
     return sha256(canonical_json(value).encode()).hexdigest()
 
 
+@lru_cache(maxsize=8)
+def _covered_headers(pins, maps):
+    """Read the header union of this exact, already validated base generation.
+
+    A PCM can contain more than its module map's explicit headers and much
+    less than the UE module's public directory. Never consult another
+    generation or run Clang on the interactive thread.
+    """
+    if not pins or not maps:
+        return None
+    generation = pins[0].parent.parent
+    if (not re.fullmatch(r"[a-f0-9]{32}", generation.name)
+            or any(p.parent.parent != generation for p in pins)):
+        return None
+    record = json.loads((generation.parent / "current.json").read_bytes())
+    inputs = record["inputs"]
+    if (record["generation"] != generation.name or not isinstance(inputs, dict)
+            or {Path(p) for p in inputs if p.endswith(".pcm")} != set(pins)
+            or any(str(m) not in inputs for m in maps)):
+        return None
+    covered = {os.path.normcase(p) for p in inputs}
+    # A map can own a header even if no TU has pulled it into a PCM yet.
+    for module_map in maps:
+        text = module_map.read_text(encoding="utf-8")
+        for header in re.findall(r'(?m)^\s*(?:\w+\s+)*header\s+"([^"]+)"', text):
+            covered.add(os.path.normcase(os.path.normpath(module_map.parent / header)))
+    return frozenset(covered)
+
+
 def _surface(request, headers, index, arguments):
     # A limited, literal include prefix is reproducible outside the user's TU.
     # Never make a partial map of conditional includes or macro-configured headers.
@@ -36,13 +66,27 @@ def _surface(request, headers, index, arguments):
             any(not re.fullmatch(r'\s*#\s*include\s*(?:"[^"\r\n]+"|<[^>\r\n]+>)\s*', line)
                 for line in plain.splitlines() if line.strip())):
         return None
-    available = set(includes(plain))
+    available = dict.fromkeys(includes(plain))
     result = {}
+    pins = {}
+    maps = []
+    for arg in arguments:
+        if arg.startswith("-fmodule-file="):
+            name, _, file = arg.removeprefix("-fmodule-file=").partition("=")
+            pins[name] = Path(file)
+        elif arg.startswith("-fmodule-map-file="):
+            maps.append(Path(arg.removeprefix("-fmodule-map-file=")))
+    try:
+        covered = _covered_headers(tuple(pins.values()), tuple(maps))
+    except (OSError, KeyError, TypeError, ValueError):
+        # Older, incomplete or concurrently replaced indexes retain the
+        # conservative policy for pinned modules. Other imports still work.
+        covered = None
     # Linking a standard import library doesn't mean the base map owns a
     # corresponding PCM. Start from actual header ownership, not new libs.
     for module in sorted({owner for owner, _ in headers.values()}):
-        if not re.fullmatch(r'[a-zA-Z_]\w*', module) or any(
-                a.startswith("-fmodule-file=UE" + module + "=") for a in arguments):
+        if (not re.fullmatch(r'[a-zA-Z_]\w*', module) or "UESBP" + module in pins
+                or (covered is None and "UE" + module in pins)):
             continue
         details = index.modules[module]
         directory = Path(details["Directory"])
@@ -50,8 +94,11 @@ def _surface(request, headers, index, arguments):
         public.extend(p for p in map(Path, details.get("PublicIncludePaths", ()))
                       if p != directory and p.is_relative_to(directory))
         selected = []
-        for spelling, (owner, path) in headers.items():
-            if owner != module or spelling not in available:
+        for spelling in available:
+            if spelling not in headers or headers[spelling][0] != module:
+                continue
+            path = headers[spelling][1]
+            if covered is not None and os.path.normcase(path) in covered:
                 continue
             # bind() has already validated a reflected wizard-created parent
             # directly under Source/<Module>. Never expose its Private tree.
@@ -65,11 +112,38 @@ def _surface(request, headers, index, arguments):
                 return None
             selected.append(path.as_posix())
         if selected:
-            result["SBP" + module] = sorted(set(selected))
+            result["SBP" + module] = list(dict.fromkeys(selected))
     if not result:
         return None
-    module_map = render_map(result, dict.fromkeys(result, ()), header_sizes=False)
-    return ["UE" + name for name in result], module_map, '#include "CoreMinimal.h"\n#include "UObject/Object.h"\n' + plain.strip() + '\n'
+    return ["UE" + name for name in result], result, '#include "CoreMinimal.h"\n#include "UObject/Object.h"\n' + plain.strip() + '\n'
+
+
+def _prior_imports(entries, pins, trace):
+    """Reproduce only a directly visible, pinned base of a split module.
+
+    Clang builds each PCM in isolation. A previous include can already have
+    imported the base in the original TU. Do not infer visibility from all
+    loaded PCMs, including imports made inside a different PCM.
+    """
+    def key(path):
+        return os.path.normcase(os.path.normpath(path))
+
+    owners = {key(path): name for name, paths in entries.items() for path in paths}
+    visible, seen, imports = set(), set(), {}
+    for line in trace.splitlines():
+        header = re.fullmatch(r'\.+ (.+)', line)
+        if header:
+            name = owners.get(key(header[1]))
+            if name and name not in seen:
+                seen.add(name)
+                base = "UE" + name.removeprefix("SBP")
+                if base in visible:
+                    imports[name] = base
+            continue
+        direct = re.search(r": remark: importing module '(\w+)' from '(.+)' \[-Rmodule-import\]$", line)
+        if direct and direct[1] in pins and key(direct[2]) == key(pins[direct[1]]):
+            visible.add(direct[1])
+    return imports
 
 
 def _roots(args):
@@ -128,7 +202,7 @@ def _compile(build, folder, label, arguments):
 
 
 def _produce(project, folder, plan, context, surface, token, cache, search):
-    names, module_text, prefix = surface
+    names, entries, prefix = surface
     adopted = cache == folder.parent
     if adopted:
         build = _adopted_reader(project, cache, plan, search)
@@ -141,21 +215,31 @@ def _produce(project, folder, plan, context, surface, token, cache, search):
         out = folder / uuid.uuid4().hex
         out.mkdir()
         module_map, use = out / "module.modulemap", out / "Use.cpp"
-        module_map.write_text(module_text, encoding="utf-8")
         use.write_text(prefix, encoding="utf-8")
         before = _inventory(build, roots)
         dep, macros = out / "text.d", out / "text.macros"
         # Match read_dependencies() and the main compile. Clang's default
         # makefile escaping splits paths such as "Program Files" in our reader.
-        _compile(build, out, "text", [*args, "-E", "-dM", "-MD", "-MV", "-MT", "UEClingDependencies",
-                                      "-MF", dep.as_posix(), "-o", macros.as_posix(), use.as_posix()])
+        pins = dict(a.removeprefix("-fmodule-file=").split("=", 1)
+                    for a in args if a.startswith("-fmodule-file=UE") and a.count("=") >= 2)
+        trace = ["-H", "-Rmodule-import"] if any("UE" + k.removeprefix("SBP") in pins for k in entries) else []
+        log = _compile(build, out, "text", [*args, *trace, "-E", "-dM", "-MD", "-MV", "-MT", "UEClingDependencies",
+                                            "-MF", dep.as_posix(), "-o", macros.as_posix(), use.as_posix()])
         deps = read_dependencies(dep, build.directory, build.regular_files) - {use, *map(Path, context["pcm"])}
-        initial = build.snapshot(deps | {module_map})
+        generated = {module_map}
+        entries = entries.copy()
+        for name, base in _prior_imports(entries, pins, log if trace else "").items():
+            prelude = out / (name + ".imports.h")
+            prelude.write_text(f"#pragma clang module import {base}\n", encoding="utf-8")
+            entries[name] = [prelude.name, *entries[name]]
+            generated.add(prelude)
+        module_map.write_text(render_map(entries, dict.fromkeys(entries, ()), header_sizes=False), encoding="utf-8")
+        initial = build.snapshot(deps | generated)
         producer = [a for a in args if a != "-fno-implicit-modules"]
         _compile(build, out, "produce", [*producer, "-fmodule-map-file=" + module_map.as_posix(),
                                          "-fmodules-cache-path=" + (out / "pcm").as_posix(),
                                          "-fsyntax-only", use.as_posix()])
-        paths = set(deps) | {module_map}
+        paths = deps | generated
         for pcm in (out / "pcm").rglob("*.pcm"):
             paths.update(build.module_inputs(pcm))
             paths.add(pcm)
@@ -247,7 +331,7 @@ class Pool:
             if surface is None:
                 return base
             names = surface[0]
-            token = _key([2, context["identity"], context["arguments"], context["pcm"],
+            token = _key([3, context["identity"], context["arguments"], context["pcm"],
                           plan["target_inputs"], surface])
             folder = self.cache / token[:24]
             state = dict(script_pcm_modules=",".join(n.removeprefix("UESBP") for n in names))

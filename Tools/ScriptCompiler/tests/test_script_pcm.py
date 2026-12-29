@@ -97,6 +97,51 @@ class ScriptPcmTest(unittest.TestCase):
         record = json.loads(next(self.pool.cache.glob("*/current.json")).read_bytes())
         self.assertIn(str(system), record["inputs"])
 
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_worker_split_module_needs_the_earlier_import(self):
+        # The supplemental header uses a type made visible by the preceding
+        # include. It must not gain access to that type in the reverse order.
+        self.plan["worker"] = os.environ["UECLING_TEST_WORKER"]
+        public = self.header.parent
+        (public / "UObject").mkdir()
+        (public / "UObject/Object.h").touch()
+        (public / "CoreMinimal.h").touch()
+        direct = public / "Base.h"
+        direct.write_text("#pragma once\nstruct FBase { int Count; };\n")
+        self.header.write_text("#pragma once\ninline int Value(FBase Base) { return Base.Count; }\n")
+        self.headers[direct.name] = "Panel", direct
+        folder = self.root / "pcm/target"
+        generation = folder / ("e" * 32)
+        generation.mkdir(parents=True)
+        module_map = self.root / "module.modulemap"
+        module_map.write_text('module UEPanel {\n  header "' + direct.as_posix() + '"\n  export *\n}\n')
+        unit = self.root / "Base.cpp"
+        unit.write_text('#include "Base.h"\n')
+        args = ["--no-default-config", "-nostdinc", "-std=c++20", "-fmodules",
+                "-fno-implicit-module-maps", "-I", str(public), "-fmodule-map-file=" + module_map.as_posix()]
+        build = imports._build(self.project, folder, self.plan)
+        imports._compile(build, folder, "base", [*args, "-fmodules-cache-path=" + generation.as_posix(),
+                                                  "-fsyntax-only", unit.as_posix()])
+        pin, = generation.rglob("*.pcm")
+        saved = pin.read_bytes()
+        manifest = dict(generation=generation.name, inputs=build.snapshot({module_map, direct, pin}))
+        (folder / "current.json").write_text(json.dumps(manifest))
+        base = dict(self.base, pcm=[str(pin)], arguments=imports.readonly_module_args(args, [str(pin)]))
+        request = dict(self.request, includes='#include "Base.h"\n#include "Test.h"')
+        result = self.finish(self.request_pcm(request, base))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.request_pcm(request, base)["script_pcm"], "hit")
+        record = json.loads(next(self.pool.cache.glob("*/current.json")).read_bytes())
+        prelude, = (Path(p) for p in record["inputs"] if p.endswith(".imports.h"))
+        self.assertEqual(prelude.read_text(), "#pragma clang module import UEPanel\n")
+        reverse = dict(self.request, includes='#include "Test.h"\n#include "Base.h"')
+        failed = self.finish(self.request_pcm(reverse, base))
+        self.assertFalse(failed["ok"])
+        self.assertIn("FBase", failed["error"])
+        self.assertEqual(self.request_pcm(reverse, base)["script_pcm"], "cooldown")
+        self.assertEqual(self.request_pcm(request, base)["script_pcm"], "hit")
+        self.assertEqual(pin.read_bytes(), saved)
+
     def test_non_literal_and_non_public_includes_remain_textual(self):
         for include in ('#if IS_TEST\n#include "Test.h"\n#endif', '#define X 1\n#include "Test.h"',
                         '#include HEADER', '#include "Other.h"', '// #include "Test.h"'):
@@ -111,6 +156,67 @@ class ScriptPcmTest(unittest.TestCase):
         base["arguments"].append("-fmodule-file=UEPanel=existing.pcm")
         self.assertIs(base, self.request_pcm(base=base))
         self.assertFalse(self.pool.jobs)
+
+    def partial_base(self):
+        folder = self.root / "pcm/target"
+        generation = "f" * 32
+        pin = folder / generation / "context/UEPanel-HASH.pcm"
+        pin.parent.mkdir(parents=True)
+        pin.write_bytes(b"UEPanel")
+        module_map = self.root / "module.modulemap"
+        direct = self.header.with_name("Base.h")
+        transit = self.header.with_name("InternalDependency.h")
+        for path in (direct, transit):
+            path.write_text("#pragma once\n")
+            self.headers[path.name] = "Panel", path
+        module_map.write_text('module UEPanel {\n  header "' + direct.as_posix() + '"\n}\n')
+        # The map owns Base.h. Only the indirect include is present in the
+        # input union. Neither can be claimed by a supplemental module.
+        inputs = {str(p): {} for p in (pin, module_map, transit)}
+        manifest = folder / "current.json"
+        manifest.write_text(json.dumps(dict(generation=generation, inputs=inputs)))
+        args = [*self.base["arguments"][:-1], "-fmodule-map-file=" + module_map.as_posix(),
+                "-fmodule-file=UEPanel=" + str(pin)]
+        base = dict(self.base, pcm=[str(pin)], arguments=args)
+        request = dict(self.request, includes='\n'.join(f'#include "{name}"' for name in self.headers))
+        return base, request, manifest
+
+    def test_extend_only_uncovered_public_headers_in_pinned_module(self):
+        base, request, manifest = self.partial_base()
+        before = copy.deepcopy(base)
+        index = manifest.read_bytes()
+        names, entries, prefix = imports._surface(request, self.headers, self.index, base["arguments"])
+        self.assertEqual(names, ["UESBPPanel"])
+        self.assertEqual(entries, {"SBPPanel": [self.header.as_posix()]})
+        self.assertIn(request["includes"], prefix)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("reread base index")):
+            self.assertEqual(imports._surface(request, self.headers, self.index, base["arguments"])[1], entries)
+        self.assertIsNone(imports._surface(dict(request, includes='#include "InternalDependency.h"'),
+                                          self.headers, self.index, base["arguments"]))
+        self.assertEqual(base, before)
+        self.assertEqual(index, manifest.read_bytes())
+
+    def test_only_replay_visible_matching_pin_before_first_supplemental_header(self):
+        pins = {"UEPanel": "base dir/UEPanel.pcm", "UEOther": "UEOther.pcm"}
+        entries = {"SBPPanel": ["Public/Extra.h", "Public/More.h"]}
+        direct = "Parent.h:4:2: remark: importing module 'UEPanel' from 'base dir/UEPanel.pcm' [-Rmodule-import]\n"
+        first, second = ".. Public//Extra.h\n", ". Public/More.h\n"
+        self.assertEqual(imports._prior_imports(entries, pins, direct + first), {"SBPPanel": "UEPanel"})
+        for log in (direct, first + direct + second, direct.replace("base dir", "old") + first,
+                    direct.replace(" from", " into 'UEOther' from") + first,
+                    direct.replace("UEPanel", "UEOther").replace("base dir/", "") + first):
+            with self.subTest(log=log):
+                self.assertEqual(imports._prior_imports(entries, pins, log), {})
+
+    def test_unproven_native_coverage_keeps_pinned_module_textual(self):
+        base, request, manifest = self.partial_base()
+        inputs = json.loads(manifest.read_bytes())["inputs"]
+        for record in (b"{", b"{}", json.dumps(dict(generation="e"*32, inputs=inputs)).encode(),
+                       json.dumps(dict(generation="f"*32, inputs={})).encode()):
+            imports._covered_headers.cache_clear()
+            manifest.write_bytes(record)
+            self.assertIs(base, self.request_pcm(request, base))
+            self.assertFalse(self.pool.jobs)
 
     def test_prelinked_library_is_not_a_pcm_and_stateful_headers_are_skipped(self):
         self.stub_worker()
