@@ -62,6 +62,25 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 	// and all manifests must still match, including the other members' inputs.
 	Trace.Step(TEXT("Check shared Script Blueprint DLL"));
 	FString Dll;
+	auto Verify = [&](const TArray<TSharedPtr<FJsonValue>>& List, const TCHAR* Layer)
+	{
+		if (List.IsEmpty()) return false;
+		auto Query = MakeShared<FJsonObject>();
+		if (List.Num() == 1) Query = List[0]->AsObject().ToSharedRef();
+		else Query->SetArrayField(TEXT("members"), List);
+		const double Begin = FPlatformTime::Seconds();
+		const auto Reply = First.Send(TEXT("check_script_inputs"), Query);
+		if (!Reply.bSuccess || !Reply.Fields) return false;
+		FString Reason;
+		int32 Count = 0;
+		bool bMatch = false;
+		Reply.Fields->TryGetBoolField(TEXT("match"), bMatch);
+		Reply.Fields->TryGetStringField(TEXT("reason"), Reason);
+		Reply.Fields->TryGetNumberField(TEXT("input_count"), Count);
+		UE_LOG(LogTemp, Display, TEXT("UECling SBP group verify count=%d inputs=%d reason=%s check_ms=%.2f layer=%s"),
+			List.Num(), Count, *Reason, (FPlatformTime::Seconds() - Begin) * 1000., Layer);
+		return bMatch;
+	};
 	TArray<TSharedPtr<FJsonValue>> Members;
 	for (auto* Unit : Units)
 	{
@@ -69,39 +88,78 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		if (!Unit->ScriptArtifact->Read(Query, Dll)) break;
 		Members.Add(MakeShared<FJsonValueObject>(Query));
 	}
-	bool bReuse = false;
-	if (Members.Num() == Units.Num())
-	{
-		auto Query = MakeShared<FJsonObject>();
-		Query->SetArrayField(TEXT("members"), MoveTemp(Members));
-		const double Begin = FPlatformTime::Seconds();
-		const auto Reply = First.Send(TEXT("check_script_inputs"), Query);
-		if (Reply.bSuccess && Reply.Fields)
-		{
-			FString Reason;
-			int32 Count = 0;
-			Reply.Fields->TryGetBoolField(TEXT("match"), bReuse);
-			Reply.Fields->TryGetStringField(TEXT("reason"), Reason);
-			Reply.Fields->TryGetNumberField(TEXT("input_count"), Count);
-			UE_LOG(LogTemp, Display, TEXT("UECling SBP group verify count=%d inputs=%d reason=%s check_ms=%.2f"),
-				Units.Num(), Count, *Reason, (FPlatformTime::Seconds() - Begin) * 1000.);
-		}
-	}
-	if (bReuse) bReuse = FClingScriptArtifact::Reserve(Dll);
+	const bool bReuse = Members.Num() == Units.Num() && Verify(Members, TEXT("dll")) && FClingScriptArtifact::Reserve(Dll);
 	TArray<TSharedPtr<FJsonObject>> Records;
+	TArray<FGuid> ProofSessions;
+	int32 Compiled = 0;
 	if (!bReuse)
 	{
-		Trace.Step(TEXT("Compile scoped Script Blueprint objects"));
-		TArray<FString> Args, Shared;
+		// Ask the current toolchain for the plan. The cached data never
+		// supplies command-line switches or the destination paths.
+		const auto Plan = First.Send(TEXT("script_link_plan"), MakeShared<FJsonObject>());
+		TArray<FString> Args;
+		if (!Plan.bSuccess || !Plan.Fields || !Plan.Fields->TryGetStringArrayField(TEXT("arguments"), Args))
+		{
+			Error = TEXT("The Worker does not support independent Script Blueprint object reuse.");
+			return false;
+		}
+		const FString Target = First.OutputDirectory / (First.Id.ToString(EGuidFormats::Digits) + TEXT("-Cell1"));
+		Dll = Target + TEXT(".dll");
+		const auto LinkInputs = [](const TArray<FString>& Link, const FString& Stem, TArray<FString>& Inputs) -> int32
+		{
+			int32 Index = INDEX_NONE;
+			for (int32 I = 0; I < Link.Num(); ++I)
+			{
+				const auto& Arg = Link[I];
+				if (Arg.EndsWith(TEXT(".obj")))
+				{
+					if (Index != INDEX_NONE || !FPaths::IsSamePath(Stem + TEXT(".obj"), Arg)) return INDEX_NONE;
+					Index = I;
+				}
+				else if (!Arg.StartsWith(TEXT("/out:")) && !Arg.StartsWith(TEXT("/implib:")) && !Arg.StartsWith(TEXT("/pdb:")))
+					Inputs.Add(Arg);
+			}
+			return Index;
+		};
+		TArray<FString> Shared;
+		const int32 Position = LinkInputs(Args, Target, Shared);
+		if (Position == INDEX_NONE) return false;
+
+		Trace.Step(TEXT("Verify scoped Script Blueprint objects"));
+		TArray<FString> Objects;
+		Objects.SetNum(Units.Num());
+		ProofSessions.SetNum(Units.Num());
+		Records.SetNum(Units.Num());
+		Members.Reset();
 		for (int32 I = 0; I < Units.Num(); ++I)
 		{
+			auto Query = MakeShared<FJsonObject>();
+			if (Units[I]->ScriptArtifact->ReadObject(Query, Objects[I], ProofSessions[I]))
+			{
+				Records[I] = Query;
+				Members.Add(MakeShared<FJsonValueObject>(Query));
+			}
+		}
+		// A changed input in one unit must not invalidate verified peers.
+		// The fast, all-matching case hashes common PCM files only once.
+		if (!Members.IsEmpty() && !Verify(Members, TEXT("obj")))
+		{
+			for (auto& Record : Records)
+				if (Record && (Members.Num() == 1 || !Verify({MakeShared<FJsonValueObject>(Record)}, TEXT("obj"))))
+					Record.Reset();
+		}
+
+		Trace.Step(TEXT("Compile missing Script Blueprint objects"));
+		for (int32 I = 0; I < Units.Num(); ++I)
+		{
+			if (Records[I]) continue;
 			auto& Unit = *Units[I];
 			if (I && !Unit.Open(TEXT("Default"), First.GroupArguments, Error, *First.GroupEnvironment,
 				TEXT("Script Blueprint"), nullptr)) return false;
 			if (First.Worker.GetAllocationLibrary() != Unit.Worker.GetAllocationLibrary()) return false;
 			auto Request = MakeShared<FJsonObject>();
 			Request->SetStringField(TEXT("script_scope"), Names[I]);
-			Request->SetStringField(TEXT("script_key"), Unit.ScriptArtifact->Key);
+			Request->SetStringField(TEXT("script_key"), Unit.ScriptArtifact->InputKey());
 			Request->SetStringField(TEXT("code"), Sources[I].Code);
 			auto Reply = Unit.Send(TEXT("process"), Request);
 			FString Prefix;
@@ -116,36 +174,19 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 				return false;
 			}
 			Messages[I] = MoveTemp(Reply.Error);
-			Records.Add(Reply.Fields);
+			Records[I] = Reply.Fields;
+			ProofSessions[I] = Unit.Id;
 			const FString Stem = Unit.OutputDirectory / (Unit.Id.ToString(EGuidFormats::Digits) + TEXT("-Cell1"));
-			const FString Obj = Stem + TEXT(".obj");
+			Objects[I] = Stem + TEXT(".obj");
 			TArray<FString> Common;
-			int32 Objects = 0;
-			for (const auto& Arg : Link)
-			{
-				if (Arg.EndsWith(TEXT(".obj")))
-				{
-					if (!FPaths::IsSamePath(Obj, Arg)) return false;
-					++Objects;
-				}
-				else if (!Arg.StartsWith(TEXT("/out:")) && !Arg.StartsWith(TEXT("/implib:")) && !Arg.StartsWith(TEXT("/pdb:")))
-					Common.Add(Arg);
-			}
-			if (Objects != 1 || !FPaths::FileExists(Obj)) return false;
-			if (I == 0)
-			{
-				Shared = MoveTemp(Common);
-				Args = MoveTemp(Link);
-				Dll = Stem + TEXT(".dll");
-			}
-			else
-			{
-				if (Shared.Num() != Common.Num()) return false;
-				for (int32 J = 0; J < Shared.Num(); ++J)
-					if (!Shared[J].Equals(Common[J], ESearchCase::CaseSensitive)) return false;
-				Args.Add(Obj);
-			}
+			if (!FPaths::FileExists(Objects[I]) || LinkInputs(Link, Stem, Common) != Position ||
+				Shared.Num() != Common.Num()) return false;
+			for (int32 J = 0; J < Shared.Num(); ++J)
+				if (!Shared[J].Equals(Common[J], ESearchCase::CaseSensitive)) return false;
+			++Compiled;
 		}
+		Args.RemoveAt(Position);
+		Args.Insert(Objects, Position);
 		auto Job = MakeShared<FJsonObject>();
 		TArray<TSharedPtr<FJsonValue>> Values;
 		for (auto& Arg : Args) Values.Add(MakeShared<FJsonValueString>(Arg));
@@ -200,10 +241,10 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		Unit.LatestArtifact = Handle;
 		Unit.Generation = 1;
 		Unit.CompilerDetail += TEXT("\nShared Script Blueprint DLL: ") + FPaths::GetCleanFilename(Dll);
-		if (!bReuse) Unit.ScriptArtifact->Record(Records[I], Dll, Unit.Id);
+		if (!bReuse) Unit.ScriptArtifact->Record(Records[I], Dll, ProofSessions[I]);
 	}
-	UE_LOG(LogTemp, Display, TEXT("UECling SBP group %s count=%d objects=%d links=%d file=%s"),
-		bReuse ? TEXT("hit") : TEXT("built"), Units.Num(), Records.Num(), bReuse ? 0 : 1, *Dll);
+	UE_LOG(LogTemp, Display, TEXT("UECling SBP group %s count=%d objects=%d links=%d reused_obj=%d file=%s"),
+		bReuse ? TEXT("hit") : TEXT("built"), Units.Num(), Compiled, bReuse ? 0 : 1, Records.Num() - Compiled, *Dll);
 	return true;
 #endif
 }

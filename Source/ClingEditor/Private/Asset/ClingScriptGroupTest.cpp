@@ -76,6 +76,7 @@ struct FCheckPlay final : IAutomationLatentCommand
 			FString Image;
 			const bool bShared = FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")) &&
 				!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptDLLCache"));
+			const bool bChanged = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupChanged"));
 			for (int32 I = Assets.Num() - 1; I >= 0; --I)
 			{
 				auto& Asset = *Assets[I];
@@ -88,7 +89,8 @@ struct FCheckPlay final : IAutomationLatentCommand
 					Test.TestEqual(TEXT("Same image for each SBP"), Path, Image);
 				}
 				else Test.TestFalse(TEXT("Standalone by default"), bScoped);
-				if (Asset.HasCompiledMethod()) Verify(*World, I, I * 100 + 6);
+				const int32 Base = I * 100 + (bChanged && I == Assets.Num() - 1 ? 10000 : 0);
+				if (Asset.HasCompiledMethod()) Verify(*World, I, Base + 6);
 				else Test.AddError(TEXT("Missing binding after PIE"));
 			}
 			UE_LOG(LogTemp, Display, TEXT("ClingGroup PIE members=%d ready_ms=%.2f image=%s"), Assets.Num(),
@@ -143,24 +145,43 @@ bool FClingScriptGroupTest::RunTest(const FString&)
 	int32 Count = 8;
 	FParse::Value(FCommandLine::Get(), TEXT("ClingGroupCount="), Count);
 	const bool bSeed = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupSeed"));
+	const bool bChange = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupChangeLast"));
+	if (FParse::Param(FCommandLine::Get(), TEXT("ClingGroupChanged")) &&
+		!FParse::Param(FCommandLine::Get(), TEXT("ClingGroupReadOnly"))) return false;
 	if (!GEditor || GEditor->PlayWorld || !Root.StartsWith(TEXT("/Game/ClingGroup_")) ||
 		!FPackageName::IsValidLongPackageName(Root) || Count < 2 || Count > 8) return false;
+	if (bSeed && bChange) return false;
 	const double Begin = FPlatformTime::Seconds();
 	TArray<TStrongObjectPtr<UClingScriptBlueprint>> Assets;
 	for (int32 I = 0; I < Count; ++I)
 	{
 		const FString Name = FString::Printf(TEXT("BP_Unit%d"), I);
 		const FString Package = Root / Name;
-		if (bSeed)
+		if (bChange && I != Count - 1) continue;
+		if (bSeed || bChange)
 		{
-			if (!TestFalse(TEXT("Never replace an existing asset"), FPackageName::DoesPackageExist(Package))) return false;
-			auto* Factory = NewObject<UClingScriptBlueprintFactory>();
-			auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
-				CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
-			if (!TestNotNull(TEXT("New actor SBP"), BP)) return false;
+			UClingScriptBlueprint* BP = nullptr;
+			if (bSeed)
+			{
+				if (!TestFalse(TEXT("Never replace an existing asset"), FPackageName::DoesPackageExist(Package))) return false;
+				auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+				BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),
+					CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone | RF_Transactional, nullptr, GWarn));
+			}
+			else
+			{
+				BP = LoadObject<UClingScriptBlueprint>(nullptr, *(Package + TEXT(".") + Name));
+				if (!BP || !BP->MethodDocument.Equals(ClingGroupTest::Source(I * 100), ESearchCase::CaseSensitive))
+				{
+					AddError(TEXT("Only an unmodified, generated ClingGroup fixture may be changed."));
+					return false;
+				}
+			}
+			if (!TestNotNull(TEXT("Actor SBP"), BP)) return false;
 			Assets.Emplace(BP);
 			FString Error;
-			if (!ClingGroupTest::Edit(*BP, ClingGroupTest::Source(I * 100), Error)) { AddError(Error); return false; }
+			const auto Text = ClingGroupTest::Source(I * 100 + (bChange ? 10000 : 0));
+			if (!ClingGroupTest::Edit(*BP, Text, Error)) { AddError(Error); return false; }
 			FSavePackageArgs Args;
 			Args.TopLevelFlags = RF_Public | RF_Standalone;
 			const FString File = FPackageName::LongPackageNameToFilename(Package, FPackageName::GetAssetPackageExtension());
@@ -173,7 +194,7 @@ bool FClingScriptGroupTest::RunTest(const FString&)
 			Assets.Emplace(BP);
 		}
 	}
-	if (!bSeed)
+	if (!bSeed && !bChange)
 	{
 		ADD_LATENT_AUTOMATION_COMMAND(FStartPIECommand(false));
 		FAutomationTestFramework::Get().EnqueueLatentCommand(MakeShared<ClingGroupTest::FCheckPlay>(*this, MoveTemp(Assets), Begin));

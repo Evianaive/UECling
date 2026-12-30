@@ -418,6 +418,30 @@ struct NotebookArtifactCompiler::State
             {"input_count", static_cast<int64_t>(Count)}};
     }
 
+    std::vector<std::string> LinkArguments(unsigned Next) const
+    {
+        std::vector<std::string> Args{"lld-link", "/nologo", "/dll", "/nodefaultlib", "/machine:x64", "/threads:1",
+            "/debug:full", "/out:" + ArtifactPath(Directory, Next, ".dll"),
+            "/implib:" + ArtifactPath(Directory, Next, ".lib"), "/pdb:" + ArtifactPath(Directory, Next, ".pdb"),
+            ArtifactPath(Directory, Next, ".obj"), "msvcrt.lib", "vcruntime.lib", "ucrt.lib", "msvcprt.lib", "kernel32.lib"};
+        Args.insert(Args.end(), SystemLibraries.begin(), SystemLibraries.end());
+        Args.insert(Args.end(), EngineLibraries.begin(), EngineLibraries.end());
+        Args.insert(Args.end(), PreviousImports.begin(), PreviousImports.end());
+        return Args;
+    }
+
+    // An all-OBJ hit still needs current libraries and a fresh image name.
+    // Never replay linker switches, paths or commands from a receipt.
+    Object ScriptLinkPlan() const
+    {
+        if (!bScript || bMemory || Generation || bFailed || bPending || !PreviousImports.empty())
+            return Fail("A Script Blueprint link plan requires a new DLL session.");
+        Array Plan;
+        for (auto& Arg : LinkArguments(1))
+            Plan.push_back(std::move(Arg));
+        return Object{{"ok", true}, {"arguments", std::move(Plan)}};
+    }
+
     Object Build(llvm::StringRef Code, bool Evaluate, const Object& Request)
     {
         if (Directory.empty() || Code.contains('\0') || bFailed || bPending)
@@ -491,14 +515,8 @@ struct NotebookArtifactCompiler::State
             Phases["script_prefix"] = Prefix;
         }
         const auto Obj = ArtifactPath(Directory, Next, ".obj");
-        const auto Dll = ArtifactPath(Directory, Next, ".dll");
         const auto Lib = ArtifactPath(Directory, Next, ".lib");
-        const auto Pdb = ArtifactPath(Directory, Next, ".pdb");
-        std::vector<std::string> Arguments{"lld-link", "/nologo", "/dll", "/nodefaultlib", "/machine:x64", "/threads:1",
-            "/debug:full", "/out:" + Dll, "/implib:" + Lib, "/pdb:" + Pdb, Obj, "msvcrt.lib", "vcruntime.lib", "ucrt.lib", "msvcprt.lib", "kernel32.lib"};
-        Arguments.insert(Arguments.end(), SystemLibraries.begin(), SystemLibraries.end());
-        Arguments.insert(Arguments.end(), EngineLibraries.begin(), EngineLibraries.end());
-        Arguments.insert(Arguments.end(), PreviousImports.begin(), PreviousImports.end());
+        auto Arguments = LinkArguments(Next);
         std::string Errors;
         const auto CodegenStart = Measure ? Clock::now() : Clock::time_point{};
         if (!WriteObject(*Interpreter, Module, Obj, bMemory ? &ObjectBytes : nullptr, Errors))
@@ -619,6 +637,8 @@ Object NotebookArtifactCompiler::Run(const Object& Request)
         return Fail("The compiler has not been attached to a Notebook session.");
     if (Operation == "check_script_inputs")
         return Compiler->CheckScriptInputs(Request);
+    if (Operation == "script_link_plan")
+        return Compiler->ScriptLinkPlan();
     if (Operation == "process" || Operation == "evaluate_integer")
     {
         const auto Code = Request.getString("code");

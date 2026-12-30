@@ -11,6 +11,8 @@ struct FClingScriptArtifact
 		const FString& Environment, const TArray<FString>& Arguments, const FString& AllocationLibrary);
 
 	bool Read(const TSharedRef<class FJsonObject>& Request, FString& Dll) const;
+	bool ReadObject(const TSharedRef<class FJsonObject>& Request, FString& Object, FGuid& Session) const;
+	const FString& InputKey() const { return ObjectKey.IsEmpty() ? Key : ObjectKey; }
 	void JoinGroup(const FString& Group);
 	void Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session);
 	void Publish(const FString& Asset);
@@ -21,7 +23,8 @@ struct FClingScriptArtifact
 	bool bRestore = false;
 
 private:
-	bool bGroup = false;
+	bool ReadTicket(const TSharedRef<class FJsonObject>& Request, FString& File, FGuid* ObjectSession) const;
+	FString ObjectKey, ObjectReceipt, PendingObject;
 	FString Receipt, Pending;
 };
 #endif

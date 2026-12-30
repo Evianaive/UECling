@@ -216,7 +216,32 @@ for k in range(4):
 """
         subprocess.run([sys.executable, '-c', probe, path], check=True, timeout=15)
 
+        # A different group may use all or part of the same object set.
+        # The link plan must come from the current session, even if no
+        # script in this session needs to be compiled.
+        other, current = self.start()
+        plan = other.send('script_link_plan')
+        self.assertTrue(plan['ok'], plan)
+        args = plan['arguments']
+        target = next(arg[5:] for arg in args if arg.startswith('/out:'))
+        self.assertEqual(Path(target).parent, self.folder / current)
+        self.assertFalse(Path(target).exists())
+        objects = [arg for unit in units for arg in unit['arguments'] if arg.endswith('.obj')]
+        slot, = (i for i, arg in enumerate(args) if arg.endswith('.obj'))
+        self.assertFalse(Path(args[slot]).exists())
+        args[slot:slot + 1] = list(reversed(objects))
+        with Session() as linker:
+            linker.open(self.folder, self.worker, '--notebook-artifact-linker')
+            result = linker.send('link', arguments=args)
+            self.assertTrue(result['ok'], result)
+        subprocess.run([sys.executable, '-c', probe, target], check=True, timeout=15)
+
     def test_scoping_is_private_to_sbp(self):
+        ordinary, _ = self.start(False)
+        self.assertFalse(ordinary.send('script_link_plan')['ok'])
+        pending, _ = self.start()
+        self.assertTrue(pending.send('process', code=SCRIPT, script_key=KEY)['ok'])
+        self.assertFalse(pending.send('script_link_plan')['ok'])
         for enabled, scope in ((False, '0' * 32), (True, 'bad-name')):
             channel, _ = self.start(enabled)
             result = channel.send('process', script_scope=scope, code=SCRIPT)

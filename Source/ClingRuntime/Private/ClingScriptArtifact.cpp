@@ -100,38 +100,71 @@ TSharedPtr<FClingScriptArtifact> FClingScriptArtifact::Create(const FClingMethod
 
 void FClingScriptArtifact::JoinGroup(const FString& Group)
 {
-	// A group hit requires receipts for this exact set, in the same order,
-	// all bound to the same image. Never pick up a lone script's receipt.
-	bGroup = true;
+	// A scoped object belongs only to its script. A DLL belongs to an
+	// exact sorted group. Neither can use a standalone script's receipt.
+	const FString Root = FPaths::GetPath(Receipt);
+	FBlake3 Unit;
+	ClingScriptArtifact::Append(Unit, TEXT("UECling.SBP.ScopedUnit.1"));
+	ClingScriptArtifact::Append(Unit, Key);
+	ObjectKey = LexToString(Unit.Finalize());
+	ObjectReceipt = Root / TEXT("Objects") / (ObjectKey + TEXT(".txt"));
+
 	FBlake3 Hash;
-	ClingScriptArtifact::Append(Hash, TEXT("UECling.SBP.Group.1"));
+	ClingScriptArtifact::Append(Hash, TEXT("UECling.SBP.Group.2"));
 	ClingScriptArtifact::Append(Hash, Group);
-	ClingScriptArtifact::Append(Hash, Key);
+	ClingScriptArtifact::Append(Hash, ObjectKey);
 	Key = LexToString(Hash.Finalize());
-	Receipt = FPaths::GetPath(Receipt) / TEXT("Groups") / (Key + TEXT(".txt"));
+	Receipt = Root / TEXT("Groups") / (Key + TEXT(".txt"));
+}
+
+static bool ValidSession(const FString& Text, FGuid& Session)
+{
+	return FGuid::ParseExact(Text, EGuidFormats::Digits, Session) && Session.IsValid() &&
+		Text.Equals(Session.ToString(EGuidFormats::Digits), ESearchCase::CaseSensitive);
+}
+
+static FString CellPath(const FString& Session, const TCHAR* Extension)
+{
+	return FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()) / TEXT("UECling/NotebookSessions") /
+		Session / (Session + TEXT("-Cell1.") + Extension);
 }
 
 bool FClingScriptArtifact::Read(const TSharedRef<FJsonObject>& Request, FString& Dll) const
 {
+	return ReadTicket(Request, Dll, nullptr);
+}
+
+bool FClingScriptArtifact::ReadObject(const TSharedRef<FJsonObject>& Request, FString& Object, FGuid& Session) const
+{
+	return !ObjectKey.IsEmpty() && ReadTicket(Request, Object, &Session);
+}
+
+bool FClingScriptArtifact::ReadTicket(const TSharedRef<FJsonObject>& Request, FString& File, FGuid* ObjectSession) const
+{
 	using namespace ClingScriptArtifact;
-	const int64 Size = IFileManager::Get().FileSize(*Receipt);
+	const bool bSharedImage = !ObjectSession && !ObjectKey.IsEmpty();
+	const FString& Ticket = ObjectSession ? ObjectReceipt : Receipt;
+	const int64 Size = IFileManager::Get().FileSize(*Ticket);
 	if (!bRestore || Size <= 0 || Size > 512) return false;
 	FString Text;
 	TArray<FString> Parts;
 	FGuid Session;
-	if (!FFileHelper::LoadFileToString(Text, *Receipt) || Text.ParseIntoArray(Parts, TEXT("|"), false) != 4 ||
-		Parts[0] != Key || !FGuid::ParseExact(Parts[1], EGuidFormats::Digits, Session) ||
-		Parts[1] != Session.ToString(EGuidFormats::Digits) || !IsHash(Parts[2]) || !IsHash(Parts[3])) return false;
+	if (!FFileHelper::LoadFileToString(Text, *Ticket) ||
+		Text.ParseIntoArray(Parts, TEXT("|"), false) != (bSharedImage ? 5 : 4) ||
+		!Parts[0].Equals(ObjectSession ? ObjectKey : Key, ESearchCase::CaseSensitive) ||
+		!ValidSession(Parts[1], Session) || !IsHash(Parts[2]) || !IsHash(Parts[3])) return false;
 
-	// Never accept an executable path from an asset, source file or receipt.
-	// For a group, the first unit owns the DLL. Each remaining unit has
-	// its own input manifest and a digest of that same DLL.
-	if (!bGroup || Dll.IsEmpty())
-		Dll = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()) / TEXT("UECling/NotebookSessions") /
-			Parts[1] / (Parts[1] + TEXT("-Cell1.dll"));
-	if (FileDigest(Dll) != Parts[3]) return false;
+	// Never accept a path from an asset or receipt. After a partial rebuild
+	// a member's proof may belong to an earlier session than its new DLL.
+	FGuid Image;
+	if (bSharedImage && !ValidSession(Parts[4], Image)) return false;
+	const FString Path = CellPath(bSharedImage ? Parts[4] : Parts[1], ObjectSession ? TEXT("obj") : TEXT("dll"));
+	if (bSharedImage && !File.IsEmpty() && !FPaths::IsSamePath(File, Path)) return false;
+	if (FileDigest(Path) != Parts[3]) return false;
+	File = Path;
+	if (ObjectSession) *ObjectSession = Session;
 	Request->SetStringField(TEXT("previous"), Parts[1]);
-	Request->SetStringField(TEXT("script_key"), Key);
+	Request->SetStringField(TEXT("script_key"), InputKey());
 	Request->SetStringField(TEXT("script_proof"), Parts[2]);
 	return true;
 }
@@ -164,24 +197,48 @@ void FClingScriptArtifact::Record(const TSharedPtr<FJsonObject>& Fields, const F
 	}
 	const FString Hash = ClingScriptArtifact::FileDigest(Dll);
 	if (Hash.IsEmpty()) return;
-	Pending = Key + TEXT("|") + Session.ToString(EGuidFormats::Digits) + TEXT("|") + Proof + TEXT("|") + Hash;
+	const FString Id = Session.ToString(EGuidFormats::Digits);
+	const FString Evidence = TEXT("|") + Id + TEXT("|") + Proof + TEXT("|");
+	if (!ObjectKey.IsEmpty())
+	{
+		const FString Image = FPaths::GetCleanFilename(FPaths::GetPath(Dll));
+		FGuid GroupId;
+		if (!ValidSession(Image, GroupId) || !FPaths::IsSamePath(Dll, CellPath(Image, TEXT("dll")))) return;
+		Pending = Key + Evidence + Hash + TEXT("|") + Image;
+		// A reused object already owns a validated receipt. Only new
+		// compilations have capture metadata and need a new object receipt.
+		if (!Fields->HasField(TEXT("previous")))
+		{
+			const FString ObjHash = ClingScriptArtifact::FileDigest(CellPath(Id, TEXT("obj")));
+			if (!ObjHash.IsEmpty()) PendingObject = ObjectKey + Evidence + ObjHash;
+		}
+	}
+	else Pending = Key + Evidence + Hash;
 	UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL staged asset=%s inputs=%d capture_ms=%.2f"), *Owner, Count, Ms);
+}
+
+static bool SaveScriptReceipt(const FString& Receipt, const FString& Data)
+{
+	auto& Files = IFileManager::Get();
+	if (!Files.MakeDirectory(*FPaths::GetPath(Receipt), true)) return false;
+	const FString Temp = Receipt + TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	if (FFileHelper::SaveStringToFile(Data, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) &&
+		Files.Move(*Receipt, *Temp, true, false, false, true)) return true;
+	Files.Delete(*Temp);
+	return false;
 }
 
 void FClingScriptArtifact::Publish(const FString& Asset)
 {
-	if (Pending.IsEmpty() || Asset != Owner) return;
-	auto& Files = IFileManager::Get();
-	if (!Files.MakeDirectory(*FPaths::GetPath(Receipt), true)) return;
-	const FString Temp = Receipt + TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	if (FFileHelper::SaveStringToFile(Pending, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) &&
-		Files.Move(*Receipt, *Temp, true, false, false, true))
+	if (Pending.IsEmpty() || !Asset.Equals(Owner, ESearchCase::CaseSensitive)) return;
+	if (!PendingObject.IsEmpty() && !SaveScriptReceipt(ObjectReceipt, PendingObject))
+		UE_LOG(LogTemp, Display, TEXT("UECling SBP could not save scoped object receipt for %s"), *Owner);
+	if (SaveScriptReceipt(Receipt, Pending))
 	{
 		UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL published asset=%s key=%s"), *Owner, *Key);
 	}
 	else
 	{
-		Files.Delete(*Temp);
 		UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL could not save receipt for %s"), *Owner);
 	}
 }
