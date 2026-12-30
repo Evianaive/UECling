@@ -23,15 +23,15 @@
 
 ## 下载和安装
 
-**UE 5.8.4 用户**请用集成分支源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。下方 RC3 下载包面向 5.9。不要在两个版本间复制插件模块 DLL、生成的项目编译信息或 PCM。5.8.4 验证使用了引擎自带的 Python 3.11 和内置代码编辑器，未覆盖可选的 UECppEditor 组合包。
+**UE 5.8.4 用户**请使用本标签的源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。下方完整安装包面向 5.9。不要在两个版本间复制插件模块 DLL、生成的项目编译信息或 PCM。此前的 5.8.4 验证使用了引擎自带的 Python 3.11 和内置代码编辑器，未覆盖可选的 UECppEditor 组合包。
 
-**2026.12.26 RC3** 支持内嵌脚本蓝图继承、父脚本函数覆写、三层源码视图和 Cling 命令行补全。组合包提供 UECppEditor 0.3.2-rc.2 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
+**2026.12.30 预览版**支持在 Script Blueprint 中同时打开多个方法页，查看基类、编译时间线、错误和引用。脚本间的部分方法调用可以直接复用已验证的绑定。文件脚本可选择启用[方法级增量编译](Tools/ScriptCompiler/CacheLayers.zh-CN.md)。组合包提供 UECppEditor 0.3.2-rc.2 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
 
 用 `Weapon->GetAm` 补全时，若 clice 同时返回 `GetAmmo()` 和 `GetAmmo_Implementation()`，组合包优先选择能触发蓝图覆写的 `GetAmmo()`。仍可输入 `GetAmmo_I` 明确选择实现。`Super::` 的候选次序保持不变。
 
 在 [GitHub Releases](https://github.com/Evianaive/UECling/releases) 下载时，请核对版本。UE 5.9 Win64 的两种完整安装包任选一种即可，都需要在本机编译项目的 Editor 目标。
 
-从 12 月 25 日版本升级前，先保存脚本并备份项目。本版方法调用接口升至 V3。保留脚本源文件和资产，使用配套的文件 Worker 和驱动，让编辑器从资产中保存的源码重新生成方法模块。避免混用不同版本的插件、工具或已编译的方法 DLL。
+从 12 月 26 日版升级时，请一并更新插件源码、Python 工具和 SDK。本包更新了脚本编译器和文件克隆 Worker，另含方法级编译器。仅拉取 Git 源码时，需要在插件根目录解压本标签的 `clangCppInterOp.zip`。从 12 月 25 日或更早的版本升级时，还需要让编辑器从资产中保存的源码重新生成适配 V3 调用接口的方法模块。
 
 升级原工程时保留本机的 `Saved/UECling/ScriptBlueprint/Accepted`。编辑器只会自动恢复曾在本机编译通过且内容仍然匹配的方法。新检出、仅复制资产或清空 Saved 后，请先核对来源和草稿，再按 F7 编译可信源码。不要把本机编译记录提交到版本库或分发给其他用户。
 
@@ -234,7 +234,7 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 | `include/` | 对应的 CppInterOp、clang-c 与 clang 头文件 |
 | `lib/RelWithDebInfo/` | `clangCppInterOp.lib` |
 | `lib/clang/22/include/` | 同版本 Clang 内置头文件 |
-| `bin/RelWithDebInfo/` | `clangCppInterOp.dll`、`UEClingScriptCompiler.exe`、`UEClingFileCompileCloneWorker.exe` 和可选的 `UEClingMemoryLink.dll` |
+| `bin/RelWithDebInfo/` | `clangCppInterOp.dll`、`UEClingScriptCompiler.exe`、`UEClingFileCompileCloneWorker.exe`、`UEClingMethodCompiler.exe` 和可选的 `UEClingMemoryLink.dll` |
 
 ## 编译缓存与脚本调用
 
