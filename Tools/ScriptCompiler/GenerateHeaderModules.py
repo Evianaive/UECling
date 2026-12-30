@@ -11,6 +11,17 @@ import re
 
 MSVC_WINDOWS = Path(__file__).resolve().with_name("Preambles") / "MsvcCoreWindows.h"
 
+# Shared with the private Editor surface TU. File-script maps can also be
+# adopted by Editor clients, which may enter through any of these headers.
+EDITOR_HEADERS = (
+    ("Core", "CoreMinimal.h"),
+    ("CoreUObject", "UObject/Object.h"),
+    ("Engine", "Engine/World.h"),
+    ("Engine", "GameFramework/Actor.h"),
+    ("SlateCore", "Widgets/SWidget.h"),
+    ("UMG", "Blueprint/UserWidget.h"),
+)
+
 
 def import_library_path(dll, name):
     """Use the target DLL's own engine or plugin root, including UBT's BinariesSubFolder."""
@@ -386,6 +397,9 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
     candidates = {name: {} for name in selected}
     includes = {}
     direct = []
+    editor_entries = {root / spelling: name for name, spelling in EDITOR_HEADERS
+                      for root, module in roots.items() if module == name} if automatic else {}
+    nested_entries = {}
     for trace in traces:
         stack = [None]
         files = [None]
@@ -406,6 +420,16 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
             stack.append(owner or parent)
             if owner and (not parent or owner in deps[parent]):
                 candidates[owner].setdefault(path, set()).add(parent or "<TU>")
+            elif owner and owner == parent and editor_entries.get(path) == owner:
+                nested_entries[path] = owner
+
+    # Entering a transitive header as text can import its own PCM half way
+    # through (e.g. World.h), duplicating the generated declarations. Keep
+    # original entry order and promote only observed same-module edges. Never
+    # claim another module's inputs or introduce unobserved headers.
+    for path, owner in nested_entries.items():
+        if candidates[owner]:
+            candidates[owner].setdefault(path, {"<Editor surface>"})
 
     if win32_imports is None:
         win32_imports = uses_win32_imports(target)

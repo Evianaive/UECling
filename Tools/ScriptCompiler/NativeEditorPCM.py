@@ -6,18 +6,8 @@ from contextlib import contextmanager
 from PcmProgress import observe_modules
 
 from BuildIncremental import Build, digest
+from GenerateHeaderModules import EDITOR_HEADERS as HEADERS
 from ResolveUeModules import export_digest
-
-
-# Fixed, private translation unit. Never compile a source found in the project.
-HEADERS = (
-    ("Core", "CoreMinimal.h"),
-    ("CoreUObject", "UObject/Object.h"),
-    ("Engine", "Engine/World.h"),
-    ("Engine", "GameFramework/Actor.h"),
-    ("SlateCore", "Widgets/SWidget.h"),
-    ("UMG", "Blueprint/UserWidget.h"),
-)
 
 
 class EditorSurfaceBuild(Build):

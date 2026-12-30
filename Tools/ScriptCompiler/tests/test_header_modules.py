@@ -14,6 +14,39 @@ from GenerateHeaderModules import generate, parse_includes
 
 
 class HeaderModuleTests(unittest.TestCase):
+    def test_adoptable_map_owns_observed_editor_entries_without_widening_the_graph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp).resolve() / "Engine"
+            classes = module / "Classes"
+            target = dict(Name="Sample", Platform="Win64", Configuration="Development",
+                          Modules={"Engine": dict(Type="CPlusPlus", Directory=str(module),
+                                                  PublicIncludePaths=[str(classes)], PublicDependencyModules=[])})
+            entry = classes / "Engine/Engine.h"
+            world = classes / "Engine/World.h"
+            inner = classes / "Engine/PrivateChoice.h"
+            actor = classes / "GameFramework/Actor.h"
+            for header in (entry, world, inner, actor):
+                header.parent.mkdir(exist_ok=True, parents=True)
+                header.write_text("#pragma once\n", encoding="utf-8")
+            trace = module / "includes.log"
+            nested = f". {entry}\n.. {inner}\n... {world}\n"
+            trace.write_text(nested, encoding="utf-8")
+
+            def entries(automatic=True):
+                text, info = generate(target, ["Engine"], [trace], automatic=automatic)
+                self.assertEqual(text.count('  header "'), len(info["entries"]["Engine"]))
+                return info["entries"]["Engine"]
+
+            self.assertEqual(list(entries(False)), [entry.as_posix()])
+            self.assertEqual(list(entries()), [entry.as_posix(), world.as_posix()])
+            trace.write_text(nested + f". {actor}\n. {world}\n", encoding="utf-8")
+            direct = entries()
+            self.assertEqual(list(direct), [entry.as_posix(), actor.as_posix(), world.as_posix()])
+            self.assertEqual(direct[world.as_posix()], ["<TU>"])
+            trace.write_text(nested, encoding="utf-8")
+            world.write_text("// intentionally textual\n", encoding="utf-8")
+            self.assertEqual(list(entries()), [entry.as_posix()])
+
     def test_lazy_header_sizes_are_optional_byte_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             module = Path(tmp).resolve() / "Core"
