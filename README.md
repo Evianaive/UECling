@@ -23,15 +23,15 @@
 
 ## 下载和安装
 
-**UE 5.8.4 用户**请用集成分支源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。下方 RC3 下载包面向 5.9。不要在两个版本间复制插件模块 DLL、生成的项目编译信息或 PCM。5.8.4 验证使用了引擎自带的 Python 3.11 和内置代码编辑器，未覆盖可选的 UECppEditor 组合包。
+**[2026.12.30.1 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261230.1)** 支持在 [UMG 设计器中绑定脚本控件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从-widget-blueprint-绑定脚本里的-slate-控件)。例如，继承 `UNativeWidgetHost` 编写 Slate，用 `Score` 和 `FGetInt32 ScoreDelegate` 暴露属性。外层 Widget Blueprint 可以直接选变量，也可以用 **Create Binding** 创建取值函数。需要向蓝图广播事件时，用[事件分发器](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让普通蓝图监听脚本事件)。
 
-**2026.12.26 RC3** 支持内嵌脚本蓝图继承、父脚本函数覆写、三层源码视图和 Cling 命令行补全。组合包提供 UECppEditor 0.3.2-rc.2 和 clice 1.0.0。单插件包使用内置编辑器和命令提示。
+**UE 5.8.4 用户**请用本标签的源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。完整安装包面向 5.9。不要在两个版本间复制插件模块 DLL、项目编译信息或 PCM。5.8.4 验证使用内置编辑器。5.9 组合包提供 [UECppEditor](https://github.com/Evianaive/UECppEditor/commit/712ebba317d612939c08b5f4ab35f8d2048165ad) 和 clice 1.0.0。两种编辑器都支持 `SNew` 和 `SAssignNew` 补全。
 
 用 `Weapon->GetAm` 补全时，若 clice 同时返回 `GetAmmo()` 和 `GetAmmo_Implementation()`，组合包优先选择能触发蓝图覆写的 `GetAmmo()`。仍可输入 `GetAmmo_I` 明确选择实现。`Super::` 的候选次序保持不变。
 
 在 [GitHub Releases](https://github.com/Evianaive/UECling/releases) 下载时，请核对版本。UE 5.9 Win64 的两种完整安装包任选一种即可，都需要在本机编译项目的 Editor 目标。
 
-从 12 月 25 日版本升级前，先保存脚本并备份项目。本版方法调用接口升至 V3。保留脚本源文件和资产，使用配套的文件 Worker 和驱动，让编辑器从资产中保存的源码重新生成方法模块。避免混用不同版本的插件、工具或已编译的方法 DLL。
+升级时先保存脚本并备份项目。请同时更新插件源码、Python 工具和 SDK。上一份 12 月 30 日预览包里的 `UEClingScriptCompiler.exe` 缺少[跨进程复用脚本 DLL](Tools/ScriptCompiler/CacheLayers.zh-CN.md)所需的输入校验。只拉取 Git 源码时，把本标签的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。两个完整包已包含对应 SDK。12 月 25 日或更早的版本还需用资产里的源码重新生成适配 V3 接口的方法模块。
 
 升级原工程时保留本机的 `Saved/UECling/ScriptBlueprint/Accepted`。编辑器只会自动恢复曾在本机编译通过且内容仍然匹配的方法。新检出、仅复制资产或清空 Saved 后，请先核对来源和草稿，再按 F7 编译可信源码。不要把本机编译记录提交到版本库或分发给其他用户。
 
