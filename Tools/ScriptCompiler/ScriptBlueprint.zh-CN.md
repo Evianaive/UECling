@@ -530,6 +530,40 @@ TObjectPtr<UObject> Focus = nullptr;
 
 上表第一行的九种类型和 `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor` 共 14 种提供字面默认值与属性编辑控件。可使用 `= 7`、`{7}` 或 `= {7}` 这样的单值写法，以及 `NAME_None`、`FVector::ZeroVector` 等已识别的常量。对象和类的硬引用可显式设为 `nullptr`。其他类型可省略初值，由 UE 初始化。编辑器不执行任意初始化表达式。文本字面量按字符串处理，不能用来声明本地化键。普通蓝图用户定义结构体没有对应的原生 C++ 布局。另见 [Script Struct 镜像和注册](examples/StructMirror/README.zh-CN.md)，文件脚本类型需单独确认其注册、头文件和 Worker 可见性。
 
+### 让普通蓝图监听脚本事件
+
+在 Script Blueprint 的 **C++ Source** 里，把委托类型声明放在最后一条 `#include` 和 `UCLASS` 之间。保留编辑器生成的类名和父类。下面以 Actor 为例。
+
+```cpp
+#include "CoreMinimal.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnScoreChanged, int32, Score);
+
+UCLASS(Blueprintable)
+class AScoreBoard : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    UPROPERTY(BlueprintAssignable, Category="Score|Events")
+    FOnScoreChanged OnScoreChanged;
+
+    UFUNCTION(BlueprintCallable)
+    void UpdateScore(int32 Score)
+    {
+        OnScoreChanged.Broadcast(Score);
+    }
+};
+```
+
+1. 编译并保存脚本。在普通蓝图里从该脚本实例的引用拉线，选择 **Bind Event to On Score Changed**。
+2. 给 Event 引脚接一个带 `int32 Score` 输入的自定义事件。让绑定节点在第一次调用 `UpdateScore` 之前执行，例如放在 BeginPlay。
+3. 在同一实例调用 `UpdateScore(37)`，监听事件会收到 `37`。只改函数体后，现有实例的绑定继续有效。资产保存的是节点和连线，新实例要再次执行绑定逻辑。
+
+`BlueprintAssignable` 允许蓝图绑定和解绑。需要蓝图也能直接广播时再给该属性加 `BlueprintCallable`。`BlueprintAuthorityOnly` 使用 UE 的委托权限标记。C++ 可以直接调用 `Broadcast`，或用 `AddUniqueDynamic` 和 `RemoveDynamic` 绑定及解绑签名匹配的 `UFUNCTION`。
+
+支持无参 `DECLARE_DYNAMIC_MULTICAST_DELEGATE` 和 `_OneParam` 至 `_NineParams`。参数使用脚本能解析为蓝图输入的原生类型，按值或 `const T&` 传递。可以复用已加载且名称唯一的 UE 动态多播类型，例如包含 `Components/AudioComponent.h` 后使用 `FOnAudioFinished`。普通单播、非动态委托、稀疏委托和可写引用输出不在支持范围内。已发布的事件需要保持字段名、类型和参数签名一致，参数变化时请新建事件并迁移绑定。
+
 ## 玩家和武器互相调用
 
 在 `/Game/Combat` 创建两个 Actor 脚本。先编译并保存 `BP_ScriptWeapon` 的字段和 `CalculateDamage`，再编译玩家，最后给武器添加 `DamageFor` 及玩家的 include。两份脚本使用上面相同的类头，以下只列出各自的 include 和放在 `public:` 下的成员。反向依赖只读取对方已接受的接口。

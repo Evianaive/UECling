@@ -1070,6 +1070,7 @@ void SClingScriptViews::ShowSelection()
 		return;
 	}
 	TSharedPtr<SWidget> Editor;
+	const auto* Dispatcher = M->bMethod ? nullptr : Doc.FindDelegate(M->Type);
 	if (M->bMethod)
 	{
 		Right->SetContent(SClingMethodForm::FrameBody(FText::FromString(M->Signature()), Code.ToSharedRef(),
@@ -1089,12 +1090,30 @@ void SClingScriptViews::ShowSelection()
 			]));
 		return;
 	}
-	else if (M->bCppField)
+	else if (M->bCppField || Dispatcher)
 	{
+		FText Hint = LOCTEXT("CppFieldHint",
+			"This C++ field belongs to each instance. Its value is not saved or exposed to Blueprint. Edit its initializer in the source.");
+		if (Dispatcher)
+		{
+			TArray<FString> Names;
+			TArray<FString> Details;
+			Details.Add(LOCTEXT("EventDispatcher", "Event Dispatcher").ToString());
+			for (const auto& Input : Dispatcher->Inputs)
+			{
+				Names.Add(Input.Name);
+				Details.Add(UEdGraphSchema_K2::TypeToText(Input.Pin).ToString() + TEXT("  ") + Names.Last());
+			}
+			if (M->Property.Flags & CPF_BlueprintAssignable)
+				Details.Add(LOCTEXT("EventBindable", "Blueprints can bind and unbind events.").ToString());
+			if (M->Property.Flags & CPF_BlueprintCallable)
+				Details.Add(LOCTEXT("EventCallable", "Blueprints can broadcast this event.").ToString());
+			Details.Add(TEXT("\n") + M->Name + TEXT(".Broadcast(") + FString::Join(Names, TEXT(", ")) + TEXT(");"));
+			Hint = FText::FromString(FString::Join(Details, TEXT("\n")));
+		}
 		Editor = SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(16, 12, 16, 4)
-		[SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("CppFieldHint",
-			"This C++ field belongs to each instance. Its value is not saved or exposed to Blueprint. Edit its initializer in the source."))]
+		[SNew(STextBlock).AutoWrapText(true).Text(Hint)]
 		+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(16, 6)
 		[
 			SNew(SButton).Text(LOCTEXT("EditCpp", "Edit in C++ Source"))

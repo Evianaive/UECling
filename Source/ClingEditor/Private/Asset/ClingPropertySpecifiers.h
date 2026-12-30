@@ -10,6 +10,7 @@ struct FClingPropertySpecifiers
 {
 	uint64 Flags = 0;
 	TMap<FName, FString> Metadata;
+	static constexpr uint64 DelegateFlags = CPF_BlueprintAssignable | CPF_BlueprintCallable | CPF_BlueprintAuthorityOnly;
 
 	enum class EOwner { ScriptBlueprint, ScriptStruct };
 	bool Read(FClingMethodDeclarationReader& Reader, EOwner Owner);

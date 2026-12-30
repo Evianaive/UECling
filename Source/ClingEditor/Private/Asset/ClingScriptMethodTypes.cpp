@@ -91,6 +91,17 @@ static bool Scalar(const FString& Type, FEdGraphPinType& Pin)
 }
 }
 
+UDelegateFunction* FindNativeMulticast(const FString& Type)
+{
+	if (!Type.StartsWith(TEXT("F"), ESearchCase::CaseSensitive)) return nullptr;
+	const FString Signature = Type.Mid(1) + HEADER_GENERATED_DELEGATE_SIGNATURE_SUFFIX;
+	return MethodTypes::UniqueNative<UDelegateFunction>(Signature, [&](const UDelegateFunction* Function)
+	{
+		return Function->GetName().Equals(Signature, ESearchCase::CaseSensitive) &&
+			Function->HasAllFunctionFlags(FUNC_Delegate | FUNC_MulticastDelegate) && !Function->IsA<USparseDelegateFunction>();
+	});
+}
+
 bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
 {
 	using namespace MethodTypes;

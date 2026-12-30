@@ -614,6 +614,19 @@ static bool HasAcceptedScript(const UClingScriptBlueprint& Asset)
 	return !Path.IsEmpty() && FFileHelper::LoadFileToString(Accepted, *Path) && Accepted == Asset.GetPathName();
 }
 
+static bool ValidateDispatchers(const UClingScriptBlueprint& Asset, const FClingScriptDocument& Doc,
+	const FClingMethodBinding& Binding, FString& Error)
+{
+	if (Doc.Delegates.IsEmpty()) return true;
+	for (const auto& Field : Doc.Members)
+	{
+		if (Field.bMethod || Field.bCppField) continue;
+		const auto* Dispatcher = Doc.FindDelegate(Field.Type);
+		if (Dispatcher && !Dispatcher->Validate(Asset, FName(*Field.Name), Binding, Error)) return false;
+	}
+	return true;
+}
+
 bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Prepared)
 {
 	check(IsInGameThread());
@@ -642,7 +655,7 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 	{
 		FKismetEditorUtilities::CompileBlueprint(&Asset, EBlueprintCompileOptions::SkipSave);
 	}
-	if (!Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
+	if (!ValidateDispatchers(Asset, Doc, Candidate, Error) || !Asset.PublishMethods(MoveTemp(Candidate), Error)) return false;
 	ClingScriptDocument::ExportInterface(Doc, Asset);
 	UE_LOG(LogTemp, Display, TEXT("Restored Script Blueprint methods for %s"), *Asset.GetPathName());
 	// Bind this class before walking its imports. A -> B -> A therefore
@@ -853,7 +866,7 @@ bool FClingScriptDocument::Reparent(UClingScriptBlueprint& Asset, UClass* Parent
 	if (Asset.Status == BS_Error || Asset.ParentClass != Parent || !Asset.GeneratedClass ||
 		Asset.GeneratedClass->GetSuperClass() != Parent || !Asset.SkeletonGeneratedClass ||
 		Asset.SkeletonGeneratedClass->GetSuperClass() != (ParentSkeleton ? ParentSkeleton : Parent) ||
-		(bRebind && !Asset.PublishMethods(MoveTemp(Candidate), Error)))
+		(bRebind && (!ValidateDispatchers(Asset, Accepted, Candidate, Error) || !Asset.PublishMethods(MoveTemp(Candidate), Error))))
 	{
 		Asset.PendingLayout.Reset();
 		Asset.MethodDocument = OldDocument;
@@ -1029,6 +1042,8 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 		const auto& Field = Program.Fields[Index];
 		if (!ClingScriptMethodEditor::AddField(Asset, Field.Key, Field.Value, Error, &Doc.Find(Field.Key)->Property)) return false;
 		Added.Add(FName(*Field.Key));
+		const auto* Dispatcher = Doc.FindDelegate(Field.Value);
+		if (Dispatcher && !Dispatcher->AddGraph(Asset, Added.Last(), GraphEdits.Added, Error)) return false;
 	}
 	if (bChangesClass || !PropertyEdits.IsEmpty() || !Added.IsEmpty())
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Asset);
@@ -1044,11 +1059,13 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 			FKismetEditorUtilities::CompileBlueprint(&Asset, EBlueprintCompileOptions::SkipSave);
 		}
 	}
+	if (!ValidateDispatchers(Asset, Doc, Candidate, Error)) return false;
 	TArray<FProperty*> ResetDefaults;
 	for (const FMember& Member : Doc.Members)
 	{
 		if (Member.bMethod || Member.bCppField) continue;
 		const FName Name(*Member.Name);
+		if (Doc.FindDelegate(Member.Type)) continue;
 		if (!FClingScriptDefault::HasLiteral(Member.Type))
 		{
 			// The reader only accepts {} or a checked nullptr here. Defer

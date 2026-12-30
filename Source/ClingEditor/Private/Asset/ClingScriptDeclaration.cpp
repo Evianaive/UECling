@@ -164,14 +164,13 @@ struct FReader : FClingMethodDeclarationReader
 		return Expect(TEXT(";"));
 	}
 
-	bool ReadField(FClingScriptDocument::FMember& Member)
+	bool ReadField(FClingScriptDocument& Doc, FClingScriptDocument::FMember& Member)
 	{
 		if (!Member.Property.Read(*this, FClingPropertySpecifiers::EOwner::ScriptBlueprint)) return false;
 		Member.SpecifiersEnd = At;
 		if (!TypeSpelling(Member.Type)) return false;
 		FEdGraphPinType Pin;
-		FString Reason;
-		if (!ClingScriptMethodEditor::MakeFieldPin(Member.Type, Pin, Reason)) return Fail(Reason);
+		if (!FClingScriptDelegate::ReadField(*this, Doc, Member.Type, Member.Property, Pin)) return false;
 		Member.Name = Identifier();
 		Member.Line = Line(At);
 		if (!FClingPropertySpecifiers::ReadInitializer(*this, Member.bHasInitializer, Member.Begin, Member.End)) return false;
@@ -260,6 +259,7 @@ struct FReader : FClingMethodDeclarationReader
 		}
 		Doc.Imports = Imports;
 		Doc.Includes += Source.Mid(Start, At - Start);
+		if (!FClingScriptDelegate::ReadDeclarations(*this, Doc)) return false;
 		if (!Expect(TEXT("UCLASS")) || !ReadClassOptions(Asset, Doc) ||
 			!Expect(TEXT("class"))) return false;
 		Doc.DeclaredName = Identifier();
@@ -286,7 +286,7 @@ struct FReader : FClingMethodDeclarationReader
 			Member.DeclarationOffset = At;
 			if (Accept(TEXT("UPROPERTY")))
 			{
-				if (!ReadField(Member)) return false;
+				if (!ReadField(Doc, Member)) return false;
 			}
 			else if (IsDataMember())
 			{
@@ -328,6 +328,14 @@ struct FReader : FClingMethodDeclarationReader
 		for (const FBPVariableDescription& Variable : Asset.NewVariables)
 		{
 			const auto* Field = Doc.Find(Variable.VarName.ToString());
+			if (Field && !Field->bMethod && !Field->bCppField && Variable.VarType.PinCategory == UEdGraphSchema_K2::PC_MCDelegate)
+			{
+				const auto* Delegate = Doc.FindDelegate(Field->Type);
+				if (!Delegate || !Variable.HasMetaData(FClingScriptDelegate::SignatureKey) ||
+					!Variable.GetMetaData(FClingScriptDelegate::SignatureKey).Equals(Delegate->Signature, ESearchCase::CaseSensitive))
+					return Fail(TEXT("Keep the type and signature of published dispatcher ") + Variable.VarName.ToString() + TEXT("."));
+				continue;
+			}
 			FEdGraphPinType Pin;
 			FString Reason;
 			if (!Field || Field->bMethod || Field->bCppField || !ClingScriptMethodEditor::MakeFieldPin(Field->Type, Pin, Reason) || Variable.VarType != Pin)

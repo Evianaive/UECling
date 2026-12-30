@@ -50,6 +50,11 @@ static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bo
 	else if (CastField<FInt64Property>(P)) Type = TEXT("int64");
 	else if (CastField<FFloatProperty>(P)) Type = TEXT("float");
 	else if (CastField<FDoubleProperty>(P)) Type = TEXT("double");
+	else if (const auto* Dispatcher = CastField<FMulticastInlineDelegateProperty>(P))
+	{
+		if (bStored && Dispatcher->SignatureFunction)
+			Type = P->GetMetaData(FClingCppClass::DelegateTypeKey);
+	}
 	else if (CastField<FStrProperty>(P)) Type = TEXT("FString");
 	else if (CastField<FNameProperty>(P)) Type = TEXT("FName");
 	else if (CastField<FTextProperty>(P)) Type = TEXT("FText");
@@ -323,7 +328,8 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		{
 			const auto* Other = Output.Classes.FindByPredicate([&](const auto& A){ return A.Type == C.Type; });
 			if (!Other || C.Base != Other->Base || C.NativePath != Other->NativePath || C.AssetPath != Other->AssetPath ||
-				C.Virtuals.Num() != Other->Virtuals.Num()) return false;
+				C.Virtuals.Num() != Other->Virtuals.Num() ||
+				!C.DelegateDeclarations.Equals(Other->DelegateDeclarations, ESearchCase::CaseSensitive)) return false;
 			for (int32 I = 0; I < C.Virtuals.Num(); ++I)
 				if (!C.Virtuals[I].CppSignature.Equals(Other->Virtuals[I].CppSignature, ESearchCase::CaseSensitive)) return false;
 			return true;
@@ -335,6 +341,7 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		Output.Classes.Add(C);
 		for (const auto& Field : C.Fields) ClingScriptMethod::CollectType(Field.Type, Types);
 		for (const auto& Method : C.Virtuals) Collect(Method);
+		for (const auto& Frame : C.DispatcherFrames) Collect(Frame);
 		return true;
 	};
 	auto Import = [&](const FClingMethodInterface& API)
@@ -780,6 +787,8 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		Error = TEXT("Missing C++ receiver layout.");
 		return false;
 	}
+	for (const auto& Frame : Program.Cpp.DispatcherFrames)
+		if (!ClingScriptMethod::FitsBlueprintFrame(Candidate, Frame, Error)) return false;
 	for (const auto& Method : Program.Methods)
 	{
 		if (!Method.HasCallFrame()) continue;

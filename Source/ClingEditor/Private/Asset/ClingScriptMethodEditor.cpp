@@ -103,7 +103,9 @@ bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& 
 	const FClingPropertySpecifiers* Property)
 {
 	FEdGraphPinType Pin;
-	if (!Asset.bNativeMethod || !MakeFieldPin(Type, Pin, Error))
+	const bool bDispatcher = Property && Property->Metadata.Contains(FClingCppClass::DelegateTypeKey);
+	if (bDispatcher) Pin.PinCategory = K2::PC_MCDelegate;
+	if (!Asset.bNativeMethod || (!bDispatcher && !MakeFieldPin(Type, Pin, Error)))
 	{
 		Error = TEXT("Select a supported Blueprint property type.");
 		return false;

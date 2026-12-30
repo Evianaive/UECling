@@ -27,6 +27,9 @@ static constexpr FOption Options[] = {
 	{ TEXT("VisibleInstanceOnly"), CPF_Edit | CPF_EditConst | CPF_DisableEditOnTemplate, EGroup::Edit },
 	{ TEXT("BlueprintReadOnly"), CPF_BlueprintVisible | CPF_BlueprintReadOnly, EGroup::Blueprint },
 	{ TEXT("BlueprintReadWrite"), CPF_BlueprintVisible, EGroup::Blueprint },
+	{ TEXT("BlueprintAssignable"), CPF_BlueprintAssignable },
+	{ TEXT("BlueprintCallable"), CPF_BlueprintCallable },
+	{ TEXT("BlueprintAuthorityOnly"), CPF_BlueprintAuthorityOnly },
 	{ TEXT("SimpleDisplay"), CPF_SimpleDisplay, EGroup::Display },
 	{ TEXT("AdvancedDisplay"), CPF_AdvancedDisplay, EGroup::Display },
 	{ TEXT("EditFixedSize"), CPF_EditFixedSize },
@@ -77,6 +80,8 @@ bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwne
 	auto ReadMetadata = [&](const FString& Key, bool bValueRequired)
 	{
 		const FName Name(*Key);
+		if (Name == FClingCppClass::DelegateTypeKey || Name == FClingScriptDelegate::SignatureKey)
+			return Reader.Fail(TEXT("Reserved Script Blueprint metadata: ") + Key);
 		if (Metadata.Contains(Name)) return Reader.Fail(TEXT("Duplicate UPROPERTY metadata: ") + Key);
 		if (Name == TEXT("BlueprintGetter") || Name == TEXT("BlueprintSetter") || Name == TEXT("FieldNotify"))
 			return Reader.Fail(TEXT("UPROPERTY requires generated accessors or notifications for ") + Key + TEXT("."));
@@ -119,7 +124,8 @@ bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwne
 				return Reader.Fail(TEXT("Conflicting UPROPERTY specifiers: ") + *Earlier + TEXT(" and ") + Key + TEXT("."));
 			Selected.Add(Option->Group, Key);
 		}
-		if (Owner == EOwner::ScriptStruct && (Option->Flags & (CPF_DuplicateTransient | CPF_TextExportTransient | CPF_NonPIEDuplicateTransient)))
+		if (Owner == EOwner::ScriptStruct &&
+			(Option->Flags & (DelegateFlags | CPF_DuplicateTransient | CPF_TextExportTransient | CPF_NonPIEDuplicateTransient)))
 			return Reader.Fail(TEXT("UPROPERTY specifier ") + Key + TEXT(" is only allowed on class members."));
 		Reader.Skip();
 		if (Reader.Peek() == '=') return Reader.Fail(TEXT("UPROPERTY specifier ") + Key + TEXT(" takes no value."));

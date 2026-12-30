@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "ClingMethodSignature.h"
 #include "Asset/ClingPropertySpecifiers.h"
+#include "Asset/ClingScriptDelegate.h"
 
 class UClingScriptBlueprint;
 struct FBPVariableDescription;
@@ -45,6 +46,8 @@ struct FClingScriptDocument
 	FString DisplayName;
 	FString ToolTip;
 	TMap<FString, FString> Imports;
+	TArray<FClingScriptDelegate> Delegates;
+	const FClingScriptDelegate* FindDelegate(const FString& Type) const;
 	TArray<FMember> Members;
 	int32 InsertAt = 0;
 	int32 ParentBegin = 0;

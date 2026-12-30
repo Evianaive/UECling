@@ -90,6 +90,8 @@ struct CLINGRUNTIME_API FClingMethodSignature
 
 struct CLINGRUNTIME_API FClingCppClass
 {
+	// K2 names a dispatcher signature after the field, not the C++ delegate type.
+	static constexpr const TCHAR* DelegateTypeKey = TEXT("UEClingDelegateType");
 	FString Type;
 	FString Base;
 	FString BaseHeader;
@@ -101,6 +103,9 @@ struct CLINGRUNTIME_API FClingCppClass
 	// Never flatten this into the most derived script interface. The order
 	// and declaring class must match in the owner, derived classes and peers.
 	TArray<FClingMethodSignature> Virtuals;
+	FString DelegateDeclarations;
+	// Dispatchers have argument layouts but no exported method body.
+	TArray<FClingMethodSignature> DispatcherFrames;
 	FString BeginClass(bool bEditor, bool bScriptBase, int32 MaskStart) const;
 };
 

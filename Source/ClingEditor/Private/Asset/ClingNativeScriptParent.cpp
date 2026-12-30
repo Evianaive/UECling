@@ -33,6 +33,19 @@ FClingCppClass FClingScriptDocument::CppClass(const UClingScriptBlueprint& Asset
 	const FClingScriptDocument& Doc, const UClass* Parent)
 {
 	FClingCppClass Class;
+	for (const auto& Delegate : Doc.Delegates)
+	{
+		Class.DelegateDeclarations += Delegate.Declaration;
+		auto& Frame = Class.DispatcherFrames.AddDefaulted_GetRef();
+		Frame.Name = Delegate.Type;
+		Frame.Type = TEXT("void");
+		for (const auto& Input : Delegate.Inputs)
+		{
+			auto& Param = Frame.Parameters.AddDefaulted_GetRef();
+			Param.Name = Input.Name;
+			Param.Type = Input.Type;
+		}
+	}
 	Class.AssetPath = Asset.GetPathName();
 	Class.Type = FString(Parent->GetPrefixCPP()) + Asset.GetName();
 	if (Asset.ConflictsWithNativeClassName() || !ClingScriptMethodEditor::IsMemberName(Class.Type))

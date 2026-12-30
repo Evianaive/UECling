@@ -51,6 +51,8 @@ bool FClingPropertySyntaxTest::RunTest(const FString&)
 		TestEqual(TEXT("Unquoted boolean"), Result.Metadata.FindRef(TEXT("Toggle")), FString(TEXT("TRUE")));
 	}
 	for (const auto& Pair : TMap<FString, FString>{
+		{TEXT("(BlueprintAssignable, BlueprintAssignable)"), TEXT("Duplicate")},
+		{TEXT("(BlueprintAssignable=true)"), TEXT("takes no value")},
 		{TEXT("(EditAnywhere, VisibleDefaultsOnly)"), TEXT("VisibleDefaultsOnly")},
 		{TEXT("(BlueprintReadOnly, BlueprintReadWrite)"), TEXT("BlueprintReadWrite")},
 		{TEXT("(SaveGame, savegame)"), TEXT("Duplicate")},
@@ -69,6 +71,12 @@ bool FClingPropertySyntaxTest::RunTest(const FString&)
 		FString Error;
 		const bool bOk = Parse(TEXT("\n") + Pair.Key + TEXT(" int32"), Result, Error);
 		TestTrue(*(Pair.Key + TEXT(" -> ") + Error), !bOk && Error.StartsWith(TEXT("Line 2:")) && Error.Contains(Pair.Value));
+	}
+	for (const TCHAR* Option : {TEXT("BlueprintAssignable"), TEXT("BlueprintCallable"), TEXT("BlueprintAuthorityOnly")})
+	{
+		FClingPropertySpecifiers Result;
+		FString Error;
+		TestFalse(Option, Parse(FString::Printf(TEXT("(%s) int32"), Option), Result, Error, EOwner::ScriptStruct));
 	}
 	return true;
 }

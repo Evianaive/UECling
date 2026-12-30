@@ -4,6 +4,7 @@
 #include "UObject/StrongObjectPtr.h"
 
 class UClingScriptBlueprint;
+class UDelegateFunction;
 class UK2Node_FunctionEntry;
 class UK2Node_FunctionResult;
 class UEdGraph;
@@ -18,6 +19,7 @@ namespace ClingScriptMethodEditor
 	TArray<FString> LegacyFieldTypes();
 	TArray<FString> FieldPresets();
 	bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason);
+	UDelegateFunction* FindNativeMulticast(const FString& Type);
 	bool MakePin(const FString& Type, FEdGraphPinType& Pin);
 	bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason);
 	bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error);

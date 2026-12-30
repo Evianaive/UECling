@@ -400,6 +400,17 @@ bool FClingScriptFieldsTest::RunTest(const FString&)
 	int32 Result = 0;
 	TestTrue(TEXT("Worker reads reflected defaults through reordered members"),
 		BP->InvokeNamedMethod(BP->GeneratedClass->GetDefaultObject(), TEXT("ReadDefaults"), 1, Result) && Result == 384);
+	// A dispatcher has a signature and no editable default value.
+	Views->SwitchTo(SClingScriptViews::EView::Text);
+	if (!TestTrue(TEXT("Source editor"), Views->Code.IsValid())) return false;
+	const FString WithEvent = Reordered.Replace(TEXT("UCLASS("),
+		TEXT("DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnPoints, int32, Points);\nUCLASS("))
+		.Replace(TEXT("public:\n"), TEXT("public:\n\tUPROPERTY(BlueprintAssignable) FOnPoints OnPoints;\n"));
+	Views->Code->SetText(FText::FromString(WithEvent));
+	Views->SwitchTo(SClingScriptViews::EView::Members);
+	if (!TestTrue(TEXT("Dispatcher selected in My Blueprint"), Views->Tree &&
+		Views->Tree->SelectItemByName(TEXT("OnPoints"), ESelectInfo::OnMouseClick) && Views->Selected == TEXT("OnPoints") &&
+		!Views->PropertyView && Views->Doc.Text == WithEvent)) return false;
 	UE_LOG(LogTemp, Display, TEXT("ClingViews defaults=%d native property controls, CDO values and reordered fields verified"), Values.Num());
 	return true;
 }

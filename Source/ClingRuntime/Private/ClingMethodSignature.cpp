@@ -108,7 +108,7 @@ FClingMethodSignature FClingMethodSignature::Legacy(const FString& Name)
 
 FString FClingCppClass::BeginClass(bool bEditor, bool bScriptBase, int32 MaskStart) const
 {
-	FString Code = TEXT("class ") + Type + TEXT(" : public ") + Base + TEXT(" {\npublic:\n    using Super = ") + Base + TEXT(";\n");
+	FString Code = DelegateDeclarations + TEXT("class ") + Type + TEXT(" : public ") + Base + TEXT(" {\npublic:\n    using Super = ") + Base + TEXT(";\n");
 	if (bEditor)
 		Code += TEXT("    static UClass* StaticClass();\n");
 	else
