@@ -9,7 +9,7 @@ struct FClingScriptDocument;
 /** A completion is an editor suggestion. The document parser and Worker remain authoritative. */
 struct FClingScriptSymbol
 {
-	enum class EKind { Type, Function, Method, Field };
+	enum class EKind { Type, Function, Method, Field, Macro };
 	FString Owner;
 	FString Name;
 	FString Declaration;
@@ -19,7 +19,7 @@ struct FClingScriptSymbol
 	bool bArguments = false;
 	TArray<FString> Dependencies;
 
-	bool IsCall() const { return Kind == EKind::Function || Kind == EKind::Method; }
+	bool IsCall() const { return Kind == EKind::Function || Kind == EKind::Method || Kind == EKind::Macro; }
 	FString KindLabel() const;
 };
 

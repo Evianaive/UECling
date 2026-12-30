@@ -3,11 +3,30 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 #include "Framework/Application/SlateApplication.h"
 #include "ImageUtils.h"
+#include "Layout/Children.h"
 #include "Misc/FileHelper.h"
 #include "Widgets/SWindow.h"
+#include "Widgets/Text/STextBlock.h"
 
 namespace ClingViewTest
 {
+// Scope to the hosted editor when asserting ownership, or to the entire view
+// when exercising the same key sequence with both providers.
+inline bool HasCompletionLabel(const TSharedRef<SWidget>& Node, const FString& Label, TSharedPtr<SWidget>* Found = nullptr)
+{
+	if (!Node->GetVisibility().IsVisible()) return false;
+	if (Node->GetType() == TEXT("STextBlock") &&
+		StaticCastSharedRef<STextBlock>(Node)->GetText().ToString() == Label)
+	{
+		if (Found) *Found = Node;
+		return true;
+	}
+	if (auto* Children = Node->GetChildren())
+		for (int32 I = 0; I < Children->Num(); ++I)
+			if (HasCompletionLabel(Children->GetChildAt(I), Label, Found)) return true;
+	return false;
+}
+
 inline bool Capture(const TSharedRef<SWidget>& Widget, const FString& ScreenshotDir, const TCHAR* File)
 {
 	auto& Slate = FSlateApplication::Get();

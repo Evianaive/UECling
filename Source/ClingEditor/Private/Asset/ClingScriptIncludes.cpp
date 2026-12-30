@@ -1,5 +1,6 @@
 #include "Asset/ClingScriptIncludes.h"
 #include "Asset/ClingScriptStruct.h"
+#include "Asset/ClingSlateSymbols.h"
 #include "ClingFileScriptWorkspace.h"
 
 #include "Interfaces/IPluginManager.h"
@@ -38,6 +39,10 @@ struct FPublicTypes
 		Headers.Add(TEXT("FPlatformProcess"), TEXT("HAL/PlatformProcess.h"));
 		Headers.Add(TEXT("FSlateApplication"), TEXT("Framework/Application/SlateApplication.h"));
 		Headers.Add(TEXT("FSlateUser"), TEXT("Framework/Application/SlateUser.h"));
+		Headers.Add(TEXT("SWidget"), TEXT("Widgets/SWidget.h"));
+		Headers.Add(TEXT("SCompoundWidget"), TEXT("Widgets/SCompoundWidget.h"));
+		Headers.Add(TEXT("SNullWidget"), TEXT("Widgets/SNullWidget.h"));
+		for (const auto& Widget : ClingSlate::Widgets) Headers.Add(Widget.Name, Widget.Header);
 		Headers.Add(TEXT("TSubclassOf"), TEXT("Templates/SubclassOf.h"));
 		Headers.Add(TEXT("TSoftClassPtr"), TEXT("UObject/SoftObjectPtr.h"));
 		Headers.Add(TEXT("TSoftObjectPtr"), TEXT("UObject/SoftObjectPtr.h"));
@@ -102,6 +107,9 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 	FString Last;
 	bool bDeclaration = false;
 	bool bTypeOperand = false;
+	int32 ParenDepth = 0;
+	int32 AssignDepth = INDEX_NONE;
+	bool bWidgetOperand = false;
 	for (int32 I = 0; I < End; )
 	{
 		const TCHAR C = Text[I];
@@ -150,6 +158,25 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 		if (!IsIdent(C))
 		{
 			bDeclaration = false;
+			// SNew takes the widget first. SAssignNew takes an output expression
+			// first, which may itself contain a call with commas.
+			bWidgetOperand = false;
+			if (C == '(')
+			{
+				++ParenDepth;
+				bWidgetOperand = Last.Equals(TEXT("SNew"), ESearchCase::CaseSensitive);
+				if (Last.Equals(TEXT("SAssignNew"), ESearchCase::CaseSensitive)) AssignDepth = ParenDepth;
+			}
+			else if (C == ',' && AssignDepth == ParenDepth)
+			{
+				bWidgetOperand = true;
+				AssignDepth = INDEX_NONE;
+			}
+			else if (C == ')')
+			{
+				if (AssignDepth == ParenDepth) AssignDepth = INDEX_NONE;
+				ParenDepth = FMath::Max(0, ParenDepth - 1);
+			}
 			bTypeOperand = C == TEXT('(') && (Last == TEXT("sizeof") || Last == TEXT("alignof"));
 			const bool bPair = I + 1 < End && ((C == TEXT('-') && Text[I+1] == TEXT('>')) ||
 				(C == TEXT(':') && Text[I+1] == TEXT(':')));
@@ -185,7 +212,8 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 			int32 Next = I;
 			while (Next < End && FChar::IsWhitespace(Text[Next])) ++Next;
 			const bool bQualifier = Next+1 < End && Text[Next] == TEXT(':') && Text[Next+1] == TEXT(':');
-			const bool bType = bQualifier || (bTypeOperand && Next < End && Text[Next] == TEXT(')')) ||
+			const bool bWidget = bWidgetOperand && Next < End && (Text[Next] == ')' || Text[Next] == ',');
+			const bool bType = bWidget || bQualifier || (bTypeOperand && Next < End && Text[Next] == TEXT(')')) ||
 				(Next < End && (IsIdent(Text[Next]) ||
 				FCString::Strchr(TEXT("*&<>{("), Text[Next]))) ||
 				Last == TEXT("public") || Last == TEXT("<");
@@ -195,6 +223,7 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 			if (bType && !bImplicitBase && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Add(Word);
 		}
 		bTypeOperand = false;
+		bWidgetOperand = false;
 		Last = Word;
 	}
 	return Result;
@@ -371,6 +400,8 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	for (const FString& Name : Added)
 	{
 		TSet<FString> Options;
+		for (const auto& Macro : ClingSlate::Macros)
+			if (Name.Equals(Macro.Name, ESearchCase::CaseSensitive)) Options.Add(Macro.Header);
 		if (const FString* Path = Public.Headers.Find(Name)) Options.Add(*Path);
 		if (Interfaces)
 		{

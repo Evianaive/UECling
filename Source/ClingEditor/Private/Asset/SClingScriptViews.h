@@ -69,6 +69,7 @@ private:
 	friend class FClingScriptWorkflowTest;
 	friend class FClingScriptAssistTest;
 	friend class FClingScriptInputTest;
+	friend class FClingSlateKeysTest;
 	friend class FClingScriptCodeViewsTest;
 	friend class FClingInlineActorTest;
 	friend class FClingScriptBasePageTest;

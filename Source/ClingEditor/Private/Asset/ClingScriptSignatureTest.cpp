@@ -1020,22 +1020,7 @@ bool FClingScriptAssistTest::RunTest(const FString&)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingScriptInputTest, "UECling.ScriptBlueprint.SlateCompletion",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// Scope to the hosted editor when asserting ownership, or to the entire view
-// when exercising the same key sequence with both providers.
-static bool HasCompletionLabel(const TSharedRef<SWidget>& Node, const FString& Label, TSharedPtr<SWidget>* Found = nullptr)
-{
-	if (!Node->GetVisibility().IsVisible()) return false;
-	if (Node->GetType() == TEXT("STextBlock") &&
-		StaticCastSharedRef<STextBlock>(Node)->GetText().ToString() == Label)
-	{
-		if (Found) *Found = Node;
-		return true;
-	}
-	if (auto* Children = Node->GetChildren())
-		for (int32 I = 0; I < Children->Num(); ++I)
-			if (HasCompletionLabel(Children->GetChildAt(I), Label, Found)) return true;
-	return false;
-}
+using ClingViewTest::HasCompletionLabel;
 
 bool FClingScriptInputTest::RunTest(const FString&)
 {

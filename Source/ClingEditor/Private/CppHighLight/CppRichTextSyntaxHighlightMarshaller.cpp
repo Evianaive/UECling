@@ -1,5 +1,6 @@
 #include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "CppHighLight/ClingScriptKeywords.h"
+#include "CppHighLight/CppIndentRun.h"
 #include "Styling/CoreStyle.h"
 #include "ClingIncludeUtils.h"
 #include "Framework/Application/SlateApplication.h"
@@ -51,36 +52,11 @@ struct FIncludeAnalysisResult
 
 namespace
 {
-// Whitespace keeps its original offsets for selection, clipboard and diagnostics.
-// Only the advance of a tab is different from a normal Slate text run.
-class FClingIndentRun final : public FSlateTextRun
-{
-public:
-	FClingIndentRun(const TSharedRef<const FString>& Line, const FTokenRunInfo& Token)
-		: FSlateTextRun(FRunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace")), Line, Token.Style, Token.ModelRange)
-	{
-		const auto Metrics = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
-		Advance = Metrics->Measure(TEXT("    "), Style.Font).X - Metrics->Measure(TEXT("\t"), Style.Font).X;
-	}
-
-	FVector2D Measure(int32 First, int32 Last, float Scale, const FRunTextContext& Context) const override
-	{
-		FVector2D Extent = FSlateTextRun::Measure(First, Last, Scale, Context);
-		for (int32 Pos = First; Pos < Last; ++Pos)
-		{
-			if ((*Text)[Pos] == TEXT('\t')) Extent.X += Advance * Scale;
-		}
-		return Extent;
-	}
-
-private:
-	double Advance;
-};
-
 TSharedRef<IRun> ClingWhitespace(const TSharedRef<const FString>& Line, const FTokenRunInfo& Token)
 {
 	if (Token.TokenText.Contains(TEXT("\t")))
-		return MakeShared<FClingIndentRun>(Line, Token);
+		return MakeShared<CppSourceText::FIndentRun>(FRunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace")),
+			Line, Token.Style, Token.ModelRange);
 	return FSlateTextRun::Create(FRunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace")), Line, Token.Style, Token.ModelRange);
 }
 

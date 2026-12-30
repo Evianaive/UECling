@@ -97,12 +97,20 @@ void SClingScriptViews::SyncEditorIncludes()
 	for (const TCHAR C : AssistedIncludes) if (C == '\n') ++Added;
 	const auto Old = Code->GetCursorLocation();
 	TGuardValue<bool> Guard(bUpdating, true);
-	Widget->GoTo(FTextLocation(First, 0));
-	Widget->InsertTextAtCursor(AssistedIncludes);
-	AssistedIncludes.Reset();
-	const FTextLocation New(Old.GetLineIndex() + (Old.GetLineIndex() >= First ? Added : 0), Old.GetOffset());
-	Widget->GoTo(New);
-	Widget->ScrollTo(New);
+	const auto Insert = [&]
+	{
+		Widget->GoTo(FTextLocation(First, 0));
+		Widget->InsertTextAtCursor(AssistedIncludes);
+		AssistedIncludes.Reset();
+		// Move the editor-owned ')' along with the text of the call.
+		if (auto Info = Widget->GetMetaData<FCppCompletionLayoutV1>(); Info && Info->CallLine >= First)
+			Info->CallLine += Added;
+		const FTextLocation New(Old.GetLineIndex() + (Old.GetLineIndex() >= First ? Added : 0), Old.GetOffset());
+		Widget->GoTo(New);
+		Widget->ScrollTo(New);
+	};
+	const auto PrefixEdit = Widget->GetMetaData<FCppCompletionPrefixEditV1>();
+	if (!PrefixEdit || !PrefixEdit->Apply.ExecuteIfBound(Insert)) Insert();
 }
 
 FReply SClingScriptViews::FixIncludes()
@@ -439,9 +447,10 @@ TSharedRef<ITableRow> SClingScriptViews::MakeCompletionRow(FSuggestion Item, con
 	const int32 Start = Symbol.Declaration.Find(bCall ? Symbol.Name + TEXT("(") : Symbol.Name,
 		ESearchCase::CaseSensitive, bCall ? ESearchDir::FromStart : ESearchDir::FromEnd);
 	const FString Args = bCall && Start != INDEX_NONE ? Symbol.Declaration.Mid(Start + Symbol.Name.Len()) : FString();
-	const FString Detail = bType ? FPaths::GetCleanFilename(Symbol.Header) :
+	const FString Detail = bType || Symbol.Kind == FClingScriptSymbol::EKind::Macro ? FPaths::GetCleanFilename(Symbol.Header) :
 		(Start > 0 ? Symbol.Declaration.Left(Start).TrimEnd() : Symbol.Owner);
-	const FString Kind = bCall ? TEXT("FUNC") : bType ? TEXT("TYPE") : TEXT("VAR");
+	const FString Kind = Symbol.Kind == FClingScriptSymbol::EKind::Macro ? TEXT("MACRO") :
+		bCall ? TEXT("FUNC") : bType ? TEXT("TYPE") : TEXT("VAR");
 	const FLinearColor Color = bCall ? FLinearColor(.42f,.77f,1.f) :
 		bType ? FLinearColor(.86f,.66f,1.f) : FLinearColor(.43f,.87f,.66f);
 	return SNew(STableRow<FSuggestion>, Owner).Style(CppCompletionPopup::RowStyle()).Padding(0)

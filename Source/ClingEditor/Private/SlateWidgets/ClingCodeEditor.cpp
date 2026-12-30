@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ClingCodeEditor.h"
+#include "Asset/ClingCompletionPopup.h"
 #include "Asset/ClingCppEditorHost.h"
+#include "Asset/ClingScriptIncludes.h"
+#include "Asset/ClingSlateSymbols.h"
 #include "Asset/ClingTypedScriptSource.h"
 #include "ClingSourceAccess.h"
 #include "ClingSetting.h"
@@ -14,6 +17,7 @@
 #include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "Features/IModularFeatures.h"
 #include "HAL/FileManager.h"
+#include "InputCoreTypes.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Paths.h"
 #include "SlateWidgets/CppMultiLineEditableTextBox.h"
@@ -115,6 +119,84 @@ namespace
 		const auto Providers = IModularFeatures::Get().GetModularFeatureImplementations<T>(T::FeatureName());
 		return Providers.Num() == 1 ? Providers[0] : nullptr;
 	}
+
+	// The built-in view has no language client. Its host handles suggestion
+	// acceptance first. Only plain editing keys that reach the text widget
+	// should change whitespace.
+	bool BasicIndent(const TSharedRef<SMultiLineEditableText>& Input, const FKeyEvent& Event)
+	{
+		const bool bEnter = Event.GetKey() == EKeys::Enter;
+		if ((!bEnter && Event.GetKey() != EKeys::Tab) || Event.IsControlDown() || Event.IsAltDown() ||
+			Event.IsCommandDown() || Input->IsTextReadOnly() || (bEnter && Event.IsShiftDown())) return false;
+		const auto Info = Input->GetMetaData<FCppCompletionLayoutV1>();
+		const auto Layout = Info ? Info->Layout.Pin() : nullptr;
+		if (!Layout) return false;
+		const auto& Lines = Layout->GetLineModels();
+		const auto Selection = Input->GetSelection();
+		const auto Start = Selection.GetBeginning(), End = Selection.GetEnd();
+		const int32 First = Start.GetLineIndex();
+		const int32 Last = End.GetLineIndex() - (End.GetLineIndex() > First && End.GetOffset() == 0 ? 1 : 0);
+		if (!Lines.IsValidIndex(First) || !Lines.IsValidIndex(Last)) return false;
+		const FString Before = Lines[First].Text->Left(Start.GetOffset());
+		if (bEnter)
+		{
+			if (Start != End) return false;
+			const FString Base = Before.Left(Before.Len() - Before.TrimStart().Len());
+			const FString Code = Before.TrimEnd();
+			const TCHAR Open = Code.IsEmpty() ? 0 : Code[Code.Len()-1];
+			TCHAR Close = Open == '{' ? '}' : Open == '[' ? ']' : Open == '(' ? ')' : 0;
+			if (Close)
+			{
+				FString Prefix;
+				for (int32 I = 0; I < First; ++I) Prefix += *Lines[I].Text + TEXT("\n");
+				TArray<FString> Tokens;
+				if (!ClingTypedScriptAssets::TokensBeforeCaret(Prefix + Before, Tokens)) Close = 0;
+			}
+			FString Next = Base;
+			if (Close) Next += Base.EndsWith(TEXT("\t")) ? TEXT("\t") : TEXT("    ");
+			if (Next.IsEmpty()) return false;
+			const FString Tail = Lines[First].Text->Mid(Start.GetOffset());
+			const FString Right = Tail.TrimStart();
+			const bool bSplit = Close && !Right.IsEmpty() && Right[0] == Close;
+			if (bSplit && Tail.Len() != Right.Len())
+				Input->SelectText(Start, FTextLocation(Start, Tail.Len() - Right.Len()));
+			Input->InsertTextAtCursor(TEXT("\n") + Next + (bSplit ? TEXT("\n") + Base : FString()));
+			Input->GoTo(FTextLocation(First+1, Next.Len()));
+			return true;
+		}
+		if (Start == End && !Event.IsShiftDown())
+		{
+			int32 Column = 0;
+			for (const TCHAR C : Before) Column += C == '\t' ? 4 - Column % 4 : 1;
+			Input->InsertTextAtCursor(Lines[First].Text->StartsWith(TEXT("\t")) && Before.TrimStart().IsEmpty()
+				? FString(TEXT("\t")) : FString::ChrN(4 - Column % 4, ' '));
+			return true;
+		}
+		auto Adjusted = Selection;
+		const SMultiLineEditableText::FScopedEditableTextTransaction Transaction(Input);
+		for (int32 Row = First; Row <= Last; ++Row)
+		{
+			const FString& Line = *Lines[Row].Text;
+			const bool bTab = Line.StartsWith(TEXT("\t"));
+			int32 Delta = bTab ? 1 : 4;
+			if (Event.IsShiftDown())
+			{
+				int32 Spaces = 0;
+				while (Spaces < 4 && Spaces < Line.Len() && Line[Spaces] == ' ') ++Spaces;
+				Delta = bTab ? -1 : -Spaces;
+				if (!Delta) continue;
+				Layout->RemoveAt(FTextLocation(Row, 0), -Delta);
+			}
+			else Layout->InsertAt(FTextLocation(Row, 0), FString(bTab ? TEXT("\t") : TEXT("    ")));
+			for (auto* Point : {&Adjusted.LocationA, &Adjusted.LocationB})
+				if (Point->GetLineIndex() == Row && Point->GetOffset() > 0)
+					*Point = FTextLocation(Row, FMath::Max(0, Point->GetOffset() + Delta));
+		}
+		Layout->UpdateIfNeeded();
+		if (Start == End) Input->GoTo(Adjusted.LocationB);
+		else Input->SelectText(Adjusted.LocationA, Adjusted.LocationB);
+		return true;
+	}
 }
 
 void SClingCodeEditor::Construct(const FArguments& Args)
@@ -174,6 +256,19 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 	const FString Version = Plugin ? TEXT("UECppEditor ") + Plugin->GetDescriptor().VersionName : FString(TEXT("UECppEditor"));
 	if (Hosted)
 	{
+		if (const auto Input = Hosted->GetTextWidget())
+		{
+			static const auto Hints = []
+			{
+				auto Names = MakeShared<FCppCompletionHintsV1>();
+				for (const auto& Macro : ClingSlate::Macros)
+					Names->Entries.Add({Macro.Name, Macro.Parameters, Macro.Header});
+				for (const auto& Widget : ClingSlate::Widgets)
+					Names->Entries.Add({Widget.Name, Widget.Parameters, Widget.Header});
+				return Names;
+			}();
+			Input->AddMetadata(Hints);
+		}
 		ProviderDetail = FText::FromString(Version + (bFile ? TEXT(" · file editor") : TEXT(" · embedded C++ editor")));
 		ChildSlot[Hosted->GetWidget()];
 		return;
@@ -204,7 +299,22 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 		.Marshaller(Marshaller)
 		.AutoWrapText(false)
 		.ClearKeyboardFocusOnCommit(false)
-		.OnKeyDownHandler(bFile ? Args._FileHost->OnKeyDown : Args._OnKeyDownHandler)
+		.OnKeyDownHandler(FOnKeyDown::CreateSPLambda(this,
+			[this, Host = bFile ? Args._FileHost->OnKeyDown : Args._OnKeyDownHandler](const FGeometry& Geometry, const FKeyEvent& Key)
+			{
+				if (Host.IsBound())
+				{
+					const FReply Reply = Host.Execute(Geometry, Key);
+					if (Reply.IsEventHandled()) return Reply;
+				}
+				return BasicIndent(Basic->GetTextWidget().ToSharedRef(), Key) ? FReply::Handled() : FReply::Unhandled();
+			}))
+		.OnKeyCharHandler(FOnKeyChar::CreateSPLambda(this, [this](const FGeometry&, const FCharacterEvent& Event)
+		{
+			const bool bTab = Event.GetCharacter() == '\t' && !Event.IsControlDown() && !Event.IsAltDown();
+			return bTab || CppCompletionPopup::AdvanceClosing(*Basic->GetTextWidget(), Event)
+				? FReply::Handled() : FReply::Unhandled();
+		}))
 		.IsReadOnly(Args._IsReadOnly)
 		.HintText(Args._HintText)
 		.Text(Args._Text)

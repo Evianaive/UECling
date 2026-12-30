@@ -4,6 +4,7 @@
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDocument.h"
 #include "Asset/ClingScriptMethodEditor.h"
+#include "Asset/ClingSlateSymbols.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingScriptBlueprint.h"
@@ -60,6 +61,7 @@ FString FClingScriptSymbol::KindLabel() const
 	case EKind::Function: return TEXT("UFunction");
 	case EKind::Method: return TEXT("C++");
 	case EKind::Field: return TEXT("Field");
+	case EKind::Macro: return TEXT("Macro");
 	default: return TEXT("Type");
 	}
 }
@@ -668,6 +670,19 @@ TArray<TSharedPtr<FClingScriptSuggestion>> FClingScriptCatalog::MatchTokens(TArr
 		if (Result->Hint.IsEmpty()) Result->Hint = Entry.Header;
 		Matches.Add(MoveTemp(Result));
 	};
+	if (!bBrowse && !bMember)
+	{
+		for (const auto& Macro : ClingSlate::Macros)
+		{
+			FClingScriptSymbol Entry;
+			Entry.Name = Macro.Name;
+			Entry.Declaration = Entry.Name + Macro.Parameters;
+			Entry.Header = Macro.Header;
+			Entry.Kind = EKind::Macro;
+			Entry.bArguments = true;
+			Consider(Entry, true);
+		}
+	}
 	// Don't offer hundreds of unqualified StaticClass entries. A qualified
 	// receiver can only acquire the selected script's logical import.
 	if (!LocalAlias.IsEmpty() && (bThis || Access.IsEmpty() || Access == TEXT("::")))

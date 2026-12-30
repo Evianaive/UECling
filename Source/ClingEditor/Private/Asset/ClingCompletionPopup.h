@@ -26,6 +26,25 @@ struct FCppCompletionLayoutV1 final : ISlateMetaData
     FString BeforeArguments, AfterArguments;
 };
 
+// Optional, immutable names known to the host before their headers are in
+// the document. The active editor owns the only popup and the host owns
+// include insertion. Keep this separate from both v1 editor interfaces.
+struct FCppCompletionHintsV1 final : ISlateMetaData
+{
+    SLATE_METADATA_TYPE(FCppCompletionHintsV1, ISlateMetaData)
+    struct FEntry { FString Name, Parameters, Header; };
+    TArray<FEntry> Entries;
+};
+
+// Adding lines above the caret invalidates LSP ranges but leaves the
+// partially typed identifier intact. Let the active editor requery it.
+struct FCppCompletionPrefixEditV1 final : ISlateMetaData
+{
+    SLATE_METADATA_TYPE(FCppCompletionPrefixEditV1, ISlateMetaData)
+    DECLARE_DELEGATE_OneParam(FApply, TFunctionRef<void()>);
+    FApply Apply;
+};
+
 namespace CppCompletionPopup
 {
 inline constexpr int32 VisibleRows = 7;
@@ -185,7 +204,7 @@ inline TSharedRef<SWidget> Row(const FString& Name, const FString& Args, const F
     [
         SNew(SHorizontalBox)
         + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8,0,5,0)
-        [SNew(SBox).WidthOverride(34)
+        [SNew(SBox).MinDesiredWidth(34)
             [SNew(STextBlock).Text(FText::AsCultureInvariant(Kind)).Font(FCoreStyle::GetDefaultFontStyle("Bold", 8))
                 .ColorAndOpacity(Accent)]]
         + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)

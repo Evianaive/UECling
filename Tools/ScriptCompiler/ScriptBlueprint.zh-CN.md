@@ -276,7 +276,22 @@ clice 接管时，未完成的内置请求和旧列表失效。失去连接后�
 | 输完参数 | 在补全插入的同一行括号里按 `)`，光标越过已有的右括号。嵌套表达式仍可正常输入。 |
 | 查找其他脚本已发布的符号 | **Ctrl+Shift+Space** 或 **Script API** |
 
-以上按键适用于内置编辑器和配套的 UECppEditor 0.3.1-dev。clice 根据当前 C++ 文档提供签名。内置提示根据索引中的简单调用和逗号位置推断参数，复杂模板和重载请使用 clice。
+以上按键适用于内置编辑器和配套的 UECppEditor。clice 根据当前 C++ 文档提供签名。内置提示根据索引中的简单调用和逗号位置推断参数，复杂模板和重载请使用 clice。
+
+### 编写 Slate 控件
+
+在 **Members** 的方法体或 **C++ Source** 中输入 `SNe` 或 `SNEW`，按 **Tab** 补成 `SNew()`。光标留在括号内，继续输入 `SBu` 并按 **Tab** 选中 `SButton`。输入 `)` 会越过补全插入的右括号。需要把结果同时赋给变量时，输入 `SAss` 可选 `SAssignNew`。
+
+```cpp
+SNew(SButton)
+[
+    SNew(STextBlock).Text(FText::FromString(TEXT("Apply")))
+];
+```
+
+**Auto include** 开启时，编辑器会把宏和常用控件的公开头文件加入草稿。关闭后可以手工添加或使用 **Script API → Add missing includes**。内置索引只覆盖一组常用控件，`.Text`、`.OnClicked` 等成员及重载由 clice 从实际包含的头文件中解析。配套的 UECppEditor 会把已有的宏和控件提示放在同一个候选框中。
+
+在 `[]`、`()` 或 `{}` 中间按 **Enter** 可展开为三行，光标进入缩进一层的新行。已有制表符缩进的代码沿用制表符，空格缩进默认每层四个空格。选中多行后用 **Tab** 和 **Shift+Tab** 整体增减缩进。
 
 ### 跨脚本调用示例
 
