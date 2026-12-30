@@ -459,6 +459,40 @@ TSharedRef<SWidget> RebuildWidget() override
 
 这种写法保留了父类的 `SBox`，以后可以继续调用 `SetContent()`。如果直接返回自定义的根控件，避免再对它调用继承的 `SetContent()`，UE 5.8 和 5.9 的这个方法会把缓存的根控件当作 `SBox`。方法更新后，已有 Slate 树要等下一次重建才会执行新的 `RebuildWidget()`。
 
+### 从 Widget Blueprint 绑定脚本里的 Slate 控件
+
+在 **Cling Script Blueprint** 里选 `UNativeWidgetHost` 为父类。以名为 `SBP_ScoreLabel` 的控件为例，保留上面的 `STextBlock.h`，在类的 `public:` 中写入以下字段和方法。
+
+```cpp
+UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Data")
+int32 Score = 7;
+
+UPROPERTY()
+FGetInt32 ScoreDelegate;
+
+TSharedRef<SWidget> RebuildWidget() override
+{
+    SetContent(SNew(STextBlock).Text_Lambda([Weak = MakeWeakObjectPtr(this)]()
+    {
+        auto* Host = Weak.Get();
+        if (!Host) return FText::GetEmpty();
+        const int32 Value = Host->CanSafelyRouteEvent() && Host->ScoreDelegate.IsBound()
+            ? Host->ScoreDelegate.Execute() : Host->Score;
+        return FText::FromString(FString::FromInt(Value));
+    }));
+    return Super::RebuildWidget();
+}
+```
+
+1. 编译并保存脚本。打开一个普通 Widget Blueprint，在 **Palette** 搜索 `Score`，将 **SBP Score Label** 放入控件树。
+2. 在外层 Widget Blueprint 新建 Integer 变量 `SourceScore`，设置初值并编译。
+3. 在 Designer 选中脚本控件，在 **Details → Data → Score** 右侧点击链形按钮。选择 **Source Score** 可以直连变量。选择 **Create Binding** 会创建返回整数的蓝图纯函数，将计算结果接到 **Return Value** 即可。编译并保存外层蓝图。
+4. 运行时，把外层控件加到视口。修改这个实例的 `SourceScore`，Slate 下一次读取文本属性时就能得到新值。设计预览和未绑定时使用 `Score` 的本地值。
+
+UMG 用可编辑的属性名加 `Delegate` 查找取值委托，返回类型必须匹配。这里的 `FGetInt32` 是继承自 `UWidget` 的动态单播委托，也可以写成 `UWidget::FGetInt32`。绑定记录保存在外层 Widget Blueprint，脚本需要把取值逻辑接到 Slate 属性上。只把当前值传给 `.Text(...)` 会得到创建时的文本。
+
+这个入口支持已加载的原生类声明的无参、有返回值的动态单播委托。另有 `FGetText`、`FGetBool`、`FGetFloat` 和 `FGetLinearColor` 的属性绑定用例。请让取值函数保持轻量、无副作用。项目若禁用了 UMG 属性绑定，设计器会按项目设置隐藏新建绑定入口。普通点击事件和多监听者通知请使用 [事件分发器](#让普通蓝图监听脚本事件)。
+
 ### 使用基础 PCM 之外的模块
 
 Win64 Development Editor 下，原生父类的 `/Script/模块.类名` 和源码开头的普通 `#include` 都能引入依赖。比如继承 Enhanced Input 的 `UInputModifier`，再使用 `#include "InputAction.h"`。项目模块和项目插件也可以使用公开头文件。无需在 SBP 里配置 Build.cs 或指定导入库。
@@ -587,7 +621,7 @@ public:
 
 `BlueprintAssignable` 允许蓝图绑定和解绑。需要蓝图也能直接广播时再给该属性加 `BlueprintCallable`。`BlueprintAuthorityOnly` 使用 UE 的委托权限标记。C++ 可以直接调用 `Broadcast`，或用 `AddUniqueDynamic` 和 `RemoveDynamic` 绑定及解绑签名匹配的 `UFUNCTION`。
 
-支持无参 `DECLARE_DYNAMIC_MULTICAST_DELEGATE` 和 `_OneParam` 至 `_NineParams`。参数使用脚本能解析为蓝图输入的原生类型，按值或 `const T&` 传递。可以复用已加载且名称唯一的 UE 动态多播类型，例如包含 `Components/AudioComponent.h` 后使用 `FOnAudioFinished`。普通单播、非动态委托、稀疏委托和可写引用输出不在支持范围内。已发布的事件需要保持字段名、类型和参数签名一致，参数变化时请新建事件并迁移绑定。
+支持无参 `DECLARE_DYNAMIC_MULTICAST_DELEGATE` 和 `_OneParam` 至 `_NineParams`。参数使用脚本能解析为蓝图输入的原生类型，按值或 `const T&` 传递。可以复用已加载且名称唯一的 UE 动态多播类型，例如包含 `Components/AudioComponent.h` 后使用 `FOnAudioFinished`。事件分发器不支持单播、非动态委托、稀疏委托和可写引用输出。UMG 单播取值委托使用上文的属性绑定方式，无需 `BlueprintAssignable`。已发布的事件需要保持字段名、类型和参数签名一致，参数变化时请新建事件并迁移绑定。
 
 ## 玩家和武器互相调用
 

@@ -91,6 +91,30 @@ static bool Scalar(const FString& Type, FEdGraphPinType& Pin)
 }
 }
 
+UDelegateFunction* FindNativeGetter(const FString& Type, const UClass* Scope)
+{
+	// Resolve inherited nested types within their declaring class. A global
+	// short-name match could silently bind a different module's getter.
+	FString OwnerName, ShortName;
+	if (!Type.Split(TEXT("::"), &OwnerName, &ShortName))
+	{
+		if (!Scope) return nullptr;
+		ShortName = Type;
+	}
+	if (!ShortName.StartsWith(TEXT("F"), ESearchCase::CaseSensitive) || ShortName.Contains(TEXT("<"))) return nullptr;
+	const FString Name = ShortName.Mid(1) + HEADER_GENERATED_DELEGATE_SIGNATURE_SUFFIX;
+	return MethodTypes::UniqueNative<UDelegateFunction>(Name, [&](const UDelegateFunction* Function)
+	{
+		const auto* Owner = Cast<UClass>(Function->GetOuter());
+		return Owner && Owner->HasAnyClassFlags(CLASS_Native) && !Owner->HasAnyClassFlags(CLASS_NewerVersionExists) &&
+			(OwnerName.IsEmpty() ? Scope && Scope->IsChildOf(Owner) :
+				OwnerName.Equals(FString(Owner->GetPrefixCPP()) + Owner->GetName(), ESearchCase::CaseSensitive)) &&
+			Function->GetName().Equals(Name, ESearchCase::CaseSensitive) &&
+			Function->HasAnyFunctionFlags(FUNC_Delegate) && !Function->HasAnyFunctionFlags(FUNC_MulticastDelegate) &&
+			Function->NumParms == 1 && Function->GetReturnProperty();
+	});
+}
+
 UDelegateFunction* FindNativeMulticast(const FString& Type)
 {
 	if (!Type.StartsWith(TEXT("F"), ESearchCase::CaseSensitive)) return nullptr;

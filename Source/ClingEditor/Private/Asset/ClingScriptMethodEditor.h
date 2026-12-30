@@ -20,6 +20,7 @@ namespace ClingScriptMethodEditor
 	TArray<FString> FieldPresets();
 	bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason);
 	UDelegateFunction* FindNativeMulticast(const FString& Type);
+	UDelegateFunction* FindNativeGetter(const FString& Type, const UClass* Scope = nullptr);
 	bool MakePin(const FString& Type, FEdGraphPinType& Pin);
 	bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason);
 	bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error);

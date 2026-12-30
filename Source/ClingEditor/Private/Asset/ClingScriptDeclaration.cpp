@@ -164,11 +164,32 @@ struct FReader : FClingMethodDeclarationReader
 		return Expect(TEXT(";"));
 	}
 
-	bool ReadField(FClingScriptDocument& Doc, FClingScriptDocument::FMember& Member)
+	bool ReadField(FClingScriptDocument& Doc, FClingScriptDocument::FMember& Member, const UClass* Parent)
 	{
 		if (!Member.Property.Read(*this, FClingPropertySpecifiers::EOwner::ScriptBlueprint)) return false;
 		Member.SpecifiersEnd = At;
 		if (!TypeSpelling(Member.Type)) return false;
+		if (Accept(TEXT("::")))
+		{
+			const FString NestedType = Identifier();
+			if (NestedType.IsEmpty()) return Fail(TEXT("Expected a nested property type after '::'."));
+			Member.Type += TEXT("::") + NestedType;
+		}
+		// The worker also checks sizeof/alignof outside the class body. Keep the
+		// authored spelling in the document, and qualify the compiled type.
+		if (!Doc.FindDelegate(Member.Type))
+		{
+			if (const auto* Getter = ClingScriptMethodEditor::FindNativeGetter(Member.Type, Parent))
+			{
+				if (Member.Property.Flags & FClingPropertySpecifiers::DelegateFlags)
+					return Fail(TEXT("A getter is single-cast. Use UPROPERTY() without multicast dispatcher flags."));
+				if (!Member.Type.Contains(TEXT("::")))
+				{
+					const auto* Owner = CastChecked<UClass>(Getter->GetOuter());
+					Member.Type = FString(Owner->GetPrefixCPP()) + Owner->GetName() + TEXT("::") + Member.Type;
+				}
+			}
+		}
 		FEdGraphPinType Pin;
 		if (!FClingScriptDelegate::ReadField(*this, Doc, Member.Type, Member.Property, Pin)) return false;
 		Member.Name = Identifier();
@@ -288,7 +309,7 @@ struct FReader : FClingMethodDeclarationReader
 			Member.DeclarationOffset = At;
 			if (Accept(TEXT("UPROPERTY")))
 			{
-				if (!ReadField(Doc, Member)) return false;
+				if (!ReadField(Doc, Member, Asset.ParentClass)) return false;
 			}
 			else if (IsDataMember())
 			{

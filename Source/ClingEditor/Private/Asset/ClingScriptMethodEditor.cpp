@@ -5,6 +5,7 @@
 #include "Asset/ClingScriptDocument.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "EdGraphSchema_K2.h"
+#include "Engine/MemberReference.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "K2Node_ClingMethodCall.h"
 #include "K2Node_CallFunction.h"
@@ -74,6 +75,18 @@ TArray<FString> FieldPresets()
 
 bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
 {
+	if (Type.Contains(TEXT("::")))
+	{
+		if (UDelegateFunction* Signature = FindNativeGetter(Type))
+		{
+			Pin = {};
+			Pin.PinCategory = K2::PC_Delegate;
+			FMemberReference::FillSimpleMemberReference<UFunction>(Signature, Pin.PinSubCategoryMemberReference);
+			if (FMemberReference::ResolveSimpleMemberReference<UFunction>(Pin.PinSubCategoryMemberReference) == Signature) return true;
+		}
+		Reason = TEXT("Expected a native single-cast getter with no inputs and a return value: ") + Type;
+		return false;
+	}
 	if (Type.StartsWith(TEXT("TObjectPtr<"), ESearchCase::CaseSensitive) && Type.EndsWith(TEXT(">")))
 		return MakeMethodPin(Type.Mid(11, Type.Len() - 12) + TEXT("*"), Pin, Reason);
 	if (Type.Contains(TEXT("*")))

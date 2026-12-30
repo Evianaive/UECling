@@ -50,6 +50,17 @@ static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bo
 	else if (CastField<FInt64Property>(P)) Type = TEXT("int64");
 	else if (CastField<FFloatProperty>(P)) Type = TEXT("float");
 	else if (CastField<FDoubleProperty>(P)) Type = TEXT("double");
+	else if (const auto* Getter = CastField<FDelegateProperty>(P))
+	{
+		const UFunction* Sig = Getter->SignatureFunction;
+		const UClass* Owner = Sig ? Cast<UClass>(Sig->GetOuter()) : nullptr;
+		FString Name = Sig ? Sig->GetName() : FString();
+		if (bStored && Owner && Owner->HasAnyClassFlags(CLASS_Native) && !Owner->HasAnyClassFlags(CLASS_NewerVersionExists) &&
+			Sig->HasAnyFunctionFlags(FUNC_Delegate) && !Sig->HasAnyFunctionFlags(FUNC_MulticastDelegate) &&
+			Sig->NumParms == 1 && Sig->GetReturnProperty() &&
+			Name.RemoveFromEnd(HEADER_GENERATED_DELEGATE_SIGNATURE_SUFFIX, ESearchCase::CaseSensitive))
+			Type = ClassName(Owner) + TEXT("::F") + Name;
+	}
 	else if (const auto* Dispatcher = CastField<FMulticastInlineDelegateProperty>(P))
 	{
 		if (bStored && Dispatcher->SignatureFunction)

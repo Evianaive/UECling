@@ -18,6 +18,10 @@
 #include "Asset/ClingScriptMCP.h"
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptDocument.h"
+#include "ClingScriptBlueprint.h"
+#include "Blueprint/WidgetTree.h"
+#include "WidgetBlueprint.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Asset/ClingStructEditor.h"
 #include "Asset/ClingTypedScriptAssetTypeActions.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -67,6 +71,9 @@ FDelegateHandle FileScriptPackageHandle;
 const FName SaveGuardOwner(TEXT("UEClingMissingScriptTypes"));
 TSet<FName> IncompletePackages;
 FDelegateHandle BeforeScriptPlayHandle;
+FDelegateHandle WidgetInitHandle;
+FDelegateHandle WidgetOpenHandle;
+TWeakObjectPtr<UAssetEditorSubsystem> WidgetEditors;
 TUniquePtr<FAutoConsoleCommand> ScriptCacheReinstanceCommand;
 const FName CachedScriptPackage(TEXT("/Script/UEClingCachedScripts"));
 
@@ -102,6 +109,55 @@ const TCHAR* GetReinstanceBlocker()
 		return TEXT("reload_in_progress");
 	}
 	return nullptr;
+}
+
+// A Widget Blueprint can be opened before its scripted controls. Their
+// reflected fields survive a reload but the C++ constructor is process-local.
+// Collect loaded template classes first: restoring one can replace the tree.
+void RestoreWidgetScripts(UObject* Asset)
+{
+	auto* Screen = Cast<UWidgetBlueprint>(Asset);
+	// A separate async package may be streaming while the editor opens this
+	// fully loaded asset. Never re-enter the loader or touch unfinished templates.
+	constexpr EObjectFlags PendingFlags = RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects;
+	if (!Screen || !IsInGameThread() || Screen->HasAnyFlags(PendingFlags) || !Screen->WidgetTree ||
+		Screen->WidgetTree->HasAnyFlags(PendingFlags) || UE::GC::GIsIncrementalReachabilityPending ||
+		IsGarbageCollecting() || UE::IsSavingPackage() || IsLoading() || FUObjectThreadContext::Get().IsRoutingPostLoad ||
+		!GEditor || GEditor->PlayWorld || GIsTransacting || IsReloadActive()) return;
+	TSet<UClingScriptBlueprint*> Seen;
+	TArray<TStrongObjectPtr<UClingScriptBlueprint>> Pending;
+	Screen->WidgetTree->ForEachWidget([&](UWidget* Widget)
+	{
+		if (!Widget || Widget->HasAnyFlags(PendingFlags)) return;
+		for (UClass* Class = Widget->GetClass(); Class && !Class->HasAnyClassFlags(CLASS_Native); Class = Class->GetSuperClass())
+		{
+			auto* Script = Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy);
+			if (!Script) continue;
+			if (Script->IsAsset() && !Script->HasAnyFlags(PendingFlags) && !Class->HasAnyFlags(PendingFlags) &&
+				!Script->HasCompiledMethod() && !Seen.Contains(Script))
+			{
+				Seen.Add(Script);
+				Pending.Emplace(Script);
+			}
+			break;
+		}
+	});
+	for (const auto& Script : Pending)
+	{
+		FString Error;
+		if (!FClingScriptDocument::RestoreAccepted(*Script, Error) && !Error.IsEmpty())
+			UE_LOG(LogTemp, Warning, TEXT("UMG preview could not restore %s: %s"), *Script->GetPathName(), *Error);
+	}
+}
+
+void RegisterWidgetRestore()
+{
+	if (!GEditor || WidgetOpenHandle.IsValid()) return;
+	if (auto* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+	{
+		WidgetEditors = Editors;
+		WidgetOpenHandle = Editors->OnAssetEditorRequestedOpen().AddStatic(&RestoreWidgetScripts);
+	}
 }
 
 // The script package is outside FModuleManager. Populate only opted-in
@@ -577,6 +633,9 @@ void FClingEditorModule::StartupModule()
 			FConsoleCommandWithArgsDelegate::CreateStatic(&ReinstanceScriptCache));
 	}
 	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddStatic(&FClingScriptDocument::BeforePlay);
+	RegisterWidgetRestore();
+	if (!WidgetOpenHandle.IsValid())
+		WidgetInitHandle = FCoreDelegates::GetOnPostEngineInit().AddStatic(&RegisterWidgetRestore);
 	StartupMapLoadHandle = FEditorDelegates::OnEditorLoadDefaultStartupMap.AddStatic(&GuardDefaultStartupMap);
 	FileScriptMapHandle = FEditorDelegates::OnMapLoad.AddStatic(&GuardFileScriptMap);
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
@@ -634,6 +693,11 @@ void FClingEditorModule::ShutdownModule()
 	}
 	IncompletePackages.Reset();
 	FEditorDelegates::PreBeginPIE.Remove(BeforeScriptPlayHandle);
+	FCoreDelegates::GetOnPostEngineInit().Remove(WidgetInitHandle);
+	if (WidgetEditors.IsValid()) WidgetEditors->OnAssetEditorRequestedOpen().Remove(WidgetOpenHandle);
+	WidgetOpenHandle.Reset();
+	WidgetInitHandle.Reset();
+	WidgetEditors.Reset();
 	FClingScriptDocument::DisconnectUndo();
 	BeforeScriptPlayHandle.Reset();
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);

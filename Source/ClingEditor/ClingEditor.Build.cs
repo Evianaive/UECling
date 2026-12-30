@@ -40,6 +40,8 @@ public class ClingEditor : ModuleRules
                 "Kismet",
                 "KismetWidgets",
                 "KismetCompiler",
+                "UMG",
+                "UMGEditor",
                 "SubobjectEditor",
                 "SubobjectDataInterface",
                 "BlueprintGraph",
