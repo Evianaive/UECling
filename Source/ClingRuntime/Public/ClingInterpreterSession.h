@@ -61,6 +61,9 @@ private:
 		bool bRefillOnHit, const TCHAR* Consumer, FClingCompileTrace* Trace, const FClingMethodSource* Script,
 		bool bTextImports);
 #if WITH_EDITOR
+	TSharedPtr<struct FClingScriptArtifact> GetScriptArtifact() const;
+	static bool CompileGroup(TConstArrayView<FClingMethodSource> Sources, FClingCompileTrace& Trace,
+		TArray<FClingInterpreterSession>& Sessions, TArray<FString>& Messages, FString& Error);
 	bool CompileMethod(const FClingMethodSource& Source, FClingCompileTrace& Trace, FString& Error, FString& Messages,
 		struct FClingConsoleCall* Call = nullptr);
 #endif

@@ -16,6 +16,9 @@ public:
 	FClingMethodBuild& operator=(const FClingMethodBuild&) = delete;
 
 	void Launch(struct FClingMethodSource&& Source);
+	// Opt-in pre-PIE restore of independent, already accepted scripts.
+	static bool PrepareGroup(TArray<FClingMethodSource>&& Sources,
+		TMap<FString, TUniquePtr<FClingMethodBuild>>& Prepared, FString& Error);
 	bool HasStarted() const { return Work.IsValid(); }
 	bool Poll(bool bCancel);
 	bool WasCancelled() const;

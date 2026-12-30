@@ -604,7 +604,17 @@ FString FClingScriptDocument::EditorParent(const UClass* Parent)
 	return API.Header(true, FClingMethodInterface::EView::EditorBase);
 }
 
-bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error)
+static bool HasAcceptedScript(const UClingScriptBlueprint& Asset)
+{
+	if (!Asset.bNativeMethod || !Asset.GeneratedClass || Asset.Status == BS_Error ||
+		FParse::Param(FCommandLine::Get(), TEXT("NoClingMethodRestore"))) return false;
+	if (Asset.HasCompiledMethod()) return true;
+	const FString Path = ClingScriptDocument::Receipt(Asset);
+	FString Accepted;
+	return !Path.IsEmpty() && FFileHelper::LoadFileToString(Accepted, *Path) && Accepted == Asset.GetPathName();
+}
+
+bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Prepared)
 {
 	check(IsInGameThread());
 	Error.Reset();
@@ -613,12 +623,7 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 	if (Restoring.Contains(&Asset)) return false;
 	Restoring.Add(&Asset);
 	ON_SCOPE_EXIT { Restoring.Remove(&Asset); };
-	if (!Asset.bNativeMethod || !Asset.GeneratedClass || Asset.Status == BS_Error ||
-		FParse::Param(FCommandLine::Get(), TEXT("NoClingMethodRestore"))) return false;
-	const FString Path = ClingScriptDocument::Receipt(Asset);
-	FString Accepted;
-	if (!Asset.HasCompiledMethod() && (Path.IsEmpty() ||
-		!FFileHelper::LoadFileToString(Accepted, *Path) || Accepted != Asset.GetPathName())) return false;
+	if (!HasAcceptedScript(Asset)) return false;
 	if (!ClingScriptDocument::EnsureParent(Asset.ParentClass, Error)) return false;
 	// Restore only accepted text. Re-link Kismet without saving if the
 	// constructor has not been installed in this process yet.
@@ -628,7 +633,8 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 	TArray<FClingMethodSignature> Functions;
 	if (!ClingScriptDocument::MakeProgram(Doc, Asset, Program, Functions, Error)) return false;
 	FClingMethodBinding Candidate;
-	if (!Asset.PrepareMethods(Program, Candidate, Error)) return false;
+	Program.bRestoreAccepted = true;
+	if (!Asset.PrepareMethods(Program, Candidate, Error, Prepared ? &Prepared->Trace : nullptr, Prepared)) return false;
 	Candidate.Revision = Asset.MethodRevision;
 	TGuardValue<TSharedPtr<const FClingScriptClassLayout>> Stage(Asset.PendingLayout, Candidate.Layout);
 	const auto* Generated = Cast<UClingScriptBlueprintGeneratedClass>(Asset.GeneratedClass);
@@ -661,8 +667,62 @@ void FClingScriptDocument::BeforePlay(bool)
 		if (It->bNativeMethod && !It->HasCompiledMethod() && It->IsAsset() && !It->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad))
 			Pending.Emplace(*It);
 	}
+	// Opt-in experiment. Never load an asset to fill a group. Only sibling
+	// scripts on the same native base with identical native inputs qualify.
+	// Restore groups before dependent assets can request them recursively.
+	TSet<FString> Handled;
+	if (Pending.Num() > 1 && FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")))
+	{
+		TMap<FString, TArray<FClingMethodSource>> Groups;
+		TMap<FString, UClingScriptBlueprint*> ByPath;
+		for (const auto& Asset : Pending)
+		{
+			if (!Asset->ParentClass || !Asset->ParentClass->HasAnyClassFlags(CLASS_Native) ||
+				!HasAcceptedScript(*Asset)) continue;
+			FString Why;
+			FClingScriptDocument Doc;
+			FClingMethodProgram Program;
+			TArray<FClingMethodSignature> Functions;
+			if (!Parse(*Asset, Asset->MethodDocument, Doc, Why) || !Doc.Imports.IsEmpty() ||
+				!ClingScriptDocument::MakeProgram(Doc, *Asset, Program, Functions, Why) ||
+				!Program.Parent.AssetPath.IsEmpty() || !Program.Interfaces.IsEmpty()) continue;
+			Program.bRestoreAccepted = true;
+			FClingMethodSource Source;
+			if (!Asset->GenerateMethodSource(Program, Source, Why) ||
+				Source.CacheOwner.IsEmpty() || Source.Classes.Num() != 1) continue;
+			ByPath.Add(Source.CacheOwner, Asset.Get());
+			const FString Id = Asset->ParentClass->GetPathName() + TEXT("\n") + Source.NativeIncludes;
+			Groups.FindOrAdd(Id).Add(MoveTemp(Source));
+		}
+		for (auto& Group : Groups)
+		{
+			Group.Value.Sort([](const auto& L, const auto& R) { return L.CacheOwner < R.CacheOwner; });
+			for (int32 Base = 0; Base + 1 < Group.Value.Num(); Base += 8)
+			{
+				TArray<FClingMethodSource> Batch;
+				for (int32 I = Base; I < FMath::Min(Base + 8, Group.Value.Num()); ++I)
+					Batch.Add(MoveTemp(Group.Value[I]));
+				TMap<FString, TUniquePtr<FClingMethodBuild>> Results;
+				FString Error;
+				if (!FClingMethodBuild::PrepareGroup(MoveTemp(Batch), Results, Error))
+				{
+					UE_LOG(LogTemp, Display, TEXT("UECling SBP group fallback to individual restore. %s"), *Error.Left(400));
+					continue;
+				}
+				for (auto& Result : Results)
+				{
+					Handled.Add(Result.Key);
+					const bool bOK = RestoreAccepted(*ByPath.FindChecked(Result.Key), Error, Result.Value.Get());
+					Result.Value->Trace.Finish(bOK ? TEXT("complete") : TEXT("failed"));
+					if (!bOK)
+						UE_LOG(LogTemp, Warning, TEXT("Script Blueprint group binding failed for %s: %s"), *Result.Key, *Error);
+				}
+			}
+		}
+	}
 	for (const auto& Asset : Pending)
 	{
+		if (!Handled.IsEmpty() && Handled.Contains(Asset->GetPathName())) continue;
 		FString Error;
 		if (!RestoreAccepted(*Asset, Error) && !Error.IsEmpty())
 			UE_LOG(LogTemp, Warning, TEXT("Script Blueprint restore failed for %s: %s"), *Asset->GetPathName(), *Error);

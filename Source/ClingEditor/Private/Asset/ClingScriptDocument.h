@@ -83,7 +83,7 @@ struct FClingScriptDocument
 	bool PreviewWorker(const UClingScriptBlueprint& Asset, FClingMethodSource& Out, FString& Error) const;
 	static FString DescribeAccepted(const UClingScriptBlueprint& Asset);
 	static bool Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error);
-	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error);
+	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Prepared = nullptr);
 	static void BeforePlay(bool bSimulate);
 	static void DisconnectUndo();
 };

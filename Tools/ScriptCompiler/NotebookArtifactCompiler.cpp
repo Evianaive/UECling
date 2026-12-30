@@ -1,4 +1,5 @@
 #include "NotebookArtifactCompiler.h"
+#include "ScriptArtifactInputs.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclTemplate.h"
@@ -166,6 +167,66 @@ void EmitInitializers(llvm::Module& Module, llvm::StringRef Entry, llvm::StringR
     Builder.CreateRetVoid();
 }
 
+// Separate per-asset definitions before COFF is produced. Renaming only the
+// exported wrappers leaves weak/COMDAT functions free to bind to another
+// script's class scope, TLS and function-local statics. Keep native imports
+// untouched. No unqualified fallback is allowed when a prefix was requested.
+std::string ScopeScriptDefinitions(llvm::Module& Module, llvm::StringRef Prefix)
+{
+    if (!Module.getModuleInlineAsm().empty())
+        return "module assembly";
+    if (!Module.ifunc_empty())
+        return "indirect function";
+    // LLVM uses a leading SOH to mean that the following bytes are an
+    // exact assembler name. Keep the marker at byte zero, including for
+    // the corresponding COMDAT key, so it never reaches the COFF symbol.
+    const auto ScopedName = [&](llvm::StringRef Name)
+    {
+        return Name.starts_with("\01") ? (Name.take_front(1) + Prefix + Name.drop_front()).str()
+                                       : (Prefix + Name).str();
+    };
+    for (auto& Value : Module.global_values())
+    {
+        if (Value.isDeclarationForLinker() || Value.getName().starts_with("llvm."))
+            continue;
+        auto* Object = llvm::dyn_cast<llvm::GlobalObject>(&Value);
+        if (Object && Object->hasComdat())
+        {
+            auto* Previous = Object->getComdat();
+            auto* Scoped = Module.getOrInsertComdat(ScopedName(Previous->getName()));
+            Scoped->setSelectionKind(Previous->getSelectionKind());
+            Object->setComdat(Scoped);
+        }
+        else if (Value.hasLocalLinkage())
+            continue;
+        // In the Microsoft ABI a named vftable alias may point at an
+        // unnamed private global. It must follow the renamed COMDAT but
+        // needs no independently visible symbol.
+        if (!Value.hasName())
+        {
+            if (Value.hasLocalLinkage())
+                continue;
+            return "unnamed externally visible definition";
+        }
+        const auto Name = ScopedName(Value.getName());
+        Value.setName(Name);
+        if (Value.getName() != Name)
+            return "ambiguous scoped definition";
+    }
+    // Catch an unsupported group before LLVM's COFF lowering turns a
+    // missing or mismatched leader into a fatal code generation error.
+    for (auto& Value : Module.global_objects())
+    {
+        auto* Group = Value.getComdat();
+        if (!Group || Value.isDeclarationForLinker())
+            continue;
+        auto* Leader = Module.getNamedValue(Group->getName());
+        if (!Leader || Leader->getComdat() != Group)
+            return "missing COMDAT leader";
+    }
+    return {};
+}
+
 bool WriteObject(CompilerOnlyInterpreter& Interpreter, llvm::Module& Module, llvm::StringRef Object,
     llvm::SmallVectorImpl<char>* Bytes, std::string& Error)
 {
@@ -237,6 +298,14 @@ struct NotebookArtifactCompiler::State
         auto CI = Builder.CreateCpp();
         if (!CI)
             return Fail(llvm::toString(CI.takeError()));
+        if (Request.getBoolean("record_script_inputs").value_or(false) &&
+            (*CI)->getHeaderSearchOpts().VFSOverlayFiles.empty() &&
+            (*CI)->getPreprocessorOpts().ImplicitPCHInclude.empty())
+        {
+            Inputs.Active = true;
+            (*CI)->setVirtualFileSystem(llvm::makeIntrusiveRefCnt<uecling::sbp::Files>(
+                (*CI)->getVirtualFileSystemPtr(), Inputs));
+        }
         Messages = new Diagnostics;
         (*CI)->getDiagnostics().setClient(Messages);
         llvm::Error Error = llvm::Error::success();
@@ -249,6 +318,9 @@ struct NotebookArtifactCompiler::State
             return Fail(Message);
         }
         SystemLibraries = FindLinkSearchPaths();
+        if (Inputs.Active)
+            Interpreter->getCompilerInstance()->getPreprocessor().addPPCallbacks(
+                std::make_unique<uecling::sbp::TimeMacros>(Inputs));
         return Identity();
     }
 
@@ -260,6 +332,12 @@ struct NotebookArtifactCompiler::State
             return Fail("The compiler session could not attach its output directory or library list.");
         Directory = Path->str();
         bMemory = Request.getBoolean("memory_link").value_or(false);
+        bScript = !bMemory && Request.getBoolean("script_blueprint").value_or(false);
+        if (!bScript)
+        {
+            Inputs.Active = false;
+            Inputs.Paths.clear();
+        }
         if (auto Error = llvm::sys::fs::create_directories(Directory))
             return Fail(Error.message());
         return Identity();
@@ -303,11 +381,54 @@ struct NotebookArtifactCompiler::State
         return Object{{"ok", true}, {"scope", Token}, {"name", Name}};
     }
 
+    Object CheckScriptInputs(const Object& Request)
+    {
+        if (Generation || bMemory || bPending || bFailed || !Inputs.Active || !bScript ||
+            !llvm::sys::path::is_absolute(Directory))
+            return Object{{"ok", true}, {"match", false}, {"reason", "unsupported-session"}};
+        size_t Count = 0;
+        const auto Link = Inputs.linkKey(SystemLibraries, EngineLibraries);
+        llvm::StringMap<uecling::sbp::Observation> Checked;
+        auto Verify = [&](const Object& Item, bool Group) -> llvm::StringRef
+        {
+            const auto Previous = Item.getString("previous").value_or("");
+            if (!uecling::sbp::hex(Previous, 32))
+                return "invalid-session";
+            llvm::SmallString<256> Parent(llvm::sys::path::parent_path(Directory));
+            llvm::sys::path::append(Parent, Previous);
+            return uecling::sbp::Inputs::verify(ArtifactPath(Parent, 1, ".sbp-inputs"),
+                Item.getString("script_key").value_or(""), Link,
+                Item.getString("script_proof").value_or(""), Count, Group ? &Checked : nullptr);
+        };
+        llvm::StringRef Reason = "invalid-batch";
+        if (const auto* Members = Request.getArray("members"))
+        {
+            if (Members->size() >= 2 && Members->size() <= 8)
+                for (const auto& Member : *Members)
+                {
+                    const auto* Item = Member.getAsObject();
+                    Reason = Item ? Verify(*Item, true) : "invalid-member";
+                    if (Reason != "hit")
+                        break;
+                }
+        }
+        else if (!Request.get("members"))
+            Reason = Verify(Request, false);
+        return Object{{"ok", true}, {"match", Reason == "hit"}, {"reason", Reason.str()},
+            {"input_count", static_cast<int64_t>(Count)}};
+    }
+
     Object Build(llvm::StringRef Code, bool Evaluate, const Object& Request)
     {
         if (Directory.empty() || Code.contains('\0') || bFailed || bPending)
             return Fail("The interpreter output session is unavailable. Restart the Notebook to replay its cells.");
         const unsigned Next = Generation + 1;
+        const auto ScriptKey = Request.getString("script_key").value_or("");
+        const auto Scope = Request.getString("script_scope").value_or("");
+        if (!Scope.empty() && (!bScript || Evaluate || Next != 1 || !uecling::sbp::hex(Scope, 32)))
+            return Fail("Only first-cell Script Blueprint DLLs support scoped definitions.");
+        if (Next != 1 || Evaluate || !uecling::sbp::hex(ScriptKey))
+            Inputs.Active = false;
         const std::string Entry = "UEClingNotebookValue" + std::to_string(Next);
         const std::string Input = Evaluate ?
             "extern \"C\" __declspec(dllexport) long long " + Entry + "(){ return static_cast<long long>((" + Code.str() + ")); }" : Code.str();
@@ -362,6 +483,13 @@ struct NotebookArtifactCompiler::State
         }
         EmitInitializers(Module, "UEClingNotebookInitialize", "llvm.global_ctors", false);
         EmitInitializers(Module, "UEClingNotebookFinalize", "llvm.global_dtors", true);
+        if (!Scope.empty())
+        {
+            const auto Prefix = ("UECSBP_" + Scope + "_").str();
+            if (auto Reason = ScopeScriptDefinitions(Module, Prefix); !Reason.empty())
+                return Fail("This Script Blueprint requires an independent DLL: " + Reason);
+            Phases["script_prefix"] = Prefix;
+        }
         const auto Obj = ArtifactPath(Directory, Next, ".obj");
         const auto Dll = ArtifactPath(Directory, Next, ".dll");
         const auto Lib = ArtifactPath(Directory, Next, ".lib");
@@ -382,6 +510,20 @@ struct NotebookArtifactCompiler::State
         }
         if (Measure)
             Phases["coff_ms"] = MillisecondsSince(CodegenStart);
+        if (!ScriptKey.empty() && Next == 1 && !bMemory && !Evaluate)
+        {
+            const auto Start = Clock::now();
+            if (Inputs.Active)
+                Inputs.libraries(SystemLibraries, EngineLibraries);
+            const auto Proof = Inputs.save(ArtifactPath(Directory, Next, ".sbp-inputs"), ScriptKey,
+                Inputs.linkKey(SystemLibraries, EngineLibraries));
+            Phases["script_proof"] = Proof;
+            Phases["script_skip"] = Inputs.Reason;
+            Phases["input_count"] = static_cast<int64_t>(Inputs.Paths.size());
+            Phases["capture_ms"] = MillisecondsSince(Start);
+            Inputs.Active = false;
+            Inputs.Paths.clear();
+        }
         bPending = true;
         PendingExports = std::move(Exports);
         PendingLibrary = Lib;
@@ -434,6 +576,7 @@ struct NotebookArtifactCompiler::State
     }
 
     Diagnostics* Messages = nullptr;
+    uecling::sbp::Inputs Inputs;
     std::unique_ptr<CompilerOnlyInterpreter> Interpreter;
     std::string Directory;
     std::vector<std::string> SystemLibraries, EngineLibraries, PreviousImports, ScopeNames;
@@ -445,6 +588,7 @@ struct NotebookArtifactCompiler::State
     bool bFailed = false;
     bool bPending = false;
     bool bMemory = false;
+    bool bScript = false;
     llvm::SmallVector<char, 0> ObjectBytes;
 };
 
@@ -473,6 +617,8 @@ Object NotebookArtifactCompiler::Run(const Object& Request)
         return Compiler->Commit(Request);
     if (!Compiler->Interpreter || Compiler->Directory.empty())
         return Fail("The compiler has not been attached to a Notebook session.");
+    if (Operation == "check_script_inputs")
+        return Compiler->CheckScriptInputs(Request);
     if (Operation == "process" || Operation == "evaluate_integer")
     {
         const auto Code = Request.getString("code");

@@ -25,6 +25,7 @@ public:
 		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink, const TCHAR* Consumer);
 	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
 	FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request, FJsonObject& Timing);
+	const FString& GetAllocationLibrary() const { return AllocationLibrary; }
 	static void InvalidateTemplates(FName Profile = NAME_None);
 	static const TCHAR* MissingEditorModule(const TArray<FString>& Arguments, FString* OutDetail = nullptr);
 	static TConstArrayView<const TCHAR*> GetEditorImports();

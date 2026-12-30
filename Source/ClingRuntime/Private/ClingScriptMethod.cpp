@@ -4,6 +4,7 @@
 #include "ClingMethodBuild.h"
 #include "ClingBlueprintFunctionLibrary.h"
 #include "ClingInterpreterSession.h"
+#include "ClingScriptArtifact.h"
 #include "HAL/IConsoleManager.h"
 #include "UObject/UnrealType.h"
 #include "UObject/StructOnScope.h"
@@ -270,6 +271,12 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 	check(IsInGameThread());
 	Error.Reset();
 	Output = {};
+	if (!GetOutermost()->HasAnyPackageFlags(PKG_PlayInEditor) &&
+		GetOutermost() != GetTransientPackage())
+	{
+		Output.CacheOwner = GetPathName();
+		Output.bRestoreAccepted = Program.bRestoreAccepted;
+	}
 	if (!bNativeMethod)
 	{
 		Error = TEXT("This asset does not use Script Blueprint methods.");
@@ -822,6 +829,7 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 			}
 		});
 	}
+	Candidate.Artifact = Session.GetScriptArtifact();
 	Candidate.bReady = true;
 	if (Local) Local->Finish(TEXT("prepared"));
 	return true;
@@ -887,6 +895,13 @@ bool UClingScriptBlueprint::PublishMethods(FClingMethodBinding&& Candidate, FStr
 		PreviousBinding = MoveTemp(Binding);
 	Candidate.Generation = ++ClingScriptMethod::NextGeneration;
 	Binding = MoveTemp(Candidate);
+#if PLATFORM_WINDOWS
+	if (Binding.Artifact)
+	{
+		Binding.Artifact->Publish(GetPathName());
+		Binding.Artifact.Reset();
+	}
+#endif
 	return true;
 }
 

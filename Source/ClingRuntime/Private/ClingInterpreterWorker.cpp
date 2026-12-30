@@ -16,6 +16,8 @@ FString FindClingCompilerWorker()
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "ClingAllocationProvider.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/ScopeLock.h"
 #include "Serialization/JsonSerializer.h"
 #include "Windows/WindowsHWrapper.h"
@@ -338,10 +340,15 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	}
 	const auto Init = MakeShared<FJsonObject>();
 	Init->SetArrayField(TEXT("arguments"), ToJsonStrings(Arguments));
+	// PCM parents can be shared by Notebook and SBP. Only the SBP clone
+	// continues recording after attach, regardless of who warmed the parent.
+	Init->SetBoolField(TEXT("record_script_inputs"), !EnvironmentId.IsEmpty() && PCH.IsEmpty() &&
+		!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptDLLCache")));
 	Init->SetNumberField(TEXT("controller_pid"), FPlatformProcess::GetCurrentProcessId());
 	const auto Attach = MakeShared<FJsonObject>();
 	Attach->SetStringField(TEXT("directory"), OutputDirectory);
 	Attach->SetBoolField(TEXT("memory_link"), bMemoryLink);
+	Attach->SetBoolField(TEXT("script_blueprint"), FCString::Strcmp(Consumer, TEXT("Script Blueprint")) == 0);
 	Attach->SetArrayField(TEXT("libraries"), ToJsonStrings(ResolveLinkLibraries(Imports)));
 	TArray<FString> Identity{Worker, LexToString(IFileManager::Get().GetTimeStamp(*Worker).GetTicks()), PCH, EnvironmentId};
 	if (!PCH.IsEmpty())

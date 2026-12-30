@@ -56,6 +56,37 @@ bool FClingMethodBuild::WasCancelled() const
 	return Work && Work->Call.IsCancelled();
 }
 
+bool FClingMethodBuild::PrepareGroup(TArray<FClingMethodSource>&& Sources,
+	TMap<FString, TUniquePtr<FClingMethodBuild>>& Prepared, FString& Error)
+{
+	check(IsInGameThread());
+	if (Sources.Num() < 2 || Sources.Num() > 8) return false;
+	FClingCompileTrace Batch(TEXT("Script Blueprint"), Sources[0].CacheOwner, TEXT("Restore accepted script group"));
+	TArray<FClingInterpreterSession> Sessions;
+	TArray<FString> Diagnostics;
+	if (!FClingInterpreterSession::CompileGroup(Sources, Batch, Sessions, Diagnostics, Error))
+	{
+		Batch.Finish(TEXT("fallback"));
+		return false;
+	}
+	for (int32 I = 0; I < Sources.Num(); ++I)
+	{
+		const FString Name = Sources[I].CacheOwner;
+		auto Build = MakeUnique<FClingMethodBuild>(Name);
+		Build->Work = MakeUnique<FWork>();
+		Build->Work->Session = MoveTemp(Sessions[I]);
+		Build->Work->Source = MoveTemp(Sources[I]);
+		Build->Work->Diagnostics = MoveTemp(Diagnostics[I]);
+		// Feed the same Take() input check as an interactive build.
+		TPromise<FString> Ready;
+		Build->Work->Result = Ready.GetFuture();
+		Ready.SetValue(FString());
+		Prepared.Add(Name, MoveTemp(Build));
+	}
+	Batch.Finish(TEXT("prepared"));
+	return true;
+}
+
 bool FClingMethodBuild::Take(const FString& Code, FClingInterpreterSession& Out, FString& Error, FString* OutDiagnostics)
 {
 	check(IsInGameThread() && Work && Work->Result.IsReady());

@@ -11,6 +11,8 @@
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
+#include "ClingScriptArtifact.h"
+#include "Hash/Blake3.h"
 #include "ClingFileScriptCompiler.h"
 #include "ClingNativePcm.h"
 #include "Misc/App.h"
@@ -113,6 +115,7 @@ struct FClingInterpreterSession::FState
 	FString CompilerLabel;
 	FString CompilerDetail;
 	FString OptionalPcm;
+	TSharedPtr<FClingScriptArtifact> ScriptArtifact;
 	bool bFailedBeforeLoad = false;
 	virtual ~FState() = default;
 	FString ConsumerName;
@@ -284,7 +287,7 @@ struct FClingInterpreterSession::FExternal final : FState
 	using FReply = FClingWorkerReply;
 
 	bool Open(FName Profile, const TArray<FString>& Arguments, FString& OutError,
-		const ClingFileScripts::FNotebookEnvironment& Environment, const TCHAR* Consumer)
+		const ClingFileScripts::FNotebookEnvironment& Environment, const TCHAR* Consumer, const FClingMethodSource* Script)
 	{
 		const FClingPCHProfile& Settings = GetDefault<UClingSetting>()->GetProfile(Profile);
 		const FString PCH = Environment.Identity.IsEmpty() && Settings.bEnabled ? Settings.GetPCHBinaryPath(true) : FString();
@@ -300,8 +303,19 @@ struct FClingInterpreterSession::FExternal final : FState
 			}
 			ObjectLinker = &Bridge;
 		}
-		return Worker.Open(Settings.ProfileName, PCH, Arguments, OutputDirectory, OutError, Environment.Libraries,
-			Environment.Identity, ObjectLinker != nullptr, Consumer);
+		if (!Worker.Open(Settings.ProfileName, PCH, Arguments, OutputDirectory, OutError, Environment.Libraries,
+			Environment.Identity, ObjectLinker != nullptr, Consumer)) return false;
+		if (Script && !ObjectLinker && PCH.IsEmpty())
+		{
+			ScriptArtifact = FClingScriptArtifact::Create(*Script, Environment.Identity, Arguments, Worker.GetAllocationLibrary());
+			if (ScriptArtifact && Script->bRestoreAccepted &&
+				FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")))
+			{
+				GroupEnvironment = MakeUnique<ClingFileScripts::FNotebookEnvironment>(Environment);
+				GroupArguments = Arguments;
+			}
+		}
+		return true;
 	}
 
 	FClingInterpreterExecutionResult Process(const FString& Code, FClingConsoleCall* Call, FClingCompileTrace& Trace) override
@@ -321,7 +335,9 @@ struct FClingInterpreterSession::FExternal final : FState
 		{
 			return ObjectLinker->Find(ObjectSession, TCHAR_TO_UTF8(Name));
 		}
-		return LatestArtifact ? FPlatformProcess::GetDllExport(LatestArtifact, Name) : nullptr;
+		if (!LatestArtifact) return nullptr;
+		return ExportPrefix.IsEmpty() ? FPlatformProcess::GetDllExport(LatestArtifact, Name) :
+			FPlatformProcess::GetDllExport(LatestArtifact, *(ExportPrefix + Name));
 	}
 
 	bool EvaluateInteger(const FString& Expression, int64& OutValue, FString& OutError) override
@@ -376,6 +392,106 @@ struct FClingInterpreterSession::FExternal final : FState
 	}
 
 private:
+	FString Activate(const FString& Dll, int32 Published, void* ObjectInit, void* ObjectValue, int64* OutValue,
+		FClingCompileTrace& Trace, FClingConsoleCall* Call, bool bMeasurePhases, double& LoadMs, double& ExecuteMs)
+	{
+		Trace.Step(TEXT("Dispatch to editor"));
+		const auto Work = [&]() -> FString
+		{
+			Trace.Step(TEXT("Load artifact"));
+			const double LoadStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
+			void* Handle = ObjectLinker ? nullptr : FPlatformProcess::GetDllHandle(*Dll);
+			if (bMeasurePhases)
+			{
+				LoadMs = (FPlatformTime::Seconds() - LoadStart) * 1000.0;
+			}
+			if (!ObjectLinker && !Handle)
+			{
+				return FString::Printf(TEXT("Could not load Notebook artifact %s."), *Dll);
+			}
+			using FInitialize = void (*)();
+			const auto Initialize = reinterpret_cast<FInitialize>(ObjectLinker ? ObjectInit :
+				FPlatformProcess::GetDllExport(Handle, TEXT("UEClingNotebookInitialize")));
+			using FEvaluate = int64 (*)();
+			FEvaluate Evaluate = nullptr;
+			if (OutValue)
+			{
+				const FString Name = FString::Printf(TEXT("UEClingNotebookValue%d"), Published);
+				Evaluate = reinterpret_cast<FEvaluate>(ObjectLinker ? ObjectValue : FPlatformProcess::GetDllExport(Handle, *Name));
+			}
+			if (!Initialize || (OutValue && !Evaluate))
+			{
+				if (Handle)
+				{
+					FPlatformProcess::FreeDllHandle(Handle);
+				}
+				return TEXT("The Notebook artifact is missing its execution entry.");
+			}
+			// Script functions can escape through UE delegates and objects. Keep
+			// activated modules mapped for the lifetime of the Editor process.
+			Trace.Step(TEXT("Run entry point"));
+			const double ExecuteStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
+			Initialize();
+			if (Evaluate)
+			{
+				*OutValue = Evaluate();
+			}
+			if (bMeasurePhases)
+			{
+				ExecuteMs = (FPlatformTime::Seconds() - ExecuteStart) * 1000.0;
+			}
+			LatestArtifact = Handle;
+			return {};
+		};
+		return Call ? Call->Invoke(Work) : InvokeArtifactOnGameThread(Work);
+	}
+
+	bool TryRestoreScript(FClingCompileTrace& Trace, FClingConsoleCall* Call)
+	{
+		Trace.Step(TEXT("Check saved Script Blueprint DLL"));
+		const double Start = FPlatformTime::Seconds();
+		const auto Check = MakeShared<FJsonObject>();
+		FString Dll;
+		if (!ScriptArtifact->Read(Check, Dll))
+		{
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL miss asset=%s key=%s reason=receipt-or-image"),
+				*ScriptArtifact->Owner, *ScriptArtifact->Key);
+			return false;
+		}
+		const FReply Verified = Send(TEXT("check_script_inputs"), Check);
+		bool bMatch = false;
+		FString Reason;
+		int32 Count = 0;
+		if (Verified.bSuccess && Verified.Fields)
+		{
+			Verified.Fields->TryGetBoolField(TEXT("match"), bMatch);
+			Verified.Fields->TryGetStringField(TEXT("reason"), Reason);
+			Verified.Fields->TryGetNumberField(TEXT("input_count"), Count);
+		}
+		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.;
+		if (!bMatch || !FClingScriptArtifact::Reserve(Dll))
+		{
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL miss asset=%s reason=%s inputs=%d check_ms=%.2f"),
+				*ScriptArtifact->Owner, bMatch ? TEXT("already-loaded") : *Reason, Count, Ms);
+			return false;
+		}
+		Trace.Step(TEXT("Reuse saved Script Blueprint DLL"));
+		double Load = 0., Run = 0.;
+		const FString Error = Activate(Dll, 1, nullptr, nullptr, nullptr, Trace, Call, true, Load, Run);
+		if (!Error.IsEmpty())
+		{
+			// Activate returns errors only before invoking the entry point.
+			ScriptArtifact->Invalidate();
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL could not restore %s: %s"), *ScriptArtifact->Owner, *Error);
+			return false;
+		}
+		Generation = 1;
+		CompilerDetail += TEXT("\nReused a verified Script Blueprint DLL.");
+		UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL hit asset=%s inputs=%d check_ms=%.2f load_ms=%.2f run_ms=%.2f file=%s"),
+			*ScriptArtifact->Owner, Count, Ms, Load, Run, *Dll);
+		return true;
+	}
+
 	FClingInterpreterExecutionResult BuildAndInvoke(const TCHAR* Operation, const FString& Code, int64* OutValue,
 		FClingCompileTrace& Trace, FClingConsoleCall* Call = nullptr)
 	{
@@ -393,6 +509,11 @@ private:
 		static const bool bMeasurePhases = bTraceFrontend || FParse::Param(FCommandLine::Get(), TEXT("UEClingNotebookPhaseTiming"));
 		const auto Request = MakeShared<FJsonObject>();
 		Request->SetStringField(TEXT("code"), Code);
+		if (ScriptArtifact && Generation == 0 && !OutValue)
+		{
+			if (ScriptArtifact->bRestore && TryRestoreScript(Trace, Call)) return {true, {}, {}};
+			Request->SetStringField(TEXT("script_key"), ScriptArtifact->Key);
+		}
 		if (bMeasurePhases)
 		{
 			Request->SetBoolField(TEXT("measure_phases"), true);
@@ -510,54 +631,8 @@ private:
 			FString::Printf(TEXT("%s-Cell%d.dll"), *Id.ToString(EGuidFormats::Digits), Published);
 		double LoadMs = 0.0;
 		double ExecuteMs = 0.0;
-		Trace.Step(TEXT("Dispatch to editor"));
-		FString LoadError = OnGameThread([&]() -> FString
-		{
-			Trace.Step(TEXT("Load artifact"));
-			const double LoadStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
-			void* Handle = ObjectLinker ? nullptr : FPlatformProcess::GetDllHandle(*Dll);
-			if (bMeasurePhases)
-			{
-				LoadMs = (FPlatformTime::Seconds() - LoadStart) * 1000.0;
-			}
-			if (!ObjectLinker && !Handle)
-			{
-				return FString::Printf(TEXT("Could not load Notebook artifact %s."), *Dll);
-			}
-			using FInitialize = void (*)();
-			const auto Initialize = reinterpret_cast<FInitialize>(ObjectLinker ? ObjectInit :
-				FPlatformProcess::GetDllExport(Handle, TEXT("UEClingNotebookInitialize")));
-			using FEvaluate = int64 (*)();
-			FEvaluate Evaluate = nullptr;
-			if (OutValue)
-			{
-				const FString Name = FString::Printf(TEXT("UEClingNotebookValue%d"), Published);
-				Evaluate = reinterpret_cast<FEvaluate>(ObjectLinker ? ObjectValue : FPlatformProcess::GetDllExport(Handle, *Name));
-			}
-			if (!Initialize || (OutValue && !Evaluate))
-			{
-				if (Handle)
-				{
-					FPlatformProcess::FreeDllHandle(Handle);
-				}
-				return TEXT("The Notebook artifact is missing its execution entry.");
-			}
-			// Script functions can escape through UE delegates and objects. Keep
-			// activated modules mapped for the lifetime of the Editor process.
-			Trace.Step(TEXT("Run entry point"));
-			const double ExecuteStart = bMeasurePhases ? FPlatformTime::Seconds() : 0.0;
-			Initialize();
-			if (Evaluate)
-			{
-				*OutValue = Evaluate();
-			}
-			if (bMeasurePhases)
-			{
-				ExecuteMs = (FPlatformTime::Seconds() - ExecuteStart) * 1000.0;
-			}
-			LatestArtifact = Handle;
-			return {};
-		});
+		FString LoadError = Activate(Dll, Published, ObjectInit, ObjectValue, OutValue, Trace, Call,
+			bMeasurePhases, LoadMs, ExecuteMs);
 		if (bMeasurePhases)
 		{
 			double FrontendMs = -1.0;
@@ -585,6 +660,11 @@ private:
 			bArtifactFailed = true;
 			return {false, {}, MoveTemp(LoadError)};
 		}
+		if (ScriptArtifact && Published == 1)
+		{
+			FClingScriptArtifact::Reserve(Dll);
+			ScriptArtifact->Record(Reply.Fields, Dll, Id);
+		}
 		Generation = Published;
 		return {true, {}, Reply.Error};
 	}
@@ -605,6 +685,10 @@ private:
 	}
 
 	FClingInterpreterWorker Worker;
+	friend class FClingInterpreterSession;
+	TUniquePtr<ClingFileScripts::FNotebookEnvironment> GroupEnvironment;
+	TArray<FString> GroupArguments;
+	FString ExportPrefix;
 	FString OutputDirectory;
 	FCriticalSection ExecutionLock, SymbolMutex;
 	TMap<int32, FString> SymbolNames;
@@ -797,7 +881,7 @@ FClingInterpreterSession FClingInterpreterSession::CreateImpl(EClingInterpreterB
 				}
 				if (Trace) Trace->Step(TEXT("Open Worker session"));
 				const auto Worker = MakeShared<FExternal, ESPMode::ThreadSafe>();
-				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer))
+				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer, Script))
 				{
 					Worker->CompilerLabel = Label;
 					if (Environment.ImportStatus == TEXT("hit")) Worker->OptionalPcm = Environment.Identity;
@@ -849,6 +933,13 @@ FClingInterpreterExecutionResult FClingInterpreterSession::Process(const FString
 }
 
 #if WITH_EDITOR
+#include "ClingScriptGroup.inl"
+
+TSharedPtr<FClingScriptArtifact> FClingInterpreterSession::GetScriptArtifact() const
+{
+	return State ? State->ScriptArtifact : nullptr;
+}
+
 bool FClingInterpreterSession::CompileMethod(const FClingMethodSource& Source, FClingCompileTrace& Trace,
 	FString& Error, FString& Messages, FClingConsoleCall* Call)
 {

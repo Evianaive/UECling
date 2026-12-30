@@ -27,6 +27,8 @@ struct FClingMethodProgram
 	TArray<FMethod> Methods;
 	FClingMethodInterface Parent;
 	TMap<FString, FClingMethodInterface> Interfaces;
+	// Only set by RestoreAccepted. Ordinary edits always build a new candidate.
+	bool bRestoreAccepted = false;
 };
 
 // C ABI used only for the duration of a synchronous method call.
@@ -66,6 +68,8 @@ private:
 	// The editor can move a candidate into the asset. Only the asset may
 	// resolve a method to the implementation for a particular revision.
 	friend class UClingScriptBlueprint;
+
+	TSharedPtr<struct FClingScriptArtifact> Artifact;
 
 	// Only pointers to live, initialized values cross the DLL boundary.
 	using FInvoke = void (*)(UObject*, const FClingMethodCall*, void**, void*);

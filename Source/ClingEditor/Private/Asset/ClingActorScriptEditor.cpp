@@ -38,6 +38,16 @@ class FComponentUI final : public ISCSEditorUICustomization
 {
 public:
 	bool HideBlueprintButtons(TArrayView<UObject*>) const override { return true; }
+
+	// A direct engine exit can tear down editor subsystems before Slate
+	// releases an open component tree. It must not rebuild from a dead
+	// USubobjectDataSubsystem during the final selection change.
+	bool OverrideDesiredVisibility(const UE::Editor::FSubobjectEditorContext&, EVisibility& Out) const override
+	{
+		if (!IsEngineExitRequested()) return false;
+		Out = EVisibility::Collapsed;
+		return true;
+	}
 };
 
 class FActorSourceTab final : public FWorkflowTabFactory

@@ -115,6 +115,8 @@ struct FClingMethodSource
 	TArray<FString> Types, NativeTypes;
 	TMap<FString, int32> BodyOffsets;
 	TArray<FName> DispatchNames;
+	FString CacheOwner;
+	bool bRestoreAccepted = false;
 };
 
 /** An immutable snapshot of the public native interface used to compile an
