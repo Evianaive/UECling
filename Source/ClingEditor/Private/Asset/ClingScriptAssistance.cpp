@@ -115,7 +115,7 @@ void SClingScriptViews::SyncEditorIncludes()
 
 FReply SClingScriptViews::FixIncludes()
 {
-	if (!CanEdit() || MethodForm) return FReply::Handled();
+	if (!CanEdit() || HasSignatureForm()) return FReply::Handled();
 	Catalog.Refresh(*Asset, true);
 	const FString Current = FClingScriptDocument::Read(*Asset);
 	const auto Edit = Catalog.Includes(FString(), Current);

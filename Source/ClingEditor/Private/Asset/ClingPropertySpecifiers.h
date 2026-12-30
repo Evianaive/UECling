@@ -13,7 +13,15 @@ struct FClingPropertySpecifiers
 	static constexpr uint64 DelegateFlags = CPF_BlueprintAssignable | CPF_BlueprintCallable | CPF_BlueprintAuthorityOnly;
 
 	enum class EOwner { ScriptBlueprint, ScriptStruct };
-	bool Read(FClingMethodDeclarationReader& Reader, EOwner Owner);
+	// Optional source spans for visual edits. Keep commas in quoted values,
+	// nested metadata and unrelated specifiers out of the edited range.
+	struct FOptionSpan
+	{
+		FName Key;
+		int32 Begin, End;
+		bool bNested;
+	};
+	bool Read(FClingMethodDeclarationReader& Reader, EOwner Owner, TArray<FOptionSpan>* Spans = nullptr);
 	static bool ReadInitializer(FClingMethodDeclarationReader& Reader, bool& bPresent, int32& Begin, int32& End);
 
 	// Only change flags we implement and metadata owned by the source. K2 owns

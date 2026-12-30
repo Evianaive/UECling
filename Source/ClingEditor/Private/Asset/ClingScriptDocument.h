@@ -47,6 +47,7 @@ struct FClingScriptDocument
 	FString ToolTip;
 	TMap<FString, FString> Imports;
 	TArray<FClingScriptDelegate> Delegates;
+	int32 DelegateInsertAt = 0;
 	const FClingScriptDelegate* FindDelegate(const FString& Type) const;
 	TArray<FMember> Members;
 	int32 InsertAt = 0;
@@ -57,7 +58,7 @@ struct FClingScriptDocument
 	const FMember* AtLine(int32 Line) const;
 	FString Content(const FMember& Member) const;
 	FString Replace(const FMember& Member, const FString& NewContent) const;
-	FString WithoutMethod(const FMember& Method) const;
+	FString WithoutMember(const FMember& Member) const;
 	FString AppendField(const FString& Type, const FString& Name) const;
 	FString AppendMethod(const FString& Signature) const;
 	static FString DefaultMethodBody(const FClingMethodSignature& Signature);

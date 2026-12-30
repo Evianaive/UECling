@@ -12,6 +12,7 @@ class SBox;
 class SEditableTextBox;
 class SClingCodeEditor;
 class SClingMethodForm;
+class SClingDispatcherForm;
 class SClingScriptResults;
 namespace ClingScriptReferences { struct FHit; }
 class SGraphActionMenu;
@@ -43,10 +44,11 @@ public:
 	TSharedRef<SClingScriptResults> ResultPanel(FName Tab);
 	static bool CanApplyExternalEdit(const UClingScriptBlueprint& BP);
 	static void NotifyExternalEdit(const UClingScriptBlueprint& BP, bool bCompiled = false, const FString& Error = {});
-	bool HasOpenMemberForm() const { return MethodForm.IsValid() || Adding != 0; }
+	bool HasOpenMemberForm() const { return HasSignatureForm() || Adding != 0; }
 
 private:
 	friend class FClingScriptViewsTest;
+	friend class FClingDispatcherViewTest;
 	friend class FClingTimelineInteractiveTest;
 	friend class FClingScriptTimelineTest;
 	friend class SClingScriptResults;
@@ -109,7 +111,7 @@ private:
 	void SetLevel(ELevel Target);
 	FReply RevealSource();
 	void ResetPreview();
-	enum { Variables = 1, Functions = 2, CppFunctions = 3 };
+	enum { Variables = 1, Functions = 2, CppFunctions = 3, Dispatchers = 4 };
 
 	void OpenDocument();
 	void SwitchTo(EView Target);
@@ -195,11 +197,15 @@ private:
 	void AddOverride(FClingMethodSignature Signature);
 	void OnSelected(const TArray<TSharedPtr<FEdGraphSchemaAction>>& Actions, ESelectInfo::Type Cause);
 	FReply BeginAdd(int32 Section);
-	bool HasSelectedMethod() const;
+	bool CanRemoveDispatcher(const FClingScriptDocument::FMember& Member) const;
+	bool CanRemoveSelection() const;
 	TSharedPtr<SWidget> OpenMemberMenu();
-	FReply DeleteMethod(bool bConfirm);
+	FReply DeleteMember(bool bConfirm);
 	FReply ChangeParent();
 	FReply EditSignature(bool bNew);
+	FReply EditDispatcher(bool bNew, bool bDuplicate);
+	FReply ApplyDispatcher();
+	bool HasSignatureForm() const { return MethodForm.IsValid() || DispatcherForm.IsValid(); }
 	FReply CancelSignature();
 	FReply AddMember();
 	FReply Compile();
@@ -237,6 +243,7 @@ private:
 	TSharedPtr<SGraphActionMenu> Tree;
 	TSharedPtr<SEditableTextBox> NewName;
 	TSharedPtr<SClingMethodForm> MethodForm;
+	TSharedPtr<SClingDispatcherForm> DispatcherForm;
 	bool bNewMethod = false;
 	TSharedPtr<class ISinglePropertyView> PropertyView;
 	FString DefaultLiteral;

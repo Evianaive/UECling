@@ -29,12 +29,22 @@ struct FClingScriptDeclarationReader
 		return false;
 	}
 
-	void Skip()
+	// Advance to the next token. Return the insertion point *before* comments
+	// on their own lines, keeping a trailing comment with its preceding token.
+	int32 Skip()
 	{
+		int32 LineStart = At == 0 ? 0 : INDEX_NONE;
+		bool bLeadingComment = false;
 		for (;;)
 		{
-			if (FChar::IsWhitespace(Peek())) { ++At; continue; }
-			if (Peek() != '/') return;
+			if (FChar::IsWhitespace(Peek()))
+			{
+				if (!bLeadingComment && Peek() == '\n') LineStart = At + 1;
+				++At;
+				continue;
+			}
+			if (Peek() != '/') break;
+			bLeadingComment = LineStart != INDEX_NONE;
 			if (Peek(1) == '/')
 			{
 				At += 2;
@@ -49,11 +59,12 @@ struct FClingScriptDeclarationReader
 			{
 				At += 2;
 				while (Peek() && !(Peek() == '*' && Peek(1) == '/')) ++At;
-				if (!Peek()) { Fail(TEXT("Unclosed block comment.")); return; }
+				if (!Peek()) { Fail(TEXT("Unclosed block comment.")); break; }
 				At += 2;
 			}
-			else return;
+			else break;
 		}
+		return LineStart == INDEX_NONE ? At : LineStart;
 	}
 
 	FString Identifier()

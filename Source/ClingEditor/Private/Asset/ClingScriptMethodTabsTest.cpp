@@ -151,7 +151,7 @@ bool FClingMethodTabsTest::RunTest(const FString&)
 	V->CloseOtherTabs(true);
 	if (!Check(TEXT("Close all retains the draft"), V->MethodTabs.IsEmpty() && BP->MethodDraft == Updated &&
 		Select(TEXT("Evaluate")) && Select(TEXT("OnConstruction")))) return false;
-	V->DeleteMethod(false);
+	V->DeleteMember(false);
 	if (!Check(TEXT("Delete removes the declaration and only its own tab"), V->MethodTabs.Num() == 1 &&
 		V->Selected == TEXT("Evaluate") && !BP->MethodDraft.Contains(TEXT("OnConstruction")))) return false;
 	V->EditSignature(false);

@@ -196,7 +196,7 @@ void SClingScriptViews::SetAssetTarget(const FAssetData& Data, FName Key)
 
 bool SClingScriptViews::CanChangeAsset() const
 {
-	return CanEdit() && !MethodForm && Level == ELevel::Source && Asset->NativeScriptHeader.IsEmpty();
+	return CanEdit() && !HasSignatureForm() && Level == ELevel::Source && Asset->NativeScriptHeader.IsEmpty();
 }
 
 FString SClingScriptViews::AssetPickerPath(FName Key) const

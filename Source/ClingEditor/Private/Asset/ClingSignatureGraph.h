@@ -10,6 +10,12 @@ class UEdGraph;
 class UK2Node_FunctionEntry;
 class UK2Node_FunctionResult;
 struct FUserPinInfo;
+struct FEdGraphPinType;
+
+namespace ClingSignatureGraph
+{
+	bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error);
+}
 
 // The real Kismet inspector is free to reconstruct nodes and change pin types.
 // It works exclusively on this transient, non-published Blueprint.

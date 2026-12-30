@@ -547,7 +547,17 @@ TObjectPtr<UObject> Focus = nullptr;
 
 ### 让普通蓝图监听脚本事件
 
-在 Script Blueprint 的 **C++ Source** 里，把委托类型声明放在最后一条 `#include` 和 `UCLASS` 之间。保留编辑器生成的类名和父类。下面以 Actor 为例。
+在 **Members → My Blueprint → Event Dispatchers** 点 **+**，输入 `OnScoreChanged`。点 **+ Input**，把参数命名为 `Score`，类型选 Integer。新分发器默认和普通蓝图一样允许绑定和调用。如果只想让 C++ 广播，就取消勾选 **BlueprintCallable**。点 **Apply** 后，**C++ Source** 里会出现一个动态多播委托声明和对应的 `UPROPERTY`。在脚本方法里用 `OnScoreChanged.Broadcast(Score);` 广播。
+
+也可以先写 C++。把委托类型声明放在最后一条 `#include` 和 `UCLASS` 之间，再在类内声明属性。返回 **Members** 就能看到分发器，无需先编译。只有宏声明时还没有事件实例，新建分发器时可以从签名下拉菜单选用已声明的类型。
+
+面板为新签名生成的 C++ 类型名包含脚本类名。例如 `ABP_ScoreEmitter` 的 `OnScoreChanged` 会使用 `FBP_ScoreEmitter_OnScoreChanged`。这样两个脚本都能使用同名事件，即使参数不同。手写的 `FOnScoreChanged` 会保留原名，互相包含的脚本需自行避免同名类型冲突。
+
+选中分发器，点 **Edit dispatcher** 修改分类、权限和输入。**Apply** 更新同一份源码草稿，**Cancel** 放弃本次编辑，**Compile** 才会发布到蓝图。多个属性共用一个委托类型时，单独调整某个草稿的参数会为它生成独立类型。若要一起改变这些草稿的签名，可直接编辑共享的 C++ 宏。已发布的签名和原生头文件里的签名受保护，使用 **Duplicate** 创建独立副本后可以调整参数。复制分发器不会迁移已有绑定。
+
+尚未编译的分发器可以用 **Delete** 删除。删除会移除类内属性，保留可以复用的委托类型。改名或删除后，用 **Find References** 检查原来的 C++ 调用位置。在宏参数中写了注释时，请在 **C++ Source** 改动参数，避免改写注释。
+
+以下 Actor 示例只允许蓝图绑定和解绑，广播由 C++ 执行。实际编辑时沿用当前脚本的类名和父类。
 
 ```cpp
 #include "CoreMinimal.h"

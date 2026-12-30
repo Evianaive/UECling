@@ -10,6 +10,15 @@
 
 namespace ClingViewTest
 {
+inline TSharedPtr<SWidget> Find(const TSharedRef<SWidget>& Root, FName Type, FName Tag = NAME_None)
+{
+	if (Root->GetType() == Type && (Tag.IsNone() || Root->GetTag() == Tag)) return Root;
+	FChildren* Children = Root->GetChildren();
+	for (int32 I = 0; Children && I < Children->Num(); ++I)
+		if (auto Found = Find(Children->GetChildAt(I), Type, Tag)) return Found;
+	return nullptr;
+}
+
 // Scope to the hosted editor when asserting ownership, or to the entire view
 // when exercising the same key sequence with both providers.
 inline bool HasCompletionLabel(const TSharedRef<SWidget>& Node, const FString& Label, TSharedPtr<SWidget>* Found = nullptr)

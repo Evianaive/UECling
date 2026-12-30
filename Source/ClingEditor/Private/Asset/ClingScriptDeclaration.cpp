@@ -172,6 +172,8 @@ struct FReader : FClingMethodDeclarationReader
 		FEdGraphPinType Pin;
 		if (!FClingScriptDelegate::ReadField(*this, Doc, Member.Type, Member.Property, Pin)) return false;
 		Member.Name = Identifier();
+		Member.SignatureBegin = At - Member.Name.Len();
+		Member.SignatureEnd = At;
 		Member.Line = Line(At);
 		if (!FClingPropertySpecifiers::ReadInitializer(*this, Member.bHasInitializer, Member.Begin, Member.End)) return false;
 		if (Member.bHasInitializer && Member.Begin != Member.End)
@@ -188,7 +190,7 @@ struct FReader : FClingMethodDeclarationReader
 
 	bool Read(const UClingScriptBlueprint& Asset, FClingScriptDocument& Doc)
 	{
-		Skip();
+		Doc.DelegateInsertAt = Skip();
 		int32 Start = 0;
 		bool bTextBeforeEngine = false;
 		bool bEngineIncluded = false;
@@ -255,7 +257,7 @@ struct FReader : FClingMethodDeclarationReader
 			}
 			else if (Include != TEXT("CoreMinimal.h") && Include != TEXT("UObject/Object.h"))
 				bTextBeforeEngine = true;
-			Skip();
+			Doc.DelegateInsertAt = Skip();
 		}
 		Doc.Imports = Imports;
 		Doc.Includes += Source.Mid(Start, At - Start);
@@ -374,6 +376,14 @@ const FClingScriptDocument::FMember* FClingScriptDocument::Find(const FString& N
 
 const FClingScriptDocument::FMember* FClingScriptDocument::AtLine(int32 Line) const
 {
+	for (const auto& Delegate : Delegates)
+	{
+		if (!Delegate.IsNative() && Line >= Delegate.FirstLine && Line <= Delegate.LastLine)
+			return Members.FindByPredicate([&](const auto& M)
+			{
+				return !M.bMethod && !M.bCppField && M.Type == Delegate.Type;
+			});
+	}
 	const FMember* Found = nullptr;
 	for (const auto& M : Members)
 	{
@@ -394,18 +404,18 @@ FString FClingScriptDocument::Replace(const FMember& Member, const FString& NewC
 	return Text.Left(Member.Begin) + Prefix + NewContent + Text.Mid(Member.End);
 }
 
-FString FClingScriptDocument::WithoutMethod(const FMember& Method) const
+FString FClingScriptDocument::WithoutMember(const FMember& Member) const
 {
-	if (!Method.bMethod || Method.DeclarationEnd <= Method.DeclarationOffset || Method.DeclarationEnd > Text.Len()) return Text;
-	int32 Start = Method.DeclarationOffset;
-	int32 End = Method.DeclarationEnd;
+	if (Member.DeclarationEnd <= Member.DeclarationOffset || Member.DeclarationEnd > Text.Len()) return Text;
+	int32 Start = Member.DeclarationOffset;
+	int32 End = Member.DeclarationEnd;
 	// Preserve adjacent comments, raw strings, inline neighbours and the file's newline convention.
 	while (Start > 0 && (Text[Start - 1] == ' ' || Text[Start - 1] == '\t')) --Start;
 	while (End < Text.Len() && (Text[End] == ' ' || Text[End] == '\t')) ++End;
 	if (End < Text.Len() && Text[End] == '\r') ++End;
 	if ((Start == 0 || Text[Start - 1] == '\n') && End < Text.Len() && Text[End] == '\n')
 		return Text.Left(Start) + Text.Mid(End + 1);
-	return Text.Left(Method.DeclarationOffset) + Text.Mid(Method.DeclarationEnd);
+	return Text.Left(Member.DeclarationOffset) + Text.Mid(Member.DeclarationEnd);
 }
 
 FString FClingScriptDocument::AppendField(const FString& Type, const FString& Name) const
@@ -545,13 +555,19 @@ FString FClingScriptDocument::WithTypeIncludes(const FMember& Member) const
 			if (Pin.IsMap()) Add(Pin.PinValueType.TerminalSubCategoryObject.Get());
 		}
 	};
-	Include(Member.Type, !Member.bMethod);
+	if (const auto* Delegate = !Member.bMethod && !Member.bCppField ? FindDelegate(Member.Type) : nullptr)
+	{
+		if (!Delegate->IsNative())
+			for (const auto& Input : Delegate->Inputs) Add(Input.Pin.PinSubCategoryObject.Get());
+	}
+	else Include(Member.Type, !Member.bMethod);
 	for (const auto& Param : Member.Parameters) Include(Param.Type, false);
 	FString Prefix;
+	const TCHAR* NL = Text.Contains(TEXT("\r\n")) ? TEXT("\r\n") : TEXT("\n");
 	for (const auto& Path : Headers)
 	{
 		if (!Includes.Contains(TEXT("\"") + Path + TEXT("\"")) && !Includes.Contains(TEXT("<") + Path + TEXT(">")))
-			Prefix += TEXT("#include \"") + Path + TEXT("\"\n");
+			Prefix += TEXT("#include \"") + Path + TEXT("\"") + NL;
 	}
 	return Prefix + Text;
 }

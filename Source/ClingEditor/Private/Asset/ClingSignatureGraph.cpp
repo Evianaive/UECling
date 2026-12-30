@@ -59,7 +59,7 @@ static FString Spelling(const FEdGraphPinType& Pin, bool bElement, FString& Scri
 	return {};
 }
 
-static bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error)
+bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error)
 {
 	const FString Key = Spelling(Pin, Pin.IsContainer(), Param.ScriptPath);
 	FString Value;

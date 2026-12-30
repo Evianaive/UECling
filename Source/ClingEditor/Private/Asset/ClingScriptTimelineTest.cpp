@@ -23,14 +23,7 @@
 
 namespace ClingScriptTimelineTest
 {
-static TSharedPtr<SWidget> Find(const TSharedRef<SWidget>& Root, FName Type, FName Tag = NAME_None)
-{
-	if (Root->GetType() == Type && (Tag.IsNone() || Root->GetTag() == Tag)) return Root;
-	FChildren* Children = Root->GetChildren();
-	for (int32 I = 0; Children && I < Children->Num(); ++I)
-		if (auto Found = Find(Children->GetChildAt(I), Type, Tag)) return Found;
-	return nullptr;
-}
+using ClingViewTest::Find;
 
 static void CollectText(const TSharedRef<SWidget>& Root, FString& Text)
 {

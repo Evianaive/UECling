@@ -74,7 +74,7 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 		V->Selected = Name;
 		V->SelectInTree();
 		V->ShowSelection();
-		return TestTrue(TEXT("Member menu is available for the selected method"), V->HasSelectedMethod() && V->OpenMemberMenu().IsValid());
+		return TestTrue(TEXT("Member menu is available for the selected method"), V->CanRemoveSelection() && V->OpenMemberMenu().IsValid());
 	};
 	const FString Preview = V->CompilerHint.ToString();
 	if (!Compile() || !Select(TEXT("Score")) || !TestTrue(TEXT("Initial function runs"), Invoke(TEXT("Score"), 21))) return false;
@@ -108,13 +108,13 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 		Window->RequestDestroyWindow();
 	}
 	if (!Select(TEXT("Helper"))) return false;
-	V->DeleteMethod(false);
+	V->DeleteMember(false);
 	V->Compile();
 	if (!TestTrue(TEXT("Removing an in-use C++ helper fails without losing the previous method"), V->bError &&
 		BP->MethodDocument == Source && BP->bHasMethodDraft && Invoke(TEXT("Score"), 21))) return false;
 	V->Revert();
 	if (!Select(TEXT("Extra"))) return false;
-	V->DeleteMethod(false);
+	V->DeleteMember(false);
 	const FString Removed = BP->MethodDraft;
 	if (!TestTrue(TEXT("Delete only edits draft and preserves neighbours"), !Removed.Contains(TEXT("Extra(")) &&
 		Removed.Contains(TEXT("// Other AActor method")) && Invoke(TEXT("Extra"), 15))) return false;
@@ -162,7 +162,7 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 	if (bSave)
 	{
 		if (!Select(TEXT("Score"))) return false;
-		V->DeleteMethod(false);
+		V->DeleteMember(false);
 		if (!Compile()) return false;
 		FClingScriptDocument::SetDraft(*BP, BP->MethodDocument.Replace(TEXT("Value + 9"), TEXT("Value + 100")));
 		FSavePackageArgs Args;
@@ -175,7 +175,7 @@ bool FClingScriptWorkflowTest::RunTest(const FString&)
 	for (const TCHAR* Name : {TEXT("Helper"), TEXT("Score"), TEXT("Extra")})
 	{
 		if (!Select(Name)) return false;
-		V->DeleteMethod(false);
+		V->DeleteMember(false);
 	}
 	if (!Compile() || !TestTrue(TEXT("Data-only after deleting last method"), V->Doc.Members.IsEmpty() &&
 		!BP->GeneratedClass->FindFunctionByName(TEXT("Score")) && !BP->GeneratedClass->FindFunctionByName(TEXT("Extra")) &&

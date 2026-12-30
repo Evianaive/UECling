@@ -742,7 +742,7 @@ bool FClingScriptSignatureTest::RunTest(const FString&)
 	TestEqual(TEXT("Caller preserved after incompatible edit"), Other.Ref<double>(), 25.0);
 	FClingScriptDocument Published;
 	if (!FClingScriptDocument::Parse(*BP, V2, Published, Error) || !Published.Find(TEXT("Scale"))) return false;
-	FClingScriptDocument::SetDraft(*BP, Published.WithoutMethod(*Published.Find(TEXT("Scale"))));
+	FClingScriptDocument::SetDraft(*BP, Published.WithoutMember(*Published.Find(TEXT("Scale"))));
 	if (!TestTrue(TEXT("Deleting a connected Blueprint function preserves caller pins"),
 		!ClingScriptMethodEditor::Build(*BP, Error) && Error.Contains(TEXT("delete published function")) &&
 		Actor->FindFunction(TEXT("Scale")) == Scale && BP->MethodDocument == V2)) return false;

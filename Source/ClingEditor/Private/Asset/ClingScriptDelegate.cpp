@@ -14,15 +14,29 @@ const FClingScriptDelegate* FClingScriptDocument::FindDelegate(const FString& Ty
 	return Delegates.FindByPredicate([&](const auto& D) { return D.Type.Equals(Type, ESearchCase::CaseSensitive); });
 }
 
-bool FClingScriptDelegate::ReadDeclarations(FClingMethodDeclarationReader& Reader, FClingScriptDocument& Doc)
+namespace ClingScriptDelegate
 {
-	// Use UE's public macros in the Worker. Reconstruct them from checked
-	// tokens so comments and formatting edits never change a published ABI.
-	const FString Prefix = TEXT("DECLARE_DYNAMIC_MULTICAST_DELEGATE");
+	static const FString Prefix = TEXT("DECLARE_DYNAMIC_MULTICAST_DELEGATE");
 	static const TCHAR* const Suffixes[] = {
 		TEXT(""), TEXT("_OneParam"), TEXT("_TwoParams"), TEXT("_ThreeParams"), TEXT("_FourParams"),
 		TEXT("_FiveParams"), TEXT("_SixParams"), TEXT("_SevenParams"), TEXT("_EightParams"), TEXT("_NineParams")
 	};
+}
+
+FString FClingScriptDelegate::Macro(const FString& Type, TConstArrayView<FInput> Inputs)
+{
+	using namespace ClingScriptDelegate;
+	if (Inputs.Num() >= UE_ARRAY_COUNT(Suffixes)) return {};
+	FString Text = Prefix + Suffixes[Inputs.Num()] + TEXT("(") + Type;
+	for (const auto& Input : Inputs)
+		Text += TEXT(", ") + (Input.bConstReference ? TEXT("const ") + Input.Type + TEXT("&") : Input.Type) + TEXT(", ") + Input.Name;
+	return Text + TEXT(")");
+}
+
+bool FClingScriptDelegate::ReadDeclarations(FClingMethodDeclarationReader& Reader, FClingScriptDocument& Doc)
+{
+	using namespace ClingScriptDelegate;
+	// Reconstruct only from checked tokens so comments and formatting never change a published ABI.
 	for (;;)
 	{
 		Reader.Skip();
@@ -44,7 +58,8 @@ bool FClingScriptDelegate::ReadDeclarations(FClingMethodDeclarationReader& Reade
 		if (!D.Type.StartsWith(TEXT("F"), ESearchCase::CaseSensitive) || D.Type.Len() < 2 ||
 			!ClingScriptMethodEditor::IsMemberName(D.Type) || Doc.FindDelegate(D.Type))
 			return Reader.Fail(TEXT("Use a unique F-prefixed dynamic multicast delegate type: ") + D.Type);
-		D.Signature = Macro + TEXT("(") + D.Type;
+		D.Begin = Start;
+		D.FirstLine = Reader.Line(Start);
 		for (int32 Index = 0; Index < Count; ++Index)
 		{
 			if (!Reader.Expect(TEXT(","))) return false;
@@ -64,12 +79,14 @@ bool FClingScriptDelegate::ReadDeclarations(FClingMethodDeclarationReader& Reade
 			FEdGraphPinType Pin;
 			FString Reason;
 			if (!ClingScriptMethodEditor::MakeParameterPin(Param, Pin, Reason)) return Reader.Fail(Reason);
-			D.Inputs.Add({Param.Name, Param.Type, MoveTemp(Pin)});
-			D.Signature += TEXT(", ") + (bReference ? TEXT("const ") + Param.Type + TEXT("&") : Param.Type) + TEXT(", ") + Param.Name;
+			D.Inputs.Add({Param.Name, Param.Type, MoveTemp(Pin), bReference});
 		}
 		if (!Reader.Expect(TEXT(")"))) return false;
-		Reader.Accept(TEXT(";"));
-		D.Signature += TEXT(")");
+		D.End = Reader.At;
+		D.LastLine = Reader.Line(D.End);
+		if (!Reader.Accept(TEXT(";"))) Reader.At = D.End;
+		Doc.DelegateInsertAt = Reader.Skip();
+		D.Signature = FClingScriptDelegate::Macro(D.Type, D.Inputs);
 		D.Declaration = D.Signature + TEXT(";\n");
 		Doc.Delegates.Add(MoveTemp(D));
 	}
@@ -93,7 +110,7 @@ static bool FromNative(const UDelegateFunction& Function, FClingScriptDelegate& 
 		FString Extended;
 		FString Arg = It->GetCPPType(&Extended, CPPF_ArgumentOrReturnValue);
 		Arg += Extended;
-		D.Inputs.Add({It->GetName(), Arg, MoveTemp(Pin)});
+		D.Inputs.Add({It->GetName(), Arg, MoveTemp(Pin), It->HasAnyPropertyFlags(CPF_ReferenceParm)});
 		if (It->HasAnyPropertyFlags(CPF_ReferenceParm)) Arg = TEXT("const ") + Arg + TEXT("&");
 		if (!Args.IsEmpty()) Args += TEXT(", ");
 		Args += Arg;

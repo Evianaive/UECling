@@ -58,21 +58,23 @@ static FString DefaultLabel(const FBPVariableDescription& Variable)
 }
 }
 
-bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwner Owner)
+bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwner Owner, TArray<FOptionSpan>* Spans)
 {
 	using namespace ClingPropertySpecifiers;
 	// UhtSpecifierParser uses a list of options and a separate key/value
 	// list for meta. In particular, a comma in a quoted value is not a separator.
-	auto ReadList = [&](auto ReadItem)
+	auto ReadList = [&](auto ReadItem, bool bNested = false)
 	{
 		if (!Reader.Expect(TEXT("("))) return false;
 		if (Reader.Accept(TEXT(")"))) return true;
 		do
 		{
 			const FString Key = Reader.Identifier();
+			const int32 Begin = Reader.At - Key.Len();
 			if (Key.IsEmpty() || FChar::IsDigit(Key[0]) || Key.Len() >= NAME_SIZE || FName(*Key).IsNone())
 				return Reader.Fail(TEXT("Expected a UPROPERTY specifier or metadata name."));
 			if (!ReadItem(Key)) return false;
+			if (Spans) Spans->Add({FName(*Key), Begin, Reader.At, bNested});
 		} while (Reader.Accept(TEXT(",")));
 		return Reader.Expect(TEXT(")"));
 	};
@@ -109,7 +111,7 @@ bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwne
 	{
 		const FName Name(*Key);
 		if (Name == TEXT("meta"))
-			return Reader.Expect(TEXT("=")) && ReadList([&](const FString& Item) { return ReadMetadata(Item, false); });
+			return Reader.Expect(TEXT("=")) && ReadList([&](const FString& Item) { return ReadMetadata(Item, false); }, true);
 		if (Name == TEXT("Category") || Name == TEXT("DisplayName")) return ReadMetadata(Key, true);
 		if (Seen.Contains(Name)) return Reader.Fail(TEXT("Duplicate UPROPERTY specifier: ") + Key);
 		Seen.Add(Name);
@@ -127,8 +129,10 @@ bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwne
 		if (Owner == EOwner::ScriptStruct &&
 			(Option->Flags & (DelegateFlags | CPF_DuplicateTransient | CPF_TextExportTransient | CPF_NonPIEDuplicateTransient)))
 			return Reader.Fail(TEXT("UPROPERTY specifier ") + Key + TEXT(" is only allowed on class members."));
+		const int32 End = Reader.At;
 		Reader.Skip();
 		if (Reader.Peek() == '=') return Reader.Fail(TEXT("UPROPERTY specifier ") + Key + TEXT(" takes no value."));
+		Reader.At = End;
 		Flags |= Option->Flags;
 		return true;
 	});

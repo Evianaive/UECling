@@ -10,6 +10,8 @@
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
 #include "SKismetInspector.h"
+#include "IDetailsView.h"
+#include "Widgets/Views/STableViewBase.h"
 #include "Types/ISlateMetaData.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
@@ -485,9 +487,11 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 	if (bScreen)
 	{
 		// Exercise the actual graph details callbacks, not a second mock UI.
+		TSharedPtr<STableViewBase> DetailsTree;
 		TFunction<TSharedPtr<SButton>(TSharedRef<SWidget>, FName)> FindButton;
 		FindButton = [&](TSharedRef<SWidget> Widget, FName Name) -> TSharedPtr<SButton>
 		{
+			if (Widget->GetType() == TEXT("SDetailTree")) DetailsTree = StaticCastSharedRef<STableViewBase>(Widget);
 			auto Tag = Widget->GetMetaData<FTagMetaData>();
 			if (Tag && Tag->Tag == Name && Widget->GetType() == TEXT("SButton"))
 				return StaticCastSharedRef<SButton>(Widget);
@@ -502,6 +506,19 @@ bool FClingMethodKindsViewTest::RunTest(const FString&)
 		for (const TCHAR* Id : {TEXT("FunctionNewInputArg"), TEXT("FunctionNewOutputArg")})
 		{
 			auto Plus = FindButton(Graph->Inspector.ToSharedRef(), FName(Id));
+			// The docked Inspector can show only a few rows. Kismet virtualizes
+			// off-screen categories, including the Inputs and Outputs buttons.
+			if (!Plus && DetailsTree && Graph->Inspector->GetPropertyView())
+			{
+				auto Window = FSlateApplication::Get().FindWidgetWindow(V.ToSharedRef());
+				const int32 Rows = Graph->Inspector->GetPropertyView()->CountRows();
+				for (int32 Row = 0; Window && Row < Rows && !Plus; Row += 2)
+				{
+					DetailsTree->SetScrollOffset(Row);
+					FSlateApplication::Get().ForceRedrawWindow(Window.ToSharedRef());
+					Plus = FindButton(Graph->Inspector.ToSharedRef(), FName(Id));
+				}
+			}
 			if (!TestTrue(Id, Plus && Plus->IsEnabled())) return false;
 			Plus->SimulateClick();
 			if (auto Window = FSlateApplication::Get().FindWidgetWindow(V.ToSharedRef()))
