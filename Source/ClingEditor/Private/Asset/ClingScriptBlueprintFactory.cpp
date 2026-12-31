@@ -14,6 +14,7 @@
 #include "Factories/BlueprintFactory.h"
 #include "KismetCompilerModule.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/Package.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Kismet2/SClassPickerDialog.h"
 #include "Misc/MessageDialog.h"
@@ -82,13 +83,19 @@ namespace
 bool UClingScriptBlueprintFactory::IsSupportedParent(const UClass* Candidate)
 {
 	if (!IsValid(Candidate) ||
-		Candidate->HasAnyClassFlags(CLASS_Deprecated | CLASS_NewerVersionExists | CLASS_Interface | CLASS_Hidden | CLASS_HideDropDown) ||
-		!FKismetEditorUtilities::CanCreateBlueprintOfClass(Candidate)) return false;
+		Candidate->HasAnyClassFlags(CLASS_Deprecated | CLASS_NewerVersionExists | CLASS_Interface | CLASS_Hidden | CLASS_HideDropDown))
+		return false;
 	if (!Candidate->HasAnyClassFlags(CLASS_Native))
 	{
 		const auto* BP = InlineParent(Candidate);
-		return BP && BP->Status != BS_Error && !BP->bBeingCompiled;
+		return BP && BP->Status != BS_Error && !BP->bBeingCompiled &&
+			FKismetEditorUtilities::CanCreateBlueprintOfClass(Candidate);
 	}
+	// Blueprintable is K2 authoring policy, not a C++ inheritance requirement.
+	// Do not expose reflection objects, packages or generated/skeleton classes
+	// as native script bases. Never mutate the parent's flags or metadata.
+	if (Candidate->ClassGeneratedBy || Candidate->HasAnyClassFlags(CLASS_CompiledFromBlueprint) ||
+		Candidate->IsChildOf<UField>() || Candidate->IsChildOf<UPackage>()) return false;
 	// A widget, animation, or other specialized Blueprint needs its own
 	// factory and generated class. Never discard those requirements.
 	UClass* BlueprintType = nullptr;
@@ -115,6 +122,7 @@ bool UClingScriptBlueprintFactory::ConfigureProperties()
 	TStrongObjectPtr<UBlueprintFactory> Picker(NewObject<UBlueprintFactory>());
 	Picker->OnConfigurePropertiesDelegate.BindLambda([](FClassViewerInitializationOptions* Options)
 	{
+		Options->bIsBlueprintBaseOnly = false;
 		Options->bShowUnloadedBlueprints = true;
 		Options->bEnableClassDynamicLoading = true;
 		Options->ClassFilters.Add(MakeShared<FParentFilter>());
@@ -152,7 +160,7 @@ UClass* UClingScriptBlueprintFactory::PickNewParent(UClingScriptBlueprint& Asset
 	Options.bShowDefaultClasses = false;
 	Options.bShowObjectRootClass = Asset.ParentClass && !Asset.ParentClass->IsChildOf<AActor>() &&
 		!Asset.ParentClass->IsChildOf<UActorComponent>() && Asset.bNativeMethod;
-	Options.bIsBlueprintBaseOnly = true;
+	Options.bIsBlueprintBaseOnly = false;
 	Options.bShowUnloadedBlueprints = Asset.bNativeMethod;
 	Options.bEnableClassDynamicLoading = Asset.bNativeMethod;
 	auto Filter = MakeShared<FReparentFilter>();
@@ -190,7 +198,7 @@ UObject* UClingScriptBlueprintFactory::FactoryCreateNew(UClass* InClass, UObject
 {
 	if (!IsSupportedParent(ParentClass.Get()))
 	{
-		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Unsupported Script Blueprint parent %s. Choose a native Blueprint base or a compiled inline Script Blueprint."), *GetNameSafe(ParentClass.Get()));
+		if (Warn) Warn->Logf(ELogVerbosity::Error, TEXT("Unsupported Script Blueprint parent %s. Choose a compatible native class or a compiled inline Script Blueprint."), *GetNameSafe(ParentClass.Get()));
 		return nullptr;
 	}
 	FString NativeHeader;

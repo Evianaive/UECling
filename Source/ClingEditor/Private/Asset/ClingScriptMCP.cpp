@@ -180,7 +180,7 @@ FReplyObject CreateScript(const FString& Package, const FString& ParentPath)
 	FString Header;
 	if (!Parent || !UClingScriptBlueprintFactory::IsSupportedParent(Parent) ||
 		!UClingScriptBlueprintFactory::ResolveNativeHeader(*Parent, Header) || !Header.IsEmpty())
-		return Failure(TEXT("invalid_parent"), TEXT("Choose a loaded native Blueprint base or an inline Script Blueprint package."));
+		return Failure(TEXT("invalid_parent"), TEXT("Choose a compatible loaded native class or an inline Script Blueprint package."));
 	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
 	Factory->ParentClass = Parent;
 	auto* BP = Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(UClingScriptBlueprint::StaticClass(),

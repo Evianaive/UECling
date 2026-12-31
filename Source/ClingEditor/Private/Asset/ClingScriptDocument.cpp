@@ -9,10 +9,8 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Blueprint/BlueprintSupport.h"
 #include "BlueprintEditorLibrary.h"
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 #include "Engine/LevelScriptActor.h"
 #include "KismetCompilerModule.h"
-#endif
 #include "ClingScriptBlueprint.h"
 #include "ClingCompileTrace.h"
 #include "ClingCompileTimeline.h"
@@ -378,10 +376,13 @@ static void Remember(const UClingScriptBlueprint& Asset)
 
 static bool CanReparent(const UClingScriptBlueprint& Asset, UClass* Parent)
 {
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
-	// 5.8 exposes ReparentBlueprint but not its preflight. Keep the same
-	// class-family restrictions as the Blueprint reparent picker, including
-	// rules supplied by the asset and registered specialized compilers.
+#if ENGINE_MAJOR_VERSION > 5 || ENGINE_MINOR_VERSION >= 9
+	// UE 5.9's preflight rebuilds a Blueprintable-only class picker. Keep
+	// it for normal BP targets. Only native C++ bases outside K2's whitelist
+	// need the explicit family checks also used on 5.8.
+	if (!Parent->IsNative() || FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
+		return UBlueprintEditorLibrary::CanReparentBlueprint(&Asset, Parent);
+#endif
 	if (Parent->GetPackage() == GetTransientPackage() ||
 		(Parent->HasAnyFlags(RF_Transient) && !Parent->IsNative()) ||
 		Parent->IsChildOf<AActor>() != Asset.ParentClass->IsChildOf<AActor>() ||
@@ -396,9 +397,6 @@ static bool CanReparent(const UClingScriptBlueprint& Asset, UClass* Parent)
 	for (const UClass* Type : Allowed)
 		if (Type && Parent->IsChildOf(Type)) return true;
 	return Allowed.IsEmpty();
-#else
-	return UBlueprintEditorLibrary::CanReparentBlueprint(&Asset, Parent);
-#endif
 }
 
 static bool Linked(const UClingScriptBlueprint& Asset)
