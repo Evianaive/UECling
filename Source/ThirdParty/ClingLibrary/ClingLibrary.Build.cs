@@ -12,6 +12,7 @@ public class ClingLibrary : ModuleRules
 	public ClingLibrary(ReadOnlyTargetRules Target) : base(Target)
 	{
 		Type = ModuleType.External;
+		PublicIncludePaths.Add(Path.Combine(ModuleDirectory, "Public"));
 		PublicSystemIncludePaths.Add("$(ModuleDir)/LLVM/include");
 		
 		List<string> Libs = new List<string>();
@@ -40,8 +41,21 @@ public class ClingLibrary : ModuleRules
 			}
 			string LLVMBinDir = Path.Combine(ModuleDirectory, "LLVM", "bin", ConfigurationType);
 			PrivateRuntimeLibraryPaths.Add(LLVMBinDir);
+			if (Target.bBuildEditor)
+			{
+				RuntimeDependencies.Add(Path.Combine(LLVMBinDir, "UEClingScriptCompiler.exe"), StagedFileType.NonUFS);
+				foreach (string Companion in new[] { "UEClingFileCompileCloneWorker.exe", "UEClingMethodCompiler.exe", "UEClingMemoryLink.dll" })
+				{
+					string FilePath = Path.Combine(LLVMBinDir, Companion);
+					if (File.Exists(FilePath))
+					{
+						RuntimeDependencies.Add(FilePath, StagedFileType.NonUFS);
+					}
+				}
+			}
 			foreach (var dll in Libs)
 			{
+				PublicDelayLoadDLLs.Add(dll + ".dll");
 				string dllPath = Path.Combine(LLVMBinDir, dll + ".dll");
 				RuntimeDependencies.Add(dllPath, StagedFileType.NonUFS);
 			}

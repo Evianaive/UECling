@@ -22,7 +22,7 @@ struct FCppScriptCompiledResult
 	UPROPERTY(VisibleAnywhere, Transient, Category="Preview")
 	FGuid FunctionGuid;
 	UPROPERTY(VisibleAnywhere, Transient, Category="Preview")
-	bool bGuidCompiled;
+	bool bGuidCompiled = false;
 	UPROPERTY(VisibleAnywhere, Transient, Category="Preview")
 	int64 FunctionPtrAddress{0};
 	UPROPERTY(VisibleAnywhere, Transient, Category="Preview")

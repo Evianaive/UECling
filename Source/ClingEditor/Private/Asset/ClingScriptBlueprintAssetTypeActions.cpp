@@ -1,6 +1,8 @@
 #include "Asset/ClingScriptBlueprintAssetTypeActions.h"
 
 #include "Asset/ClingScriptBlueprintEditor.h"
+#include "Asset/ClingActorScriptEditor.h"
+#include "Asset/ClingTypedScriptEditor.h"
 #include "ClingScriptBlueprint.h"
 
 FText FClingScriptBlueprintAssetTypeActions::GetName() const
@@ -31,6 +33,16 @@ void FClingScriptBlueprintAssetTypeActions::OpenAssetEditor(const TArray<UObject
 	{
 		if (UClingScriptBlueprint* ScriptBlueprint = Cast<UClingScriptBlueprint>(*ObjIt))
 		{
+			if (FClingActorScriptEditor::Supports(*ScriptBlueprint))
+			{
+				MakeShared<FClingActorScriptEditor>()->Init(Mode, EditWithinLevelEditor, ScriptBlueprint);
+				continue;
+			}
+			if (!ScriptBlueprint->NativeScriptHeader.IsEmpty())
+			{
+				MakeShared<FClingTypedScriptEditor>()->InitNativeChild(Mode, EditWithinLevelEditor, ScriptBlueprint);
+				continue;
+			}
 			TSharedRef<FClingScriptBlueprintEditor> NewEditor(new FClingScriptBlueprintEditor());
 			NewEditor->InitEditor(Mode, EditWithinLevelEditor, ScriptBlueprint);
 		}

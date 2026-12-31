@@ -1,124 +1,93 @@
 ﻿#include "CodeStringCustomization.h"
 
 #include "CodeString.h"
+#include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
+#include "IDetailPropertyRow.h"
 #include "K2Node_ExecuteCppScript.h"
-#include "CppHighLight/CodeEditorStyle.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
-#include "Widgets/Input/SMultiLineEditableTextBox.h"
+#include "MyTestInterpreter.h"
+#include "PropertyHandle.h"
+#include "SlateWidgets/ClingCodeEditor.h"
+#include "Widgets/Layout/SBox.h"
 
-
-#define LOCTEXT_NAMESPACE "CodeStringCustomization"
-
-void FCodeStringCustomization::CustomizeChildren(TSharedRef<IPropertyHandle> StructPropertyHandle, class IDetailChildrenBuilder& StructBuilder, IPropertyTypeCustomizationUtils& StructCustomizationUtils)
+namespace
 {
-}
-
-void FCodeStringCustomization::CustomizeHeader(TSharedRef<IPropertyHandle> StructPropertyHandle, class FDetailWidgetRow& HeaderRow, IPropertyTypeCustomizationUtils& StructCustomizationUtils)
-{
-	// CodeStringProperty = StructPropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FCodeString, Code));
-	// ->GetChildHandle("Code")
-	CodeStringProperty = StructPropertyHandle->GetParentHandle()->GetParentHandle()->GetChildHandle(GET_MEMBER_NAME_CHECKED(UK2Node_ExecuteCppScript, Snippet));
-	
-	// auto HandleDataSource = StructPropertyHandle->GetParentHandle()->GetChildHandle(GET_MEMBER_NAME_CHECKED(UK2Node_ExecuteCppScript, Snippet));
-	// StructPropertyHandle->
-	check(CodeStringProperty);
-
-	// StructCustomizationUtils.GetPropertyUtilities()
-	
-	TSharedPtr<SMultiLineEditableTextBox> EditableTextBox;
-	HeaderRow
-	.NameContent()
-	[
-		StructPropertyHandle->CreatePropertyNameWidget()
-	]
-	.ValueContent()
-	.MaxDesiredWidth(0.0f)
-	.MinDesiredWidth(125.0f)
-	[
-		SAssignNew(EditableTextBox,SCppMultiLineEditableTextBox)
-		.Style(&FClingCodeEditorStyle::Get().GetWidgetStyle<FEditableTextBoxStyle>("TextEditor.EditableTextBox"))
-		.Text(this, &FCodeStringCustomization::GetText)
-		.OnTextChanged(this, &FCodeStringCustomization::SetText)
-		.OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-	];
-}
-
-FText FCodeStringCustomization::GetText() const
-{
-	if(CodeStringProperty.IsValid())
+	// Bind the actual property handle so edits, undo and IDE changes follow
+	// the same transaction path as the regular details panel.
+	TSharedRef<SWidget> CodeProperty(TSharedRef<IPropertyHandle> Property, TSharedPtr<IPropertyHandle> Includes = nullptr)
 	{
-		FString CodeString;
-		CodeStringProperty->GetValue(CodeString);
-
-		return FText::FromString(CodeString);
-	}
-
-	return FText::GetEmpty();
-}
-
-void FCodeStringCustomization::SetText(const FText& InNewText) const
-{
-	if(CodeStringProperty.IsValid())
-	{
-		CodeStringProperty->SetValue(InNewText.ToString());
-	}
-}
-
-FText FCodeStringCustomization::GetToolTip() const
-{
-	static const FText EmptyText = FText::GetEmpty();
-
-	if(CodeStringProperty.IsValid())
-	{
-		if(CachedTooltip.IsEmpty())
+		TArray<UObject*> Owners;
+		Property->GetOuterObjects(Owners);
+		const FString Key = Owners.Num() == 1 ? GetPathNameSafe(Owners[0]) + TEXT("/") + Property->GeneratePathToProperty() : FString();
+		const auto CanEdit = [Property, Node = TWeakObjectPtr<UK2Node_ExecuteCppScript>(
+			Owners.Num() == 1 ? Cast<UK2Node_ExecuteCppScript>(Owners[0]) : nullptr)]
 		{
-			FTextBuilder TextBuilder;
-			if(CodeStringProperty->GetParentHandle().IsValid())
-			{
-				TextBuilder.AppendLine(CodeStringProperty->GetParentHandle()->GetToolTipText());
-			}
-
-			const TArray<FString>& ValidArgs = GetValidArguments();
-			if(!ValidArgs.IsEmpty())
-			{
-				TextBuilder.AppendLine(LOCTEXT("ValidArgs_ToolTipHeading", "Valid Arguments:"));
-				TextBuilder.Indent();
-
-				for(const FString& Arg : ValidArgs)
+			return Property->IsValidHandle() && !Property->IsEditConst() && (!Node.IsValid() || !Node->bFileOpenedInIDE);
+		};
+		return SNew(SBox).MinDesiredHeight(Includes ? 96.f : 40.f)
+		[
+			SNew(SClingCodeEditor)
+				.Compact(true)
+				.DocumentKey(Key)
+				.BuildContext_Lambda([Includes](FString& Before, FString& After)
 				{
-					TextBuilder.AppendLine(Arg);
-				}
-			}
-
-			CachedTooltip = TextBuilder.ToText();
-		}
-		
-		return CachedTooltip;
+					Before = TEXT("#include \"CoreMinimal.h\"\n");
+					if (Includes && Includes->IsValidHandle())
+					{
+						FString Headers;
+						Includes->GetValue(Headers);
+						Before += Headers + TEXT("\nvoid UEClingSnippet()\n{\n");
+						After = TEXT("\n}\n");
+					}
+				})
+				.Text_Lambda([Property]
+				{
+					FString Code;
+					if (Property->IsValidHandle()) Property->GetValue(Code);
+					return FText::FromString(MoveTemp(Code));
+				})
+				.IsReadOnly_Lambda([CanEdit] { return !CanEdit(); })
+				.OnTextChanged_Lambda([Property, CanEdit](const FText& Text)
+				{
+					if (CanEdit()) Property->SetValue(Text.ToString());
+				})
+		];
 	}
-
-	return EmptyText;
 }
 
-const TArray<FString>& FCodeStringCustomization::GetValidArguments() const
+void FCodeStringCustomization::CustomizeHeader(TSharedRef<IPropertyHandle> Struct, FDetailWidgetRow& Row,
+	IPropertyTypeCustomizationUtils&)
 {
-	static TArray<FString> EmptyArray;
-
-	if(CodeStringProperty.IsValid())
-	{
-		if(ValidArguments.IsEmpty())
-		{
-			if(CodeStringProperty->GetParentHandle()->HasMetaData(TEXT("ValidArgs")))
-			{
-				const FString ValidArgStr = CodeStringProperty->GetParentHandle()->GetMetaData(TEXT("ValidArgs"));
-				ValidArgStr.ParseIntoArrayWS(ValidArguments, TEXT(","), true);
-			}
-		}
-
-		return ValidArguments;
-	}
-
-	return EmptyArray;
+	const auto Code = Struct->GetChildHandle(GET_MEMBER_NAME_CHECKED(FCodeString, Code));
+	if (!Code || !Code->IsValidHandle()) return;
+	Row.NameContent()[Struct->CreatePropertyNameWidget()]
+		.ValueContent().HAlign(HAlign_Fill).MinDesiredWidth(220.f).MaxDesiredWidth(TOptional<float>())[CodeProperty(Code.ToSharedRef())];
 }
 
-#undef LOCTEXT_NAMESPACE
+void FClingSnippetDetails::CustomizeDetails(IDetailLayoutBuilder& Layout)
+{
+	auto SetEditor = [&Layout](TSharedRef<IPropertyHandle> Handle, TSharedPtr<IPropertyHandle> Context)
+	{
+		if (auto* Row = Layout.EditDefaultProperty(Handle))
+		{
+			Row->CustomWidget()
+				.NameContent()[Handle->CreatePropertyNameWidget()]
+				.ValueContent().HAlign(HAlign_Fill).MinDesiredWidth(220.f).MaxDesiredWidth(TOptional<float>())[CodeProperty(Handle, Context)];
+		}
+	};
+	if (Layout.GetBaseClass() && Layout.GetBaseClass()->IsChildOf(AMyTestInterpreter::StaticClass()))
+	{
+		auto Code = Layout.GetProperty(GET_MEMBER_NAME_CHECKED(AMyTestInterpreter, ProcessString));
+		if (Code->IsValidHandle()) SetEditor(Code, nullptr);
+		return;
+	}
+
+	auto Includes = Layout.GetProperty(GET_MEMBER_NAME_CHECKED(UK2Node_ExecuteCppScript, Includes));
+	auto Snippet = Layout.GetProperty(GET_MEMBER_NAME_CHECKED(UK2Node_ExecuteCppScript, Snippet));
+	if (!Includes->IsValidHandle() || !Snippet->IsValidHandle()) return;
+	// This legacy placeholder used to proxy Snippet through a parent handle.
+	// The node compiler consumes Includes and Snippet directly.
+	Layout.HideProperty(Layout.GetProperty(GET_MEMBER_NAME_CHECKED(UK2Node_ExecuteCppScript, Code)));
+	SetEditor(Includes, nullptr);
+	SetEditor(Snippet, Includes);
+}

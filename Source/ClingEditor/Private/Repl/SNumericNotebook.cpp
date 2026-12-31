@@ -1,13 +1,13 @@
 #include "SNumericNotebook.h"
+#include "SClingNotebookStickyHeader.h"
 #include "IStructureDetailsView.h"
 #include "PropertyEditorModule.h"
 #include "Modules/ModuleManager.h"
 #include "ClingRuntime.h"
 #include "ClingSetting.h"
-#include "CppInterOp/CppInterOp.h"
 #include "Async/Async.h"
-#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 #include "ClingSemanticInfoProvider.h"
+#include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
 
 #include "Styling/CoreStyle.h"
 #include "Framework/Application/SlateApplication.h"
@@ -18,13 +18,68 @@
 #include "Widgets/Layout/SSeparator.h"
 #include "Widgets/Layout/SUniformGridPanel.h"
 #include "Widgets/Layout/SBorder.h"
+#include "Widgets/SNullWidget.h"
+#include "Widgets/SOverlay.h"
+#include "Styling/StyleDefaults.h"
 #include "Styling/SlateTypes.h"
 #include "Styling/AppStyle.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Engine/Engine.h"
-#include "SlateWidgets/CppMultiLineEditableTextBox.h"
+#include "SlateWidgets/ClingCodeEditor.h"
 #include "Widgets/Images/SThrobber.h"
 #include "Widgets/Input/SCheckBox.h"
+
+namespace
+{
+	// The inline editor and the details panel represent the same logical cell.
+	// Resolve its identity again after cell insertions or deletions.
+	struct FCellSource
+	{
+		TWeakObjectPtr<UClingNotebook> Notebook;
+		FGuid Id;
+		int32 Index;
+
+		FString Key() const { return GetPathNameSafe(Notebook.Get()) + TEXT("/") + Id.ToString(); }
+
+		const FClingNotebookCellData* Get() const
+		{
+			if (!Notebook.IsValid() || !Notebook->Cells.IsValidIndex(Index)) return nullptr;
+			const auto& Cell = Notebook->Cells[Index];
+			return Cell.CellId == Id ? &Cell : nullptr;
+		}
+
+		TAttribute<FText> Text(FClingNotebookCellData* UnboundCell = nullptr) const
+		{
+			return TAttribute<FText>::CreateLambda([Source = *this, UnboundCell, Cached = FText::GetEmpty()]() mutable
+			{
+				const auto* Data = UnboundCell ? UnboundCell : Source.Get();
+				if (!Data) return FText::GetEmpty();
+				if (!Cached.ToString().Equals(Data->Content, ESearchCase::CaseSensitive))
+					Cached = FText::FromString(Data->Content);
+				return Cached;
+			});
+		}
+
+		SClingCodeEditor::FBuildContext Context() const
+		{
+			return SClingCodeEditor::FBuildContext::CreateLambda([Source = *this](FString& Before, FString&)
+			{
+				const auto* Cell = Source.Get();
+				if (!Cell) return;
+				const auto* Book = Source.Notebook.Get();
+				TArray<FString> Headers{TEXT("#include \"CoreMinimal.h\"")};
+				GetDefault<UClingSetting>()->GetProfile(Book->PCHProfile).AppendIncludeDirectives(Headers, true);
+				Before = FString::Join(Headers, TEXT("\n")) + TEXT("\n");
+				if (Cell->bStandaloneWorker) return;
+				for (int32 I = 0; I < Source.Index; ++I)
+				{
+					const auto& Previous = Book->Cells[I];
+					if (!Previous.bStandaloneWorker) Before += Previous.Content + TEXT("\n");
+				}
+			});
+		}
+	};
+}
 
 void SClingNotebookCell::Construct(const FArguments& InArgs)
 {
@@ -35,10 +90,15 @@ void SClingNotebookCell::Construct(const FArguments& InArgs)
 	OnUndoToHereDelegate = InArgs._OnUndoToHere;
 	OnDeleteCellDelegate = InArgs._OnDeleteCell;
 	OnAddCellBelowDelegate = InArgs._OnAddCellBelow;
+	OnToggleExpandDelegate = InArgs._OnToggleExpand;
 	OnContentChangedDelegate = InArgs._OnContentChanged;
 	OnSelectedDelegate = InArgs._OnSelected;
 	IsSelected = InArgs._IsSelected;
 
+	if (NotebookAsset)
+	{
+		NotebookAsset->OnSemanticInfoChanged.AddSP(this, &SClingNotebookCell::InvalidateHighlighting);
+	}
 	UpdateCellUI();
 }
 
@@ -50,12 +110,15 @@ void SClingNotebookCell::UpdateCellUI()
 		return;
 	}
 
+	const FCellSource Source{NotebookAsset, CellData->CellId, CellIndex};
+	CodeMarshaller.Reset();
+
 	ChildSlot
 	[
 		SNew(SBorder)
 		.BorderImage(FAppStyle::Get().GetBrush("ToolPanel.GroupBorder"))
 		.BorderBackgroundColor_Lambda([this]() { return IsSelected.Get() ? FLinearColor::Gray : FLinearColor::White; })
-		.Padding(2.0f)
+		.Padding(ClingNotebookLayout::CellBorderPadding)
 		[
 			SNew(SVerticalBox)
 			
@@ -142,6 +205,7 @@ void SClingNotebookCell::UpdateCellUI()
 				.Padding(10, 0)
 				[
 					SNew(SCheckBox)
+					.Visibility_Lambda([this]() { return CellData->bStandaloneWorker ? EVisibility::Collapsed : EVisibility::Visible; })
 					.IsChecked_Lambda([this]() { return CellData->bExecuteInGameThread ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
 					.OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) { CellData->bExecuteInGameThread = (NewState == ECheckBoxState::Checked); })
 					.IsEnabled_Lambda([this]() {
@@ -153,6 +217,25 @@ void SClingNotebookCell::UpdateCellUI()
 						.ToolTipText(INVTEXT("Execute this cell in GameThread. Necessary if code creates UI."))
 					]
 				]
+
+#if PLATFORM_WINDOWS
+				+SHorizontalBox::Slot()
+				.AutoWidth()
+				.VAlign(VAlign_Center)
+				.Padding(10, 0)
+				[
+					SNew(SCheckBox)
+					.IsEnabled_Lambda([this]() { return NotebookAsset && !NotebookAsset->IsCellReadOnly(CellIndex); })
+					.IsChecked_Lambda([this]() { return CellData->bStandaloneWorker ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState State) {
+						NotebookAsset->SetCellStandaloneWorker(CellIndex, State == ECheckBoxState::Checked);
+					})
+					.ToolTipText(INVTEXT("Build this standalone C++ translation unit with the configured Worker and run its exported entry point."))
+					[
+						SNew(STextBlock).Text(INVTEXT("Standalone Worker"))
+					]
+				]
+#endif
 
 				// 空间填充
 				+SHorizontalBox::Slot()
@@ -176,8 +259,9 @@ void SClingNotebookCell::UpdateCellUI()
 				.Padding(2.0f)
 				[
 					SNew(SButton)
-					.Text(INVTEXT("Run To Here"))
-					.ToolTipText(INVTEXT("Execute from start to this cell"))
+					.Text_Lambda([this]() { return CellData->bStandaloneWorker ? INVTEXT("Build and Run") : INVTEXT("Run To Here"); })
+					.ToolTipText_Lambda([this]() { return CellData->bStandaloneWorker
+						? INVTEXT("Build and execute this standalone cell") : INVTEXT("Execute the Notebook session up to this cell"); })
 					.OnClicked(this, &SClingNotebookCell::OnRunToHereButtonClicked)
 					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
 					.IsEnabled_Lambda([this]() {
@@ -191,6 +275,7 @@ void SClingNotebookCell::UpdateCellUI()
 				[
 					SNew(SButton)
 					.Text(INVTEXT("Undo To Here"))
+					.Visibility_Lambda([this]() { return CellData->bStandaloneWorker ? EVisibility::Collapsed : EVisibility::Visible; })
 					.ToolTipText(INVTEXT("Undo this cell and all subsequent cells"))
 					.OnClicked(this, &SClingNotebookCell::OnUndoToHereButtonClicked)
 					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
@@ -224,20 +309,25 @@ void SClingNotebookCell::UpdateCellUI()
 			.AutoHeight()
 			.Padding(0, 2)
 			[
-				SAssignNew(CodeTextBox, SCppMultiLineEditableTextBox)
-				.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
-					FSyntaxTextStyle::GetSyntaxTextStyle(),
-					NotebookAsset->GetUsableSemanticInfoProvider()						
-					))
-				.Text(FText::FromString(CellData->Content))
+				SAssignNew(CodeTextBox, SClingCodeEditor)
+				.DocumentKey(Source.Key())
+				.BuildContext(Source.Context())
+				.Compact(true)
+				.CreateBasicMarshaller_Lambda([this]() -> TSharedPtr<ITextLayoutMarshaller>
+				{
+					CodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(FSyntaxTextStyle::GetSyntaxTextStyle(),
+						NotebookAsset ? NotebookAsset->SemanticInfoProvider : *FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider());
+					return CodeMarshaller;
+				})
+				.Text(Source.Text(NotebookAsset ? nullptr : CellData))
 				//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
-				.OnTextChanged(this, &SClingNotebookCell::OnCodeTextChanged)
+				.OnTextChanged(this, &SClingNotebookCell::OnCodeTextChanged, Source.Id)
 				.Visibility_Lambda([this]() { 
 					const bool bShowInline = NotebookAsset ? NotebookAsset->bShowCodeInline : true;
 					return (bShowInline && CellData->bIsExpanded) ? EVisibility::Visible : EVisibility::Collapsed; 
 				})
-				.IsReadOnly_Lambda([this]() {
-					return NotebookAsset ? NotebookAsset->IsCellReadOnly(CellIndex) : false;
+				.IsReadOnly_Lambda([Source, bBound = NotebookAsset != nullptr]() {
+					return bBound && (!Source.Get() || Source.Notebook->IsCellReadOnly(Source.Index));
 				})
 			]
 			
@@ -284,6 +374,14 @@ void SClingNotebookCell::UpdateCellUI()
 			]
 		]
 	];
+}
+
+void SClingNotebookCell::InvalidateHighlighting()
+{
+	if (CodeMarshaller.IsValid())
+	{
+		CodeMarshaller->MakeDirty();
+	}
 }
 
 TSharedRef<SWidget> SClingNotebookCell::GetSignaturesWidget()
@@ -354,13 +452,29 @@ FReply SClingNotebookCell::OnAddBelowButtonClicked()
 
 FReply SClingNotebookCell::OnToggleExpandClicked()
 {
-	CellData->bIsExpanded = !CellData->bIsExpanded;
+	if (OnToggleExpandDelegate.IsBound())
+	{
+		OnToggleExpandDelegate.Execute();
+	}
+	else if (CellData)
+	{
+		CellData->bIsExpanded = !CellData->bIsExpanded;
+	}
 	return FReply::Handled();
 }
 
-void SClingNotebookCell::OnCodeTextChanged(const FText& InText)
+void SClingNotebookCell::OnCodeTextChanged(const FText& InText, FGuid ExpectedId)
 {
-	CellData->Content = InText.ToString();
+	if (NotebookAsset)
+	{
+		if (!NotebookAsset->Cells.IsValidIndex(CellIndex) || NotebookAsset->Cells[CellIndex].CellId != ExpectedId ||
+			NotebookAsset->IsCellReadOnly(CellIndex)) return;
+		NotebookAsset->SetCellContent(CellIndex, InText.ToString());
+	}
+	else
+	{
+		CellData->Content = InText.ToString();
+	}
 	OnContentChangedDelegate.ExecuteIfBound(InText);
 }
 
@@ -377,6 +491,7 @@ void SClingNotebookDetailsPanel::Construct(const FArguments& InArgs)
 	if (NotebookAsset)
 	{
 		NotebookAsset->OnCellSelectionChanged.AddSP(this, &SClingNotebookDetailsPanel::OnSelectionChanged);
+		NotebookAsset->OnSemanticInfoChanged.AddSP(this, &SClingNotebookDetailsPanel::InvalidateHighlighting);
 	}
 
 	Refresh();
@@ -387,8 +502,18 @@ void SClingNotebookDetailsPanel::OnSelectionChanged(int32 NewIndex)
 	Refresh();
 }
 
+void SClingNotebookDetailsPanel::InvalidateHighlighting()
+{
+	if (DetailCodeMarshaller.IsValid())
+	{
+		DetailCodeMarshaller->MakeDirty();
+	}
+}
+
 void SClingNotebookDetailsPanel::Refresh()
 {
+	DetailCodeMarshaller.Reset();
+	DetailCodeTextBox.Reset();
 	FClingNotebookCellData* SelectedData = NotebookAsset ? NotebookAsset->GetSelectedCellData() : nullptr;
 
 	if (!SelectedData)
@@ -406,6 +531,8 @@ void SClingNotebookDetailsPanel::Refresh()
 		];
 		return;
 	}
+
+	const FCellSource Source{NotebookAsset, SelectedData->CellId, NotebookAsset->SelectedCellIndex};
 
 	ChildSlot
 	[
@@ -468,23 +595,22 @@ void SClingNotebookDetailsPanel::Refresh()
 				+SVerticalBox::Slot()
 				.FillHeight(0.7f)
 				[
-					SAssignNew(DetailCodeTextBox, SCppMultiLineEditableTextBox)
-					.Marshaller(FCppRichTextSyntaxHighlightMarshaller::Create(
-						FSyntaxTextStyle::GetSyntaxTextStyle(),
-						NotebookAsset->GetUsableSemanticInfoProvider()							
-						))
-					//.HintText(INVTEXT("// Enter your code here...\n// void Function will reflect to a button automatically\n// Run in GameThread if create UI Directly!"))
-					.Text(FText::FromString(SelectedData->Content))
-					.OnTextChanged_Lambda([this, SelectedData](const FText& InText) {
-						SelectedData->Content = InText.ToString();
-						if (NotebookAsset) NotebookAsset->MarkPackageDirty();
+					SAssignNew(DetailCodeTextBox, SClingCodeEditor)
+					.DocumentKey(Source.Key())
+					.BuildContext(Source.Context())
+					.CreateBasicMarshaller_Lambda([this]() -> TSharedPtr<ITextLayoutMarshaller>
+					{
+						DetailCodeMarshaller = FCppRichTextSyntaxHighlightMarshaller::Create(
+							FSyntaxTextStyle::GetSyntaxTextStyle(), NotebookAsset->SemanticInfoProvider);
+						return DetailCodeMarshaller;
 					})
-					.IsReadOnly_Lambda([this]() {
-						if (NotebookAsset)
-						{
-							return NotebookAsset->IsCellReadOnly(NotebookAsset->SelectedCellIndex);
-						}
-						return false;
+					.Text(Source.Text())
+					.OnTextChanged_Lambda([Source](const FText& InText) {
+						if (Source.Get() && !Source.Notebook->IsCellReadOnly(Source.Index))
+							Source.Notebook->SetCellContent(Source.Index, InText.ToString());
+					})
+					.IsReadOnly_Lambda([Source]() {
+						return !Source.Get() || Source.Notebook->IsCellReadOnly(Source.Index);
 					})
 				]
 
@@ -595,19 +721,29 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 					.Padding(15.0f, 0.0f, 5.0f, 0.0f)
 					[
 						SNew(STextBlock)
-						.Text(INVTEXT("PCH Profile:"))
+						.Text(INVTEXT("Profile"))
 					]
 					
 					+SHorizontalBox::Slot()
 					.AutoWidth()
 					[
 						SNew(SComboButton)
+						.IsEnabled_Lambda([this]() { return NotebookAsset && !NotebookAsset->bIsCompiling; })
 						.OnGetMenuContent(this, &SNumericNotebook::GeneratePCHProfileMenu)
+						.ToolTipText_Lambda([this]
+						{
+							if (NotebookAsset && NotebookAsset->GetInterpreter().IsValid())
+								return FText::FromString(NotebookAsset->GetInterpreter().GetCompilerDetail());
+							return INVTEXT("Default uses compatible file script PCMs when available. Other profiles use their own settings.");
+						})
 						.ButtonContent()
 						[
 							SNew(STextBlock)
 							.Text_Lambda([this]()
 							{
+								if (NotebookAsset && NotebookAsset->GetInterpreter().IsValid() &&
+									NotebookAsset->GetInterpreterBackend() == EClingInterpreterBackend::ExternalWorker)
+									return FText::FromString(NotebookAsset->GetInterpreter().GetCompilerLabel());
 								if (NotebookAsset && !NotebookAsset->PCHProfile.IsNone())
 								{
 									return FText::FromName(NotebookAsset->PCHProfile);
@@ -617,6 +753,30 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 						]
 					]
 										
+#if PLATFORM_WINDOWS
+					+SHorizontalBox::Slot()
+					.AutoWidth()
+					.Padding(15.0f, 0.0f, 0.0f, 0.0f)
+					[
+						SNew(SComboButton)
+						.ToolTipText(INVTEXT("Choose where regular Notebook cells execute"))
+						.IsEnabled_Lambda([this]()
+						{
+							return NotebookAsset && !NotebookAsset->bIsCompiling && !NotebookAsset->bIsProcessingQueue &&
+								!NotebookAsset->bIsInitializingInterpreter;
+						})
+						.OnGetMenuContent(this, &SNumericNotebook::GenerateInterpreterBackendMenu)
+						.ButtonContent()
+						[
+							SNew(STextBlock)
+							.Text_Lambda([this]()
+							{
+								return NotebookAsset && NotebookAsset->GetInterpreterBackend() == EClingInterpreterBackend::ExternalWorker
+									? INVTEXT("External Worker") : INVTEXT("Embedded Interpreter");
+							})
+						]
+					]
+#endif
 					// Interpreter Initialization Status
 					+SHorizontalBox::Slot()
 					.AutoWidth()
@@ -655,13 +815,41 @@ void SNumericNotebook::Construct(const FArguments& InArgs)
 			+SVerticalBox::Slot()
 			.FillHeight(1.0f)
 			[
-				SAssignNew(ScrollBox, SScrollBox)
-				.Orientation(Orient_Vertical)
+				SNew(SOverlay)
+				.Clipping(EWidgetClipping::ClipToBounds)
+				+SOverlay::Slot()
+				[
+					SAssignNew(ScrollBox, SScrollBox)
+					.Orientation(Orient_Vertical)
+					.OnUserScrolled(this, &SNumericNotebook::OnNotebookScrolled)
+				]
+				+SOverlay::Slot()
+				.HAlign(HAlign_Fill)
+				.VAlign(VAlign_Top)
+				[
+					SAssignNew(StickyHeaderContainer, SBorder)
+					.BorderImage(FStyleDefaults::GetNoBrush())
+					.Padding(ClingNotebookLayout::StickyContainerInnerPadding)
+					.Visibility(EVisibility::Collapsed)
+				]
 			]
 		]
 	];
+
+	// Initialize the sticky header manager
+	StickyManager.Initialize(ScrollBox, NotebookAsset, StickyHeaderContainer);
+	StickyManager.OnGenerateStickyHeader.BindRaw(this, &SNumericNotebook::GenerateStickyHeader);
 	
 	UpdateDocumentUI();
+}
+
+SNumericNotebook::~SNumericNotebook()
+{
+	if (PendingStickyUpdateHandle.IsValid() && FSlateApplication::IsInitialized())
+	{
+		FSlateApplication::Get().OnPostTick().Remove(PendingStickyUpdateHandle);
+		PendingStickyUpdateHandle = FDelegateHandle();
+	}
 }
 
 void SNumericNotebook::SetSelectedCell(int32 Index)
@@ -678,55 +866,151 @@ void SNumericNotebook::UpdateDocumentUI()
 
 	ScrollBox->ClearChildren();
 
+	TArray<TWeakPtr<SWidget>> CellWidgets;
+
 	for (int32 i = 0; i < NotebookAsset->Cells.Num(); i++)
 	{
 		int32 CurrentIndex = i;
-		
+		TSharedPtr<SClingNotebookCell> NewCell;
+
 		ScrollBox->AddSlot()
-		.Padding(5.0f)
+		.Padding(ClingNotebookLayout::CellSlotPadding)
 		[
-			SNew(SClingNotebookCell)
+			SAssignNew(NewCell, SClingNotebookCell)
 			.CellData(&NotebookAsset->Cells[i])
 			.NotebookAsset(NotebookAsset)
 			.CellIndex(CurrentIndex)
-			.OnRunToHere_Lambda([this, CurrentIndex]() { 
-				if (NotebookAsset) 
+			.OnRunToHere_Lambda([this, CurrentIndex]() {
+				if (NotebookAsset)
 				{
 					NotebookAsset->RunToHere(CurrentIndex);
 					UpdateDocumentUI();
 				}
 			})
-			.OnUndoToHere_Lambda([this, CurrentIndex]() { 
+			.OnUndoToHere_Lambda([this, CurrentIndex]() {
 				if (NotebookAsset)
 				{
 					NotebookAsset->UndoToHere(CurrentIndex);
 					UpdateDocumentUI();
 				}
 			})
-			.OnDeleteCell_Lambda([this, CurrentIndex]() { 
+			.OnDeleteCell_Lambda([this, CurrentIndex]() {
 				if (NotebookAsset)
 				{
 					NotebookAsset->DeleteCell(CurrentIndex);
 					UpdateDocumentUI();
 				}
 			})
-			.OnAddCellBelow_Lambda([this, CurrentIndex]() { 
+			.OnAddCellBelow_Lambda([this, CurrentIndex]() {
 				if (NotebookAsset)
 				{
 					NotebookAsset->AddNewCell(CurrentIndex + 1);
 					UpdateDocumentUI();
 				}
 			})
-			.OnContentChanged_Lambda([this](const FText&) { if (NotebookAsset) NotebookAsset->MarkPackageDirty(); })
-			.IsEnabled_Lambda([this, CurrentIndex]() { 
-				return NotebookAsset ? !NotebookAsset->CompilingCells.Contains(CurrentIndex) : true; 
+			.OnToggleExpand_Lambda([this, CurrentIndex]() { ToggleCellExpanded(CurrentIndex); })
+			.OnContentChanged_Lambda([this](const FText&) { ScheduleStickyHeaderUpdate(); })
+			.IsEnabled_Lambda([this, CurrentIndex]() {
+				return NotebookAsset ? !NotebookAsset->CompilingCells.Contains(CurrentIndex) : true;
 			})
 			.OnSelected_Lambda([this, CurrentIndex]() { SetSelectedCell(CurrentIndex); })
-			.IsSelected_Lambda([this, CurrentIndex]() { 
-				return NotebookAsset ? NotebookAsset->SelectedCellIndex == CurrentIndex : false; 
+			.IsSelected_Lambda([this, CurrentIndex]() {
+				return NotebookAsset ? NotebookAsset->SelectedCellIndex == CurrentIndex : false;
 			})
 		];
+
+		if (NewCell.IsValid())
+		{
+			CellWidgets.Add(NewCell);
+		}
 	}
+
+	// Set cell widgets for sticky header tracking
+	StickyManager.SetCellWidgets(CellWidgets);
+
+	// Clear sticky header when UI is updated (cells may have changed)
+	StickyManager.ClearStickyHeader();
+
+	// Trigger initial sticky header update (will run on next tick when geometry is available)
+	ScheduleStickyHeaderUpdate();
+}
+
+TSharedRef<SWidget> SNumericNotebook::GenerateStickyHeader(int32 CellIndex)
+{
+	if (!NotebookAsset || !NotebookAsset->Cells.IsValidIndex(CellIndex))
+	{
+		return SNullWidget::NullWidget;
+	}
+
+	FClingNotebookCellData* CellData = &NotebookAsset->Cells[CellIndex];
+
+	return SNew(SClingNotebookStickyHeader)
+		.CellData(CellData)
+		.NotebookAsset(NotebookAsset)
+		.CellIndex(CellIndex)
+		.OnRunToHere_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->RunToHere(CellIndex);
+				UpdateDocumentUI();
+			}
+		})
+		.OnUndoToHere_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->UndoToHere(CellIndex);
+				UpdateDocumentUI();
+			}
+		})
+		.OnDeleteCell_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->DeleteCell(CellIndex);
+				UpdateDocumentUI();
+			}
+		})
+		.OnAddCellBelow_Lambda([this, CellIndex]() {
+			if (NotebookAsset)
+			{
+				NotebookAsset->AddNewCell(CellIndex + 1);
+				UpdateDocumentUI();
+			}
+		})
+		.OnToggleExpand_Lambda([this, CellIndex]() { ToggleCellExpanded(CellIndex); });
+}
+
+void SNumericNotebook::ToggleCellExpanded(int32 CellIndex)
+{
+	if (NotebookAsset && NotebookAsset->Cells.IsValidIndex(CellIndex))
+	{
+		FClingNotebookCellData& Cell = NotebookAsset->Cells[CellIndex];
+		Cell.bIsExpanded = !Cell.bIsExpanded;
+		NotebookAsset->MarkPackageDirty();
+		ScheduleStickyHeaderUpdate();
+	}
+}
+
+void SNumericNotebook::OnNotebookScrolled(float)
+{
+	ScheduleStickyHeaderUpdate();
+}
+
+void SNumericNotebook::ScheduleStickyHeaderUpdate()
+{
+	if (PendingStickyUpdateHandle.IsValid() || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	PendingStickyUpdateHandle = FSlateApplication::Get().OnPostTick().AddLambda([this](float) {
+		if (PendingStickyUpdateHandle.IsValid() && FSlateApplication::IsInitialized())
+		{
+			FSlateApplication::Get().OnPostTick().Remove(PendingStickyUpdateHandle);
+			PendingStickyUpdateHandle = FDelegateHandle();
+		}
+
+		StickyManager.UpdateStickyHeader();
+	});
 }
 
 FReply SNumericNotebook::OnAddNewCellButtonClicked()
@@ -751,10 +1035,9 @@ FReply SNumericNotebook::OnRestartInterpButtonClicked()
 
 FReply SNumericNotebook::OnRefreshHighlightingButtonClicked()
 {
-	if (NotebookAsset)
+	if (NotebookAsset && !NotebookAsset->bIsCompiling)
 	{
-		NotebookAsset->SemanticInfoProvider.Refresh(NotebookAsset->GetInterpreter());
-		UpdateDocumentUI();
+		NotebookAsset->RefreshSemanticInfo();
 	}
 	return FReply::Handled();
 }
@@ -767,7 +1050,8 @@ FReply SNumericNotebook::OnFoldAllButtonClicked()
 		{
 			Cell.bIsExpanded = false;
 		}
-		UpdateDocumentUI();
+		NotebookAsset->MarkPackageDirty();
+		ScheduleStickyHeaderUpdate();
 	}
 	return FReply::Handled();
 }
@@ -780,7 +1064,8 @@ FReply SNumericNotebook::OnUnfoldAllButtonClicked()
 		{
 			Cell.bIsExpanded = true;
 		}
-		UpdateDocumentUI();
+		NotebookAsset->MarkPackageDirty();
+		ScheduleStickyHeaderUpdate();
 	}
 	return FReply::Handled();
 }
@@ -830,12 +1115,34 @@ TSharedRef<SWidget> SNumericNotebook::GeneratePCHProfileMenu()
 
 void SNumericNotebook::OnPCHProfileSelected(FName ProfileName)
 {
-	if (NotebookAsset)
+	if (NotebookAsset && !NotebookAsset->bIsCompiling)
 	{
 		NotebookAsset->PCHProfile = ProfileName;
 		NotebookAsset->MarkPackageDirty();
 	}
 }
+
+#if PLATFORM_WINDOWS
+TSharedRef<SWidget> SNumericNotebook::GenerateInterpreterBackendMenu()
+{
+	FMenuBuilder MenuBuilder(true, nullptr);
+	MenuBuilder.AddMenuEntry(INVTEXT("Embedded Interpreter"), INVTEXT("Run regular cells inside Unreal Editor"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SNumericNotebook::OnInterpreterBackendSelected,
+			EClingInterpreterBackend::Embedded)));
+	MenuBuilder.AddMenuEntry(INVTEXT("External Worker"), INVTEXT("Run regular cells in a persistent Worker process"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SNumericNotebook::OnInterpreterBackendSelected,
+			EClingInterpreterBackend::ExternalWorker)));
+	return MenuBuilder.MakeWidget();
+}
+
+void SNumericNotebook::OnInterpreterBackendSelected(EClingInterpreterBackend Backend)
+{
+	if (NotebookAsset)
+	{
+		NotebookAsset->SetInterpreterBackend(Backend);
+	}
+}
+#endif
 
 void SClingNotebookDetailsPanel::OnDetailSearchTextChanged(const FText& InText)
 {
@@ -857,5 +1164,5 @@ void SClingNotebookDetailsPanel::PerformSearch(bool bReverse)
 	}
 
 	ESearchCase::Type SearchCase = bSearchCaseSensitive ? ESearchCase::CaseSensitive : ESearchCase::IgnoreCase;
-	DetailCodeTextBox->BeginSearch(FText::FromString(SearchFilterText), SearchCase, bReverse);
+	DetailCodeTextBox->GetTextWidget()->BeginSearch(FText::FromString(SearchFilterText), SearchCase, bReverse);
 }

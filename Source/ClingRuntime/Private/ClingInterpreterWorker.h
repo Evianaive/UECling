@@ -1,0 +1,41 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+FString FindClingCompilerWorker();
+
+#if WITH_EDITOR && PLATFORM_WINDOWS
+class FJsonObject;
+
+struct FClingWorkerReply
+{
+	TSharedPtr<FJsonObject> Fields;
+	FString Error;
+	bool bSuccess = false;
+	TArray<uint8> Object;
+};
+
+class FClingInterpreterWorker
+{
+public:
+	FClingInterpreterWorker();
+	~FClingInterpreterWorker();
+
+	bool Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments, const FString& OutputDirectory,
+		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink, const TCHAR* Consumer);
+	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
+	FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request, FJsonObject& Timing);
+	const FString& GetAllocationLibrary() const { return AllocationLibrary; }
+	static void InvalidateTemplates(FName Profile = NAME_None);
+	static const TCHAR* MissingEditorModule(const TArray<FString>& Arguments, FString* OutDetail = nullptr);
+	static TConstArrayView<const TCHAR*> GetEditorImports();
+	// Use the same imports for validating adopted PCMs and attaching code.
+	static TArray<FString> ResolveLinkLibraries(TArray<FString> Libraries);
+
+private:
+	FString AllocationLibrary;
+	struct FProcess;
+	TUniquePtr<FProcess> Process;
+	FCriticalSection Mutex;
+};
+#endif

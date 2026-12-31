@@ -24,6 +24,14 @@ struct FClingPCHProfile
 	UPROPERTY(EditAnywhere, Config, Category = "PCH")
 	TArray<FString> AdditionalIncludeFiles;
 
+	/** Precompile common Slate headers for notebook DLL compilation when Slate is available. */
+	UPROPERTY(EditAnywhere, Config, Category = "PCH")
+	bool bPrecompileSlateHeaders = false;
+
+	/** Perform pending template instantiations while building this profile's PCH. */
+	UPROPERTY(EditAnywhere, Config, Category = "PCH")
+	bool bInstantiateTemplates = false;
+
 	/** Custom runtime arguments for interpreters using this PCH */
 	UPROPERTY(EditAnywhere, Config, Category = "PCH")
 	TArray<FString> RuntimeArgs;
@@ -39,14 +47,17 @@ struct FClingPCHProfile
 	UPROPERTY(EditAnywhere, Config, Category = "PCH", meta = (ClampMin = "0", ClampMax = "10"))
 	int32 PoolSize = 1;
 
+	/** Append the profile's headers without requiring a compiled PCH. */
+	CLINGRUNTIME_API void AppendIncludeDirectives(TArray<FString>& Lines, bool bIncludeSlate) const;
+
 	/** Get the PCH header file path for this profile */
-	FString GetPCHHeaderPath() const;
+	FString GetPCHHeaderPath(bool bForNativeArtifact = false) const;
 
 	/** Get the PCH binary file path for this profile */
-	FString GetPCHBinaryPath() const;
+	FString GetPCHBinaryPath(bool bForNativeArtifact = false) const;
 
 	/** Get the RSP file path for this profile */
-	FString GetRspFilePath() const;
+	FString GetRspFilePath(bool bForNativeArtifact = false) const;
 };
 
 /**
@@ -138,6 +149,44 @@ public:
 
 	UPROPERTY(EditAnywhere,Config,DisplayName="Verbose (Enable verbose output)")
 	bool bVerbose{false};
+	/** Project-relative folder for file scripts, new C++ drafts and Script Struct mirrors. Move existing sources separately with the Editor closed. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Script Source Directory"))
+	FString ScriptSourceDirectory = TEXT("Scripts");
+	/** Use module debug information for automatic Win64 script profiles. Turn off to emit more standalone type information in the PDB. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Fast Script Debug Info"))
+	bool bFastScriptDebugInfo = true;
+	/** Let Clang defer file queries by storing header sizes in generated module maps. Changing this rebuilds the affected cached inputs. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (DisplayName = "Lazy Module Header Lookup"))
+	bool bLazyModuleHeaderLookup = true;
+
+	/** Reuse native reflection types only on a matching engine after comparing the generated files with stock UHT. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reuse Verified UHT Session"))
+	bool bReuseScriptUhtSession = true;
+
+	/** Reuse the last module scan for eligible property edits after the current compile confirms the dependencies. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reuse Verified Script Dependencies"))
+	bool bReuseScriptDependencies = true;
+
+	/** Share verified CodeView type records between file builds with Fast Script Debug Info. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "bFastScriptDebugInfo", DisplayName = "Reuse PCM Debug Types"))
+	bool bReuseScriptPcmTypes = true;
+
+	/** Experimental. Reuse verified code for three unoptimized UE math methods on the fast debug path. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "bFastScriptDebugInfo", DisplayName = "Reuse PCM Math Methods (Experimental)"))
+	bool bReuseScriptPcmMethods = false;
+
+	/** Emit stable entries for eligible Win64 script methods. Uses no-exception C++ and an additional call boundary. Requires the matching file Worker. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Reload Script Functions (Experimental)"))
+	bool bReloadScriptFunctions = false;
+
+	/** Use stable entries only for verified out-of-line Script Struct methods. Requires the matching Win64 file Worker. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, EditCondition = "!bReloadScriptFunctions", DisplayName = "Reload Script Struct Methods Only (Experimental)"))
+	bool bReloadScriptStructMethods = false;
+
+	/** Prepare at most one file parent in the background. Reuse declarations and earlier function bodies only when the source prefix and dependencies match. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Prewarm Script Definitions (Experimental)"))
+	bool bPrewarmScriptDefinitions = false;
+
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winvalid-offsetof (Enable warning when using offsetof macro on non-standard-layout (non-POD) types, which is undefined behavior per C++ standard)")
 	bool bEnableInvalidOffsetOf{false};
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winconsistent-missing-override (Enable warning when some overrides of a virtual function use override keyword while others omit it in the same inheritance hierarchy)")
@@ -174,6 +223,8 @@ public:
 	const FClingPCHProfile& GetProfile(FName ProfileName) const;
 
 	static FString GetGlobalBuildDefinsPath();
+	/** Native module definitions and common includes for source analysis only. */
+	FString GetEditorCommonHeader() const;
 	void RefreshIncludePaths();
 	
 	void AppendCompileArgs(TArray<FString>& InOutCompileArgs);
@@ -209,6 +260,8 @@ public:
 	void GeneratePCH(bool bForce = false);
 	UFUNCTION(BlueprintCallable, CallInEditor, meta=(DisplayName="Generate PCH (Profile)"))
 	void GeneratePCHForProfile(FName ProfileName, bool bForce = false);
+	bool TryGeneratePCHForProfile(FName ProfileName, bool bForce = false, bool bForNativeArtifact = false,
+		FString* OutAction = nullptr, class FClingCompileTrace* Trace = nullptr);
 
 	/** Generate all enabled PCH profiles */
 	UFUNCTION(BlueprintCallable)
@@ -217,4 +270,10 @@ public:
 	void ReGenerateAllPCHs(){GenerateAllPCHProfiles(true);}
 	
 	void IterThroughIncludePaths(TFunction<void(const FString&)> InFunc);
+private:
+	// Share the checked mapping between the PCH, its consumers and the editor
+	// for this exact pair of exports. An empty string means no remap.
+	TOptional<FString> CachedMovedRoot;
+	bool WritePCHHeader(FName ProfileName, bool bForce, bool bForNativeArtifact);
+
 };

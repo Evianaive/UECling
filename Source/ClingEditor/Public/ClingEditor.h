@@ -21,5 +21,6 @@ private:
     void UnregisterAssetActions();
     
     FClingCommandExecutor* Executor{nullptr};
+    FDelegateHandle ConsoleCompletionHandle;
     TArray<TSharedPtr<IAssetTypeActions>> RegisteredAssetActions;
 };

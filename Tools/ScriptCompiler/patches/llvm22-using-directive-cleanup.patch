@@ -1,0 +1,31 @@
+diff --git a/clang/lib/Interpreter/IncrementalParser.cpp b/clang/lib/Interpreter/IncrementalParser.cpp
+index e08c82095..667e9416c 100644
+--- a/clang/lib/Interpreter/IncrementalParser.cpp
++++ b/clang/lib/Interpreter/IncrementalParser.cpp
+@@ -252,8 +252,10 @@ void IncrementalParser::CleanUpTU(TranslationUnitDecl *MostRecentTU) {
+     if (!ND || ND->getDeclName().isEmpty())
+       continue;
+     // Check if we need to clean up the IdResolver chain.
+-    if (ND->getDeclName().getFETokenInfo() && !D->getLangOpts().ObjC &&
+-        !D->getLangOpts().CPlusPlus)
++    // A using directive has a special declaration name with no FETokenInfo.
++    // Only ordinary identifiers in C can need removal from this chain.
++    if (!D->getLangOpts().ObjC && !D->getLangOpts().CPlusPlus &&
++        ND->getDeclName().isIdentifier() && ND->getDeclName().getFETokenInfo())
+       S.IdResolver.RemoveDecl(ND);
+   }
+ }
+diff --git a/clang/test/Interpreter/cleanup-using-directive.cpp b/clang/test/Interpreter/cleanup-using-directive.cpp
+new file mode 100644
+--- /dev/null
++++ b/clang/test/Interpreter/cleanup-using-directive.cpp
+@@ -0,0 +1,9 @@
++// REQUIRES: host-supports-jit
++// RUN: cat %s | clang-repl 2>&1 | FileCheck %s
++
++namespace N {} using namespace N; int broken() { return Missing; }
++// CHECK: error: use of undeclared identifier 'Missing'
++int good() { return 42; }
++#error later_reached
++// CHECK: error: later_reached
++%quit

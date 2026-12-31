@@ -24,12 +24,21 @@ static FClingScriptBlueprintCompilerFactory ClingScriptBlueprintCompilerFactory;
 
 void FClingKismetModule::StartupModule()
 {
+	// The compilation manager (including the skeleton pass) looks up the
+	// exact Blueprint type here. GetCompilers alone serves the legacy path.
+	FKismetCompilerContext::RegisterCompilerForBP(UClingScriptBlueprint::StaticClass(),
+		[](UBlueprint* BP, FCompilerResultsLog& Log, const FKismetCompilerOptions& Options)
+		{
+			return MakeShared<FClingScriptBlueprintCompiler>(CastChecked<UClingScriptBlueprint>(BP), Log, Options);
+		});
 	IKismetCompilerInterface& KismetCompilerModule = FModuleManager::LoadModuleChecked<IKismetCompilerInterface>(TEXT("KismetCompiler"));
 	KismetCompilerModule.GetCompilers().Add(&ClingScriptBlueprintCompilerFactory);
 }
 
 void FClingKismetModule::ShutdownModule()
 {
+	if (auto* Module = FModuleManager::GetModulePtr<IKismetCompilerInterface>(TEXT("KismetCompiler")))
+		Module->GetCompilers().Remove(&ClingScriptBlueprintCompilerFactory);
 }
 
 #undef LOCTEXT_NAMESPACE

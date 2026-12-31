@@ -1,13 +1,16 @@
 #include "CppHighLight/CppRichTextSyntaxHighlightMarshaller.h"
+#include "CppHighLight/ClingScriptKeywords.h"
+#include "CppHighLight/CppIndentRun.h"
+#include "Styling/CoreStyle.h"
 #include "ClingIncludeUtils.h"
-// #include "WhiteSpaceTextRun.h"
+#include "Framework/Application/SlateApplication.h"
 
 #include "Framework/Text/SlateTextRun.h"
 #include "Framework/Text/SlateHyperlinkRun.h"
 #include "Fonts/FontMeasure.h"
+#include "Rendering/SlateRenderer.h"
 #include "ClingRuntime.h"
 #include "ClingSemanticInfoProvider.h"
-#include "CppInterOp/CppInterOp.h"
 #include "UObject/UObjectIterator.h"
 #include "Internationalization/Regex.h"
 #include "Misc/Paths.h"
@@ -47,261 +50,56 @@ struct FIncludeAnalysisResult
 	bool bIsSystemInclude = false;  // true for <>, false for ""
 };
 
-struct FRunInfo;
-
-class FWhiteSpaceTextRun : public FSlateTextRun
+namespace
 {
-public:
-	static TSharedRef< FWhiteSpaceTextRun > Create( const FRunInfo& InRunInfo, const TSharedRef< const FString >& InText, const FTextBlockStyle& Style, const FTextRange& InRange, int32 NumSpacesPerTab );
-
-public:
-	virtual FVector2D Measure( int32 StartIndex, int32 EndIndex, float Scale, const FRunTextContext& TextContext) const override;
-
-protected:
-	FWhiteSpaceTextRun( const FRunInfo& InRunInfo, const TSharedRef< const FString >& InText, const FTextBlockStyle& InStyle, const FTextRange& InRange, int32 InNumSpacesPerTab );
-
-private:
-	int32 NumSpacesPerTab;
-
-	float TabWidth;
-
-	float SpaceWidth;
-};
-
-
-TSharedRef< FWhiteSpaceTextRun > FWhiteSpaceTextRun::Create( const FRunInfo& InRunInfo, const TSharedRef< const FString >& InText, const FTextBlockStyle& Style, const FTextRange& InRange, int32 NumSpacesPerTab )
+TSharedRef<IRun> ClingWhitespace(const TSharedRef<const FString>& Line, const FTokenRunInfo& Token)
 {
-	return MakeShareable( new FWhiteSpaceTextRun( InRunInfo, InText, Style, InRange, NumSpacesPerTab ) );
+	if (Token.TokenText.Contains(TEXT("\t")))
+		return MakeShared<CppSourceText::FIndentRun>(FRunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace")),
+			Line, Token.Style, Token.ModelRange);
+	return FSlateTextRun::Create(FRunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace")), Line, Token.Style, Token.ModelRange);
 }
 
-FVector2D FWhiteSpaceTextRun::Measure( int32 StartIndex, int32 EndIndex, float Scale, const FRunTextContext& TextContext) const
+TSharedRef<ISyntaxTokenizer> ClingTokenizer()
 {
-	const FVector2D ShadowOffsetToApply((EndIndex == Range.EndIndex) ? FMath::Abs(Style.ShadowOffset.X * Scale) : 0.0f, FMath::Abs(Style.ShadowOffset.Y * Scale));
-
-	if ( EndIndex - StartIndex == 0 )
-	{
-		return FVector2D( ShadowOffsetToApply.X * Scale, GetMaxHeight( Scale ) );
-	}
-
-	// count tabs
-	int32 TabCount = 0;
-	for(int32 Index = StartIndex; Index < EndIndex; Index++)
-	{
-		if((*Text)[Index] == TEXT('\t'))
-		{
-			TabCount++;
-		}
-	}
-
-	const TSharedRef< FSlateFontMeasure > FontMeasure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
-	FVector2D Size = FontMeasure->Measure( **Text, StartIndex, EndIndex, Style.Font, true, Scale ) + ShadowOffsetToApply;
-
-	Size.X -= TabWidth * (float)TabCount * Scale;
-	Size.X += SpaceWidth * (float)(TabCount * NumSpacesPerTab) * Scale;
-
-	return Size;
+	// Match multi-character punctuation before its prefixes. Classify complete words
+	// after tokenization so names like "integer" and "interface" stay intact.
+	TArray<FString> Tokens;
+	const FString Separators = TEXT(
+		"#include #define #ifndef #ifdef #if #elif #else #endif #pragma #undef "
+		"// /* */ \" ' :: ->* -> .* ... <<= >>= <=> ++ -- && || << >> <= >= == != "
+		"+= -= *= /= &= |= ^= %= { } ( ) [ ] + - * / % & | ^ ~ ! = < > , ; . : ?");
+	Separators.ParseIntoArrayWS(Tokens);
+	TArray<FSyntaxTokenizer::FRule> Rules;
+	Rules.Reserve(Tokens.Num());
+	for (FString& Token : Tokens) Rules.Emplace(MoveTemp(Token));
+	return FSyntaxTokenizer::Create(MoveTemp(Rules));
+}
 }
 
-FWhiteSpaceTextRun::FWhiteSpaceTextRun( const FRunInfo& InRunInfo, const TSharedRef< const FString >& InText, const FTextBlockStyle& InStyle, const FTextRange& InRange, int32 InNumSpacesPerTab ) 
-	: FSlateTextRun(InRunInfo, InText, InStyle, InRange)
-	, NumSpacesPerTab(InNumSpacesPerTab)
+TSharedRef<FCppRichTextSyntaxHighlightMarshaller> FCppRichTextSyntaxHighlightMarshaller::Create(
+	const FSyntaxTextStyle& Theme, const FClingSemanticInfoProvider& Provider)
 {
-	// measure tab width
-	const TSharedRef< FSlateFontMeasure > FontMeasure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
-	TabWidth = FontMeasure->Measure( TEXT("\t"), 0, 1, Style.Font, true, 1.0f ).X;
-	SpaceWidth = FontMeasure->Measure( TEXT(" "), 0, 1, Style.Font, true, 1.0f ).X;
+	return MakeShareable(new FCppRichTextSyntaxHighlightMarshaller(ClingTokenizer(), Theme, Provider));
 }
 
-
-
-
-
-
-
-const TCHAR* Keywords[] =
+TSharedRef<FCppRichTextSyntaxHighlightMarshaller> FCppRichTextSyntaxHighlightMarshaller::CreateForSource()
 {
-	TEXT("alignas"),
-	TEXT("alignof"),
-	TEXT("and"),
-	TEXT("and_eq"),
-	TEXT("asm"),
-	TEXT("auto"),
-	TEXT("bitand"),
-	TEXT("bitor"),
-	TEXT("bool"),
-	TEXT("break"),
-	TEXT("case"),
-	TEXT("catch"),
-	TEXT("char"),
-	TEXT("char16_t"),
-	TEXT("char32_t"),
-	TEXT("class"),
-	TEXT("compl"),
-	TEXT("concept"),
-	TEXT("const"),
-	TEXT("constexpr"),
-	TEXT("const_cast"),
-	TEXT("continue"),
-	TEXT("decltype"),
-	TEXT("default"),
-	TEXT("delete"),
-	TEXT("do"),
-	TEXT("double"),
-	TEXT("dynamic_cast"),
-	TEXT("else"),
-	TEXT("enum"),
-	TEXT("explicit"),
-	TEXT("export"),
-	TEXT("extern"),
-	TEXT("false"),
-	TEXT("float"),
-	TEXT("for"),
-	TEXT("friend"),
-	TEXT("goto"),
-	TEXT("if"),
-	TEXT("inline"),
-	TEXT("int"),
-	TEXT("long"),
-	TEXT("mutable"),
-	TEXT("namespace"),
-	TEXT("new"),
-	TEXT("noexcept"),
-	TEXT("not"),
-	TEXT("not_eq"),
-	TEXT("nullptr"),
-	TEXT("operator"),
-	TEXT("or"),
-	TEXT("or_eq"),
-	TEXT("private"),
-	TEXT("protected"),
-	TEXT("public"),
-	TEXT("register"),
-	TEXT("reinterpret_cast"),
-	TEXT("requires"),
-	TEXT("return"),
-	TEXT("short"),
-	TEXT("signed"),
-	TEXT("sizeof"),
-	TEXT("static"),
-	TEXT("static_assert"),
-	TEXT("static_cast"),
-	TEXT("struct"),
-	TEXT("switch"),
-	TEXT("template"),
-	TEXT("this"),
-	TEXT("thread_local"),
-	TEXT("throw"),
-	TEXT("true"),
-	TEXT("try"),
-	TEXT("typedef"),
-	TEXT("typeid"),
-	TEXT("typename"),
-	TEXT("union"),
-	TEXT("unsigned"),
-	TEXT("using"),
-	TEXT("virtual"),
-	TEXT("void"),
-	TEXT("volatile"),
-	TEXT("wchar_t"),
-	TEXT("while"),
-	TEXT("xor"),
-	TEXT("xor_eq"),
-};
+	// Typed assets need lexical highlighting before a Worker is ready. The
+	// marshaller holds a reference, so the empty provider outlives all tabs.
+	static const FClingSemanticInfoProvider Empty;
+	auto Result = Create(FSyntaxTextStyle::GetSyntaxTextStyle(), Empty);
+	Result->bUseDefaultProvider = false;
+	return Result;
+}
 
-const TCHAR* Operators[] =
+TSharedRef<FCppRichTextSyntaxHighlightMarshaller> FCppRichTextSyntaxHighlightMarshaller::CreateForScriptDocument()
 {
-	TEXT("/*"),
-	TEXT("*/"),
-	TEXT("//"),
-	TEXT("\""),
-	TEXT("\'"),
-	TEXT("::"),
-	TEXT(":"),
-	TEXT("+="),
-	TEXT("++"),
-	TEXT("+"),
-	TEXT("--"),
-	TEXT("-="),
-	TEXT("-"),
-	TEXT("("),
-	TEXT(")"),
-	TEXT("["),
-	TEXT("]"),
-	TEXT("."),
-	TEXT("->"),
-	TEXT("!="),
-	TEXT("!"),
-	TEXT("&="),
-	TEXT("~"),
-	TEXT("&"),
-	TEXT("*="),
-	TEXT("*"),
-	TEXT("->"),
-	TEXT("/="),
-	TEXT("/"),
-	TEXT("%="),
-	TEXT("%"),
-	TEXT("<<="),
-	TEXT("<<"),
-	TEXT("<="),
-	TEXT("<"),
-	TEXT(">>="),
-	TEXT(">>"),
-	TEXT(">="),
-	TEXT(">"),
-	TEXT("=="),
-	TEXT("&&"),
-	TEXT("&"),
-	TEXT("^="),
-	TEXT("^"),
-	TEXT("|="),
-	TEXT("||"),
-	TEXT("|"),
-	TEXT("?"),
-	TEXT("="),
-	TEXT(","),
-	TEXT("{"),
-	TEXT("}"),
-	TEXT(";"),
-};
-
-const TCHAR* PreProcessorKeywords[] =
-{
-	TEXT("#include"),
-	TEXT("#define"),
-	TEXT("#ifndef"),
-	TEXT("#ifdef"),
-	TEXT("#if"),
-	TEXT("#else"),
-	TEXT("#endif"),
-	TEXT("#pragma"),
-	TEXT("#undef"),
-};
-
-TSharedRef< FCppRichTextSyntaxHighlightMarshaller > FCppRichTextSyntaxHighlightMarshaller::Create(
-	const FSyntaxTextStyle& InSyntaxTextStyle, const FClingSemanticInfoProvider& InProvider)
-{
-	TArray<FSyntaxTokenizer::FRule> TokenizerRules;
-
-	// operators
-	for(const auto& Operator : Operators)
-	{
-		TokenizerRules.Emplace(FSyntaxTokenizer::FRule(Operator));
-	}	
-
-	// keywords
-	for(const auto& Keyword : Keywords)
-	{
-		TokenizerRules.Emplace(FSyntaxTokenizer::FRule(Keyword));
-	}
-
-	// Pre-processor Keywords
-	for(const auto& PreProcessorKeyword : PreProcessorKeywords)
-	{
-		TokenizerRules.Emplace(FSyntaxTokenizer::FRule(PreProcessorKeyword));
-	}
-
-	return MakeShareable(new FCppRichTextSyntaxHighlightMarshaller(FSyntaxTokenizer::Create(TokenizerRules), InSyntaxTextStyle, InProvider));
+	// Let the word iterator finish identifiers before testing for keywords.
+	// A prefix rule for "int" would split "int32" or "internal" in two.
+	auto Result = CreateForSource();
+	Result->bScriptDocument = true;
+	return Result;
 }
 
 FCppRichTextSyntaxHighlightMarshaller::~FCppRichTextSyntaxHighlightMarshaller()
@@ -319,7 +117,7 @@ FIncludeAnalysisResult AnalyzeIncludeStatement(const TArray<FTokenRunInfo>& Toke
 		const FTokenRunInfo& TokenInfo = TokenRunInfos[i];
 		
 		// Find #include keyword
-		if (TokenInfo.TokenText == TEXT("#include"))
+		if (TokenInfo.TokenText == TEXT("#include") && TokenInfo.RunTypeName == TEXT("SyntaxHighlight.CPP.PreProcessorKeyword"))
 		{
 			Result.IncludeKeywordIndex = i;
 			
@@ -415,9 +213,7 @@ void CreateNormalRuns(const TArray<FTokenRunInfo>& TokenRunInfos, const TSharedR
 	{
 		if (TokenInfo.bIsWhitespace)
 		{
-			FRunInfo RunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace"));
-			TSharedRef<IRun> Run = FWhiteSpaceTextRun::Create(RunInfo, ModelString, TokenInfo.Style, TokenInfo.ModelRange, 4);
-			OutRuns.Add(Run);
+			OutRuns.Add(ClingWhitespace(ModelString, TokenInfo));
 		}
 		else
 		{
@@ -428,12 +224,94 @@ void CreateNormalRuns(const TArray<FTokenRunInfo>& TokenRunInfos, const TSharedR
 	}
 }
 
+namespace ClingScriptSyntax
+{
+// Track ranges in the original buffer so comment delimiters inside a string
+// are harmless, including on the following lines of a raw string.
+struct FHighlight
+{
+	const FSlateFontInfo Font = FCoreStyle::GetDefaultFontStyle("Mono", 10);
+	int32 End = 0;
+	bool bComment = false;
+
+	void Style(const FString& Source, const FTextRange& Range, int32 LineEnd, const FSyntaxTextStyle& Theme, FTokenRunInfo& Run)
+	{
+		const FString& Text = Run.TokenText;
+		const int32 Start = Range.BeginIndex;
+		auto Set = [&](const TCHAR* Name, const FTextBlockStyle& Style)
+		{
+			Run.RunTypeName = Name;
+			Run.Style = Style;
+			Run.Style.SetFont(Font);
+		};
+		if (Run.bIsWhitespace) return Set(TEXT("SyntaxHighlight.CPP.WhiteSpace"), Theme.NormalTextStyle);
+		if (Start >= End)
+		{
+			bComment = Text == TEXT("//") || Text == TEXT("/*");
+			if (Text == TEXT("//")) End = LineEnd;
+			else if (Text == TEXT("/*"))
+			{
+				const int32 Close = Source.Find(TEXT("*/"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start + 2);
+				End = Close < 0 ? Source.Len() : Close + 2;
+			}
+			else if (Text == TEXT("\"") || Text == TEXT("'"))
+			{
+				const bool bSeparator = Text[0] == '\'' && Start > 0 && FChar::IsDigit(Source[Start - 1]) &&
+					Start + 1 < LineEnd && FChar::IsDigit(Source[Start + 1]);
+				if (!bSeparator)
+				{
+					End = Start + 1;
+					if (Text[0] == '"' && Start > 0 && Source[Start - 1] == 'R')
+					{
+						int32 Open = End;
+						while (Open < LineEnd && Open - End <= 16 && Source[Open] != '(') ++Open;
+						if (Open < LineEnd && Open - End <= 16)
+						{
+							const FString Delimiter = TEXT(")") + Source.Mid(End, Open - End) + TEXT("\"");
+							const int32 Close = Source.Find(Delimiter, ESearchCase::CaseSensitive, ESearchDir::FromStart, Open + 1);
+							End = Close < 0 ? Source.Len() : Close + Delimiter.Len();
+						}
+					}
+					if (End == Start + 1)
+					{
+						while (End < LineEnd)
+						{
+							const TCHAR C = Source[End++];
+							if (C == Text[0]) break;
+							if (C == '\\' && End < LineEnd) ++End;
+						}
+					}
+				}
+			}
+		}
+		if (Start < End)
+		{
+			if (bComment) return Set(TEXT("SyntaxHighlight.CPP.Comment"), Theme.CommentTextStyle);
+			return Set(TEXT("SyntaxHighlight.CPP.String"), Theme.StringTextStyle);
+		}
+		if (Text.StartsWith(TEXT("#")) || Text == TEXT("UCLASS") || Text == TEXT("USTRUCT") || Text == TEXT("GENERATED_BODY")
+			|| Text == TEXT("UPROPERTY") || Text == TEXT("UFUNCTION") || Text == TEXT("TEXT"))
+			return Set(TEXT("SyntaxHighlight.CPP.PreProcessorKeyword"), Theme.PreProcessorKeywordTextStyle);
+		if (IsKeyword(Text)) return Set(TEXT("SyntaxHighlight.CPP.Keyword"), Theme.KeywordTextStyle);
+		if (FChar::IsDigit(Text[0])) return Set(TEXT("SyntaxHighlight.CPP.Number"), Theme.NumberTextStyle);
+		if (Text == TEXT("int32") || Text == TEXT("int64") || Text == TEXT("uint32") || Text == TEXT("uint8") ||
+			(Text.Len() > 1 && FChar::IsUpper(Text[1]) && FCString::Strchr(TEXT("AFUTSEI"), Text[0])))
+			return Set(TEXT("SyntaxHighlight.CPP.Struct"), Theme.StructTextStyle);
+		if (Range.EndIndex < LineEnd && Source[Range.EndIndex] == '(' && FChar::IsAlpha(Text[0]))
+			return Set(TEXT("SyntaxHighlight.CPP.Function"), Theme.FunctionTextStyle);
+		Set(TEXT("SyntaxHighlight.CPP.Normal"), Theme.NormalTextStyle);
+	}
+};
+}
+
 void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceString, FTextLayout& TargetTextLayout, TArray<ISyntaxTokenizer::FTokenizedLine> TokenizedLines)
 {
 	TArray<FTextLayout::FNewLineData> LinesToAdd;
 	LinesToAdd.Reserve(TokenizedLines.Num());
+	TOptional<ClingScriptSyntax::FHighlight> Highlight;
+	if (bScriptDocument) Highlight.Emplace();
 	
-	const FClingSemanticInfoProvider& SemanticInfoProviderToUse = SemanticInfoProvider.IsReady() 
+	const FClingSemanticInfoProvider& SemanticInfoProviderToUse = !bUseDefaultProvider || SemanticInfoProvider.IsReady()
 		? SemanticInfoProvider:
 		*FClingRuntimeModule::Get().GetDefaultSemanticInfoProvider();
 
@@ -462,7 +340,11 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 			RunInfo.TokenType = Token.Type;
 			
 			// Basic syntax classification (will be refined in phase 2)
-			if (!RunInfo.bIsWhitespace)
+			if (Highlight.IsSet())
+			{
+				Highlight->Style(SourceString, Token.Range, TokenizedLine.Range.EndIndex, SyntaxTextStyle, RunInfo);
+			}
+			else if (!RunInfo.bIsWhitespace)
 			{
 				if (TokenText == TEXT("#include"))
 				{
@@ -476,18 +358,7 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 				}
 				else if (!TokenText.IsEmpty() && TChar<WIDECHAR>::IsAlpha(TokenText[0]))
 				{
-					// Check if this is actually a keyword
-					bool bIsKeyword = false;
-					for (int32 k = 0; k < sizeof(Keywords)/sizeof(Keywords[0]); ++k)
-					{
-						if (TokenText == Keywords[k])
-						{
-							bIsKeyword = true;
-							break;
-						}
-					}
-					
-					if (bIsKeyword)
+					if (ClingScriptSyntax::IsKeyword(TokenText))
 					{
 						RunInfo.RunTypeName = TEXT("SyntaxHighlight.CPP.Keyword");
 						RunInfo.Style = SyntaxTextStyle.KeywordTextStyle;
@@ -619,9 +490,7 @@ void FCppRichTextSyntaxHighlightMarshaller::ParseTokens(const FString& SourceStr
 				
 				if (TokenInfo.bIsWhitespace)
 				{
-					FRunInfo RunInfo(TEXT("SyntaxHighlight.CPP.WhiteSpace"));
-					TSharedRef<IRun> Run = FWhiteSpaceTextRun::Create(RunInfo, ModelString, TokenInfo.Style, TokenInfo.ModelRange, 4);
-					OutRuns.Add(Run);
+					OutRuns.Add(ClingWhitespace(ModelString, TokenInfo));
 				}
 				else if (i == IncludeResult.PathStartIndex)
 				{
@@ -704,30 +573,21 @@ FCppRichTextSyntaxHighlightMarshaller::FCppRichTextSyntaxHighlightMarshaller(
 FString FCppRichTextSyntaxHighlightMarshaller::TryFixIncludes(const FString& InCode)
 {
 	FClingRuntimeModule* Module = FModuleManager::GetModulePtr<FClingRuntimeModule>(TEXT("ClingRuntime"));
-	if (!Module || !Module->BaseInterp.IsValid()) return InCode;
-
-	CppImpl::CppInterpWrapper& Wrapper = Module->BaseInterp;
-
-	// 1. 捕获 CppInterOp 的编译错误 (Clang 错误通常输出到 stderr)
-	Wrapper.BeginStdStreamCapture(CppImpl::CaptureStreamKind::kStdErr);
-	Wrapper.Declare(TCHAR_TO_UTF8(*InCode), true);
-	thread_local FString FErrors;
-	FErrors.Reset();
-	Wrapper.EndStdStreamCapture([](const char* Result)
+	if (!Module)
 	{
-		FErrors = UTF8_TO_TCHAR(Result);
-	});
+		return InCode;
+	}
+	const FString Errors = Module->DiagnoseCppSource(InCode);
 
-	// 2. 使用正则表达式提取未定义的符号
 	TArray<FString> MissingSymbols;
 	{
 		FRegexPattern Pattern(TEXT("use of undeclared identifier '([^']*)'"));
-		FRegexMatcher Matcher(Pattern, FErrors);
+		FRegexMatcher Matcher(Pattern, Errors);
 		while (Matcher.FindNext()) { MissingSymbols.AddUnique(Matcher.GetCaptureGroup(1)); }
 	}
 	{
 		FRegexPattern Pattern(TEXT("unknown type name '([^']*)'"));
-		FRegexMatcher Matcher(Pattern, FErrors);
+		FRegexMatcher Matcher(Pattern, Errors);
 		while (Matcher.FindNext()) { MissingSymbols.AddUnique(Matcher.GetCaptureGroup(1)); }
 	}
 
@@ -738,10 +598,10 @@ FString FCppRichTextSyntaxHighlightMarshaller::TryFixIncludes(const FString& InC
 	for (const FString& Symbol : MissingSymbols)
 	{
 		// 策略 A: 利用 Unreal Engine 的反射系统寻找 U 类型
-		UStruct* FoundStruct = FindObject<UStruct>(nullptr, *Symbol, true);
-		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("U") + Symbol), true);
-		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("A") + Symbol), true);
-		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("F") + Symbol), true);
+		UStruct* FoundStruct = FindObject<UStruct>(nullptr, *Symbol, EFindObjectFlags::ExactClass);
+		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("U") + Symbol), EFindObjectFlags::ExactClass);
+		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("A") + Symbol), EFindObjectFlags::ExactClass);
+		if (!FoundStruct) FoundStruct = FindObject<UStruct>(nullptr, *(TEXT("F") + Symbol), EFindObjectFlags::ExactClass);
 
 		if (FoundStruct)
 		{

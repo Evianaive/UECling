@@ -1,4 +1,3 @@
-using System.Linq;
 using UnrealBuildTool;
 
 public class ClingEditor : ModuleRules
@@ -7,33 +6,55 @@ public class ClingEditor : ModuleRules
     {
         PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
 
+        // Optional code editors register a versioned feature at runtime.
         PublicDependencyModuleNames.AddRange(
             new string[]
             {
-                "Core", "CodeEditor"
+                "Core",
+                // Public settings and syntax styles expose these UE types.
+                "CoreUObject",
+                "DeveloperSettings",
+                "Slate",
+                "SlateCore"
             }
         );
 
         PrivateDependencyModuleNames.AddRange(
             new string[]
             {
-                "CoreUObject",
                 "Engine",
-                "Slate",
-                "SlateCore",
                 "ClingRuntime",
                 "UnrealEd",
+                "EditorSubsystem",
+                "ApplicationCore",
+                "AssetRegistry",
                 "AssetTools",
+                "Json",
+                "EngineSettings",
                 "PropertyEditor",
+                "Projects",
                 "ClingLibrary",
-                "DeveloperSettings", 
                 "ClingKismet",
+                "ClassViewer",
+                "BlueprintEditorLibrary",
+                "Kismet",
+                "KismetWidgets",
+                "KismetCompiler",
+                "UMG",
+                "UMGEditor",
+                "SubobjectEditor",
+                "SubobjectDataInterface",
+                "BlueprintGraph",
+                "GraphEditor",
                 "ClingScript",
                 "InputCore",
                 "ClingSourceAccess",
                 "StructUtils", 
                 "StructUtilsEditor", 
-                "OutputLog"
+                "OutputLog",
+                "ToolMenus",
+                "ContentBrowser",
+                "ContentBrowserData"
             }
         );
     }

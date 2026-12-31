@@ -1,0 +1,37 @@
+#include "ClingScriptBlueprint.h"
+#include "Misc/App.h"
+#include "Modules/ModuleManager.h"
+#include "UObject/ObjectSaveContext.h"
+
+class FClingAssetRuntime final : public IModuleInterface
+{
+#if WITH_EDITOR
+	// Fail cooking a legacy or partially converted asset instead of shipping an
+	// apparently callable method which actually depends on a live Editor Worker.
+	void CheckAsset(UObject* Object, FObjectPreSaveContext Context)
+	{
+		if (!Context.IsCooking()) return;
+		const auto* Class = Cast<UClingScriptBlueprintGeneratedClass>(Object);
+		if (!Class || Object->HasAnyFlags(RF_Transient)) return;
+		const auto* BP = Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy);
+		const UClass* Parent = Class->GetSuperClass();
+		const FString Package = FString::Printf(TEXT("/Script/%sScripts"), FApp::GetProjectName());
+		if (!BP || BP->NativeScriptHeader.IsEmpty() || BP->bNativeMethod || !BP->MethodDocument.IsEmpty() ||
+			BP->bHasMethodDraft || !BP->SourceCode.IsEmpty() || !Class->SourceCode.IsEmpty() ||
+			!Parent || !Parent->HasAnyClassFlags(CLASS_Native) || Parent->GetOutermost()->GetName() != Package)
+		{
+			UE_LOG(LogTemp, Error, TEXT("UECling: %s must be a native script configuration child before cooking."), *Class->GetPathName());
+		}
+	}
+	void StartupModule() override
+	{
+		FCoreUObjectDelegates::OnObjectPreSave.AddRaw(this, &FClingAssetRuntime::CheckAsset);
+	}
+	void ShutdownModule() override
+	{
+		FCoreUObjectDelegates::OnObjectPreSave.RemoveAll(this);
+	}
+#endif
+};
+
+IMPLEMENT_MODULE(FClingAssetRuntime, ClingRuntime);
