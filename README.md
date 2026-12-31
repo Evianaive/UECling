@@ -25,7 +25,9 @@
 
 开发当前分支可以用 `git clone --single-branch --no-tags --branch integration/uecling-script-assets https://github.com/Evianaive/UECling.git UECling`，跳过早期 DLL 所在的历史。已有仓库可以先用[本地分支检查和工作树迁移指南](Tools/GitHistory/README.zh-CN.md)判断是否需要操作。
 
-**[2026.12.30.1 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261230.1)** 支持在 [UMG 设计器中绑定脚本控件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从-widget-blueprint-绑定脚本里的-slate-控件)。例如，继承 `UNativeWidgetHost` 编写 Slate，用 `Score` 和 `FGetInt32 ScoreDelegate` 暴露属性。外层 Widget Blueprint 可以直接选变量，也可以用 **Create Binding** 创建取值函数。需要向蓝图广播事件时，用[事件分发器](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让普通蓝图监听脚本事件)。
+**[2026.12.31 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261231)** 支持从 `UDataAsset`、`AInfo` 等[没有 Blueprintable 的兼容原生类](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#原生父类的范围)创建 Script Blueprint 或换父。已有脚本与可用 PCM 的工程会在后台预读目录索引，加快[重开地图时的脚本恢复](Tools/ScriptCompiler/CacheLayers.zh-CN.md#重新打开已保存的-script-blueprint)。可用 `-NoClingIndexWarmup` 关闭预读。
+
+在 [UMG 设计器中绑定脚本控件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从-widget-blueprint-绑定脚本里的-slate-控件)时，可以继承 `UNativeWidgetHost` 编写 Slate，用 `Score` 和 `FGetInt32 ScoreDelegate` 暴露属性。外层 Widget Blueprint 可以直接选变量，也可以用 **Create Binding** 创建取值函数。需要向蓝图广播事件时，用[事件分发器](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让普通蓝图监听脚本事件)。
 
 **UE 5.8.4 用户**请用本标签的源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。完整安装包面向 5.9。不要在两个版本间复制插件模块 DLL、项目编译信息或 PCM。5.8.4 验证使用内置编辑器。5.9 组合包提供 [UECppEditor](https://github.com/Evianaive/UECppEditor/commit/712ebba317d612939c08b5f4ab35f8d2048165ad) 和 clice 1.0.0。两种编辑器都支持 `SNew` 和 `SAssignNew` 补全。
 
@@ -33,7 +35,7 @@
 
 在 [GitHub Releases](https://github.com/Evianaive/UECling/releases) 下载时，请核对版本。UE 5.9 Win64 的两种完整安装包任选一种即可，都需要在本机编译项目的 Editor 目标。
 
-升级时先保存脚本并备份项目。请同时更新插件源码、Python 工具和 SDK。上一份 12 月 30 日预览包里的 `UEClingScriptCompiler.exe` 缺少[跨进程复用脚本 DLL](Tools/ScriptCompiler/CacheLayers.zh-CN.md)所需的输入校验。只拉取 Git 源码时，把本标签的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。两个完整包已包含对应 SDK。12 月 25 日或更早的版本还需用资产里的源码重新生成适配 V3 接口的方法模块。
+升级时先保存脚本并备份项目。请同时更新插件源码、Python 工具和 SDK。本次更新的 `UEClingScriptCompiler.exe` 支持用 NTFS 变更记录加快 PCM 和导入库的核验。升级后第一次使用可能重建缓存。只拉取 Git 源码时，把本标签的 `clangCppInterOp.zip` 解压到 `UECling.uplugin` 所在目录。两个完整包已包含对应 SDK。12 月 25 日或更早的版本还需用资产里的源码重新生成适配 V3 接口的方法模块。
 
 升级原工程时保留本机的 `Saved/UECling/ScriptBlueprint/Accepted`。编辑器只会自动恢复曾在本机编译通过且内容仍然匹配的方法。新检出、仅复制资产或清空 Saved 后，请先核对来源和草稿，再按 F7 编译可信源码。不要把本机编译记录提交到版本库或分发给其他用户。
 
