@@ -15,8 +15,8 @@ import shutil
 import time
 import uuid
 
-from BuildIncremental import (Build, canonical_json, covered_queries, locked_cache, lookup_proof, read_dependencies,
-                              readonly_module_args, write_json, write_response)
+from BuildIncremental import (Build, canonical_json, covered_queries, initialize_caches, locked_cache, lookup_proof,
+                              read_dependencies, readonly_module_args, save_caches, write_json, write_response)
 from NativeEditorPCM import validate_environment, verify_target
 from GenerateHeaderModules import textual_reason
 from HeaderModuleGraph import IncludeGraph, imports_from_graph, make_plan, render
@@ -181,6 +181,50 @@ def _adopted_reader(project, cache, plan, search):
         with locked_cache(cache):
             SearchSnapshot.resume(build, config)
     return build
+
+
+def _unchanged(project, folder, plan, build, record, report):
+    """Verify the supplemental inputs without changing the shared surface's checkpoint."""
+    inputs = record["inputs"]
+    if plan.get("win64_usn_cache") is not True:
+        return build.unchanged(inputs)
+    generation = record["generation"]
+    if not re.fullmatch(r"[a-f0-9]{32}", generation):
+        return False
+    # Only the files of this published generation are additional binary
+    # candidates. Keep mutable validation data outside the read-only Imports
+    # tree. Never take the producer lock or wait for another consumer.
+    pins = folder / generation / "pcm"
+    checks = folder.parent.parent / "ImportChecks" / folder.name
+    try:
+        with locked_cache(checks):
+            check = _build(project, checks, plan, build.native_search)
+            check.report = lambda message: report("SBP " + message)
+            check.binary_session = getattr(build, "binary_session", None)
+            initialize_caches(check, plan)
+            check.binary_paths.update(p for name in inputs if name.endswith(".pcm")
+                                      and (p := Path(name)).is_relative_to(pins) and ".." not in p.parts)
+            # Preserve the exact native header eligibility rules. A recovered
+            # inventory proves names only, not the contents of a header.
+            check.hashes.update(build.hashes)
+            if build.header_cache and build.header_prefixes:
+                from BinaryUsn import BinaryUsnCache
+                check.regular_files = build.regular_files
+                check.header_prefixes = build.header_prefixes
+                check.header_cache = BinaryUsnCache(checks / "header-usn-v1.json", batch_volumes=True)
+                if build.header_journal:
+                    from HeaderJournal import HeaderJournal
+                    check.header_journal = HeaderJournal(check.header_cache, map(Path, check.header_prefixes))
+            if not check.unchanged(inputs):
+                return False
+            try:
+                save_caches(check)
+            except (OSError, ValueError):
+                report("SBP input checkpoint not saved")
+            return True
+    except (OSError, ValueError):
+        report("SBP input checkpoint unavailable, verifying inputs directly")
+        return build.unchanged(inputs)
 
 
 def _bind(context, folder, names, record):
@@ -392,7 +436,7 @@ class Pool:
                     native = tuple(os.path.join(str(p), "") for p in roots)
                     if (record["token"] == token and record["inventory"] == _inventory(build, roots)
                             and record.get("lookup_proof") == lookup_proof(token, native, record["inputs"])
-                            and build.unchanged(record["inputs"])):
+                            and _unchanged(self.project, folder, plan, build, record, report)):
                         pinned = _bind(context, folder, names, record)
                         if pinned["identity"] in request.get("rejected", ()):
                             report("SBP PCM rejected by consumer, keeping text")

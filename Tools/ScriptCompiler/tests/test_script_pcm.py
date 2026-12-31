@@ -371,6 +371,88 @@ class ScriptPcmTest(unittest.TestCase):
         self.assertEqual(rejected["pcm"], original["pcm"])
         self.assertEqual(self.request_pcm()["identity"], ready["identity"])
 
+    def checked_pcm(self):
+        self.stub_worker()
+        self.plan["win64_usn_cache"] = True
+        self.assertTrue(self.finish(self.request_pcm())["ok"])
+        hit = self.request_pcm()
+        self.assertEqual(hit["script_pcm"], "hit", self.log)
+        pcm = Path(hit["pcm"][-1])
+        checks = self.pool.cache.parent / "ImportChecks" / pcm.parents[3].name
+        return pcm, checks
+
+    def test_reopen_supplemental_usn_and_reject_same_size_replacement(self):
+        pcm, checks = self.checked_pcm()
+        published = {str(p): p.read_bytes() for p in self.pool.cache.rglob("*") if p.is_file()}
+        self.pool.executor.shutdown()
+        self.pool = imports.Pool(self.project, self.session)
+        self.addCleanup(self.pool.executor.shutdown)
+        self.log.clear()
+        self.assertEqual(self.request_pcm()["script_pcm"], "hit")
+        self.assertEqual(published, {str(p): p.read_bytes() for p in self.pool.cache.rglob("*") if p.is_file()})
+        if not json.loads((checks / "binary-usn-v1.json").read_bytes()):
+            self.skipTest("No usable local NTFS journal")
+        self.assertTrue(any("SBP binary USN hits=1 " in s for s in self.log), self.log)
+        before = pcm.stat()
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                changed = pcm.with_suffix(".new") if replace else pcm
+                changed.write_bytes(b"Other")
+                os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+                if replace:
+                    changed.replace(pcm)
+                with patch.object(self.pool.executor, "submit", side_effect=OSError("test disabled producer")):
+                    self.assertEqual(self.request_pcm()["pcm"], self.base["pcm"])
+                pcm.write_bytes(b"Panel")
+                self.assertEqual(self.request_pcm()["script_pcm"], "hit")
+
+    def test_supplemental_unavailable_journal_cache_or_write_never_bypasses_checks(self):
+        pcm, checks = self.checked_pcm()
+        (checks / "binary-usn-v1.json").write_bytes(b"broken")
+        self.assertEqual(self.request_pcm()["script_pcm"], "hit")
+        with patch.object(imports, "save_caches", side_effect=PermissionError("read-only")):
+            self.assertEqual(self.request_pcm()["script_pcm"], "hit")
+        before = pcm.stat()
+        pcm.write_bytes(b"Other")
+        os.utime(pcm, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with patch.object(self.pool.executor, "submit", side_effect=OSError("test disabled producer")):
+            with patch("BinaryUsn.volume_journal", side_effect=PermissionError("no journal")):
+                self.assertEqual(self.request_pcm()["pcm"], self.base["pcm"])
+            with imports.locked_cache(checks):
+                self.assertEqual(self.request_pcm()["pcm"], self.base["pcm"])
+            self.plan["win64_usn_cache"] = False
+            self.assertEqual(self.request_pcm()["pcm"], self.base["pcm"])
+
+    def test_supplemental_header_journal_rechecks_content_and_shadowing(self):
+        pcm, checks = self.checked_pcm()
+        import BinaryUsn
+        from HeaderJournal import HeaderJournal
+        from NativeSearch import NativeSearch
+
+        def read():
+            search = NativeSearch()
+            search.begin()
+            native = imports._build(self.project, self.root / "surface", self.plan, search)
+            native.header_cache = BinaryUsn.BinaryUsnCache(native.cache / "header-usn-v1.json")
+            native.header_prefixes = (str(self.header.parent) + os.sep,)
+            native.header_journal = HeaderJournal(native.header_cache, [self.header.parent])
+            return self.pool.apply(self.base, self.request, self.headers, self.index, self.plan,
+                                   None, self.log.append, native)
+
+        self.assertEqual(read()["script_pcm"], "hit")
+        self.assertEqual(read()["script_pcm"], "hit")
+        self.assertTrue(any(s.startswith("SBP header journal hits=") for s in self.log), self.log)
+        self.assertTrue((checks / "header-usn-v1.json").is_file())
+        original, before = self.header.read_bytes(), self.header.stat()
+        self.header.write_bytes(original.replace(b"Value", b"Other"))
+        os.utime(self.header, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with patch.object(self.pool.executor, "submit", side_effect=OSError("test disabled producer")):
+            self.assertEqual(read()["pcm"], self.base["pcm"])
+            self.header.write_bytes(original)
+            self.assertEqual(read()["script_pcm"], "hit")
+            (self.header.parent / "New.h").touch()
+            self.assertEqual(read()["pcm"], self.base["pcm"])
+
     def test_invalidate_on_content_shadowing_damage_and_macro_change(self):
         self.stub_worker()
         self.assertTrue(self.finish(self.request_pcm())["ok"])

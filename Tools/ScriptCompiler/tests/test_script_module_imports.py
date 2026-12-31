@@ -54,6 +54,34 @@ class ScriptModuleImports(unittest.TestCase):
         return imports.bind(env or self.context, dict(includes=includes, bases=bases),
                             ModuleIndex(self.target, self.manifest), self.search, ["Core"], lambda _: None)
 
+    def test_many_names_preserve_search_order_in_both_passes(self):
+        roots = [self.root / f"Search Root {i}" for i in range(70)]
+        names = [f"Nested/Item{i}.h" for i in range(12)]
+        for root in (roots[0], roots[35], roots[-1]):
+            (root / "Nested").mkdir(parents=True)
+        for name in names[:-1]:
+            (roots[-1] / name).touch()
+        (roots[0] / names[1]).mkdir()  # A same-named directory is not a file.
+        (roots[35] / names[1]).touch()
+
+        def compare(order):
+            expected = {name: next((p for p in order if (p / name).is_file()), None) for name in names}
+            actual = imports._visible_roots(order, iter(names))
+            self.assertEqual(list(actual), names)
+            self.assertEqual(actual, expected)
+            return actual
+
+        first = compare(roots)
+        self.assertIsNone(first[names[-1]])
+        self.assertEqual(first[names[1]], roots[35])
+        # No saved positive or negative may mask a newly inserted earlier root.
+        earlier = self.root / "New"
+        (earlier / "Nested").mkdir(parents=True)
+        for name in (names[1], names[-1]):
+            (earlier / name).touch()
+        second = compare([earlier, *roots])
+        self.assertEqual((second[names[1]], second[names[-1]]), (earlier, earlier))
+
     def test_unrelated_includes_and_comments_do_not_change_the_context(self):
         (self.plugin / "Public/Panel.h").touch()
         (self.core / "Public/Core.h").touch()

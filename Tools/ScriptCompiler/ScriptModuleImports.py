@@ -1,10 +1,13 @@
 """Resolve SBP dependencies against the current Editor target without rebuilding its PCM graph."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 from ResolveUeModules import MissingPublicHeader
 
@@ -80,6 +83,35 @@ def _visible_owner(index, root, header):
     return None
 
 
+def _visible_roots(roots, spellings):
+    """Search in compiler order for each name, with no state shared across the two passes."""
+    names = list(spellings)
+    # Both callers provide normalized relative include spellings. Build the
+    # directory prefix once, rather than a new Path for each negative lookup.
+    dirs = [(root, os.path.join(str(root), "")) for root in roots]
+
+    def find(name):
+        relative = name.replace("/", os.sep)
+        for root, prefix in dirs:
+            try:
+                if stat.S_ISREG(os.stat(prefix + relative).st_mode):
+                    return root
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                # Preserve pathlib's handling of inaccessible and unusual paths.
+                if (root / name).is_file():
+                    return root
+        return None
+
+    if len(names) >= 8 and len(dirs) >= 64:
+        # Probe independent names only. Module ownership, journal updates and
+        # diagnostics stay on the calling thread, in the original order.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return dict(zip(names, pool.map(find, names)))
+    return {name: find(name) for name in names}
+
+
 def bind(context, request, index, search, standard, report, *, resolved_headers=None):
     """Add the missing public compile/link inputs to a copy of ONE validated environment.
 
@@ -97,13 +129,15 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
         if hit != parents.setdefault(spelling, hit):
             raise ValueError(f"Conflicting native SBP parent headers for {spelling}")
     resolved = {}
-    for spelling in dict.fromkeys([*parents, *includes(request["includes"])]):
+    spellings = dict.fromkeys([*parents, *includes(request["includes"])])
+    visible_roots = _visible_roots(roots, (name for name in spellings if name not in parents))
+    for spelling in spellings:
         if spelling in parents:
             resolved[spelling] = parents[spelling]
             continue
         # Respect the original search order, including project-only and system
         # headers. A visible public header may still lack its import library.
-        found = next((root for root in roots if (root / spelling).is_file()), None)
+        found = visible_roots[spelling]
         if found is not None:
             visible = found / spelling
             owner = _visible_owner(index, found, visible)
@@ -129,8 +163,11 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
             args.extend([flag, Path(folder).as_posix()])
 
     expanded = list(map(Path, regular + system))
+    # Newly inserted -I paths can shadow a system header found above.
+    final_roots = _visible_roots(expanded, resolved)
     for spelling, (name, expected) in resolved.items():
-        actual = next((root / spelling for root in expanded if (root / spelling).is_file()), None)
+        root = final_roots[spelling]
+        actual = root / spelling if root is not None else None
         if actual != expected:
             raise ValueError(f"SBP header conflict for {name}: {spelling} resolved to {actual}, expected {expected}")
     if resolved_headers is not None:
