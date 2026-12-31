@@ -23,6 +23,8 @@
 
 ## 下载和安装
 
+开发当前分支可以用 `git clone --single-branch --no-tags --branch integration/uecling-script-assets https://github.com/Evianaive/UECling.git UECling`，跳过早期 DLL 所在的历史。已有仓库可以先用[本地分支检查和工作树迁移指南](Tools/GitHistory/README.zh-CN.md)判断是否需要操作。
+
 **[2026.12.30.1 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261230.1)** 支持在 [UMG 设计器中绑定脚本控件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从-widget-blueprint-绑定脚本里的-slate-控件)。例如，继承 `UNativeWidgetHost` 编写 Slate，用 `Score` 和 `FGetInt32 ScoreDelegate` 暴露属性。外层 Widget Blueprint 可以直接选变量，也可以用 **Create Binding** 创建取值函数。需要向蓝图广播事件时，用[事件分发器](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让普通蓝图监听脚本事件)。
 
 **UE 5.8.4 用户**请用本标签的源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。完整安装包面向 5.9。不要在两个版本间复制插件模块 DLL、项目编译信息或 PCM。5.8.4 验证使用内置编辑器。5.9 组合包提供 [UECppEditor](https://github.com/Evianaive/UECppEditor/commit/712ebba317d612939c08b5f4ab35f8d2048165ad) 和 clice 1.0.0。两种编辑器都支持 `SNew` 和 `SAssignNew` 补全。
