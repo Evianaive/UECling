@@ -627,6 +627,35 @@ static bool ValidateDispatchers(const UClingScriptBlueprint& Asset, const FCling
 	return true;
 }
 
+static bool ReadAcceptedProgram(UClingScriptBlueprint& Asset, FClingScriptDocument& Doc,
+	FClingMethodProgram& Program, FString& Error)
+{
+	TArray<FClingMethodSignature> Functions;
+	if (!FClingScriptDocument::Parse(Asset, Asset.MethodDocument, Doc, Error) ||
+		!ClingScriptDocument::MakeProgram(Doc, Asset, Program, Functions, Error)) return false;
+	Program.bRestoreAccepted = true;
+	return true;
+}
+
+bool FClingScriptDocument::BeginAcceptedRestore(UClingScriptBlueprint& Asset, TUniquePtr<FClingMethodBuild>& Build, FString& Error)
+{
+	check(IsInGameThread() && !Build);
+	Error.Reset();
+	if (Asset.HasCompiledMethod() || !HasAcceptedScript(Asset) || !Asset.CanCompileMethods(Error)) return false;
+	// A background request never compiles an empty parent or opens another asset.
+	const auto* Parent = UClingScriptBlueprintFactory::InlineParent(Asset.ParentClass);
+	if (Parent && !ClingScriptDocument::Linked(*Parent)) return false;
+	FClingScriptDocument Doc;
+	FClingMethodProgram Program;
+	FClingMethodSource Source;
+	if (!ReadAcceptedProgram(Asset, Doc, Program, Error) || !Asset.GenerateMethodSource(Program, Source, Error))
+		return false;
+	// An unaccepted map asset must not appear as a compile in the timeline.
+	Build = MakeUnique<FClingMethodBuild>(Asset.GetPathName());
+	Build->Launch(MoveTemp(Source));
+	return true;
+}
+
 bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Prepared)
 {
 	check(IsInGameThread());
@@ -641,12 +670,9 @@ bool FClingScriptDocument::RestoreAccepted(UClingScriptBlueprint& Asset, FString
 	// Restore only accepted text. Re-link Kismet without saving if the
 	// constructor has not been installed in this process yet.
 	FClingScriptDocument Doc;
-	if (!Parse(Asset, Asset.MethodDocument, Doc, Error)) return false;
 	FClingMethodProgram Program;
-	TArray<FClingMethodSignature> Functions;
-	if (!ClingScriptDocument::MakeProgram(Doc, Asset, Program, Functions, Error)) return false;
+	if (!ReadAcceptedProgram(Asset, Doc, Program, Error)) return false;
 	FClingMethodBinding Candidate;
-	Program.bRestoreAccepted = true;
 	if (!Asset.PrepareMethods(Program, Candidate, Error, Prepared ? &Prepared->Trace : nullptr, Prepared)) return false;
 	Candidate.Revision = Asset.MethodRevision;
 	TGuardValue<TSharedPtr<const FClingScriptClassLayout>> Stage(Asset.PendingLayout, Candidate.Layout);

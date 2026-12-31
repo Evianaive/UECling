@@ -88,6 +88,8 @@ struct FClingScriptDocument
 	static FString DescribeAccepted(const UClingScriptBlueprint& Asset);
 	static bool Reparent(UClingScriptBlueprint& Asset, UClass* Parent, FString& Error);
 	static bool RestoreAccepted(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Prepared = nullptr);
+	// Start preparing an accepted document without publishing or touching drafts.
+	static bool BeginAcceptedRestore(UClingScriptBlueprint& Asset, TUniquePtr<FClingMethodBuild>& Build, FString& Error);
 	static void BeforePlay(bool bSimulate);
 	static void DisconnectUndo();
 };

@@ -18,6 +18,7 @@
 #include "Asset/ClingScriptMCP.h"
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptDocument.h"
+#include "ClingMethodBuild.h"
 #include "ClingScriptBlueprint.h"
 #include "Blueprint/WidgetTree.h"
 #include "WidgetBlueprint.h"
@@ -56,6 +57,7 @@
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectIterator.h"
 
 #define LOCTEXT_NAMESPACE "FClingEditorModule"
 
@@ -109,6 +111,141 @@ const TCHAR* GetReinstanceBlocker()
 		return TEXT("reload_in_progress");
 	}
 	return nullptr;
+}
+
+// CallInEditor actions are reachable from an Actor's Details panel before
+// the first PIE or script tab. Queue only classes with an instance in the
+// current editor world. Never load a package while discovering candidates.
+namespace MapScripts
+{
+	FDelegateHandle Opened, Exiting;
+	FTSTicker::FDelegateHandle TickHandle;
+	bool bScan = false;
+	TArray<TWeakObjectPtr<UClingScriptBlueprint>> Queue;
+	TWeakObjectPtr<UClingScriptBlueprint> Active;
+	TWeakObjectPtr<UWorld> ActiveWorld;
+	FGuid Revision;
+	TUniquePtr<FClingMethodBuild> Work;
+
+	bool IsCandidate(const UClingScriptBlueprint* Script)
+	{
+		constexpr EObjectFlags Pending = RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects;
+		return IsValid(Script) && Script->bNativeMethod && !Script->HasCompiledMethod() &&
+			!Script->bBeingCompiled && Script->IsAsset() && !Script->HasAnyFlags(Pending) &&
+			IsValid(Script->GeneratedClass) && !Script->GeneratedClass->HasAnyFlags(Pending) &&
+			Script->GeneratedClass->IsChildOf(AActor::StaticClass());
+	}
+
+	bool HasInstance(const UClingScriptBlueprint& Script, UWorld* World)
+	{
+		TArray<UObject*> Actors;
+		GetObjectsOfClass(Script.GeneratedClass, Actors, true,
+			RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects);
+		return Actors.ContainsByPredicate([World](UObject* Object)
+		{
+			const AActor* Actor = Cast<AActor>(Object);
+			return IsValid(Actor) && !Actor->IsActorBeingDestroyed() && Actor->GetWorld() == World;
+		});
+	}
+
+	void Collect(UWorld* World)
+	{
+		for (TObjectIterator<UClingScriptBlueprint> It; It; ++It)
+		{
+			if (!IsCandidate(*It)) continue;
+			for (TFieldIterator<UFunction> Fn(It->GeneratedClass, EFieldIterationFlags::None); Fn; ++Fn)
+			{
+				if (Fn->NumParms == 0 && Fn->GetBoolMetaData(TEXT("CallInEditor")))
+				{
+					if (HasInstance(**It, World)) Queue.Emplace(*It);
+					break;
+				}
+			}
+		}
+	}
+
+	void Cancel()
+	{
+		if (TickHandle.IsValid()) FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+		TickHandle.Reset();
+		Queue.Reset();
+		bScan = false;
+		Work.Reset(); // FClingMethodBuild declines any pending game-thread handoff.
+		Active.Reset();
+		ActiveWorld.Reset();
+	}
+
+	bool Tick(float)
+	{
+		if (IsEngineExitRequested())
+		{
+			TickHandle.Reset();
+			return false;
+		}
+		if (GetReinstanceBlocker() || FUObjectThreadContext::Get().IsRoutingPostLoad) return true;
+		UWorld* World = GEditor->GetEditorWorldContext().World();
+		if (Work)
+		{
+			const auto Stale = [World]()
+			{
+				return bScan || !World || ActiveWorld.Get() != World || !IsCandidate(Active.Get()) ||
+					Active->MethodRevision != Revision;
+			};
+			if (!Work->Poll(Stale())) return true;
+			if (Work->WasCancelled() || Stale() || !HasInstance(*Active.Get(), World))
+			{
+				Work->Trace.Finish(TEXT("superseded"));
+			}
+			else
+			{
+				TStrongObjectPtr<UClingScriptBlueprint> Script(Active.Get());
+				FString Error;
+				// The receipt and the generated code are both checked again.
+				const bool bOK = FClingScriptDocument::RestoreAccepted(*Script, Error, Work.Get());
+				Work->Trace.Finish(bOK ? TEXT("complete") : TEXT("failed"));
+				if (!bOK && !Error.IsEmpty())
+					UE_LOG(LogTemp, Warning, TEXT("Map script restore failed for %s: %s"), *Script->GetPathName(), *Error);
+			}
+			Work.Reset();
+			Active.Reset();
+			ActiveWorld.Reset();
+			return true;
+		}
+		if (bScan)
+		{
+			bScan = false;
+			if (World) Collect(World);
+		}
+		while (World && !Queue.IsEmpty())
+		{
+			auto* Script = Queue.Pop().Get();
+			if (!IsCandidate(Script) || !HasInstance(*Script, World)) continue;
+			FString Error;
+			if (!FClingScriptDocument::BeginAcceptedRestore(*Script, Work, Error))
+			{
+				if (!Error.IsEmpty())
+					UE_LOG(LogTemp, Warning, TEXT("Map script preparation failed for %s: %s"), *Script->GetPathName(), *Error);
+				continue;
+			}
+			Active = Script;
+			ActiveWorld = World;
+			Revision = Script->MethodRevision;
+			UE_LOG(LogTemp, Display, TEXT("Preparing accepted CallInEditor methods for %s"), *Script->GetPathName());
+			return true;
+		}
+		TickHandle.Reset();
+		return false;
+	}
+
+	void OnOpened(const FString&, bool)
+	{
+		if (IsRunningCommandlet() || IsEngineExitRequested() ||
+			FParse::Param(FCommandLine::Get(), TEXT("NoClingMethodRestore"))) return;
+		Queue.Reset();
+		bScan = true;
+		if (!TickHandle.IsValid())
+			TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&Tick), 0.05f);
+	}
 }
 
 // A Widget Blueprint can be opened before its scripted controls. Their
@@ -632,7 +769,13 @@ void FClingEditorModule::StartupModule()
 			TEXT("Apply a staged UECling script class layout by generation ID. Without an ID, use the published index."),
 			FConsoleCommandWithArgsDelegate::CreateStatic(&ReinstanceScriptCache));
 	}
-	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddStatic(&FClingScriptDocument::BeforePlay);
+	MapScripts::Opened = FEditorDelegates::OnMapOpened.AddStatic(&MapScripts::OnOpened);
+	MapScripts::Exiting = FCoreDelegates::OnEnginePreExit.AddStatic(&MapScripts::Cancel);
+	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddLambda([](bool bSimulate)
+	{
+		MapScripts::Cancel();
+		FClingScriptDocument::BeforePlay(bSimulate);
+	});
 	RegisterWidgetRestore();
 	if (!WidgetOpenHandle.IsValid())
 		WidgetInitHandle = FCoreDelegates::GetOnPostEngineInit().AddStatic(&RegisterWidgetRestore);
@@ -693,6 +836,9 @@ void FClingEditorModule::ShutdownModule()
 	}
 	IncompletePackages.Reset();
 	FEditorDelegates::PreBeginPIE.Remove(BeforeScriptPlayHandle);
+	FEditorDelegates::OnMapOpened.Remove(MapScripts::Opened);
+	FCoreDelegates::OnEnginePreExit.Remove(MapScripts::Exiting);
+	MapScripts::Cancel();
 	FCoreDelegates::GetOnPostEngineInit().Remove(WidgetInitHandle);
 	if (WidgetEditors.IsValid()) WidgetEditors->OnAssetEditorRequestedOpen().Remove(WidgetOpenHandle);
 	WidgetOpenHandle.Reset();
