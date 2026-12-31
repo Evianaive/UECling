@@ -7,6 +7,12 @@
 class FJsonObject;
 struct FClingMethodSource;
 
+namespace ClingPcm
+{
+// Startup scheduling hint only. Never use this to authorize a restore.
+bool HasLocalScript(const FString& Receipts);
+}
+
 namespace ClingNativePcm
 {
 // Owned value. Consumers bind a single validated generation, never a writable module cache.

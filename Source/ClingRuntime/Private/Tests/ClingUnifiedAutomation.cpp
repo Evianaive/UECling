@@ -10,8 +10,10 @@
 #include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Registry/PtrRegistry.h"
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
@@ -112,6 +114,36 @@ bool FClingNativeEditorPcmTest::RunTest(const FString&)
 	}
 	TestEqual(TEXT("Later cell sees template, ABI and UMG declaration"), Value, int64(31));
 	TestFalse(TEXT("A native session never publishes a file script"), ClingFileScripts::GetNotebookEnvironment(Environment));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingIndexWarmupTest, "UECling.Integration.IndexWarmup",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingIndexWarmupTest::RunTest(const FString&)
+{
+	IFileManager& Files = IFileManager::Get();
+	const FString Folder = FPaths::ProjectSavedDir() / TEXT("Automation/ClingIndex") / FGuid::NewGuid().ToString();
+	const FString Receipt = Folder / (FString::ChrN(64, TEXT('a')) + TEXT(".txt"));
+	TestFalse(TEXT("Fresh project"), ClingPcm::HasLocalScript(Folder));
+	if (!TestTrue(TEXT("Create test directory"), Files.MakeDirectory(*Folder, true))) return false;
+	ON_SCOPE_EXIT
+	{
+		Files.Delete(*Receipt);
+		Files.DeleteDirectory(*Folder);
+	};
+	TestFalse(TEXT("No accepted assets"), ClingPcm::HasLocalScript(Folder));
+	auto Check = [&](const TCHAR* Case, const FString& Contents, bool bExpected)
+	{
+		if (TestTrue(TEXT("Write test receipt"), FFileHelper::SaveStringToFile(Contents, *Receipt)))
+			TestEqual(Case, ClingPcm::HasLocalScript(Folder), bExpected);
+	};
+	Check(TEXT("Truncated receipt"), TEXT("not-an-object"), false);
+	Check(TEXT("Oversized receipt"), FString::ChrN(4097, TEXT('x')), false);
+	Check(TEXT("Deleted asset"), TEXT("/Game/ClingGone_1231/Removed.Removed"), false);
+	// Use a real mounted package without needing to load or modify an asset.
+	Check(TEXT("Existing asset"), TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"), true);
+	TestFalse(TEXT("A receipt alone cannot supply the PCM surface"), ClingNativePcm::HasCachedSurface(Folder, true));
 	return true;
 }
 

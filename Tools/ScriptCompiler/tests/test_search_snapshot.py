@@ -40,7 +40,7 @@ class SearchSnapshotTests(unittest.TestCase):
         return ModuleIndex(dict(Name="SampleEditor", Platform="Win64", Configuration="Development",
                                 Modules=modules, Binaries=[]), dict(TargetName="SampleEditor", Modules=[]))
 
-    def build(self, *, stamp="original", search=None):
+    def build(self, *, stamp="original", search=None, prefetch=False):
         obj = Build.__new__(Build)
         obj.cache = self.cache
         obj.directory = self.root / "Project"
@@ -50,6 +50,9 @@ class SearchSnapshotTests(unittest.TestCase):
         obj.header_journal = None
         obj.native_search = search or NativeSearch()
         obj.report = self.messages.append
+        if prefetch:
+            disk.prefetch(obj, {}, obj.native_search)
+            return obj
         obj.native_search.begin()
         disk.resume(obj, {})
         return obj
@@ -81,6 +84,49 @@ class SearchSnapshotTests(unittest.TestCase):
         self.assertEqual(self.query(again), expected)
         with patch.object(disk, "_encode", side_effect=AssertionError("unnecessary write")):
             disk.save(again, {})
+
+    def test_prefetch_only_decodes_once_but_still_checks_the_next_interval(self):
+        expected = self.seed()
+        search = self.build(prefetch=True).native_search
+        self.assertEqual((search.epoch, search.records, search.cursors), (0, {}, {}))
+        with patch.object(disk, "_decode", side_effect=AssertionError("decoded the same snapshot twice")):
+            current = self.build(search=search)
+        self.assertIsNone(search.prefetched_snapshot)
+        self.assertEqual(self.query(current), expected)
+        self.assertIn("Reused prefetched directory candidates", self.messages)
+        self.assertEqual((search.roots, search.owners), (2, 1))
+
+    def test_prefetch_does_not_hide_competing_header_added_before_request(self):
+        self.seed()
+        search = self.build(prefetch=True).native_search
+        (self.b / "Local").mkdir()
+        (self.b / "Local/Widget.h").write_bytes(b"new owner")
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.query(self.build(search=search))
+
+    def test_prefetch_rechecks_export_index_and_raw_bytes(self):
+        self.seed()
+        for mismatch in ("export", "index", "file"):
+            with self.subTest(mismatch=mismatch):
+                search = self.build(prefetch=True).native_search
+                if mismatch == "index":
+                    self.index = self.module_index()
+                if mismatch == "file":
+                    self.snapshot.write_bytes(self.snapshot.read_bytes()[:-1])
+                with patch.object(disk, "_decode", wraps=disk._decode) as decode:
+                    current = self.build(stamp="updated" if mismatch == "export" else "original", search=search)
+                    decode.assert_called_once()
+                self.assertIsNone(search.prefetched_snapshot)
+                if mismatch != "index":
+                    self.assertFalse(search.old)
+                self.assertEqual(self.query(current)[0], "Alpha")
+
+    def test_prefetch_without_journal_continuity_must_rescan(self):
+        expected = self.seed()
+        search = self.build(prefetch=True).native_search
+        with patch("NativeSearch.volume_delta", side_effect=OSError("journal replaced")):
+            self.assertEqual(self.query(self.build(search=search)), expected)
+        self.assertEqual((search.scans, search.owners), (2, 0))
 
     def test_checkpoint_refreshes_before_the_log_budget_expires(self):
         self.seed()

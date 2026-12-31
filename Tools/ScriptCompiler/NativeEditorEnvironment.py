@@ -174,13 +174,31 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
     return context
 
 
+def editor_worker():
+    return Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe"
+
+
+def prime_editor_index(project, engine_dir, search):
+    """Warm the byte-keyed target index and decode an existing directory snapshot only."""
+    directory = project.parent / "Saved/UECling/NativeEditor/Win64_Editor"
+    scope = graph_mode()
+    if scope:
+        directory = directory / ("Graph-" + scope)
+    plan, _, _, _ = editor_inputs(project, editor_worker(), engine_dir=engine_dir)
+    plan.update(directory=str(project.parent), cache=str(directory / "cache"))
+    build = EditorSurfaceBuild(directory / "profile.json", plan, None, lambda _: None)
+    modules = plan["win64_ue_modules"]
+    build.check_target(plan, modules)
+    return SearchSnapshot.prefetch(build, modules, search)
+
+
 def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries, progress=None,
                    promotions=None, reuse=None):
     """The Editor owns a separate serial queue. No shared script-state updates or UHT execution."""
     start = time.perf_counter()
     epoch, previous = search.epoch, binaries.bytes_reused
     messages = []
-    worker = Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe"
+    worker = editor_worker()
     try:
         inputs = session.parent / f"{job}.imports.json"
         script = json.loads(inputs.read_bytes()) if inputs.is_file() else None

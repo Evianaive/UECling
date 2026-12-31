@@ -129,15 +129,41 @@ def _decode(raw, build, index, stamp):
     return cursors, records, paths
 
 
+def _read(cache):
+    with (cache / NAME).open("rb") as stream:
+        return stream.read(MAX_BYTES + 33)
+
+
+def prefetch(build, modules, search):
+    """Parse candidates before the first job, without advancing the USN checkpoint."""
+    if search.epoch:
+        return 0
+    search.prefetched_snapshot = None
+    raw = _read(build.cache)
+    index, stamp = target_index(build, modules), _stamp(build)
+    candidate = _decode(raw, build, index, stamp)
+    search.prefetched_snapshot = raw, index, stamp, candidate
+    return len(candidate[1])
+
+
 def resume(build, modules):
     """Called after NativeSearch.begin, inside the existing action cache lock."""
     search = build.native_search
+    pending = getattr(search, "prefetched_snapshot", None)
+    search.prefetched_snapshot = None
     if search.epoch != 1 or search.old or search.deltas or search.cursors:
         return
     try:
-        with (build.cache / NAME).open("rb") as stream:
-            raw = stream.read(MAX_BYTES + 33)
-        cursors, records, paths = _decode(raw, build, target_index(build, modules), _stamp(build))
+        # The prefetch ran without the action lock. Re-read under that lock,
+        # including the bytes of the checkpoint and the identity of the ModuleIndex
+        # used as a key in the owner map. Never trust a saved cursor as current.
+        raw = _read(build.cache)
+        index, stamp = target_index(build, modules), _stamp(build)
+        if pending and pending[1] is index and pending[2] == stamp and pending[0] == raw:
+            cursors, records, paths = pending[3]
+            build.report("Reused prefetched directory candidates")
+        else:
+            cursors, records, paths = _decode(raw, build, index, stamp)
     except FileNotFoundError:
         return
     except _INVALID as error:

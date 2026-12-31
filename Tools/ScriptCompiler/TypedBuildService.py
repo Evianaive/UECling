@@ -1,7 +1,7 @@
 """Serialized Editor-side build queue. This process owns the disposable TU parent."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -795,7 +795,7 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
     try:
         with ExitStack() as stack:
             if native_editor:
-                from NativeEditorEnvironment import run_editor_job, SurfaceCache
+                from NativeEditorEnvironment import prime_editor_index, run_editor_job, SurfaceCache
                 from ScriptPcm import Pool
                 surface = SurfaceCache()
                 stack.callback(surface.close)
@@ -813,6 +813,10 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                     binaries.idle()
                     if native_editor:
                         surface.idle()
+                        # A map with no script consumers may never issue a job.
+                        # Drop only speculative data, never live search records.
+                        if time.monotonic() - last_job >= 120:
+                            native_search.prefetched_snapshot = None
                     if byte_cache and byte_cache.used and time.monotonic() - last_job >= 120:
                         byte_cache.clear()
                     wake.wait()
@@ -823,6 +827,19 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                     if (session / "withdrawn").exists():
                         break
                     raise
+                if native_editor and job == "prime-editor-index":
+                    # Advisory only. No profile publication, compiler, cache lock
+                    # or reply that could be mistaken for an accepted build.
+                    start = time.monotonic()
+                    try:
+                        count = prime_editor_index(project, engine_dir, native_search)
+                        outcome = dict(candidates=count)
+                    except Exception as error:
+                        outcome = dict(skipped=str(error)[-512:])
+                    with suppress(OSError):
+                        write_json(session / "prime.json", dict(outcome, ms=(time.monotonic() - start) * 1000))
+                    last_job = time.monotonic()
+                    continue
                 if not re.fullmatch("[0-9a-fA-F]{32}", job) or (root / job).resolve().parent != root:
                     raise ValueError("Invalid job ID")
                 if native_editor:

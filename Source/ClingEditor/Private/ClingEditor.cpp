@@ -19,6 +19,7 @@
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptDocument.h"
 #include "ClingMethodBuild.h"
+#include "ClingPcmPreparation.h"
 #include "ClingScriptBlueprint.h"
 #include "Blueprint/WidgetTree.h"
 #include "WidgetBlueprint.h"
@@ -770,6 +771,9 @@ void FClingEditorModule::StartupModule()
 			FConsoleCommandWithArgsDelegate::CreateStatic(&ReinstanceScriptCache));
 	}
 	MapScripts::Opened = FEditorDelegates::OnMapOpened.AddStatic(&MapScripts::OnOpened);
+#if PLATFORM_WINDOWS
+	ClingPcm::PrimeEditorIndex();
+#endif
 	MapScripts::Exiting = FCoreDelegates::OnEnginePreExit.AddStatic(&MapScripts::Cancel);
 	BeforeScriptPlayHandle = FEditorDelegates::PreBeginPIE.AddLambda([](bool bSimulate)
 	{

@@ -16,6 +16,7 @@
 #include "Internationalization/Internationalization.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
@@ -35,6 +36,7 @@ TOptional<FActivity>& PendingResult(EQueue Queue)
 	return Queue == EQueue::Editor ? PendingEditorResult : PendingScriptsResult;
 }
 TFuture<void> PrebuildTask;
+TFuture<void> IndexTask;
 TAtomic<bool> Stopping(false);
 
 FActivity& Slot(EQueue Queue)
@@ -176,6 +178,54 @@ EOffer StartupOffer()
 	const FString Cache = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
 		TEXT("UECling/NativeEditor/Win64_Editor/cache"));
 	return ClingNativePcm::HasCachedSurface(Cache, ClingNativePcm::UseFastDebugInfo()) ? EOffer::None : EOffer::Prebuild;
+}
+
+// Waiting for the initial Asset Registry scan is too late for the startup
+// map. A previous local compile and a still-present package are enough to
+// schedule a read. Neither is permission to load a DLL or execute a script.
+bool HasLocalScript(const FString& Receipts)
+{
+	bool bFound = false;
+	int32 Remaining = 32; // Bound the work even in projects with many obsolete revisions.
+	IFileManager::Get().IterateDirectoryStat(*Receipts, [&](const TCHAR* Path, const FFileStatData& Stat)
+	{
+		if (!Stat.bIsDirectory && Stat.FileSize > 0 && Stat.FileSize <= 4096 &&
+			FPaths::GetExtension(Path) == TEXT("txt") && FPaths::GetBaseFilename(Path).Len() == 64)
+		{
+			FString Object, File;
+			if (FFileHelper::LoadFileToString(Object, Path) && FPackageName::IsValidObjectPath(Object) &&
+				FPackageName::TryConvertLongPackageNameToFilename(FPackageName::ObjectPathToPackageName(Object),
+					File, FPackageName::GetAssetPackageExtension()) && FPaths::FileExists(File))
+			{
+				bFound = true;
+				return false;
+			}
+		}
+		return --Remaining > 0;
+	});
+	return bFound;
+}
+
+void PrimeEditorIndex()
+{
+	if (IsRunningCommandlet() || !CanRequest() || IndexTask.IsValid() || !FPaths::IsProjectFilePathSet() ||
+		FParse::Param(FCommandLine::Get(), TEXT("NoClingMethodRestore")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("NoClingIndexWarmup"))) return;
+	const FString Receipts = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/ScriptBlueprint/Accepted"));
+	if (!IFileManager::Get().DirectoryExists(*Receipts)) return;
+	FString Reason;
+	if (!ClingNativePcm::CanBuild(Reason)) return;
+	ClingFileScripts::FNotebookEnvironment Files;
+	ClingFileScripts::GetNotebookEnvironment(Files);
+	if (ClingNativePcm::SelectDefault(Files, Reason) != ClingNativePcm::ESource::Native) return;
+	const FString Cache = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
+		TEXT("UECling/NativeEditor/Win64_Editor/cache"));
+	const bool bFast = ClingNativePcm::UseFastDebugInfo();
+	IndexTask = Async(EAsyncExecution::Thread, [Receipts, Cache, bFast]
+	{
+		if (!Stopping.Load() && HasLocalScript(Receipts) && ClingNativePcm::HasCachedSurface(Cache, bFast))
+			ClingFileScripts::PrimeNativeEditorIndex();
+	});
 }
 
 bool Prebuild()
@@ -341,6 +391,7 @@ bool IsStopping()
 void StopPreparation()
 {
 	ClingPcm::Stopping.Store(true);
+	if (ClingPcm::IndexTask.IsValid()) ClingPcm::IndexTask.Wait();
 	if (ClingPcm::PrebuildTask.IsValid()) ClingPcm::PrebuildTask.Wait();
 }
 }

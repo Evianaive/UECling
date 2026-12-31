@@ -2225,6 +2225,38 @@ bool PrepareWorkspace(FString& OutPath, FString& OutError)
 	return true;
 }
 
+// NativeEditorLock covers the request marker until Python acknowledges it.
+// After that, the serialized service can receive a real job while warming.
+static bool SubmitNativeJob(const FString& Python, const FString& Driver, const FString& Root, const FString& Id, FString& Error)
+{
+	if (!NativeEditorService.Submit(Python, Driver, Root, Id, UseFastDebugInfo(), Error)) return false;
+	for (;;)
+	{
+		if (ClingNativePcm::IsStopping() || IsEngineExitRequested()) return false;
+		const auto State = NativeEditorService.PollStartup(Error);
+		if (State != FClingTypedBuildService::EStartup::Pending) return State == FClingTypedBuildService::EStartup::Ready;
+		FPlatformProcess::Sleep(0.005f);
+	}
+}
+
+void PrimeNativeEditorIndex()
+{
+	FScopeLock Lock(&NativeEditorLock);
+	if (ClingNativePcm::IsStopping() || IsEngineExitRequested() || NativeEditorService.IsRunning()) return;
+	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NativeEditor"));
+	const FString Driver = BuildDriver();
+	if (!FPaths::FileExists(Driver) || !FPaths::FileExists(FindClingCompilerWorker())) return;
+	FString Error;
+	if (SubmitNativeJob(ClingPython::ConfiguredPath(), Driver, Root, TEXT("prime-editor-index"), Error))
+	{
+		UE_LOG(LogTemp, Display, TEXT("UECling native Editor index warmup requested (no build)"));
+	}
+	else if (!Error.IsEmpty())
+	{
+		UE_LOG(LogTemp, Verbose, TEXT("UECling index warmup skipped: %s"), *Error);
+	}
+}
+
 bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError, FClingCompileTrace* Trace,
 	bool bExplicit, const FString& ScriptRequest, bool bAdopted)
 {
@@ -2261,15 +2293,7 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 		OutError = TEXT("Could not write Script Blueprint module inputs: ") + Inputs;
 		return false;
 	}
-	if (!NativeEditorService.Submit(Python, Driver, Root, Id, UseFastDebugInfo(), OutError)) return false;
-	for (;;)
-	{
-		if (ClingNativePcm::IsStopping() || IsEngineExitRequested()) return false;
-		const auto StartupState = NativeEditorService.PollStartup(OutError);
-		if (StartupState == FClingTypedBuildService::EStartup::Failed) return false;
-		if (StartupState == FClingTypedBuildService::EStartup::Ready) break;
-		FPlatformProcess::Sleep(0.005f);
-	}
+	if (!SubmitNativeJob(Python, Driver, Root, Id, OutError)) return false;
 	const FString Path = NativeEditorService.GetDirectory() / (Id + TEXT(".json"));
 	const double Deadline = FPlatformTime::Seconds() + 300.0;
 	int32 NextStage = 0;

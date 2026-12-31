@@ -35,6 +35,8 @@ CLINGRUNTIME_API FActivity GetActivity(EQueue Queue);
 CLINGRUNTIME_API FActivity PollNotification(EQueue Queue);
 /** Game thread. Does not start a service or create any cache. */
 CLINGRUNTIME_API EOffer StartupOffer();
+/** Game thread. Prefetch only for local script users, without loading assets or building a missing surface. */
+CLINGRUNTIME_API void PrimeEditorIndex();
 CLINGRUNTIME_API bool CanPrebuild();
 /** Request an explicit, asynchronous native Editor preparation. No script package or asset required. */
 CLINGRUNTIME_API bool Prebuild();
