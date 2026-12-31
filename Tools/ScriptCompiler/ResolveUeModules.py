@@ -866,6 +866,11 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
     if not isinstance(property_enabled, bool):
         raise ValueError("win64_ue_modules.property_editor_submodules must be a boolean")
     tools = [Path(__file__).resolve(), Path(__file__).with_name("GenerateHeaderModules.py").resolve()]
+    graph_scope = getattr(build, "editor_graph_scope", None)
+    if graph_scope:
+        from AnalyzeHeaderModules import editor_bundle
+        tools.extend(Path(__file__).with_name(f).resolve()
+                     for f in ("AnalyzeHeaderModules.py", "HeaderModuleGraph.py"))
     managed = getattr(build, "scan_pool", None) is not None
     if managed:
         tools.extend((build.scan_executable, Path(__file__).with_name("ScanService.py").resolve()))
@@ -906,6 +911,8 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
                    args=args, directory=str(build.directory),
                    inputs=build.snapshot([*inputs, *property_headers.values()]),
                    search={str(r): build.inventory(r) for r in dict.fromkeys(roots)})
+        if graph_scope:
+            key["editor_graph_scope"] = graph_scope
         untracked = has_untracked_search(node, quote_roots=quotes)
         if untracked:
             key["untracked_search"] = True
@@ -941,14 +948,20 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
                 unresolved = folder / "missing.json"
                 unresolved.write_text(json.dumps(list(dict.fromkeys(missing))), encoding="utf-8")
                 return {"missing": unresolved, "depfile": depfile}, dependencies
-            modules = index.pcm_candidates(trace)
-            # A deep transitive Core include may be outside the normal
-            # two-level module promotion window. Keep the ABI in one PCM.
-            if win32_imports and windows_header in dependencies and "Core" not in modules:
-                modules.insert(0, "Core")
-            mapping, owners = generate(index.target, modules, [trace], transitive=True,
-                                       win32_imports=win32_imports, automatic=True, header_sizes=header_sizes,
-                                       preamble=preamble, property_headers=property_headers)
+            if graph_scope:
+                outputs, owners = editor_bundle(index.target, trace, folder, scope=graph_scope,
+                                                header_sizes=header_sizes, win32_imports=win32_imports,
+                                                preamble=preamble)
+            else:
+                modules = index.pcm_candidates(trace)
+                # A deep transitive Core include may be outside the normal
+                # two-level module promotion window. Keep the ABI in one PCM.
+                if win32_imports and windows_header in dependencies and "Core" not in modules:
+                    modules.insert(0, "Core")
+                mapping, owners = generate(index.target, modules, [trace], transitive=True,
+                                           win32_imports=win32_imports, automatic=True, header_sizes=header_sizes,
+                                           preamble=preamble, property_headers=property_headers)
+                outputs = {"map": build.publish_generated_map(folder, mapping)}
             # Extra reflection and compatibility headers may not occur in the
             # sampled trace. Recreate the map if any of its header inputs change.
             dependencies.update(Path(path) for entries in owners["entries"].values() for path in entries)
@@ -957,10 +970,9 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
                 # original include namespace, even for a positive __has_include.
                 owners["script_headers_read"] = any(path.is_relative_to(root) for path in dependencies
                                                     for root in [generated_root, *quotes])
-            output = build.publish_generated_map(folder, mapping)
             report = folder / "module.owners.json"
             report.write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
-            return {"map": output, "owners": report}, dependencies
+            return {**outputs, "owners": report}, dependencies
 
         @lru_cache(maxsize=1)
         def finish():
@@ -1031,6 +1043,13 @@ def prepare_header_modules(build, plan, index, summary, write_response, read_dep
             node["header_module_map"] = record["header_module_map"] = str(result["map"])
             build.generated_map_declarations[str(result["map"])] = owners["declarations_sha256"]
             roots = [preamble.parent] if win32_imports and "Core" in owners["entries"] else []
+            if graph_scope:
+                record["physical_modules"] = owners["physical_modules"]
+                # The wrappers only include absolute files. Fingerprint them
+                # as inputs without making the action cache a search root.
+                node.setdefault("inputs", []).extend(str(path) for k, path in result.items() if k.endswith(".h"))
+                build.report(f"Editor PCM graph scope={graph_scope} logical={len(owners['entries'])} "
+                             f"physical={len(owners['physical_modules'])} cycles={owners['active']['cycles']}")
             if "PropertyEditor" in owners.get("explicit_submodules", {}):
                 sections = owners["explicit_submodules"]["PropertyEditor"]
                 roots.extend(Path(paths[0]).parent for paths in sections.values())

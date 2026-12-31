@@ -1,5 +1,7 @@
 # UECling Win64 script compiler
 
+See [自动生成 Clang 头模块图](HeaderModuleGraph.zh-CN.md) for the dependency analyzer, background Script Blueprint imports and opt-in native Editor graph modes.
+
 Script Blueprint methods and external Notebook sessions on the default profile can request native Editor PCMs without an authored script package. Build the Win64 Development Editor target first. A compatible, adopted file environment takes priority. Otherwise the first request prepares an Editor surface and the next Editor process validates it from disk. The automatic TypedScript service shares the project's native map and PCM store for identical inputs. See [the environment indicators and fallback options](ScriptBlueprint.zh-CN.md).
 
 The optional [method compiler](MethodIncremental/README.md) builds one class-scoped baseline and can emit only the changed methods in later requests. Use `--project` for a verified native Editor environment or `--flags` for an existing read-only file profile. The managed file service accepts one explicit `UECLING_METHOD_SOURCE` path. An eligible build links the base image once and keeps a complete code-only delta for edits and restart. The host owns publication and retirement. See [缓存分层与适用范围](CacheLayers.zh-CN.md) for the independent Script Blueprint dispatch path.

@@ -1,5 +1,6 @@
 """The Editor surface owns only its fixed includes. Sessions receive immutable module bindings."""
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -46,6 +47,14 @@ class EditorEnvironment(unittest.TestCase):
     def context(self):
         return dict(identity="example", pcm=[str(self.pcm)], arguments=readonly_module_args(self.args, [str(self.pcm)]),
                     libraries=list(map(str, self.libs.values())))
+
+    def test_editor_graph_is_explicit_and_separate(self):
+        for value, expected in (("", None), ("off", None), ("Direct", "direct"), (" observed ", "observed")):
+            with patch.dict(os.environ, {"UECLING_EDITOR_PCM_GRAPH": value}):
+                self.assertEqual(native.graph_mode(), expected)
+        with patch.dict(os.environ, {"UECLING_EDITOR_PCM_GRAPH": "all"}):
+            with self.assertRaises(ValueError):
+                native.graph_mode()
 
     def test_runtime_and_driver_require_identical_editor_modules(self):
         code = (TOOLS.parents[1] / "Source/ClingRuntime/Private/ClingInterpreterWorker.cpp").read_text(encoding="utf-8-sig")

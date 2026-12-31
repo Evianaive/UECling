@@ -61,6 +61,8 @@ class ScriptPcmTest(unittest.TestCase):
                 (out / "text.macros").write_text("#define PANEL_VISIBLE 1\n")
                 self.assertIn("-MV", args)
                 (out / "text.d").write_text(f'UEClingDependencies: "{self.header}"\n', encoding="utf-8")
+                self.assertIn("-fshow-skipped-includes", args)
+                return f". {self.header}\n"
             if step == "produce":
                 self.assertNotIn("-fno-implicit-modules", args)
                 self.assertIn("-fmodule-file=UECore=" + str(self.core), args)
@@ -142,6 +144,105 @@ class ScriptPcmTest(unittest.TestCase):
         self.assertEqual(self.request_pcm(request, base)["script_pcm"], "hit")
         self.assertEqual(pin.read_bytes(), saved)
 
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_worker_cycle_one_pcm_two_libraries_and_reopen(self):
+        self.plan["worker"] = os.environ["UECLING_TEST_WORKER"]
+        public = self.header.parent
+        (public / "UObject").mkdir()
+        (public / "UObject/Object.h").write_text("#pragma once\n")
+        (public / "CoreMinimal.h").write_text("#pragma once\n")
+        peer = self.root / "Source/Peer/Public/Peer.h"
+        peer.parent.mkdir(parents=True)
+        peer.write_text('#pragma once\n#include "Test.h"\nstruct FPeer { int X; };\n')
+        self.header.write_text('#pragma once\n#include "Peer.h"\nstruct FPanel { int Y; };\n')
+        self.headers["Peer.h"] = ("Peer", peer)
+        self.index.modules["Peer"] = {"Directory": str(peer.parent.parent)}
+        lib = self.root / "UnrealEditor-Peer.lib"
+        lib.touch()
+        request = dict(self.request, includes='#include "Test.h"\n#include "Peer.h"')
+        args = ["--no-default-config", "-nostdinc", "-std=c++20", "-fmodules",
+                "-fno-implicit-module-maps", "-fno-implicit-modules", "-I", str(public), "-I", str(peer.parent)]
+        base = dict(self.base, arguments=args, pcm=[], libraries=[str(self.lib), str(lib)],
+                    script_modules=["Panel", "Peer"])
+        queued = self.request_pcm(request, base)
+        self.assertEqual(queued["script_pcm"], "queued")
+        result = self.finish(queued)
+        self.assertTrue(result["ok"], result)
+        hit = self.request_pcm(request, base)
+        self.assertEqual(hit["script_pcm"], "hit", self.log)
+        pcm, = hit["pcm"]
+        self.assertTrue(Path(pcm).name.startswith("UESBPGroup_"))
+        folder, = self.pool.cache.glob("*/current.json")
+        record = json.loads(folder.read_bytes())
+        self.assertEqual(record["groups"], [["SBPPanel", "SBPPeer"]])
+        graph = json.loads((folder.parent / record["generation"] / "graph.json").read_bytes())
+        self.assertEqual(len(graph["edges"]), 2)
+        self.assertEqual(graph["cycles"], record["groups"])
+        names = ["UESBPPanel", "UESBPPeer"]
+        with self.assertRaisesRegex(ValueError, "Missing Editor import library for Peer"):
+            imports._bind(dict(base, libraries=[str(self.lib)]), folder.parent, names, record)
+        with self.assertRaises(ValueError):
+            imports._bind(base, folder.parent, names, dict(record, groups=[["SBPPanel"]]))
+        pool = imports.Pool(self.project, self.session)
+        self.addCleanup(pool.executor.shutdown)
+        reopened = pool.apply(base, request, self.headers, self.index, self.plan, None, self.log.append)
+        self.assertEqual(reopened["identity"], hit["identity"])
+        self.assertEqual(reopened["script_pcm"], "hit")
+        self.assertFalse(pool.jobs)
+
+    @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
+    def test_later_sibling_template_use_emits_definitions_in_the_consumer(self):
+        # C++20 local visibility used to leave an undefined inline in the
+        # consumer if First.h preceded Test.h and Test.h imported Registry.
+        # Check machine-code input, not just successful PCM publication.
+        self.plan["worker"] = os.environ["UECLING_TEST_WORKER"]
+        public = self.header.parent
+        (public / "UObject").mkdir()
+        (public / "UObject/Object.h").write_text("#pragma once\n")
+        (public / "CoreMinimal.h").write_text("#pragma once\n")
+        first = public / "First.h"
+        first.write_text("#pragma once\nstruct First {};\n")
+        self.headers[first.name] = "Panel", first
+        self.header.write_text(
+            '#pragma once\n#include "Styles.h"\n'
+            'struct Button { const Style* S; Button() : S(&registry().getStyle<Style>(1)) {} };\n')
+        args = ["--no-default-config", "-nostdinc", "-std=c++20", "-fno-delayed-template-parsing",
+                "-fmodules", "-fcxx-modules", "-fno-implicit-module-maps", "-fno-implicit-modules",
+                "-I", str(public)]
+        libraries = [str(self.lib)]
+        for module, code in [
+            ("Types", "struct Style { int Tint; };\n"),
+            ("Styles", '#include "Types.h"\nstruct Registry {\n'
+                       '  template<class T> const T& getStyle(int, const T* v, bool) const {\n'
+                       '    static T value{}; return v ? *v : value;\n  }\n'
+                       '  template<class T> const T& getStyle(int i, const T* v = nullptr) const {\n'
+                       '    return getStyle<T>(i, v, !v);\n  }\n};\nconst Registry& registry();\n')]:
+            path = self.root / "Source" / module / "Public" / (module + ".h")
+            path.parent.mkdir(parents=True)
+            path.write_text("#pragma once\n" + code)
+            self.headers[path.name] = module, path
+            self.index.modules[module] = {"Directory": str(path.parent.parent)}
+            lib = self.root / ("UnrealEditor-" + module + ".lib")
+            lib.touch()
+            libraries.append(str(lib))
+            args.extend(["-I", str(path.parent)])
+        base = dict(self.base, arguments=args, pcm=[], libraries=libraries, script_modules=list(self.index.modules))
+        prefix = ''.join(f'#include "{name}.h"\n' for name in ("Types", "Styles", "First", "Test"))
+        request = dict(self.request, includes=prefix)
+        result = self.finish(self.request_pcm(request, base))
+        self.assertTrue(result["ok"], result)
+        pinned = self.request_pcm(request, base)
+        self.assertEqual(pinned["script_pcm"], "hit", self.log)
+        self.assertEqual(len(pinned["pcm"]), 3)
+        source, ir = self.root / "Consumer.cpp", self.root / "Consumer.ll"
+        source.write_text(prefix + "const Style* makeButton() { return Button().S; }\n")
+        build = imports._build(self.project, self.pool.cache, self.plan)
+        imports._compile(build, self.root, "ir", [*pinned["arguments"], "-S", "-emit-llvm",
+                                                  "-Werror=undefined-inline", "-o", str(ir), str(source)])
+        lines = [s for s in ir.read_text(encoding="utf-8").splitlines() if "getStyle" in s]
+        self.assertEqual(sum(s.startswith("define ") for s in lines), 2, lines)
+        self.assertFalse(any(s.startswith("declare ") for s in lines), lines)
+
     def test_non_literal_and_non_public_includes_remain_textual(self):
         for include in ('#if IS_TEST\n#include "Test.h"\n#endif', '#define X 1\n#include "Test.h"',
                         '#include HEADER', '#include "Other.h"', '// #include "Test.h"'):
@@ -201,12 +302,14 @@ class ScriptPcmTest(unittest.TestCase):
         entries = {"SBPPanel": ["Public/Extra.h", "Public/More.h"]}
         direct = "Parent.h:4:2: remark: importing module 'UEPanel' from 'base dir/UEPanel.pcm' [-Rmodule-import]\n"
         first, second = ".. Public//Extra.h\n", ". Public/More.h\n"
-        self.assertEqual(imports._prior_imports(entries, pins, direct + first), {"SBPPanel": "UEPanel"})
+        def prior(trace):
+            return imports._prior_imports(imports._visible_pins(entries, pins, trace), {})
+        self.assertEqual(prior(direct + first), {"SBPPanel": ["UEPanel"]})
         for log in (direct, first + direct + second, direct.replace("base dir", "old") + first,
                     direct.replace(" from", " into 'UEOther' from") + first,
                     direct.replace("UEPanel", "UEOther").replace("base dir/", "") + first):
             with self.subTest(log=log):
-                self.assertEqual(imports._prior_imports(entries, pins, log), {})
+                self.assertEqual(prior(log), {})
 
     def test_unproven_native_coverage_keeps_pinned_module_textual(self):
         base, request, manifest = self.partial_base()

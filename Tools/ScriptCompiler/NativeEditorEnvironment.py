@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -26,6 +27,15 @@ EDITOR_IMPORTS = (
     "InputCore", "RenderCore", "RHI", "UnrealEd", "Projects", "DeveloperSettings", "Json",
 )
 SOURCE = "".join(f'#include "{name}"\n' for _, name in SURFACE).encode("ascii")
+
+
+def graph_mode():
+    value = os.environ.get("UECLING_EDITOR_PCM_GRAPH", "").strip().lower()
+    if value in ("", "off"):
+        return None
+    if value not in ("direct", "observed"):
+        raise ValueError("UECLING_EDITOR_PCM_GRAPH expects off, direct or observed")
+    return value
 
 
 def resolve_surface(build, node, index):
@@ -65,6 +75,11 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
                                            resolved_headers=headers)
         verify_target(plan)
         return promotions.apply(context, script, headers, index, plan, search, report) if promotions else context
+    # An alternate module graph must not repurpose either the default
+    # surface's cache or a file package already adopted above.
+    scope = graph_mode()
+    if scope:
+        directory = directory / ("Graph-" + scope)
     if method_codegen:
         # The stable-entry compiler cannot unwind through an active version
         # gate. Request its own compatible generation, never retag normal PCMs.
@@ -82,6 +97,7 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
             raise ValueError("Method compilation requires a no-exceptions profile")
         node["arguments"].append("-fno-exceptions")
     build = EditorSurfaceBuild(directory / "profile.json", plan, None, report)
+    build.editor_graph_scope = scope
     build.pcm_progress = progress
     build.binary_session = binaries
     build.track_resolved_native_headers = True
@@ -121,7 +137,9 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
             prepare_resolved_inputs(build, plan, summary, index)
             # Use the very same native key as an isolated file build, including
             # module order, flags, headers and lookup evidence. Never splice maps.
-            names = tuple("UE" + name for name in summary[node["id"]]["pcm_candidates"])
+            selected = summary[node["id"]]
+            names = (tuple(selected["physical_modules"]) if scope else
+                     tuple("UE" + name for name in selected["pcm_candidates"]))
             if not names:
                 raise ValueError("No Editor PCM candidates")
             build.native_module_sets[build.path(node["header_module_map"])] = names

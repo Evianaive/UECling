@@ -18,7 +18,8 @@ import uuid
 from BuildIncremental import (Build, canonical_json, covered_queries, locked_cache, lookup_proof, read_dependencies,
                               readonly_module_args, write_json, write_response)
 from NativeEditorPCM import validate_environment, verify_target
-from GenerateHeaderModules import render_map, textual_reason
+from GenerateHeaderModules import textual_reason
+from HeaderModuleGraph import IncludeGraph, imports_from_graph, make_plan, render
 from NativeSearch import NativeSearch
 import SearchSnapshot
 from ScriptModuleImports import includes
@@ -118,8 +119,8 @@ def _surface(request, headers, index, arguments):
     return ["UE" + name for name in result], result, '#include "CoreMinimal.h"\n#include "UObject/Object.h"\n' + plain.strip() + '\n'
 
 
-def _prior_imports(entries, pins, trace):
-    """Reproduce only a directly visible, pinned base of a split module.
+def _visible_pins(entries, pins, trace):
+    """Record only the pins visible before each first supplemental header.
 
     Clang builds each PCM in isolation. A previous include can already have
     imported the base in the original TU. Do not infer visibility from all
@@ -129,21 +130,28 @@ def _prior_imports(entries, pins, trace):
         return os.path.normcase(os.path.normpath(path))
 
     owners = {key(path): name for name, paths in entries.items() for path in paths}
-    visible, seen, imports = set(), set(), {}
+    visible, earlier = {}, {}
     for line in trace.splitlines():
         header = re.fullmatch(r'\.+ (.+)', line)
         if header:
             name = owners.get(key(header[1]))
-            if name and name not in seen:
-                seen.add(name)
-                base = "UE" + name.removeprefix("SBP")
-                if base in visible:
-                    imports[name] = base
+            if name and name not in earlier:
+                earlier[name] = tuple(visible)
             continue
         direct = re.search(r": remark: importing module '(\w+)' from '(.+)' \[-Rmodule-import\]$", line)
         if direct and direct[1] in pins and key(direct[2]) == key(pins[direct[1]]):
-            visible.add(direct[1])
-    return imports
+            visible[direct[1]] = None
+    return earlier
+
+
+def _prior_imports(visible, hidden):
+    replay = {}
+    for name, earlier in visible.items():
+        own = "UE" + name.removeprefix("SBP")
+        needed = [p for p in earlier if p == own or p in hidden.get(name, {})]
+        if needed:
+            replay[name] = needed
+    return replay
 
 
 def _roots(args):
@@ -183,8 +191,12 @@ def _bind(context, folder, names, record):
     module_map = out / "module.modulemap"
     inputs = record["inputs"]
     pcms = sorted(str(p) for p in (out / "pcm").rglob("*.pcm"))
+    # A cycle is one physical PCM but its UE libraries are still independent.
+    # Recompute the expected pin names from the full logical partition.
+    expected = make_plan({n.removeprefix("UE"): None for n in names}, record["groups"], "UE",
+                         group_prefix="UESBP")
     if (str(module_map) not in inputs or not all(p in inputs for p in pcms) or
-            sorted(Path(p).stem.split("-")[0] for p in pcms) != names):
+            sorted(Path(p).stem.split("-")[0] for p in pcms) != sorted(expected["modules"])):
         raise ValueError("Incomplete SBP generation")
     args = readonly_module_args([*context["arguments"], "-fmodule-map-file=" + module_map.as_posix()], pcms)
     result = dict(context, arguments=args, pcm=[*context["pcm"], *pcms],
@@ -199,6 +211,32 @@ def _compile(build, folder, label, arguments):
     write_response(response, ["clang", *arguments])
     build.run_worker("--compile-only", response, log)
     return log.read_text(encoding="utf-8", errors="replace")
+
+
+def _generate_map(build, out, entries, pins, trace):
+    # Reuse the existing, pinned text/macro probe. Include skipped visits so
+    # the return edge of a #pragma once cycle is not silently discarded.
+    graph = IncludeGraph()
+    graph.add(trace, "text.log")
+    missing = [path for paths in entries.values() for path in paths if Path(path) not in graph.files]
+    if missing:
+        raise ValueError(f"Unobserved SBP header: {missing[0]}")
+    # ClingNativePcm::ExtendsFile only accepts supplemental UESBP pins.
+    plan = graph.plan(entries, group_prefix="UESBP")
+    imports = imports_from_graph(plan)
+    visible = _visible_pins(entries, pins, trace)
+    required = sorted({pin for names in visible.values() for pin in names})
+    providers = {pin: build.module_inputs(Path(pins[pin]), inspection=out) for pin in required}
+    hidden = graph.pinned_dependencies(entries, visible, providers)
+    for name, earlier in _prior_imports(visible, hidden).items():
+        imports[name] = earlier + imports.get(name, [])
+    code, files = render(entries, plan, out, header_sizes=False, imports=imports)
+    files[out / "module.modulemap"] = code
+    files[out / "graph.json"] = json.dumps(dict(**plan, imports=imports, pinned_edges=hidden),
+                                           indent=2, ensure_ascii=False) + "\n"
+    for path, text in files.items():
+        path.write_text(text, encoding="utf-8")
+    return plan["modules"], set(files)
 
 
 def _produce(project, folder, plan, context, surface, token, cache, search):
@@ -222,23 +260,16 @@ def _produce(project, folder, plan, context, surface, token, cache, search):
         # makefile escaping splits paths such as "Program Files" in our reader.
         pins = dict(a.removeprefix("-fmodule-file=").split("=", 1)
                     for a in args if a.startswith("-fmodule-file=UE") and a.count("=") >= 2)
-        trace = ["-H", "-Rmodule-import"] if any("UE" + k.removeprefix("SBP") in pins for k in entries) else []
+        trace = ["-H", "-fshow-skipped-includes", "-Rmodule-import"]
         log = _compile(build, out, "text", [*args, *trace, "-E", "-dM", "-MD", "-MV", "-MT", "UEClingDependencies",
                                             "-MF", dep.as_posix(), "-o", macros.as_posix(), use.as_posix()])
         deps = read_dependencies(dep, build.directory, build.regular_files) - {use, *map(Path, context["pcm"])}
-        generated = {module_map}
-        entries = entries.copy()
-        for name, base in _prior_imports(entries, pins, log if trace else "").items():
-            prelude = out / (name + ".imports.h")
-            prelude.write_text(f"#pragma clang module import {base}\n", encoding="utf-8")
-            entries[name] = [prelude.name, *entries[name]]
-            generated.add(prelude)
-        module_map.write_text(render_map(entries, dict.fromkeys(entries, ()), header_sizes=False), encoding="utf-8")
+        modules, generated = _generate_map(build, out, entries, pins, log)
         initial = build.snapshot(deps | generated)
         producer = [a for a in args if a != "-fno-implicit-modules"]
         _compile(build, out, "produce", [*producer, "-fmodule-map-file=" + module_map.as_posix(),
                                          "-fmodules-cache-path=" + (out / "pcm").as_posix(),
-                                         "-fsyntax-only", use.as_posix()])
+                                         "-Werror=undefined-inline", "-fsyntax-only", use.as_posix()])
         paths = deps | generated
         for pcm in (out / "pcm").rglob("*.pcm"):
             paths.update(build.module_inputs(pcm))
@@ -247,14 +278,15 @@ def _produce(project, folder, plan, context, surface, token, cache, search):
         if not check.unchanged(initial):
             raise ValueError("SBP input changed during PCM build")
         inputs = check.snapshot(paths)
-        record = dict(token=token, generation=out.name, inputs=inputs, inventory=before)
+        record = dict(token=token, generation=out.name, inputs=inputs, inventory=before, groups=list(modules.values()))
         pinned = _bind(context, folder, names, record)
         # Clang -dM omits macros exported by modules. Ask the preprocessor about
         # actual visibility, including UE's generated macros, on a read-only run.
         defines = re.findall(r"^#define ([a-zA-Z_]\w*)", macros.read_text(encoding="utf-8", errors="replace"), re.M)
         use.write_text(prefix + "".join(f"#ifndef {n}\n#error Missing {n}\n#endif\n" for n in defines), encoding="utf-8")
-        log = _compile(check, out, "verify", [*pinned["arguments"], "-fsyntax-only", "-Rmodule-import", use.as_posix()])
-        if any("importing module '" + name + "'" not in log for name in names):
+        log = _compile(check, out, "verify", [*pinned["arguments"], "-Werror=undefined-inline",
+                                              "-fsyntax-only", "-Rmodule-import", use.as_posix()])
+        if any("importing module '" + name + "'" not in log for name in modules):
             raise ValueError("Consumer did not import all SBP modules")
         native = tuple(os.path.join(str(root), "") for root in roots)
         if not covered_queries(record, token, before, (), native):
@@ -331,7 +363,7 @@ class Pool:
             if surface is None:
                 return base
             names = surface[0]
-            token = _key([3, context["identity"], context["arguments"], context["pcm"],
+            token = _key([4, context["identity"], context["arguments"], context["pcm"],
                           plan["target_inputs"], surface])
             folder = self.cache / token[:24]
             state = dict(script_pcm_modules=",".join(n.removeprefix("UESBP") for n in names))

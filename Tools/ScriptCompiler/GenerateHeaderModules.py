@@ -360,6 +360,53 @@ def render_map(entries, deps, *, header_sizes, explicit=None):
     return "\n".join(lines) + "\n"
 
 
+def add_required_headers(target, selected, roots, candidates, *, with_ue_reflection=None, win32_imports=None,
+                         preamble=MSVC_WINDOWS):
+    """Apply the existing ABI and reflection preambles to any discovery policy."""
+    if win32_imports is None:
+        win32_imports = uses_win32_imports(target)
+    if win32_imports and "Core" in selected:
+        public = Path(selected["Core"]["Directory"]) / "Public"
+        # An implicit PCM has its own preprocessor. The compatibility header
+        # must come before *any* Core entry that could include Windows headers.
+        # Claim both public spellings so a later direct include imports the
+        # very same declarations instead of parsing them again as text.
+        original = public / "Microsoft/MinimalWindowsApi.h"
+        redirect = public / "Windows/MinimalWindowsApi.h"
+        ordered = [preamble, original]
+        if redirect.is_file():
+            ordered.append(redirect)
+        first = {path: {"<Win64 Core>"} for path in ordered}
+        for path, parents in candidates["Core"].items():
+            first.setdefault(path, set()).update(parents)
+        candidates["Core"] = first
+
+    if with_ue_reflection is None:
+        with_ue_reflection = "CoreUObject" in selected
+    if with_ue_reflection:
+        # A trace of handwritten sources alone can leave TextProperty.h
+        # outside the PCM that owns Class.h. On the MS ABI a later textual
+        # UStruct redeclaration can then lack the member-pointer ABI attribute.
+        public = next((root for root, name in roots.items()
+                       if name == "CoreUObject" and root.name == "Public"), None)
+        if public is None:
+            raise ValueError("UE reflection requires CoreUObject with a Public include root")
+        # The single-class defaults path also instantiates templates from
+        # these headers. Keep the actual registration prelude in the same
+        # module as Class.h, including on projects that never include UMG.
+        # GeneratedCppIncludes also sees Object.h. Claim it explicitly so that
+        # a consumer reached through private dependencies (e.g. EditorSubsystem)
+        # imports the same declaration instead of textually redeclaring UObject.
+        for filename in ("GeneratedCppIncludes.h", "Object.h", "GarbageCollection.h", "Reload.h",
+                         "PropertyAccessUtil.h", "UObjectHash.h"):
+            header = public / "UObject" / filename
+            if filename != "GeneratedCppIncludes.h" and not header.is_file():
+                continue
+            if not header.is_file() or textual_reason(header):
+                raise ValueError(f"Missing or ineligible UE reflection header: {header}")
+            candidates["CoreUObject"].setdefault(header, set()).add("<UE reflection>")
+
+
 def generate(target, modules, traces, *, with_ue_reflection=None, transitive=False, win32_imports=None,
              automatic=False, header_sizes=True, preamble=MSVC_WINDOWS, property_headers=None):
     """Use Clang -H -fshow-skipped-includes from a textual compile, without PCH."""
@@ -431,48 +478,8 @@ def generate(target, modules, traces, *, with_ue_reflection=None, transitive=Fal
         if candidates[owner]:
             candidates[owner].setdefault(path, {"<Editor surface>"})
 
-    if win32_imports is None:
-        win32_imports = uses_win32_imports(target)
-    if win32_imports and "Core" in selected:
-        public = Path(selected["Core"]["Directory"]) / "Public"
-        # An implicit PCM has its own preprocessor. The compatibility header
-        # must come before *any* Core entry that could include Windows headers.
-        # Claim both public spellings so a later direct include imports the
-        # very same declarations instead of parsing them again as text.
-        original = public / "Microsoft/MinimalWindowsApi.h"
-        redirect = public / "Windows/MinimalWindowsApi.h"
-        ordered = [preamble, original]
-        if redirect.is_file():
-            ordered.append(redirect)
-        first = {path: {"<Win64 Core>"} for path in ordered}
-        for path, parents in candidates["Core"].items():
-            first.setdefault(path, set()).update(parents)
-        candidates["Core"] = first
-
-    if with_ue_reflection is None:
-        with_ue_reflection = "CoreUObject" in selected
-    if with_ue_reflection:
-        # A trace of handwritten sources alone can leave TextProperty.h
-        # outside the PCM that owns Class.h. On the MS ABI a later textual
-        # UStruct redeclaration can then lack the member-pointer ABI attribute.
-        public = next((root for root, name in roots.items()
-                       if name == "CoreUObject" and root.name == "Public"), None)
-        if public is None:
-            raise ValueError("UE reflection requires CoreUObject with a Public include root")
-        # The single-class defaults path also instantiates templates from
-        # these headers. Keep the actual registration prelude in the same
-        # module as Class.h, including on projects that never include UMG.
-        # GeneratedCppIncludes also sees Object.h. Claim it explicitly so that
-        # a consumer reached through private dependencies (e.g. EditorSubsystem)
-        # imports the same declaration instead of textually redeclaring UObject.
-        for filename in ("GeneratedCppIncludes.h", "Object.h", "GarbageCollection.h", "Reload.h",
-                         "PropertyAccessUtil.h", "UObjectHash.h"):
-            header = public / "UObject" / filename
-            if filename != "GeneratedCppIncludes.h" and not header.is_file():
-                continue
-            if not header.is_file() or textual_reason(header):
-                raise ValueError(f"Missing or ineligible UE reflection header: {header}")
-            candidates["CoreUObject"].setdefault(header, set()).add("<UE reflection>")
+    add_required_headers(target, selected, roots, candidates, with_ue_reflection=with_ue_reflection,
+                         win32_imports=win32_imports, preamble=preamble)
 
     entries = {}
     excluded = {}

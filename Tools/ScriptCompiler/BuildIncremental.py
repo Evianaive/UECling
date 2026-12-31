@@ -927,9 +927,11 @@ class Build:
                 covered_queries(record, token, identity["search"], (), self.lookup_prefixes())
             write_json(index, record)
 
-    def module_inputs(self, pcm):
-        response = pcm.with_suffix(".info.rsp")
-        log = pcm.with_suffix(".info.log")
+    def module_inputs(self, pcm, *, inspection=None):
+        # Reading a published PCM must not create new files in its generation.
+        stem = pcm if inspection is None else inspection / pcm.name
+        response = stem.with_suffix(".info.rsp")
+        log = stem.with_suffix(".info.log")
         write_response(response, ["clang", "--no-default-config", "-module-file-info", pcm.as_posix()])
         self.run_worker("--compile-only", response, log)
         paths = {Path(name.removesuffix(" [System]")) for name in
