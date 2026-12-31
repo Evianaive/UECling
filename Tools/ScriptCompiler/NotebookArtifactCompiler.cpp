@@ -386,7 +386,7 @@ struct NotebookArtifactCompiler::State
         if (Generation || bMemory || bPending || bFailed || !Inputs.Active || !bScript ||
             !llvm::sys::path::is_absolute(Directory))
             return Object{{"ok", true}, {"match", false}, {"reason", "unsupported-session"}};
-        size_t Count = 0;
+        size_t Count = 0, BinaryHits = 0;
         const auto Link = Inputs.linkKey(SystemLibraries, EngineLibraries);
         llvm::StringMap<uecling::sbp::Observation> Checked;
         auto Verify = [&](const Object& Item, bool Group) -> llvm::StringRef
@@ -398,7 +398,7 @@ struct NotebookArtifactCompiler::State
             llvm::sys::path::append(Parent, Previous);
             return uecling::sbp::Inputs::verify(ArtifactPath(Parent, 1, ".sbp-inputs"),
                 Item.getString("script_key").value_or(""), Link,
-                Item.getString("script_proof").value_or(""), Count, Group ? &Checked : nullptr);
+                Item.getString("script_proof").value_or(""), Count, Group ? &Checked : nullptr, &BinaryHits);
         };
         llvm::StringRef Reason = "invalid-batch";
         if (const auto* Members = Request.getArray("members"))
@@ -415,7 +415,7 @@ struct NotebookArtifactCompiler::State
         else if (!Request.get("members"))
             Reason = Verify(Request, false);
         return Object{{"ok", true}, {"match", Reason == "hit"}, {"reason", Reason.str()},
-            {"input_count", static_cast<int64_t>(Count)}};
+            {"input_count", static_cast<int64_t>(Count)}, {"binary_usn_hits", static_cast<int64_t>(BinaryHits)}};
     }
 
     std::vector<std::string> LinkArguments(unsigned Next) const

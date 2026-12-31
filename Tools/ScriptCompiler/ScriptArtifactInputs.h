@@ -12,6 +12,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "ScriptInputJournal.h"
 
 namespace uecling::sbp {
 using namespace llvm;
@@ -102,24 +103,36 @@ struct Inputs {
 
   // A successful __has_include need not read the file. Hash it too, and check
   // actual Clang buffers against the final filesystem before publishing.
-  static bool check(StringRef Full, Observation &Item) {
+  static bool check(StringRef Full, Observation &Item, std::string *Capture = nullptr,
+                    StringRef ExpectedStamp = {}, size_t *Hits = nullptr) {
     // Windows access() uses GetFileAttributesW. The Exist mode turns
     // permission errors into ENOENT, so use the error-preserving query.
     if (Item.Kind == "-")
       return missing(sys::fs::access(Full, sys::fs::AccessMode::Execute));
     sys::fs::file_status Status;
-    if (sys::fs::status(Full, Status))
+    BinaryInput Binary;
+    const bool Open = Item.Kind != "d" && (Capture || !ExpectedStamp.empty()) && Binary.open(Full);
+    if (Open ? sys::fs::status(Binary.File, Status) : sys::fs::status(Full, Status))
       return false;
     if (Item.Kind == "d")
       return sys::fs::is_directory(Status);
     if (!sys::fs::is_regular_file(Status) || Item.Kind != identity(Status.getUniqueID()))
       return false;
-    auto Data = MemoryBuffer::getFile(Full, false, false);
+    const std::string Stamp = Open ? Binary.stamp() : std::string();
+    if (!Stamp.empty() && Stamp == ExpectedStamp && !Item.Hash.empty()) {
+      if (Hits)
+        ++*Hits;
+      return true;
+    }
+    auto Data = Open ? MemoryBuffer::getOpenFile(Binary.File, Full, Status.getSize(), false)
+                     : MemoryBuffer::getFile(Full, false, false);
     if (!Data)
       return false;
     const auto Hash = digest((*Data)->getBuffer());
     if (Item.Hash.empty())
       Item.Hash = Hash;
+    if (Capture && !Stamp.empty() && Item.Hash == Hash && Stamp == Binary.stamp())
+      *Capture = Stamp;
     return Item.Hash == Hash;
   }
 
@@ -174,17 +187,25 @@ struct Inputs {
     if (!Active || Paths.empty() || !hex(Key) || Link.empty())
       return {};
     json::Array Rows;
+    json::Object Stamps;
     for (auto &Pair : Paths) {
       auto &Item = Pair.getValue();
-      if (!check(Pair.getKey(), Item)) {
+      std::string Stamp;
+      if (!check(Pair.getKey(), Item, &Stamp)) {
         stop((Twine("changed-during-compile:") + Pair.getKey()).str());
         return {};
       }
+      if (!Stamp.empty())
+        Stamps[Pair.getKey()] = std::move(Stamp);
       Rows.push_back(json::Array{Pair.getKey().str(), Item.Kind, Item.Hash});
     }
     std::string Bytes;
-    raw_string_ostream(Bytes) << json::Value(json::Object{
-        {"version", 1}, {"key", Key.str()}, {"link", Link.str()}, {"paths", std::move(Rows)}});
+    json::Object Manifest{{"version", 1}, {"key", Key.str()}, {"link", Link.str()}, {"paths", std::move(Rows)}};
+    // All hints are covered by the existing receipt hash. Old receipts and
+    // volumes with no readable journal retain the full check.
+    if (!Stamps.empty())
+      Manifest["binary_usn"] = std::move(Stamps);
+    raw_string_ostream(Bytes) << json::Value(std::move(Manifest));
     if (Bytes.size() > MaxBytes) {
       stop("manifest-limit");
       return {};
@@ -209,7 +230,7 @@ struct Inputs {
   // unit can share a read only when the recorded identity AND bytes agree.
   // Always check the digest, key and ordered link inputs of each manifest.
   static StringRef verify(StringRef Path, StringRef Key, StringRef Link, StringRef Expected,
-                          size_t &Count, StringMap<Observation> *Checked = nullptr) {
+                          size_t &Count, StringMap<Observation> *Checked = nullptr, size_t *Hits = nullptr) {
     uint64_t Size;
     if (!hex(Key) || !hex(Expected) || Link.empty() || sys::fs::file_size(Path, Size) ||
         !Size || Size > MaxBytes)
@@ -227,6 +248,7 @@ struct Inputs {
     if (!Rows || Rows->empty() || Rows->size() > MaxPaths || Root->getInteger("version") != 1 ||
         Root->getString("key") != Key || Root->getString("link") != Link)
       return "environment";
+    auto *Stamps = Root->getObject("binary_usn");
     for (const auto &Value : *Rows) {
       auto *Row = Value.getAsArray();
       if (!Row || Row->size() != 3)
@@ -247,7 +269,8 @@ struct Inputs {
           return "path-limit";
       }
       ++Count;
-      if (!check(*Full, Item))
+      const StringRef Stamp = Stamps ? Stamps->getString(*Full).value_or("") : StringRef();
+      if (!check(*Full, Item, nullptr, Stamp, Hits))
         return *Kind == "-" ? "new-include" : "changed-input";
       if (Checked)
         Checked->try_emplace(*Full, std::move(Item));

@@ -130,6 +130,93 @@ class ScriptArtifacts(unittest.TestCase):
         # A miss must leave the session usable for a real compilation.
         self.assertTrue(channel.send('process', code='int next() {return 17;}')['ok'])
 
+    def test_large_input_set_keeps_ordered_diagnostics_and_batch_deduplication(self):
+        # Each late header also contributes a negative lookup in the first
+        # search directory. Exercise large realistic manifests with real receipts.
+        names = [f'include_{i:03d}.h' for i in range(160)]
+        for name in names:
+            (self.low / name).write_text('// A\n')
+        self.header.write_text('#define VALUE 1\n' + ''.join(f'#include <{name}>\n' for name in names))
+        fields = self.receipt()
+        tag = fields['previous']
+        paths = json.loads((self.folder / tag / (tag + '-Cell1.sbp-inputs')).read_bytes())['paths']
+        self.assertGreaterEqual(len(paths), 256)
+        channel, _ = self.start()
+
+        def verify():
+            return channel.send('check_script_inputs', **fields)
+
+        one = verify()
+        self.assertTrue(one['match'], one)
+        self.assertEqual(one['input_count'], len(paths))
+        twice = channel.send('check_script_inputs', members=[fields, fields])
+        self.assertTrue(twice['match'], twice)
+        self.assertEqual(twice['input_count'], len(paths))
+        changed = self.low / names[-1]
+        shadow = self.high / names[0]
+        stamp = changed.stat().st_mtime_ns
+        changed.write_text('// B\n')
+        os.utime(changed, ns=(stamp, stamp))
+        self.assertEqual(verify()['reason'], 'changed-input')
+        shadow.touch()
+        expected = {changed: 'changed-input', shadow: 'new-include'}
+        first = next((i, expected[Path(p)]) for i, (p, _, _) in enumerate(paths, 1) if Path(p) in expected)
+        for _ in range(3):
+            result = verify()
+            self.assertEqual((result['input_count'], result['reason']), first)
+        changed.write_text('// A\n')
+        self.assertEqual(verify()['reason'], 'new-include')
+        shadow.unlink()
+        self.assertTrue(verify()['match'])
+
+    def test_binary_usn_is_optional_and_never_masks_a_same_stamp_change(self):
+        from unittest.mock import patch
+
+        binary = self.low / 'binary.pcm'
+        binary.write_bytes(b'AAAA')
+        self.header.write_text('#if !__has_include(<binary.pcm>)\n#error missing\n#endif\n#define VALUE 1\n')
+        fields = self.receipt()
+        tag = fields['previous']
+        path = self.folder / tag / (tag + '-Cell1.sbp-inputs')
+        manifest = json.loads(path.read_bytes())
+        stamps = manifest.get('binary_usn', {})
+        # The same test also runs without permission to read the journal.
+        self.assertTrue(all(Path(p).suffix.lower() in ('.lib', '.pcm') for p in stamps))
+        self.assertIn(binary, [Path(p) for p, _, _ in manifest['paths']])
+        enabled, _ = self.start()
+        with patch.dict(os.environ, UECLING_NO_SBP_INPUT_USN='1'):
+            fallback, _ = self.start()
+            legacy = self.receipt()
+
+        def check(channel, item=fields):
+            return channel.send('check_script_inputs', **item)
+
+        self.assertTrue(check(enabled)['match'])
+        self.assertEqual(check(enabled)['binary_usn_hits'], len(stamps))
+        self.assertEqual(check(fallback)['binary_usn_hits'], 0)
+        self.assertTrue(check(fallback)['match'])
+        self.assertTrue(check(enabled, legacy)['match'])
+        self.assertEqual(check(enabled, legacy)['binary_usn_hits'], 0)
+        # A writer precludes stamp reuse even when it has not changed any bytes.
+        with binary.open('r+b'):
+            busy = check(enabled)
+            if str(binary) in stamps:
+                self.assertLess(busy['binary_usn_hits'], len(stamps))
+        before = binary.stat()
+        binary.write_bytes(b'BBBB')
+        os.utime(binary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        for channel, receipt in ((enabled, fields), (fallback, fields), (enabled, legacy)):
+            self.assertEqual(check(channel, receipt)['reason'], 'changed-input')
+        binary.write_bytes(b'AAAA')
+        restored = check(enabled)
+        self.assertTrue(restored['match'])
+        if str(binary) in stamps:
+            self.assertLess(restored['binary_usn_hits'], len(stamps))
+        # The optional field must also be covered by the original proof.
+        manifest['binary_usn'] = {str(binary): 'wrong'}
+        path.write_text(json.dumps(manifest))
+        self.assertEqual(check(enabled)['reason'], 'manifest-hash')
+
     def test_bad_receipt_and_link_graph(self):
         fields = self.receipt()
         channel, _ = self.start()
