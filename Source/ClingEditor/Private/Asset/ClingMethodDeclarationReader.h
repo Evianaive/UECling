@@ -13,6 +13,9 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
 
 	TMap<FString, FString> Imports;
+	// Only during synchronous declaration parsing. Includes visible C++ bases
+	// and the owner, which must never become imports of their own document.
+	TMap<FString, UClass*> FieldClasses;
 	// A Script Struct can refer to a reflected type in the same UHT batch,
 	// before that type has a registered object from which to make a K2 pin.
 	TFunction<bool(const FString&, FString&)> TypeResolver;
@@ -111,6 +114,9 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		{
 			if (Depth >= 2) return Fail(TEXT("Nested containers are not supported by Blueprint pins."));
 			FString Inner;
+			// The elaborated form TSubclassOf<class AActor> names the same
+			// constraint as TSubclassOf<AActor>. Keep the source spelling intact.
+			if (Type == TEXT("TSubclassOf")) Accept(TEXT("class"));
 			if (!TypeSpelling(Inner, Depth + 1)) return false;
 			Type += TEXT("<") + Inner;
 			if (Accept(TEXT(",")))

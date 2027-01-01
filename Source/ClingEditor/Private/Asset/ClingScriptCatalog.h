@@ -47,6 +47,7 @@ public:
 	void ReadLegacyAssets(const UClingScriptBlueprint& Asset);
 	int32 LegacyCount() const { return LegacyAssets.Num(); }
 	ClingTypedScriptAssets::FIncludeEdit Includes(const FString& Old, const FString& Updated) const;
+	TArray<FString> ClassReferences(const FClingScriptDocument& Doc, bool bAutoInclude) const;
 	TArray<TSharedPtr<FClingScriptSuggestion>> Suggest(const FString& BeforeCaret, const FString& Document,
 		const FClingScriptDocument& Local, bool bBrowse, const FString& Filter);
 private:

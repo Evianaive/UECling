@@ -123,11 +123,15 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 **使用内嵌源码时**，可选能提供 C++ 声明的原生类，如 `Actor`，或已编译的脚本蓝图。源码保存在资产内，创建时不生成文件脚本。Worker 编译真实 C++ 子类并提供构造入口、大小、对齐和字段偏移。方法中的 `this` 就是 UE 实例。可混用反射属性和[受支持的普通成员](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#c-方法的范围)。Actor 脚本可以[直接按组件树变量名访问原生组件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#在-actor-方法里直接使用组件)，例如 `WeaponMesh->SetVisibility(true);`。这种资产依赖编辑器的脚本编译服务，不能直接用上述命令打包。
 
-直接选 `Actor` 也能使用 UE 的 **Components**、**Viewport**、**Details** 和 **Asset Defaults**。点视口旁的 **C++ Script** 编辑当前资产的代码。可在 **C++ Source** 中用 `UCLASS(Abstract, Blueprintable)` 声明抽象基类，再派生普通蓝图。可用的[类标记与编辑操作](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类设置)见使用指南。
+直接选 `Actor` 也能使用 UE 的 **Components**、**Viewport** 和 **Details**。点视口旁的 **C++ Script** 编辑当前资产的代码。可在 **C++ Source** 中用 `UCLASS(Abstract, Blueprintable)` 声明抽象基类，再派生普通蓝图。可用的[类标记与编辑操作](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类设置)见使用指南。
+
+在内嵌脚本的工具栏点 **Class Defaults**，可以一起编辑当前类和父类允许设置的默认值。选中 **Members → Variables** 里的变量，可调整编辑权限和蓝图访问权限。**+ Metadata** 按类型推荐可用键，支持为 `EditCondition` 选布尔字段、为 `TitleProperty` 选数组元素的成员。声明修改先写入 C++ 草稿，按 **F7** 生效。详见[类默认值与变量详情](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#类默认值与变量详情)和[选择变量元数据](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#选择变量元数据)。
 
 在内容浏览器中新建 **Cling Script Blueprint**，选择原生类或另一个内嵌脚本蓝图作为父类。也可以右键已编译的脚本资产，选择 **Create Child Script Blueprint**。子类直接使用继承的属性和方法，例如 `Armor += Boost;` 或 `Super::AddArmor(3)`。普通蓝图仍可继承脚本。无继承关系的脚本之间可以通过显式 include 互相读写字段、调用方法。
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
+
+用 [`TSubclassOf` 声明类引用](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#选择类引用)，在 **Class Defaults** 中选择具体的类。例如，`TSubclassOf<AActor>` 允许选择 Actor 子类，`TSubclassOf<ABP_Weapon>` 将选择范围限定在内嵌脚本 `BP_Weapon` 及其子类。
 
 编译失败会自动打开 **编译结果**。点击消息或按 **F8 / Shift+F8** 定位错误。在成员列表里右击变量或函数，可[查找类内引用和全局引用](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#查找引用)。在代码里也能把光标放在名字上，按 **Alt+Shift+F** 查当前类，按 **Shift+F12** 查项目。
 

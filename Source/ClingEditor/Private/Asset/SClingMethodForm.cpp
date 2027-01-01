@@ -25,7 +25,7 @@
 
 #define LOCTEXT_NAMESPACE "ClingMethodForm"
 
-TSharedRef<SWidget> SClingMethodForm::FieldPicker(TSharedPtr<FClingMethodParameter> Row)
+TSharedRef<SWidget> SClingMethodForm::FieldPicker(TSharedPtr<FClingMethodParameter> Row, TArray<FString> ScriptClasses)
 {
 	return SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().FillWidth(1)
@@ -33,15 +33,26 @@ TSharedRef<SWidget> SClingMethodForm::FieldPicker(TSharedPtr<FClingMethodParamet
 			SNew(SEditableTextBox)
 			.Text_Lambda([Row] { return FText::FromString(Row->Type); })
 			.HintText(LOCTEXT("EnterType", "C++ type"))
-			.ToolTipText(LOCTEXT("ChooseType", "Choose a common type or type a native Blueprint type such as TArray<FVector>."))
+			.ToolTipText(LOCTEXT("ChooseType", "Choose a type or enter a reflected C++ type such as TArray<FVector> or TSubclassOf<UBP_Item>."))
 			.OnTextChanged_Lambda([Row](const FText& Text) { Row->Type = Text.ToString(); })
 		]
 		+ SHorizontalBox::Slot().AutoWidth()
 		[
 			SNew(SComboButton).ToolTipText(LOCTEXT("TypeMenu", "Choose a common type"))
-			.OnGetMenuContent_Lambda([Row]
+			.OnGetMenuContent_Lambda([Row, ScriptClasses = MoveTemp(ScriptClasses)]
 			{
 				FMenuBuilder Menu(true, nullptr);
+				if (!ScriptClasses.IsEmpty())
+				{
+					Menu.AddSubMenu(LOCTEXT("ClassReferences", "Script Blueprint Class References"),
+						LOCTEXT("ClassReferenceHelp", "Choose a base class. Assign a class in Class Defaults after compiling."),
+						FNewMenuDelegate::CreateLambda([Row, ScriptClasses](FMenuBuilder& Choices)
+						{
+							for (const FString& Type : ScriptClasses)
+								Choices.AddMenuEntry(FText::FromString(Type), FText(), FSlateIcon(),
+									FUIAction(FExecuteAction::CreateLambda([Row, Type] { Row->Type = Type; })));
+						}));
+				}
 				for (const FString& Type : ClingScriptMethodEditor::FieldPresets())
 					Menu.AddMenuEntry(FText::FromString(Type), FText(), FSlateIcon(),
 						FUIAction(FExecuteAction::CreateLambda([Row, Type] { Row->Type = Type; })));

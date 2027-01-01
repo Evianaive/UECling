@@ -1,6 +1,7 @@
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "ClingMethodSignature.h"
+#include "ClingScriptBlueprint.h"
 #include "CppHighLight/ClingScriptKeywords.h"
 #include "EdGraphSchema_K2.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -39,7 +40,7 @@ static bool Unwrap(const FString& Type, const TCHAR* Prefix, FString& Inner)
 	return !Inner.IsEmpty();
 }
 
-static bool Scalar(const FString& Type, FEdGraphPinType& Pin)
+static bool Scalar(const FString& Type, FEdGraphPinType& Pin, const TMap<FString, UClass*>* FieldClasses)
 {
 	if (MakePin(Type, Pin)) return true;
 	if (Type == TEXT("uint8")) Pin.PinCategory = K2::PC_Byte;
@@ -78,6 +79,23 @@ static bool Scalar(const FString& Type, FEdGraphPinType& Pin)
 			ClassName = Type.LeftChop(1);
 		}
 		else return false;
+		// A class reference stores a UClass, not an instance of the peer. Use
+		// the exact logical import already resolved by the declaration reader.
+		// Never guess a *_C name or silently widen the constraint to its base.
+		if (Pin.PinCategory == K2::PC_Class && FieldClasses)
+		{
+			if (UClass* const* Found = FieldClasses->Find(ClassName))
+			{
+				UClass* Class = *Found;
+				const auto* Asset = IsValid(Class) ? Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy) : nullptr;
+				if (!IsValid(Asset) || !Asset->bNativeMethod || !Asset->ParentClass || Asset->GeneratedClass != Class ||
+					!ClassName.Equals(FString(Asset->ParentClass->GetPrefixCPP()) + Asset->GetName(), ESearchCase::CaseSensitive) ||
+					Asset->ConflictsWithNativeClassName() || !K2::IsAllowableBlueprintVariableType(Class, true)) return false;
+				Pin.PinSubCategoryObject = Class;
+				Pin.bIsUObjectWrapper = true;
+				return true;
+			}
+		}
 		UClass* Class = UniqueNative<UClass>(ClassName.Mid(1), [&](UClass* C)
 		{
 			return C->HasAnyClassFlags(CLASS_Native) && !C->HasAnyClassFlags(CLASS_Interface | CLASS_NewerVersionExists) &&
@@ -126,7 +144,7 @@ UDelegateFunction* FindNativeMulticast(const FString& Type)
 	});
 }
 
-bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
+bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, const TMap<FString, UClass*>* FieldClasses)
 {
 	using namespace MethodTypes;
 	Pin = {};
@@ -162,8 +180,14 @@ bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
 		if (!Element(Key) || !Element(Value)) return false;
 	}
 	FEdGraphPinType ValuePin;
-	if (!Scalar(Key, Pin) || (Container == EPinContainerType::Map && !Scalar(Value, ValuePin)))
+	if (!Scalar(Key, Pin, FieldClasses) || (Container == EPinContainerType::Map && !Scalar(Value, ValuePin, FieldClasses)))
 	{
+		if (FieldClasses && Type.Contains(TEXT("TSubclassOf<"), ESearchCase::CaseSensitive))
+		{
+			Reason = TEXT("Cannot resolve class constraint in '") + Type + TEXT("'. Use a native Blueprint type or include the published ")
+				TEXT("Script Blueprint (e.g. #include \"ScriptBlueprint/Game/BP_Item.h\" for UBP_Item). Use its U/A prefix without _C.");
+			return false;
+		}
 		Reason = TEXT("No unique, loaded native Blueprint type for '") + Type +
 			TEXT("'. Use a reflected UE type, a UObject pointer or a single-level TArray, TSet or TMap.");
 		return false;

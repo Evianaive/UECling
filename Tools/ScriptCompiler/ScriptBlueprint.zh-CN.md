@@ -7,7 +7,7 @@
 ## 从空类开始
 
 1. 在内容浏览器新建 **Cling Script Blueprint**。选择另一个内嵌脚本蓝图，或兼容的原生类，例如 `Actor`、`ActorComponent`、`Object` 或 `DataAsset`。原生类可以没有 `Blueprintable`，也可以显式标记为 `NotBlueprintable`。
-2. 如果选了 `Actor`，先打开视口旁的 **C++ Script**。在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把默认值设成 `8`。
+2. 如果选了 `Actor`，先打开视口旁的 **C++ Script**。在 **Members** 左侧 **Variables** 旁点加号。添加 `int32 Score`，在右侧把 **C++ Initializer** 设成 `8`。
 3. 在 **Blueprint functions** 旁点加号，填函数名 `Scale`。在 **Signature** 的**输入**栏添加 `double Base` 和 `float Multiplier`，展开第二项将默认值设为 `1.5`。点 **+ Return value**，在**输出**栏将 `ReturnValue` 改为双精度。勾选**纯函数**。
 4. 进入第四页 **C++ body**。顶部显示当前签名和左花括号，底部显示右花括号。只把中间的默认实现换成 `return (Base - Score) * Multiplier;`，点 **Apply**。再点 **Compile C++** 或按 **F7**，成功后保存资产。
 5. 在普通蓝图中引用这个实例，调用 `Scale`。只接 `Base = 12` 时应得到 `6`。也可从这个脚本创建普通蓝图子类，覆盖子类默认值或修改实例属性。
@@ -150,7 +150,52 @@ public:
 
 空的 `UCLASS()` 仍然可用。重复、冲突和未支持的标记会给出源码位置。例如 `NotBlueprintable` 不能可靠地禁止普通蓝图派生，当前会报错。
 
-当 UE 允许编辑组件时，内嵌 Actor 脚本和文件脚本的 Actor 配置资产都使用原生组件树与预览视口。内嵌 Actor 的 **C++ Script** 只编辑该资产，文件父类的 **Shared C++** 会影响共用它的配置资产。**Asset Defaults** 编辑当前资产的类默认值。两种 Actor 编辑器都不提供事件图。`ActorComponent` 和普通 `Object` 保留源码编辑界面。需要 UMG Designer 时，用 `UUserWidget` 文件脚本作为标准 Widget Blueprint 的父类。
+当 UE 允许编辑组件时，内嵌 Actor 脚本和文件脚本的 Actor 配置资产都使用原生组件树与预览视口。内嵌 Actor 的 **C++ Script** 只编辑该资产，文件父类的 **Shared C++** 会影响共用它的配置资产。内嵌脚本用 **Class Defaults**，文件脚本配置资产用 **Asset Defaults** 编辑当前类的默认值。两种 Actor 编辑器都不提供事件图。`ActorComponent` 和普通 `Object` 保留源码编辑界面。需要 UMG Designer 时，用 `UUserWidget` 文件脚本作为标准 Widget Blueprint 的父类。
+
+### 类默认值与变量详情
+
+在内嵌脚本的顶部工具栏点 **Class Defaults**。也可以从 **Window** 菜单或 **Base Class** 旁的同名按钮打开。这个面板编辑当前生成类的默认对象（CDO），包含继承来的可编辑属性。新变量要先按 **F7** 编译成功才会出现在这里。只改类默认值时，直接保存资产即可。
+
+| 想改的内容 | 入口 | 生效方式 |
+|---|---|---|
+| 类默认值，例如组件的 **Auto Activate** | **Class Defaults**，或选中变量后的 **Class Default** | 两处读写同一个 CDO，新实例取得该值。保存后重开仍保留可序列化的值。 |
+| 可选的 C++ 初值 | **Members → Variables → C++ Initializer**，或 **C++ Source** | 支持字面量的字段有一个复选框。勾选可写入初值，取消勾选会从声明中移除初值。按 **F7** 编译草稿。 |
+| 反射声明 | **Members → Variables → Variable** 和 **Metadata** | 修改写入 `UPROPERTY(...)` 草稿。编译成功后更新生成类和骨架类。 |
+| 蓝图函数的输入默认值 | 选中函数，点 **Edit signature → Signature** 并展开对应输入 | 点 **Apply** 后按 **F7**。默认值保存在调用接口上。 |
+
+**C++ Initializer 可以留空。** 用 **+ Variable** 新建反射变量时，默认省略初值。例如 `UPROPERTY(EditDefaultsOnly, BlueprintReadOnly) int32 Score;` 首次编译后为 0。想在资产中调数值，可以保持 **Not set**，在 **Class Defaults** 里把它改成 31 并保存。
+
+| 操作 | 编译后的结果 |
+|---|---|
+| 源码有 `int32 Score = 9;`，类默认值已调成 31。只改方法或元数据 | 保留 31 |
+| 对同一可编辑字段取消勾选，或在源码中删掉 `= 9` | 源码变为 `int32 Score;`，类默认值仍为 31 |
+| 再次勾选 | 从当前可读的类默认值 31 开始编辑。还没编译的新字段从类型初值开始 |
+| 在未设置初值的字段上明确写 `int32 Score = 0;` 或 `int32 Score{};` | 类默认值改为 0。单独留下等号的 `int32 Score = ;` 无法编译 |
+
+这里的留空只表示脚本声明没有指定初值。普通 C++ 局部变量仍需在读取前赋值。
+
+在 **Members → Variables** 选中 `Score`，点 **+ Metadata**，搜索 `ClampMin`，输入 `0` 并点 **Add** 或按 Enter。切换到 **C++ Source** 可看到 `meta = (ClampMin = "0")`。已有键可以直接编辑或点 **Remove**。下拉选项随类型变化，项目自定义键用 **Custom key…**，无值标记勾选 **Flag**。元数据实际效果由读取该键的 UE 控件或工具决定。
+
+**Edit Access** 控制详情面板中的编辑范围。`EditDefaultsOnly` 允许修改类默认值，`EditInstanceOnly` 允许修改实例，`EditAnywhere` 两处都允许，`Visible*` 只读。**Blueprint Access** 控制蓝图图表读写权限。`BlueprintReadOnly` 仍可以配合 `EditDefaultsOnly` 调整默认值。普通 C++ 字段和事件分发器各自保留原有编辑入口。
+
+#### 选择变量元数据
+
+**+ Metadata** 根据变量的 UE 类型、容器的键和值、访问权限、父类和已有元数据列出候选项。已经添加的键直接在下方修改。把鼠标悬停在候选项上查看用途，值框右侧的箭头列出可用的值。选好值后点 **Add**，切换到 **C++ Source** 检查结果，按 **F7** 应用。
+
+| 想做什么 | 如何设置 |
+|---|---|
+| 用一个开关控制数值属性的显示 | 选中数值属性，添加 `EditCondition`。可选同一份草稿或父类上的布尔属性，也可以填写表达式。再添加 `EditConditionHides`，条件为假时会隐藏该行。 |
+| 限制数值、步长和单位 | `ClampMin`、`ClampMax` 限制编辑器可输入的范围。`UIMin`、`UIMax` 设定滑条两端。用 `WheelStep` 设置滚轮步长，用 `Units` 挑选当前 UE 支持的单位。 |
+| 显示数组条目的名称 | 结构体数组的 `TitleProperty` 可从元素的反射字段里选。普通整数数组无此选项。`NoElementDuplicate` 隐藏复制操作，仍允许两个元素的值相等。 |
+| 让字符串显示为选项 | `FName` 或 `FString` 用 `GetOptions`。可选当前类已编译的无参函数，返回类型为 `TArray<FString>` 或 `TArray<FName>`。对 `TMap<FName, int32>`，仅键能用 `GetKeyOptions`。 |
+| 限制资源或类型选择 | 对象引用用 `AllowedClasses` 等筛选。类引用可设置 `AllowAbstract` 和 `MustImplement`。`FInstancedStruct` 选好 `BaseStruct` 后，可添加 `ExcludeBaseStruct`。 |
+| 修改 UMG 设计器中的行为 | Widget 子类的字段可添加 `DesignerRebuild`。单播委托还可添加 `IsBindableEvent`，用于 UMG 的事件绑定入口。 |
+
+有些键只要存在就会生效。要取消 `ExposeOnSpawn` 等选项，请点 **Remove**。项目扩展仍可从 **Custom key…** 添加。涉及回调的键需要匹配的函数，菜单不会为了生成推荐列表执行脚本。源码中的已有自定义键会保留。
+
+菜单按引擎实际可用类型工作。例如原版 UE 5.8.4 不允许将 `FInstancedPropertyBag` 作为蓝图变量，UE 5.9.0 支持该类型时可选 `AllowContainers`、`DefaultType` 和 `ChildRowFeatures`。完整的元数据语义还取决于具体的 UE 编辑器控件、编译器或项目插件。
+
+更多例子可查阅大钊的 [UnrealSpecifiers 元数据索引](https://github.com/fjz13/UnrealSpecifiers/tree/main/Doc/zh/Meta) 和 [Epic 的元数据说明符文档](https://dev.epicgames.com/documentation/zh-cn/unreal-engine/metadata-specifiers-in-unreal-engine)。其中也涵盖类、函数和枚举等其他作用域。
 
 ### 在 Actor 方法里直接使用组件
 
@@ -557,9 +602,42 @@ Win64 Development Editor 下，原生父类的 `/Script/模块.类名` 和源码
 | `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor`、`FTransform` 等 | 可解析已加载、名字唯一且有原生 C++ 操作的蓝图结构体 |
 | 原生枚举 | 蓝图允许的 `enum class`，底层为 `uint8` |
 | `UObject*`、`AActor*` 等 | 原生对象参数、返回值。字段用 `TObjectPtr<AActor>` 等由 UE 跟踪的引用 |
-| `TSubclassOf<T>`、`TSoftObjectPtr<T>`、`TSoftClassPtr<T>` | 原生类及软引用，目标类需可用于蓝图 |
+| `TSubclassOf<T>` | 蓝图的类引用。原生约束可用于字段和函数签名。内嵌脚本类约束支持 `UPROPERTY` 字段及其单层容器 |
+| `TSoftObjectPtr<T>`、`TSoftClassPtr<T>` | 软引用，目标类型使用可用于蓝图的原生类 |
 | `TArray<T>`、`TSet<T>`、`TMap<K, V>` | 单层容器。集合元素和映射键要可哈希。对象元素用 `TObjectPtr<T>`，如 `TArray<TObjectPtr<AActor>>` |
 | 另一脚本类 | 作为带具体蓝图类型的指针输入，在当前同步调用中访问它的字段和方法 |
+
+### 选择类引用
+
+如果允许任意 Actor 子类，用 `TSubclassOf<AActor>` 或 `TSubclassOf<class AActor>`。在 **Class Defaults** 里可以选择符合约束的脚本类或普通蓝图。字段存的是类，选择它不会在世界中创建实例。
+
+如果只允许某一类道具，先编译并保存继承自 `UObject` 的内嵌脚本 `/Game/Items/BP_Item`，再创建它的子类 `BP_Potion`。在背包脚本开头引入道具类型。
+
+```cpp
+#include "Templates/SubclassOf.h"
+#include "ScriptBlueprint/Game/Items/BP_Item.h"
+```
+
+在背包脚本的 `public:` 下声明字段和方法。
+
+```cpp
+UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "Items")
+TSubclassOf<UBP_Item> ItemClass;
+
+UFUNCTION(BlueprintPure)
+bool HasItemClass() const
+{
+    return ItemClass.Get() != nullptr;
+}
+```
+
+按 **F7**，在 **Class Defaults → Items** 中把 **Item Class** 设为 `BP_Potion`。未选择时 `Get()` 返回空指针。需要查看类默认值时，用 `ItemClass.GetDefaultObject()` 并检查返回值。对默认对象的修改会影响共享默认值。
+
+也可以在 **Members → Variables → +** 打开类型菜单，从 **Script Blueprint Class References** 选 `TSubclassOf<UBP_Item>`，或直接输入类型。开启自动 include 且资产名唯一时，编辑器会补齐逻辑头。关闭自动 include 后，这个子菜单只列出已导入的脚本类。没有候选项时子菜单会隐藏。
+
+遇到同名资产时，在 **C++ Source** 手动指定路径。类型名使用资产名和对应的 `U` 或 `A` 前缀，例如 Actor 脚本 `BP_Weapon` 对应 `ABP_Weapon`。不要加生成类的 `_C` 后缀，也不要包含 `Saved/UECling/EditorDocuments` 下的文件。
+
+脚本类约束目前只用于反射字段。需要从 `UFUNCTION` 返回类引用时，可以使用可兼容的原生基类，例如 `TSubclassOf<AActor>`。声明里的初值可以省略，或显式写成 `nullptr` 或 `{}`。需要指定某个具体类时使用 **Class Defaults**，声明解析器不会执行 `SomeClass::StaticClass()` 作为初值。
 
 ### UPROPERTY 与默认值
 

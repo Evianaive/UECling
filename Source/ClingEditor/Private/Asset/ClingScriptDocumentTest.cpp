@@ -83,6 +83,22 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Inline initializer comments"), FClingScriptDocument::Parse(*BP, Annotated, Comments, Error))) return false;
 	TestTrue(TEXT("Editing value retains comment"),
 		Comments.Replace(*Comments.Find(TEXT("Field_int32")), TEXT("42")).Contains(TEXT("42 /* min */;")));
+	for (const TCHAR* Spelling : {TEXT(" = 0"), TEXT("{}"), TEXT(" = {}"), TEXT("{0}"), TEXT(" = { 0 }")})
+	{
+		const FString Initialized = Valid.Replace(TEXT("Field_int32 = -2147483648;"), *(FString(TEXT("Field_int32")) + Spelling + TEXT(";")));
+		if (!TestTrue(TEXT("Parse initializer form"), FClingScriptDocument::Parse(*BP, Initialized, Comments, Error))) return false;
+		const auto* Field = Comments.Find(TEXT("Field_int32"));
+		if (!TestTrue(TEXT("Explicit zero or empty braces are present"), Field && Field->bHasInitializer)) return false;
+		TestEqual(TEXT("Remove only the initializer"), Comments.WithoutInitializer(*Field),
+			Valid.Replace(TEXT("Field_int32 = -2147483648;"), TEXT("Field_int32;")));
+	}
+	const auto Commented = Valid.Replace(TEXT("Field_int32 = -2147483648;"),
+		TEXT("Field_int32 /* = */ = { /* } */ 9 /* ; */ } /* unit */;"));
+	if (!TestTrue(TEXT("Comments inside and around braces"), FClingScriptDocument::Parse(*BP, Commented, Comments, Error))) return false;
+	const FString Cleared = Comments.WithoutInitializer(*Comments.Find(TEXT("Field_int32")));
+	TestTrue(TEXT("No comment is an initializer token"), Cleared.Contains(TEXT("/* = */")) && Cleared.Contains(TEXT("/* } */")) &&
+		Cleared.Contains(TEXT("/* ; */")) && Cleared.Contains(TEXT("/* unit */;")) &&
+		FClingScriptDocument::Parse(*BP, Cleared, Comments, Error) && !Comments.Find(TEXT("Field_int32"))->bHasInitializer);
 	const auto Reject = [&](const TCHAR* Label, const FString& Bad)
 	{
 		TestFalse(Label, FClingScriptDocument::Parse(*BP, Bad, Doc, Error));
@@ -91,6 +107,7 @@ bool FClingScriptDocumentTest::RunTest(const FString&)
 	};
 	Reject(TEXT("Reject missing class terminator"), Valid.Left(Valid.Find(TEXT("};\n// Footer"))));
 	Reject(TEXT("Duplicate, case-insensitive"), Doc.AppendField(TEXT("int32"), TEXT("bonus")));
+	Reject(TEXT("A dangling equal sign is not omission"), Valid.Replace(TEXT("Field_int32 = -2147483648;"), TEXT("Field_int32 = ;")));
 	Reject(TEXT("No raw fields"), Doc.AppendField(TEXT("void*"), TEXT("Raw")));
 	Reject(TEXT("No globals"), Valid + TEXT("int32 Leak;\n"));
 	FClingScriptDocument WithCpp;

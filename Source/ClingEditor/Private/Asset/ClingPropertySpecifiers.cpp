@@ -10,13 +10,8 @@ namespace ClingPropertySpecifiers
 {
 // Mirror UhtPropertyMemberSpecifiers for flags that K2 can implement
 // directly. Do not accept options requiring generated callbacks or net code.
-enum class EGroup { None, Edit, Blueprint, Display };
-struct FOption
-{
-	const TCHAR* Name;
-	uint64 Flags;
-	EGroup Group = EGroup::None;
-};
+using EGroup = FClingPropertySpecifiers::EGroup;
+using FOption = FClingPropertySpecifiers::FOption;
 
 static constexpr FOption Options[] = {
 	{ TEXT("EditAnywhere"), CPF_Edit, EGroup::Edit },
@@ -58,6 +53,11 @@ static FString DefaultLabel(const FBPVariableDescription& Variable)
 }
 }
 
+TConstArrayView<FClingPropertySpecifiers::FOption> FClingPropertySpecifiers::SupportedOptions()
+{
+	return ClingPropertySpecifiers::Options;
+}
+
 bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwner Owner, TArray<FOptionSpan>* Spans)
 {
 	using namespace ClingPropertySpecifiers;
@@ -88,6 +88,7 @@ bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwne
 		if (Name == TEXT("BlueprintGetter") || Name == TEXT("BlueprintSetter") || Name == TEXT("FieldNotify"))
 			return Reader.Fail(TEXT("UPROPERTY requires generated accessors or notifications for ") + Key + TEXT("."));
 		FString Value;
+		const int32 KeyEnd = Reader.At;
 		if (Reader.Accept(TEXT("=")))
 		{
 			Reader.Skip();
@@ -98,6 +99,7 @@ bool FClingPropertySpecifiers::Read(FClingMethodDeclarationReader& Reader, EOwne
 				Value.Equals(TEXT("false"), ESearchCase::IgnoreCase))) Value.ToUpperInline();
 		}
 		else if (bValueRequired) return Reader.Fail(TEXT("Expected '=' and a value for UPROPERTY ") + Key + TEXT("."));
+		else Reader.At = KeyEnd; // A trailing comment does not belong to a metadata flag.
 		if ((Name == TEXT("Category") || Name == TEXT("DisplayName")) &&
 			(Value.TrimStartAndEnd().IsEmpty() || Value.Contains(TEXT("\n")) || Value.Contains(TEXT("\r"))))
 			return Reader.Fail(TEXT("Expected a non-empty single line for UPROPERTY ") + Key + TEXT("."));

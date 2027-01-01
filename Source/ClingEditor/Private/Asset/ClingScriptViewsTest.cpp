@@ -3,6 +3,7 @@
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
 #include "Asset/ClingScriptDefaults.h"
+#include "Asset/ClingScriptVariableDetails.h"
 #include "Asset/SClingScriptViews.h"
 #include "Asset/SClingMethodForm.h"
 #include "Asset/ClingSignatureGraph.h"
@@ -143,7 +144,12 @@ bool FClingScriptViewsTest::RunTest(const FString&)
 			if (!Check(TEXT("Redo draft discard"), GEditor->RedoTransaction() && !BP->bHasMethodDraft)) return false;
 			Views->SwitchTo(EView::Members);
 		}
-		if (!Add(SClingScriptViews::Variables, TEXT("Score")) || !Check(TEXT("Native number widget"), Views->PropertyView.IsValid())) return false;
+		if (!Add(SClingScriptViews::Variables, TEXT("Score")) || !Check(TEXT("New field omits the initializer"),
+			!Views->PropertyView && Views->VariableDetails.IsValid() && BP->MethodDraft.Contains(TEXT("int32 Score;")))) return false;
+		if (!Check(TEXT("Explicitly enable zero"), Views->VariableDetails.Pin()->SetInitializer(true) &&
+			BP->MethodDraft.Contains(TEXT("int32 Score = 0;")))) return false;
+		Views->ShowSelection();
+		if (!Check(TEXT("Native number widget"), Views->PropertyView.IsValid())) return false;
 		if (!Check(TEXT("Change draft through native number widget"),
 			Views->PropertyView->GetPropertyHandle()->SetValue(int32(7)) == FPropertyAccess::Success && Views->DefaultLiteral == TEXT("7"))) return false;
 		if (!Add(SClingScriptViews::Functions, TEXT("ApplyBonus")) || !Views->Code) return false;

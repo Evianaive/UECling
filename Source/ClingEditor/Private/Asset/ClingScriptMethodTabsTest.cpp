@@ -4,6 +4,7 @@
 
 #include "Asset/ClingActorScriptEditor.h"
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "Asset/ClingScriptVariableDetails.h"
 #include "Asset/ClingViewTestUtils.h"
 #include "Asset/SClingScriptViews.h"
 #include "Editor.h"
@@ -106,7 +107,12 @@ bool FClingMethodTabsTest::RunTest(const FString&)
 		!V->Code && V->MethodTabs.Num() == 3 && Select(TEXT("Evaluate")) && V->Code == First)) return false;
 	const FString OpenBlock = TEXT("        if (Value > 0)\n        {\n            return 1;");
 	First->SetText(FText::FromString(OpenBlock));
-	if (!Check(TEXT("Edit default with an unmatched brace in a function"), Select(TEXT("Bonus")) && V->PropertyView &&
+	if (!Check(TEXT("Toggle initializer with an unfinished function elsewhere"), Select(TEXT("Bonus")) &&
+		V->VariableDetails.IsValid() && V->VariableDetails.Pin()->SetInitializer(true) &&
+		V->VariableDetails.Pin()->SetInitializer(false) && BP->MethodDraft.Contains(TEXT("int32 Bonus;")) &&
+		V->VariableDetails.Pin()->SetInitializer(true))) return false;
+	V->ShowSelection();
+	if (!Check(TEXT("Edit default with an unmatched brace in a function"), V->PropertyView &&
 		V->PropertyView->GetPropertyHandle()->SetValue(int32(15)) == FPropertyAccess::Success && V->DefaultLiteral == TEXT("15"))) return false;
 	if (!Check(TEXT("Switch back and edit the same default again"), Select(TEXT("Evaluate")) && V->Code == First &&
 		Select(TEXT("Bonus")) && V->PropertyView && V->DefaultLiteral == TEXT("15") &&

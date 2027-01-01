@@ -73,7 +73,7 @@ TArray<FString> FieldPresets()
 	return Types;
 }
 
-bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
+bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, const TMap<FString, UClass*>* FieldClasses)
 {
 	if (Type.Contains(TEXT("::")))
 	{
@@ -94,7 +94,7 @@ bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason)
 		Reason = TEXT("Use TObjectPtr<T> for reflected object fields. Raw pointers are not allowed in stored data.");
 		return false;
 	}
-	return MakeMethodPin(Type, Pin, Reason);
+	return MakeMethodPin(Type, Pin, Reason, FieldClasses);
 }
 
 bool IsMemberName(const FString& Name)
@@ -112,13 +112,16 @@ bool IsMemberName(const FString& Name)
 		Name != TEXT("UEClingCalls") && !Name.StartsWith(TEXT("UEClingBody_")) && !LegacyFieldTypes().Contains(Name);
 }
 
-bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error,
-	const FClingPropertySpecifiers* Property)
+bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error)
 {
 	FEdGraphPinType Pin;
-	const bool bDispatcher = Property && Property->Metadata.Contains(FClingCppClass::DelegateTypeKey);
-	if (bDispatcher) Pin.PinCategory = K2::PC_MCDelegate;
-	if (!Asset.bNativeMethod || (!bDispatcher && !MakeFieldPin(Type, Pin, Error)))
+	return MakeFieldPin(Type, Pin, Error) && AddField(Asset, Name, Pin, Error, nullptr);
+}
+
+bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FEdGraphPinType& Pin, FString& Error,
+	const FClingPropertySpecifiers* Property)
+{
+	if (!Asset.bNativeMethod || Pin.PinCategory.IsNone())
 	{
 		Error = TEXT("Select a supported Blueprint property type.");
 		return false;

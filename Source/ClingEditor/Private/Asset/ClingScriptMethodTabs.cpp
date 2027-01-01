@@ -86,7 +86,15 @@ bool SClingScriptViews::ReadForNavigation()
 	const auto* Edited = Doc.Find(Selected);
 	if (!Edited || (Edited->bMethod ? !Code : !PropertyView)) return false;
 	const FString Value = Edited->bMethod ? Code->GetText().ToString() : DefaultLiteral;
-	const FString Replaced = Doc.Replace(*Edited, Value);
+	return ProjectMemberEdit(Draft, *Edited, Value);
+}
+
+bool SClingScriptViews::ProjectMemberEdit(const FString& Draft, const FClingScriptDocument::FMember& Edited,
+	const FString& Value, bool bRemoveInitializer)
+{
+	// A toggle is a value edit too. Keep the same exact-splice check when
+	// another tab has an unfinished body. Compilation still parses everything.
+	const FString Replaced = bRemoveInitializer ? Doc.WithoutInitializer(Edited) : Doc.Replace(Edited, Value);
 	if (!WithAssistedIncludes(Replaced).Equals(Draft, ESearchCase::CaseSensitive)) return false;
 	auto Lines = [](const FString& S)
 	{
@@ -97,7 +105,7 @@ bool SClingScriptViews::ReadForNavigation()
 	const int32 Header = Draft.Len() - Replaced.Len();
 	const int32 HeaderLines = Header ? Lines(AssistedIncludes) : 0;
 	const int32 Delta = Replaced.Len() - Doc.Text.Len();
-	const int32 DeltaLines = Lines(Value) - Lines(Doc.Content(*Edited));
+	const int32 DeltaLines = bRemoveInitializer ? Lines(Replaced) - Lines(Doc.Text) : Lines(Value) - Lines(Doc.Content(Edited));
 	int32 Shift = Header, RowShift = HeaderLines;
 	for (auto& M : Doc.Members)
 	{
@@ -108,7 +116,7 @@ bool SClingScriptViews::ReadForNavigation()
 		M.DeclarationLine += RowShift;
 		M.Line += RowShift;
 		M.Begin += Shift;
-		if (&M == Edited)
+		if (&M == &Edited)
 		{
 			Shift += Delta;
 			RowShift += DeltaLines;
@@ -121,6 +129,11 @@ bool SClingScriptViews::ReadForNavigation()
 			}
 		}
 		M.End += Shift;
+		if (&M == &Edited && bRemoveInitializer)
+		{
+			M.bHasInitializer = false;
+			M.Begin = M.End = M.SignatureEnd;
+		}
 		M.DeclarationEnd += Shift;
 	}
 	Doc.ParentBegin += Header;

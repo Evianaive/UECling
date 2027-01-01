@@ -22,6 +22,7 @@
 #include "Engine/SCS_Node.h"
 #include "Components/ActorComponent.h"
 #include "EdGraph/EdGraph.h"
+#include "EdGraphSchema_K2.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "UObject/UObjectHash.h"
@@ -190,6 +191,50 @@ static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UC
 	return API;
 }
 
+// A peer's public C++ layout can name a third script inside TSubclassOf.
+// Follow only published class pins, never all the includes in a peer's draft.
+static TArray<const UClingScriptBlueprint*> ClassConstraints(const FClingMethodInterface& API)
+{
+	TArray<const UClingScriptBlueprint*> Result;
+	auto Add = [&](FName Category, const UObject* Object)
+	{
+		if (Category != UEdGraphSchema_K2::PC_Class) return;
+		const auto* Target = UClingScriptBlueprintFactory::InlineParent(Cast<UClass>(Object));
+		if (Target && !API.Classes.ContainsByPredicate([&](const auto& C) { return C.AssetPath == Target->GetPathName(); }))
+			Result.AddUnique(Target);
+	};
+	for (const auto& C : API.Classes)
+	{
+		if (!C.Fields.ContainsByPredicate([](const auto& F) { return F.Type.Contains(TEXT("TSubclassOf<")); })) continue;
+		const auto* Owner = FindObject<UClingScriptBlueprint>(nullptr, *C.AssetPath);
+		if (!Owner) continue;
+		for (const auto& Variable : Owner->NewVariables)
+		{
+			const auto& Pin = Variable.VarType;
+			Add(Pin.PinCategory, Pin.PinSubCategoryObject.Get());
+			if (Pin.IsMap()) Add(Pin.PinValueType.TerminalCategory, Pin.PinValueType.TerminalSubCategoryObject.Get());
+		}
+	}
+	return Result;
+}
+
+static FString EditorHeader(const FClingMethodInterface& API, FClingMethodInterface::EView View)
+{
+	const auto Peers = ClassConstraints(API);
+	if (Peers.IsEmpty()) return API.Header(true, View);
+	// Keep editor-only include paths out of the Worker preamble. A forward
+	// declaration before each include also permits mutual class references.
+	auto Projection = API;
+	FString Forward, Headers;
+	for (const auto* Peer : Peers)
+	{
+		Forward += TEXT("class ") + FClingScriptDocument::BaseName(Peer->GeneratedClass) + TEXT(";\n");
+		Headers += TEXT("#include \"ScriptBlueprint") + Peer->GetOutermost()->GetName() + TEXT(".h\"\n");
+	}
+	Projection.Includes += TEXT("\n") + Forward + Headers;
+	return Projection.Header(true, View);
+}
+
 static FString ExportHeader(const FClingMethodInterface& API, const UClingScriptBlueprint& Asset)
 {
 	const FString Package = Asset.GetOutermost()->GetName();
@@ -197,7 +242,7 @@ static FString ExportHeader(const FClingMethodInterface& API, const UClingScript
 		!FPackageName::IsValidLongPackageName(Package) || !ClingScriptMethodEditor::IsMemberName(Asset.GetName())) return {};
 	const FString Relative = TEXT("ScriptBlueprint") + Package + TEXT(".h");
 	const FString Path = FPaths::ProjectSavedDir() / TEXT("UECling/EditorDocuments") / Relative;
-	const FString Header = API.Header(true);
+	const FString Header = EditorHeader(API, FClingMethodInterface::EView::Peer);
 	FString Old;
 	if (FFileHelper::LoadFileToString(Old, *Path) && Old.Equals(Header, ESearchCase::CaseSensitive)) return Relative;
 	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true) ||
@@ -214,17 +259,42 @@ static void ExportInterface(const FClingScriptDocument& Doc, const UClingScriptB
 	if (!Asset.HasAnyFlags(RF_Transient)) ExportHeader(Interface(Doc, Asset), Asset);
 }
 
-static bool ImportedInterface(const FString& Path, FClingMethodInterface& Out, FString& Error, bool bExportHeader)
+static bool ResolveImports(const TMap<FString, FString>& Imports, FClingMethodProgram& Program,
+	FString& Error, bool bExportHeaders)
 {
-	const auto* Peer = FindObject<UClingScriptBlueprint>(nullptr, *Path);
-	FClingScriptDocument Accepted;
-	if (!Peer || !Peer->ParentClass || !FClingScriptDocument::Parse(*Peer, Peer->MethodDocument, Accepted, Error))
+	TArray<TPair<FString, FString>> Pending;
+	for (const auto& Import : Imports) Pending.Emplace(Import.Key, Import.Value);
+	auto Enqueue = [&](const FClingMethodInterface& API)
 	{
-		Error = TEXT("Cannot import the accepted interface of ") + Path + TEXT(". ") + Error;
-		return false;
+		for (const auto* Target : ClassConstraints(API))
+		{
+			const FString Path = Target->GetPathName();
+			if (Path == Program.Cpp.AssetPath ||
+				Program.Parent.Classes.ContainsByPredicate([&](const auto& C) { return C.AssetPath == Path; })) continue;
+			Pending.Emplace(FClingScriptDocument::BaseName(Target->GeneratedClass) + TEXT("*"), Path);
+		}
+	};
+	Enqueue(Program.Parent);
+	while (!Pending.IsEmpty())
+	{
+		const auto Import = Pending.Pop(EAllowShrinking::No);
+		if (const auto* Existing = Program.Interfaces.Find(Import.Key))
+		{
+			if (Existing->AssetPath == Import.Value) continue;
+			Error = TEXT("Conflicting Script Blueprint class constraints: ") + Existing->AssetPath + TEXT(" and ") + Import.Value;
+			return false;
+		}
+		const auto* Peer = FindObject<UClingScriptBlueprint>(nullptr, *Import.Value);
+		FClingScriptDocument Accepted;
+		if (!Peer || !Peer->ParentClass || !FClingScriptDocument::Parse(*Peer, Peer->MethodDocument, Accepted, Error))
+		{
+			Error = TEXT("Cannot import the accepted interface of ") + Import.Value + TEXT(". ") + Error;
+			return false;
+		}
+		const auto& API = Program.Interfaces.Add(Import.Key, Interface(Accepted, *Peer));
+		if (bExportHeaders) ExportHeader(API, *Peer);
+		Enqueue(API);
 	}
-	Out = Interface(Accepted, *Peer);
-	if (bExportHeader) ExportHeader(Out, *Peer);
 	return true;
 }
 
@@ -310,13 +380,8 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 		}
 		Restrict(Program.Parent);
 	}
-	for (const auto& Import : Doc.Imports)
-	{
-		FClingMethodInterface API;
-		if (!ImportedInterface(Import.Value, API, Error, bExportHeaders)) return false;
-		Restrict(API);
-		Program.Interfaces.Add(Import.Key, MoveTemp(API));
-	}
+	if (!ResolveImports(Doc.Imports, Program, Error, bExportHeaders)) return false;
+	for (auto& Pair : Program.Interfaces) Restrict(Pair.Value);
 	Program.Includes = Doc.ModulePrefix + Doc.Includes;
 	// Preserve the published layout even when the user reorders the text.
 	for (const auto& Var : Asset.NewVariables)
@@ -579,13 +644,11 @@ static void ApplyInheritedDefaults(UClass* Base, const FInheritedDefaults& Chang
 void FClingScriptDocument::RefreshEditorImports() const
 {
 	// A new workstation can have just the assets, or a previous editor's
-	// completion headers. Only refresh the peers already resolved by Parse.
-	for (const auto& Import : Imports)
-	{
-		FClingMethodInterface API;
-		FString Ignored;
-		ClingScriptDocument::ImportedInterface(Import.Value, API, Ignored, true);
-	}
+	// completion headers. Refresh direct imports and their class constraints.
+	if (Imports.IsEmpty()) return;
+	FClingMethodProgram Program;
+	FString Ignored;
+	ClingScriptDocument::ResolveImports(Imports, Program, Ignored, true);
 }
 
 FString FClingScriptDocument::EditorParent(const UClass* Parent)
@@ -599,7 +662,7 @@ FString FClingScriptDocument::EditorParent(const UClass* Parent)
 	// an asset opened on a machine that hasn't compiled its parent yet.
 	const FString Path = ClingScriptDocument::ExportHeader(API, *BP);
 	if (!Path.IsEmpty()) return TEXT("#include \"") + Path + TEXT("\"\n");
-	return API.Header(true, FClingMethodInterface::EView::EditorBase);
+	return ClingScriptDocument::EditorHeader(API, FClingMethodInterface::EView::EditorBase);
 }
 
 static bool HasAcceptedScript(const UClingScriptBlueprint& Asset)
@@ -989,10 +1052,36 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	{
 		return Doc.Find(Var.VarName.ToString())->Property.MayRemoveMetadata(Var, Asset.MethodDocument);
 	});
-	if ((bCheckClassOptions || bCheckPropertyMetadata) && !Asset.MethodDocument.IsEmpty())
+	// The class default is editable independently of the C++ initializer.
+	// Compare against the last published text *before* adding new K2 fields:
+	// the parser will reject the old document once those fields exist.
+	// Usually only a function body below all variables changed. The common
+	// prefix proves which declarations match without resolving old imports.
+	int32 DefaultsEnd = 0;
+	if (bTextChanged)
+		for (const FBPVariableDescription& Variable : Asset.NewVariables)
+			if (Variable.PropertyFlags & CPF_Edit)
+				DefaultsEnd = FMath::Max(DefaultsEnd, Doc.Find(Variable.VarName.ToString())->DeclarationEnd);
+	const bool bCheckInitializers = DefaultsEnd > 0 && !FStringView(Doc.Text).Left(DefaultsEnd).Equals(
+		FStringView(Asset.MethodDocument).Left(DefaultsEnd), ESearchCase::CaseSensitive);
+	if ((bCheckClassOptions || bCheckPropertyMetadata || bCheckInitializers) && !Asset.MethodDocument.IsEmpty())
 	{
 		FString Ignored;
 		Parse(Asset, Asset.MethodDocument, Accepted, Ignored);
+	}
+	TSet<FName> KeepClassDefaults;
+	for (const FBPVariableDescription& Variable : Asset.NewVariables)
+	{
+		if (!(Variable.PropertyFlags & CPF_Edit)) continue;
+		const FString Name = Variable.VarName.ToString();
+		const FMember* Before = Accepted.Find(Name);
+		const FMember* After = Doc.Find(Name);
+		// Removing the source initializer hands an editable field back to
+		// Class Defaults. Only an explicit value (including {} or 0) writes it.
+		if (!bCheckInitializers || (Before && After && Before->Type == After->Type &&
+			(!After->bHasInitializer || (Before->bHasInitializer &&
+				Accepted.Content(*Before).Equals(Doc.Content(*After), ESearchCase::CaseSensitive)))))
+			KeepClassDefaults.Add(Variable.VarName);
 	}
 	if (bCheckClassOptions)
 	{
@@ -1064,7 +1153,8 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	for (int32 Index = ExistingCount; Index < Program.Fields.Num(); ++Index)
 	{
 		const auto& Field = Program.Fields[Index];
-		if (!ClingScriptMethodEditor::AddField(Asset, Field.Key, Field.Value, Error, &Doc.Find(Field.Key)->Property)) return false;
+		const auto& Decl = *Doc.Find(Field.Key);
+		if (!ClingScriptMethodEditor::AddField(Asset, Field.Key, Decl.FieldPin, Error, &Decl.Property)) return false;
 		Added.Add(FName(*Field.Key));
 		const auto* Dispatcher = Doc.FindDelegate(Field.Value);
 		if (Dispatcher && !Dispatcher->AddGraph(Asset, Added.Last(), GraphEdits.Added, Error)) return false;
@@ -1089,7 +1179,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	{
 		if (Member.bMethod || Member.bCppField) continue;
 		const FName Name(*Member.Name);
-		if (Doc.FindDelegate(Member.Type)) continue;
+		if (Doc.FindDelegate(Member.Type) || KeepClassDefaults.Contains(Name)) continue;
 		if (!FClingScriptDefault::HasLiteral(Member.Type))
 		{
 			// The reader only accepts {} or a checked nullptr here. Defer

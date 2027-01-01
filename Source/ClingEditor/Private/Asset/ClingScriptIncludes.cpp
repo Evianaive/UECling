@@ -99,13 +99,15 @@ struct FReferences
 
 // Only consider unqualified type uses in ordinary C++ text. Leave macro
 // bodies, conditional code, declarations, comments and strings to the author.
-FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, const FString& ScriptParent = {})
+FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, const FString& ScriptParent = {},
+	bool bScriptBlueprint = false)
 {
 	FReferences Result;
 	const int32 End = Text.Len();
 	int32 Depth = 0;
 	FString Last;
 	bool bDeclaration = false;
+	bool bSubclassArgument = false;
 	bool bTypeOperand = false;
 	int32 ParenDepth = 0;
 	int32 AssignDepth = INDEX_NONE;
@@ -158,6 +160,7 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 		if (!IsIdent(C))
 		{
 			bDeclaration = false;
+			bSubclassArgument = bScriptBlueprint && C == '<' && Last.Equals(TEXT("TSubclassOf"), ESearchCase::CaseSensitive);
 			// SNew takes the widget first. SAssignNew takes an output expression
 			// first, which may itself contain a call with commas.
 			bWidgetOperand = false;
@@ -189,6 +192,14 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 		while (I < End && IsIdent(Text[I])) ++I;
 		const FString Word = Text.Mid(Begin, I-Begin);
 		if (Tokens) Tokens->Add(Word);
+		if (bSubclassArgument)
+		{
+			// In TSubclassOf<class X> the field needs X's reflected identity.
+			// Keep '<' as the preceding token. An ordinary 'class X;' still
+			// suppresses suggestions for an intentionally forward-declared type.
+			bSubclassArgument = false;
+			if (Word.Equals(TEXT("class"), ESearchCase::CaseSensitive)) continue;
+		}
 		if (Word == TEXT("class") || Word == TEXT("struct") || Word == TEXT("enum") || Word == TEXT("union"))
 		{
 			bDeclaration = true;
@@ -377,8 +388,8 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	if (Current && Current->IsInlineFragment()) return Edit;
 	const FIncludeBlock Block = ReadIncludes(Now);
 	if (!Block.bSafe) return Edit;
-	const FReferences After = References(Now, nullptr, ScriptParent);
-	const FReferences Old = References(Before, nullptr, ScriptParent);
+	const FReferences After = References(Now, nullptr, ScriptParent, Interfaces != nullptr);
+	const FReferences Old = References(Before, nullptr, ScriptParent, Interfaces != nullptr);
 	TSet<FString> Added = After.Types.Difference(Old.Types).Difference(After.Declared);
 	if (Added.IsEmpty()) return Edit;
 	const auto& Public = PublicTypes();

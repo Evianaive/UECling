@@ -4,10 +4,18 @@
 #include "Framework/Docking/TabManager.h"
 #include "Toolkits/AssetEditorToolkit.h"
 
+class UBlueprint;
 class UClingScriptBlueprint;
 class SClingCodeEditor;
 class SDockTab;
 class FSpawnTabArgs;
+class SKismetInspector;
+
+namespace ClingScriptClassDefaults
+{
+	FText Label();
+	TSharedRef<FExtender> Toolbar(const TSharedRef<FUICommandList>& Commands, TWeakPtr<FTabManager> Tabs);
+}
 
 extern const FName ClingScriptBlueprintSourceTabId;
 
@@ -29,7 +37,11 @@ public:
 private:
 	virtual void SaveAsset_Execute() override;
 	TSharedRef<SDockTab> SpawnTab_Source(const FSpawnTabArgs& Args);
+	TSharedRef<SDockTab> SpawnTab_Defaults(const FSpawnTabArgs& Args);
+	void RefreshDefaults(UBlueprint* Blueprint);
+	TWeakPtr<SKismetInspector> DefaultsInspector;
 	void HandleSourceChanged(const FText& NewText);
+	friend class FClingClassDefaultsTest;
 	friend class FClingScriptViewsTest;
 	friend class FClingMethodKindsViewTest;
 	friend class FClingScriptSignatureViewTest;

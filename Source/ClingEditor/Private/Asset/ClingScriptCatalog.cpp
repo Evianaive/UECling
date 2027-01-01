@@ -402,6 +402,27 @@ ClingTypedScriptAssets::FIncludeEdit FClingScriptCatalog::Includes(const FString
 	return ClingTypedScriptAssets::FindBlueprintIncludes(Headers, Old, Updated, ScriptParent);
 }
 
+TArray<FString> FClingScriptCatalog::ClassReferences(const FClingScriptDocument& Doc, bool bAutoInclude) const
+{
+	// Reuse the catalog, never load every candidate to populate a type menu.
+	// An explicit path disambiguates a short name even in manual include mode.
+	TArray<FString> Types;
+	for (const auto& Pair : Doc.Imports)
+		Types.Add(TEXT("TSubclassOf<") + Pair.Key.LeftChop(1) + TEXT(">"));
+	if (bAutoInclude)
+	{
+		for (const auto& Pair : Headers)
+		{
+			if (!Pair.Value.StartsWith(TEXT("ScriptBlueprint/")) || Doc.Imports.Contains(Pair.Key + TEXT("*"))) continue;
+			auto It = Headers.CreateConstKeyIterator(Pair.Key);
+			++It;
+			if (!It) Types.Add(TEXT("TSubclassOf<") + Pair.Key + TEXT(">"));
+		}
+	}
+	Types.Sort();
+	return Types;
+}
+
 // Read a plain project header only on the first built-in completion for that
 // receiver. Never scan engine headers, expand macros, or guess access across
 // a conditional. Reuse the script reader to skip comments and inline bodies.

@@ -12,6 +12,16 @@ struct FClingPropertySpecifiers
 	TMap<FName, FString> Metadata;
 	static constexpr uint64 DelegateFlags = CPF_BlueprintAssignable | CPF_BlueprintCallable | CPF_BlueprintAuthorityOnly;
 
+	// The editor and parser must agree about mutually exclusive spellings.
+	enum class EGroup { None, Edit, Blueprint, Display };
+	struct FOption
+	{
+		const TCHAR* Name;
+		uint64 Flags;
+		EGroup Group = EGroup::None;
+	};
+	static TConstArrayView<FOption> SupportedOptions();
+
 	enum class EOwner { ScriptBlueprint, ScriptStruct };
 	// Optional source spans for visual edits. Keep commas in quoted values,
 	// nested metadata and unrelated specifiers out of the edited range.

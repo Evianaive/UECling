@@ -141,7 +141,7 @@ public:
 		: FWorkflowTabFactory(FBlueprintEditorTabs::DefaultEditorID, Editor)
 	{
 		bIsSingleton = true;
-		TabLabel = LOCTEXT("Defaults", "Asset Defaults");
+		TabLabel = Editor->IsInlineScript() ? ClingScriptClassDefaults::Label() : LOCTEXT("Defaults", "Asset Defaults");
 		TabIcon = FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.BlueprintDefaults");
 		ViewMenuDescription = TabLabel;
 		ViewMenuTooltip = LOCTEXT("DefaultsHint", "Edit defaults for this asset only.");
@@ -264,6 +264,11 @@ void FClingActorScriptEditor::Init(EToolkitMode::Type Mode, const TSharedPtr<ITo
 			ToolkitCommands->UnmapAction(Command);
 	}
 	StartEditingDefaults(false, true);
+	if (IsInlineScript())
+	{
+		AddToolbarExtender(ClingScriptClassDefaults::Toolbar(GetToolkitCommands(), GetTabManager()));
+		RegenerateMenusAndToolbars();
+	}
 	if (Pane) ClingFileScripts::OnActiveClassChanged().AddSP(this, &FClingActorScriptEditor::RefreshScriptDefaults);
 }
 

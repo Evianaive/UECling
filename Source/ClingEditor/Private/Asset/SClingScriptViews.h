@@ -47,6 +47,9 @@ public:
 	bool HasOpenMemberForm() const { return HasSignatureForm() || Adding != 0; }
 
 private:
+	friend class FClingScriptVariableDetails;
+	friend class FClingClassDefaultsTest;
+	friend class FClingScriptSubclassTest;
 	friend class FClingScriptViewsTest;
 	friend class FClingDispatcherViewTest;
 	friend class FClingTimelineInteractiveTest;
@@ -142,11 +145,16 @@ private:
 	bool IsActiveBody(uint64 EditorId) const;
 	void OpenBody(const FClingScriptDocument::FMember& Member);
 	bool ReadForNavigation();
+	bool ProjectMemberEdit(const FString& Draft, const FClingScriptDocument::FMember& Edited,
+		const FString& Value, bool bRemoveInitializer = false);
 	FReply ActivateTab(FString Name);
 	FReply CloseTab(FString Name);
 	void CloseOtherTabs(bool bAll);
 	FReply HandleTabKey(const FKeyEvent& Key);
 	TSharedRef<SWidget> MakeDefaultValue(const FClingScriptDocument::FMember& Field);
+	TSharedRef<SWidget> MakeVariableDetails(const FClingScriptDocument::FMember& Field);
+	uint32 VariableSelection = 0;
+	TWeakPtr<class FClingScriptVariableDetails> VariableDetails;
 	void OnCodeChanged(const FText& Text);
 	void OnFormBodyChanged(const FText& Text);
 	using FSuggestion = TSharedPtr<FClingScriptSuggestion>;

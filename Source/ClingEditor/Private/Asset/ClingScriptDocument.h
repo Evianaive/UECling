@@ -21,6 +21,8 @@ struct FClingScriptDocument
 		bool bMethod = false;
 		bool bCppField = false;
 		FClingPropertySpecifiers Property;
+		// Resolved in the declaring document's import scope, also for unpublished fields.
+		FEdGraphPinType FieldPin;
 		int32 Begin = 0;
 		int32 End = 0;
 		int32 Line = 1;
@@ -58,6 +60,7 @@ struct FClingScriptDocument
 	const FMember* AtLine(int32 Line) const;
 	FString Content(const FMember& Member) const;
 	FString Replace(const FMember& Member, const FString& NewContent) const;
+	FString WithoutInitializer(const FMember& Field) const;
 	FString WithoutMember(const FMember& Member) const;
 	FString AppendField(const FString& Type, const FString& Name) const;
 	FString AppendMethod(const FString& Signature) const;

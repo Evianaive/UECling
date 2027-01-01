@@ -32,7 +32,7 @@ public:
 	static TSharedRef<SWidget> FrameBody(TAttribute<FText> Signature, TSharedRef<SWidget> Editor,
 		TSharedPtr<SWidget> Action = nullptr);
 	TSharedPtr<SEditableTextBox> NameBox;
-	static TSharedRef<SWidget> FieldPicker(TSharedPtr<FClingMethodParameter> Row);
+	static TSharedRef<SWidget> FieldPicker(TSharedPtr<FClingMethodParameter> Row, TArray<FString> ScriptClasses);
 
 #if WITH_DEV_AUTOMATION_TESTS
 	FClingMethodSignature Read() const;

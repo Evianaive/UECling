@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptDeclarationReader.h"
 #include "Asset/ClingScriptInstanceState.h"
 #include "Asset/ClingMethodDeclarationReader.h"
 #include "Asset/ClingScriptMethodEditor.h"
@@ -190,7 +191,7 @@ struct FReader : FClingMethodDeclarationReader
 				}
 			}
 		}
-		FEdGraphPinType Pin;
+		auto& Pin = Member.FieldPin;
 		if (!FClingScriptDelegate::ReadField(*this, Doc, Member.Type, Member.Property, Pin)) return false;
 		Member.Name = Identifier();
 		Member.SignatureBegin = At - Member.Name.Len();
@@ -204,7 +205,11 @@ struct FReader : FClingMethodDeclarationReader
 			const bool bNull = !Pin.IsContainer() && Literal == TEXT("nullptr") &&
 				(Pin.PinCategory == UEdGraphSchema_K2::PC_Object || Pin.PinCategory == UEdGraphSchema_K2::PC_Class);
 			if (!bNull && !Initial.Parse(Member.Type, Literal))
+			{
+				if (!Pin.IsContainer() && Pin.PinCategory == UEdGraphSchema_K2::PC_Class)
+					return Fail(TEXT("Omit the TSubclassOf initializer or use nullptr. Select a class in Class Defaults for ") + Member.Name + TEXT("."));
 				return Fail(TEXT("Expected a literal default for ") + Member.Type + TEXT(" ") + Member.Name + TEXT("."));
+			}
 		}
 		return Expect(TEXT(";"));
 	}
@@ -261,6 +266,7 @@ struct FReader : FClingMethodDeclarationReader
 				if (!ClingScriptMethodEditor::IsMemberName(Type) || (Imports.Contains(Type + TEXT("*")) && Imports[Type + TEXT("*")] != Path))
 					return Fail(TEXT("Invalid or ambiguous Script Blueprint type: ") + Type);
 				Imports.Add(Type + TEXT("*"), Path);
+				FieldClasses.Add(Type, Other->GeneratedClass.Get());
 				Doc.Includes += Source.Mid(Start, Directive - Start);
 				Start = At;
 			}
@@ -295,6 +301,20 @@ struct FReader : FClingMethodDeclarationReader
 		Doc.ParentBegin = At;
 		if (!Expect(*ParentName(Asset))) return false;
 		Doc.ParentEnd = At;
+		TSet<const UClingScriptBlueprint*> Owners;
+		for (const UClingScriptBlueprint* Owner = &Asset; Owner && Owner->ParentClass && Owner->GeneratedClass;
+			Owner = UClingScriptBlueprintFactory::InlineParent(Owner->ParentClass))
+		{
+			if (Owners.Contains(Owner)) return Fail(TEXT("A Script Blueprint cannot inherit from itself."));
+			Owners.Add(Owner);
+			// An asset named Object uses the local fallback UScript. UObject
+			// must still refer to the native class in a field constraint.
+			if (Owner->ConflictsWithNativeClassName()) continue;
+			const FString Type = FString(Owner->ParentClass->GetPrefixCPP()) + Owner->GetName();
+			if (const auto* Imported = FieldClasses.Find(Type); Imported && *Imported != Owner->GeneratedClass.Get())
+				return Fail(TEXT("Ambiguous Script Blueprint class in the inheritance chain: ") + Type);
+			FieldClasses.Add(Type, Owner->GeneratedClass.Get());
+		}
 		if (!Expect(TEXT("{")) ||
 			!Expect(TEXT("GENERATED_BODY")) || !Expect(TEXT("(")) || !Expect(TEXT(")")) ||
 			!Expect(TEXT("public")) || !Expect(TEXT(":"))) return false;
@@ -359,9 +379,7 @@ struct FReader : FClingMethodDeclarationReader
 					return Fail(TEXT("Keep the type and signature of published dispatcher ") + Variable.VarName.ToString() + TEXT("."));
 				continue;
 			}
-			FEdGraphPinType Pin;
-			FString Reason;
-			if (!Field || Field->bMethod || Field->bCppField || !ClingScriptMethodEditor::MakeFieldPin(Field->Type, Pin, Reason) || Variable.VarType != Pin)
+			if (!Field || Field->bMethod || Field->bCppField || Variable.VarType != Field->FieldPin)
 				return Fail(TEXT("Keep the name and type of published property ") + Variable.VarName.ToString() + TEXT("."));
 		}
 		for (const UEdGraph* Graph : Asset.FunctionGraphs)
@@ -425,6 +443,37 @@ FString FClingScriptDocument::Replace(const FMember& Member, const FString& NewC
 	return Text.Left(Member.Begin) + Prefix + NewContent + Text.Mid(Member.End);
 }
 
+FString FClingScriptDocument::WithoutInitializer(const FMember& Field) const
+{
+	if (Field.bMethod || Field.bCppField || !Field.bHasInitializer) return Text;
+
+	// Begin/End delimit just the literal. Strip the '=', braces and literal
+	// but keep comments between the tokens, even if they contain '=', '}' or ';'.
+	FString Error, Result = Text.Left(Field.SignatureEnd);
+	FClingScriptDeclarationReader Reader(Text, Error);
+	Reader.At = Field.SignatureEnd;
+	auto KeepComments = [&]
+	{
+		const int32 Start = Reader.At;
+		Reader.Skip();
+		const FString Gap = Text.Mid(Start, Reader.At - Start);
+		if (Gap.Contains(TEXT("/")) || Gap.Contains(TEXT("\n"))) Result += Gap;
+	};
+	KeepComments();
+	if (Reader.Peek() == '=') { ++Reader.At; KeepComments(); }
+	const bool bBraced = Reader.Peek() == '{';
+	if (bBraced) { ++Reader.At; KeepComments(); }
+	if (Reader.At != Field.Begin) return Text;
+	Reader.At = Field.End;
+	if (bBraced)
+	{
+		KeepComments();
+		if (Reader.Peek() != '}') return Text;
+		++Reader.At;
+	}
+	return Result + Text.Mid(Reader.At);
+}
+
 FString FClingScriptDocument::WithoutMember(const FMember& Member) const
 {
 	if (Member.DeclarationEnd <= Member.DeclarationOffset || Member.DeclarationEnd > Text.Len()) return Text;
@@ -442,7 +491,9 @@ FString FClingScriptDocument::WithoutMember(const FMember& Member) const
 FString FClingScriptDocument::AppendField(const FString& Type, const FString& Name) const
 {
 	using namespace ClingScriptDeclaration;
-	const FString NewMember = FieldText(Type, Name, FClingScriptDefault().Literal(Type));
+	// A new Blueprint variable starts with the type default. Only an explicit
+	// choice in the initializer row should put a literal into the source.
+	const FString NewMember = FieldText(Type, Name, {});
 	// Keep variables grouped above the first function in a new document. Do
 	// not move existing comments when the user has chosen another ordering.
 	if (const auto* First = Members.FindByPredicate([](const FMember& M) { return M.bMethod; }))
@@ -551,7 +602,8 @@ FString FClingScriptDocument::WithTypeIncludes(const FMember& Member) const
 	auto Add = [&](const UObject* Object)
 	{
 		const auto* Native = Cast<UField>(Object);
-		if (!Native || Native->GetOutermost()->GetName() == TEXT("/Script/CoreUObject")) return;
+		if (!Native || !Native->GetOutermost()->HasAnyPackageFlags(PKG_CompiledIn) ||
+			Native->GetOutermost()->GetName() == TEXT("/Script/CoreUObject")) return;
 		FString Path = Native->GetMetaData(TEXT("IncludePath"));
 		if (Path.IsEmpty())
 		{
@@ -564,25 +616,26 @@ FString FClingScriptDocument::WithTypeIncludes(const FMember& Member) const
 			Path.Contains(TEXT("\"")) || Path.Contains(TEXT("\n")) || Path.Contains(TEXT("\r"))) return;
 		Headers.AddUnique(MoveTemp(Path));
 	};
-	auto Include = [&](const FString& Type, bool bField)
+	auto AddPin = [&](const FEdGraphPinType& Pin)
+	{
+		Add(Pin.PinSubCategoryObject.Get());
+		if (Pin.IsMap()) Add(Pin.PinValueType.TerminalSubCategoryObject.Get());
+	};
+	auto Include = [&](const FString& Type)
 	{
 		if (Type == TEXT("void") || Imports.Contains(Type)) return;
 		FString Reason;
 		FEdGraphPinType Pin;
-		if (bField ? ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason) :
-			ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason))
-		{
-			Add(Pin.PinSubCategoryObject.Get());
-			if (Pin.IsMap()) Add(Pin.PinValueType.TerminalSubCategoryObject.Get());
-		}
+		if (ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason)) AddPin(Pin);
 	};
 	if (const auto* Delegate = !Member.bMethod && !Member.bCppField ? FindDelegate(Member.Type) : nullptr)
 	{
 		if (!Delegate->IsNative())
 			for (const auto& Input : Delegate->Inputs) Add(Input.Pin.PinSubCategoryObject.Get());
 	}
-	else Include(Member.Type, !Member.bMethod);
-	for (const auto& Param : Member.Parameters) Include(Param.Type, false);
+	else if (!Member.bMethod) AddPin(Member.FieldPin);
+	else Include(Member.Type);
+	for (const auto& Param : Member.Parameters) Include(Param.Type);
 	FString Prefix;
 	const TCHAR* NL = Text.Contains(TEXT("\r\n")) ? TEXT("\r\n") : TEXT("\n");
 	for (const auto& Path : Headers)

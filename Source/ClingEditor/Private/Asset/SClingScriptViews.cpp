@@ -2,6 +2,7 @@
 #include "ClingCompileTimeline.h"
 #include "Asset/SClingScriptResults.h"
 #include "Asset/ClingScriptBlueprintEditor.h"
+#include "BlueprintEditorTabs.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Misc/Crc.h"
 #include "Framework/Docking/TabManager.h"
@@ -143,6 +144,19 @@ void SClingScriptViews::Construct(const FArguments& Args, UClingScriptBlueprint*
 						.ToolTip(LOCTEXT("BaseClassHint", "Browse parent source and override C++ virtual methods. Esc returns to the current editor."))
 				]
 				+ SWrapBox::Slot().VAlign(VAlign_Center).Padding(10, 0, 0, 0)
+				[
+					SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+					.Tag(TEXT("UECling.OpenClassDefaults"))
+					.Text(ClingScriptClassDefaults::Label())
+					.Visibility_Lambda([this] { return HostTabs.IsValid() ? EVisibility::Visible : EVisibility::Collapsed; })
+					.ToolTipText(LOCTEXT("ClassDefaultsHint", "Edit the compiled class defaults, including inherited properties. Compile to see new declarations."))
+					.OnClicked_Lambda([Weak = Args._TimelineHost]
+					{
+						if (auto Tabs = Weak.Pin()) Tabs->TryInvokeTab(FBlueprintEditorTabs::DefaultEditorID);
+						return FReply::Handled();
+					})
+				]
+				+ SWrapBox::Slot().VAlign(VAlign_Center).Padding(4, 0, 0, 0)
 				[
 					SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
 					.IsEnabled_Lambda([this] { return !BasePage && CanEdit() && !MethodForm && !Adding; })
@@ -871,17 +885,15 @@ TSharedRef<SWidget> SClingScriptViews::MakeRow(FCreateWidgetForActionData* const
 	const FText Name = Data->Action->GetMenuDescription();
 	const auto* M = Doc.Find(Name.ToString());
 	if (!M) return SNullWidget::NullWidget;
-	FEdGraphPinType Pin;
-	FString Reason;
+	const auto& Pin = M->FieldPin;
 	const auto* Dispatcher = Data->Action->GetSectionID() == Dispatchers ? Doc.FindDelegate(M->Type) : nullptr;
 	FText Detail = FText::FromString(M->bCppField ? TEXT("C++ ") + M->Type : M->Type);
 	if (Dispatcher)
 	{
-		Pin.PinCategory = UEdGraphSchema_K2::PC_MCDelegate;
 		Detail = Dispatcher->Inputs.Num() == 1 ? LOCTEXT("OneInput", "1 input") :
 			FText::Format(LOCTEXT("InputCount", "{0} inputs"), FText::AsNumber(Dispatcher->Inputs.Num()));
 	}
-	const bool bPin = Dispatcher || (!M->bMethod && !M->bCppField && ClingScriptMethodEditor::MakeFieldPin(M->Type, Pin, Reason));
+	const bool bPin = !Pin.PinCategory.IsNone();
 	const auto* Icon = Dispatcher ? FAppStyle::GetBrush("GraphEditor.Delegate_16x") : bPin ? FBlueprintEditorUtils::GetIconFromPin(Pin) :
 		FAppStyle::GetBrush(M->bMethod ? "GraphEditor.Function_16x" : "Icons.Edit");
 	const auto Color = bPin ? GetDefault<UEdGraphSchema_K2>()->GetPinTypeColor(Pin) : FLinearColor::White;
@@ -1084,6 +1096,8 @@ void SClingScriptViews::ShowSelection()
 	ResetAssistance();
 	const auto* M = Doc.Find(Selected);
 	bEditing = bFinding = false;
+	++VariableSelection;
+	VariableDetails.Reset();
 	Right->SetContent(SNullWidget::NullWidget);
 	Code.Reset();
 	PropertyView.Reset();
@@ -1185,29 +1199,7 @@ void SClingScriptViews::ShowSelection()
 	}
 	else
 	{
-		Editor = SNew(SVerticalBox)
-		+ SVerticalBox::Slot().AutoHeight().Padding(16, 12, 16, 4)
-		[SNew(STextBlock).Text(LOCTEXT("Default", "Default value"))]
-		+ SVerticalBox::Slot().AutoHeight().Padding(16, 4)
-		[
-			SNew(SBox).MaxDesiredWidth(640).HAlign(HAlign_Left)
-			[SNew(SBox).MinDesiredWidth(440)[MakeDefaultValue(*M)]]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(16, 6)
-		[SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(Doc.Text.Mid(M->DeclarationOffset, M->SpecifiersEnd - M->DeclarationOffset)))
-			.ColorAndOpacity(FSlateColor::UseSubduedForeground())]
-		+ SVerticalBox::Slot().AutoHeight().Padding(16, 22, 16, 4)
-		[SNew(STextBlock).Text(LOCTEXT("Declaration", "C++ declaration"))]
-		+ SVerticalBox::Slot().AutoHeight().Padding(16, 4)
-		[
-			SNew(SBorder).Padding(10).BorderImage(FAppStyle::GetBrush("ToolPanel.DarkGroupBorder"))
-			[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]
-			{
-				const auto* Field = Doc.Find(Selected);
-				return Field && !Field->bMethod ? FText::FromString(Field->Signature() + (DefaultLiteral.IsEmpty()
-					? FString() : TEXT(" = ") + DefaultLiteral) + TEXT(";")) : FText::GetEmpty();
-			})]
-		];
+		Editor = MakeVariableDetails(*M);
 	}
 	Right->SetContent(
 		SNew(SVerticalBox)
@@ -1243,13 +1235,15 @@ TSharedRef<SWidget> SClingScriptViews::MakeDefaultValue(const FClingScriptDocume
 	FString Reason;
 	if (!Kinds.Contains(Type) || !ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason))
 	{
-		return SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("UseDefault", "Uses the UE default. Set instance values in Details or assign them from a method."));
+		return SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("UseDefault", "Compile an editable property to set its value in Class Defaults."));
 	}
 	FPropertyBagPropertyDesc Desc(Key, Kinds.FindChecked(Type), Pin.PinSubCategoryObject.Get());
 	// This bag holds one initializer. Forward value-widget hints only. An
 	// EditCondition or GetOptions function needs the actual owning instance.
 	for (const TCHAR* Hint : {TEXT("ClampMin"), TEXT("ClampMax"), TEXT("UIMin"), TEXT("UIMax"), TEXT("Delta"),
-		TEXT("SliderExponent"), TEXT("NoSpinbox"), TEXT("Units"), TEXT("ForceUnits"), TEXT("MultiLine"), TEXT("ToolTip")})
+		TEXT("SliderExponent"), TEXT("LinearDeltaSensitivity"), TEXT("NoSpinbox"), TEXT("Units"), TEXT("ForceUnits"),
+		TEXT("WheelStep"), TEXT("MaxFractionalDigits"), TEXT("MaxLength"), TEXT("AllowedCharacters"), TEXT("HintText"),
+		TEXT("MultiLine"), TEXT("PasswordField"), TEXT("HideAlphaChannel"), TEXT("sRGB"), TEXT("ToolTip")})
 	{
 		if (const FString* Value = Field.Property.Metadata.Find(Hint)) Desc.MetaData.Emplace(FName(Hint), *Value);
 	}
@@ -1432,6 +1426,12 @@ FReply SClingScriptViews::BeginAdd(int32 Section)
 	if (Section == Functions) return EditSignature(true);
 	Adding = Section;
 	bNewCppVirtual = false;
+	TArray<FString> ScriptClasses;
+	if (Section == Variables)
+	{
+		if (bAutoInclude) Catalog.Refresh(*Asset);
+		ScriptClasses = Catalog.ClassReferences(Doc, bAutoInclude);
+	}
 	AddForm->SetContent(
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(4)
@@ -1450,7 +1450,7 @@ FReply SClingScriptViews::BeginAdd(int32 Section)
 					Section == CppFunctions ? StaticCastSharedRef<SWidget>(
 						SNew(SCheckBox).IsChecked(ECheckBoxState::Unchecked)
 						.OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bNewCppVirtual = State == ECheckBoxState::Checked; })
-						[SNew(STextBlock).Text(LOCTEXT("Virtual", "Virtual"))]) : SClingMethodForm::FieldPicker(FieldType)
+						[SNew(STextBlock).Text(LOCTEXT("Virtual", "Virtual"))]) : SClingMethodForm::FieldPicker(FieldType, MoveTemp(ScriptClasses))
 				]
 			]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4, 0)
@@ -1506,6 +1506,18 @@ FReply SClingScriptViews::AddMember()
 	}
 	else Updated = Doc.AppendField(FieldType->Type.TrimStartAndEnd(), Name);
 	Updated = WithAssistedIncludes(MoveTemp(Updated));
+	// The variable form does not send code-editor keystrokes. Discover its
+	// imports before parsing the draft, without changing pending editor edits.
+	if (Adding == Variables && bAutoInclude)
+	{
+		Catalog.Refresh(*Asset);
+		const auto Edit = Catalog.Includes(Doc.Text, Updated);
+		if (!Edit.Insert.IsEmpty())
+		{
+			const auto Block = ClingTypedScriptAssets::ReadIncludes(Updated);
+			if (Block.bSafe) Updated.InsertAt(Block.Insert, Edit.Insert);
+		}
+	}
 	FClingScriptDocument Candidate;
 	if (!FClingScriptDocument::Parse(*Asset, Updated, Candidate, Error))
 	{

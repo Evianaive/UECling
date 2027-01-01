@@ -18,17 +18,20 @@ namespace ClingScriptMethodEditor
 {
 	TArray<FString> LegacyFieldTypes();
 	TArray<FString> FieldPresets();
-	bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason);
+	bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason,
+		const TMap<FString, UClass*>* FieldClasses = nullptr);
 	UDelegateFunction* FindNativeMulticast(const FString& Type);
 	UDelegateFunction* FindNativeGetter(const FString& Type, const UClass* Scope = nullptr);
 	bool MakePin(const FString& Type, FEdGraphPinType& Pin);
-	bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason);
+	bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason,
+		const TMap<FString, UClass*>* FieldClasses = nullptr);
 	bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error);
 	bool SetMethodDefault(FClingMethodParameter& Parameter);
 	bool IsParameterName(const FString& Name);
 	bool IsMemberName(const FString& Name);
-	bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error,
-		const FClingPropertySpecifiers* Property = nullptr);
+	bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FString& Type, FString& Error);
+	bool AddField(UClingScriptBlueprint& Asset, const FString& Name, const FEdGraphPinType& Pin, FString& Error,
+		const FClingPropertySpecifiers* Property);
 	struct FGraphEdits
 	{
 		TMap<UEdGraph*, TArray<TObjectPtr<UEdGraphNode>>> Replaced;
