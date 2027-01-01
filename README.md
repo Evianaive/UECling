@@ -25,7 +25,7 @@
 
 开发当前分支可以用 `git clone --single-branch --no-tags --branch integration/uecling-script-assets https://github.com/Evianaive/UECling.git UECling`，跳过早期 DLL 所在的历史。已有仓库可以先用[本地分支检查和工作树迁移指南](Tools/GitHistory/README.zh-CN.md)判断是否需要操作。
 
-**[2027.01.01 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20270101)** 修复了 Win64 Clang 在模块与文本头混用时处理成员指针可能退出的问题。请一起更新插件源码和同一版 SDK，关闭编辑器后再更换。首次使用可能需要重新准备 PCM。
+**[2027.01.01 R2 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20270101-r2)** 保留 Win64 Clang 成员指针修复，并加快 Script Blueprint 连续编辑时的[依赖校验](Tools/ScriptCompiler/CacheLayers.zh-CN.md#重新打开已保存的-script-blueprint)。R2 更新了 `UEClingScriptCompiler.exe` 和 Python 工具。关闭编辑器后一起更新插件源码和配套 SDK。首次使用可能需要重新准备 PCM。
 
 Script Blueprint 增加了类默认值、变量元数据和脚本类筛选。软路径的 `AllowedClasses` 可写成 `"/Game/UBP_Item.UBP_Item"`。修改符合条件的单个反射方法时，编译器可复用其他方法以及引擎容器模板。详见[增量编译与缓存](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#方法体修改与缓存)。
 

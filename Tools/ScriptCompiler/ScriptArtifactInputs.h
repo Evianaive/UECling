@@ -51,7 +51,13 @@ struct Observation {
 
 struct Inputs {
   static constexpr size_t MaxPaths = 300000, MaxBytes = 64 * 1024 * 1024;
+  struct BinaryProof {
+    std::string Hash, Stamp;
+  };
+  using BinaryProofs = StringMap<BinaryProof>;
   StringMap<Observation> Paths;
+  BinaryProofs Verified;
+  size_t Reused = 0;
   std::string Reason;
   bool Active = false;
 
@@ -104,7 +110,8 @@ struct Inputs {
   // A successful __has_include need not read the file. Hash it too, and check
   // actual Clang buffers against the final filesystem before publishing.
   static bool check(StringRef Full, Observation &Item, std::string *Capture = nullptr,
-                    StringRef ExpectedStamp = {}, size_t *Hits = nullptr) {
+                    StringRef ExpectedStamp = {}, size_t *Hits = nullptr,
+                    const BinaryProof *Prior = nullptr) {
     // Windows access() uses GetFileAttributesW. The Exist mode turns
     // permission errors into ENOENT, so use the error-preserving query.
     if (Item.Kind == "-")
@@ -119,6 +126,19 @@ struct Inputs {
     if (!sys::fs::is_regular_file(Status) || Item.Kind != identity(Status.getUniqueID()))
       return false;
     const std::string Stamp = Open ? Binary.stamp() : std::string();
+    // The partial edit already checked the previous image in this child.
+    // Reopen without writers and recheck file identity AND the current stamp
+    // before carrying the same digest into the next receipt. A byte hash
+    // observed by Clang itself always has to agree, even on this path.
+    if (Prior && Capture && !Stamp.empty() && Stamp == Prior->Stamp) {
+      if (!Item.Hash.empty() && Item.Hash != Prior->Hash)
+        return false;
+      Item.Hash = Prior->Hash;
+      *Capture = Stamp;
+      if (Hits)
+        ++*Hits;
+      return true;
+    }
     if (!Stamp.empty() && Stamp == ExpectedStamp && !Item.Hash.empty()) {
       if (Hits)
         ++*Hits;
@@ -191,7 +211,9 @@ struct Inputs {
     for (auto &Pair : Paths) {
       auto &Item = Pair.getValue();
       std::string Stamp;
-      if (!check(Pair.getKey(), Item, &Stamp)) {
+      auto I = Verified.find(Pair.getKey());
+      const auto *Prior = I == Verified.end() ? nullptr : &I->getValue();
+      if (!check(Pair.getKey(), Item, &Stamp, {}, &Reused, Prior)) {
         stop((Twine("changed-during-compile:") + Pair.getKey()).str());
         return {};
       }
@@ -230,7 +252,8 @@ struct Inputs {
   // unit can share a read only when the recorded identity AND bytes agree.
   // Always check the digest, key and ordered link inputs of each manifest.
   static StringRef verify(StringRef Path, StringRef Key, StringRef Link, StringRef Expected,
-                          size_t &Count, StringMap<Observation> *Checked = nullptr, size_t *Hits = nullptr) {
+                          size_t &Count, StringMap<Observation> *Checked = nullptr, size_t *Hits = nullptr,
+                          BinaryProofs *Candidates = nullptr) {
     uint64_t Size;
     if (!hex(Key) || !hex(Expected) || Link.empty() || sys::fs::file_size(Path, Size) ||
         !Size || Size > MaxBytes)
@@ -270,8 +293,11 @@ struct Inputs {
       }
       ++Count;
       const StringRef Stamp = Stamps ? Stamps->getString(*Full).value_or("") : StringRef();
+      const size_t Before = Hits ? *Hits : 0;
       if (!check(*Full, Item, nullptr, Stamp, Hits))
         return *Kind == "-" ? "new-include" : "changed-input";
+      if (Candidates && Hits && *Hits != Before)
+        Candidates->try_emplace(*Full, BinaryProof{Item.Hash, Stamp.str()});
       if (Checked)
         Checked->try_emplace(*Full, std::move(Item));
     }

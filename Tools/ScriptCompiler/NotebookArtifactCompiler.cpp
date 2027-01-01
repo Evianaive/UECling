@@ -386,6 +386,8 @@ struct NotebookArtifactCompiler::State
         if (Generation || bMemory || bPending || bFailed || !Inputs.Active || !bScript ||
             !llvm::sys::path::is_absolute(Directory))
             return Object{{"ok", true}, {"match", false}, {"reason", "unsupported-session"}};
+        Inputs.Verified.clear();
+        uecling::sbp::Inputs::BinaryProofs Candidates;
         size_t Count = 0, BinaryHits = 0;
         const auto Link = Inputs.linkKey(SystemLibraries, EngineLibraries);
         llvm::StringMap<uecling::sbp::Observation> Checked;
@@ -398,7 +400,7 @@ struct NotebookArtifactCompiler::State
             llvm::sys::path::append(Parent, Previous);
             return uecling::sbp::Inputs::verify(ArtifactPath(Parent, 1, ".sbp-inputs"),
                 Item.getString("script_key").value_or(""), Link,
-                Item.getString("script_proof").value_or(""), Count, Group ? &Checked : nullptr, &BinaryHits);
+                Item.getString("script_proof").value_or(""), Count, Group ? &Checked : nullptr, &BinaryHits, &Candidates);
         };
         llvm::StringRef Reason = "invalid-batch";
         if (const auto* Members = Request.getArray("members"))
@@ -414,6 +416,9 @@ struct NotebookArtifactCompiler::State
         }
         else if (!Request.get("members"))
             Reason = Verify(Request, false);
+        // Discard every candidate on an incomplete multi-image validation.
+        if (Reason == "hit")
+            Inputs.Verified = std::move(Candidates);
         return Object{{"ok", true}, {"match", Reason == "hit"}, {"reason", Reason.str()},
             {"input_count", static_cast<int64_t>(Count)}, {"binary_usn_hits", static_cast<int64_t>(BinaryHits)}};
     }
@@ -539,6 +544,8 @@ struct NotebookArtifactCompiler::State
             Phases["script_skip"] = Inputs.Reason;
             Phases["input_count"] = static_cast<int64_t>(Inputs.Paths.size());
             Phases["capture_ms"] = MillisecondsSince(Start);
+            Phases["capture_binary_usn_hits"] = static_cast<int64_t>(Inputs.Reused);
+            Inputs.Verified.clear();
             Inputs.Active = false;
             Inputs.Paths.clear();
         }

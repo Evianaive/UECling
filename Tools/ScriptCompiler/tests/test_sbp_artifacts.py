@@ -21,7 +21,7 @@ else:
 
 class Session(FileLinker):
     """Use the existing channel layout, addressing the compiler instead of LLD."""
-    def open(self, directory, worker, mode="--notebook-shared-interpreter"):
+    def prepare(self):
         self.close()
         name = "Local\\UEClingInterpreter-" + uuid.uuid4().hex
         self.memory = mmap.mmap(-1, OFFSET + 2 * CAPACITY, tagname=name + ".data", access=mmap.ACCESS_WRITE)
@@ -32,6 +32,10 @@ class Session(FileLinker):
             self.events.append(handle)
         struct.pack_into("<i", self.memory, 0, 1)
         self.sequence = 0
+        return name
+
+    def open(self, directory, worker, mode="--notebook-shared-interpreter"):
+        name = self.prepare()
         self.process = subprocess.Popen([worker, mode, name], cwd=directory,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=None, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -58,6 +62,31 @@ class Session(FileLinker):
         if not 0 < length <= CAPACITY or sequence != self.sequence:
             raise ValueError("Mismatched SBP response")
         return json.loads(self.memory[OFFSET + CAPACITY:OFFSET + CAPACITY + length])
+
+
+class ChildSession(Session):
+    """Use the same template and attach protocol as the Editor."""
+    def clone(self, parent):
+        reply = parent.send('clone', channel=self.prepare())
+        if not reply['ok']:
+            raise ValueError(reply)
+        self.handle = int(reply['process_handle'])
+        self.process = self
+
+    def poll(self):
+        import _winapi
+        code = _winapi.GetExitCodeProcess(self.handle)
+        self.returncode = None if code == _winapi.STILL_ACTIVE else code
+        return self.returncode
+
+    def close(self):
+        if self.process is self:
+            import _winapi
+            win.SetEvent(self.events[2])
+            win.WaitForSingleObject(self.handle, 2000)
+            _winapi.CloseHandle(self.handle)
+            self.process = None
+        super().close()
 
 
 KEY = '1' * 64
@@ -168,6 +197,98 @@ class ScriptArtifacts(unittest.TestCase):
         self.assertEqual(verify()['reason'], 'new-include')
         shadow.unlink()
         self.assertTrue(verify()['match'])
+
+    def test_template_child_checks_inputs_before_parsing_code(self):
+        # A test using a standalone interpreter missed a crash when the
+        # child started file-check threads before its first parse. Exercise
+        # both receipt capture and validation in real children.
+        body = ''.join(f'#if __has_include(<absent{i}.h>)\n#error missing\n#endif\n' for i in range(384))
+        self.header.write_text(body + '#define VALUE 1\n')
+        with Session() as parent:
+            parent.open(self.folder, self.worker, '--notebook-interpreter-template')
+            self.assertTrue(parent.send('create', arguments=self.args, controller_pid=os.getpid(),
+                                        record_script_inputs=True)['ok'])
+            fields = None
+            for i in range(3):
+                with ChildSession() as child:
+                    child.clone(parent)
+                    tag = uuid.uuid4().hex.upper()
+                    attached = child.send('attach', directory=str(self.folder / tag),
+                                          libraries=[], script_blueprint=True)
+                    self.assertTrue(attached['ok'], attached)
+                    if fields:
+                        checked = child.send('check_script_inputs', **fields)
+                        self.assertTrue(checked['match'], checked)
+                        self.assertGreater(checked['input_count'], 512)
+                    made = child.send('process', script_key=KEY, code=SCRIPT.replace('VALUE +', f'{i} + VALUE +'))
+                    self.assertTrue(made['ok'], made)
+                    fields = dict(previous=tag, script_key=KEY, script_proof=made['script_proof'])
+
+    def test_partial_capture_rechecks_previous_binary_proof(self):
+        from unittest.mock import patch
+
+        binary = self.low / 'binary.pcm'
+        binary.write_bytes(b'AAAA')
+        self.header.write_text('#if !__has_include(<binary.pcm>)\n#error missing\n#endif\n#define VALUE 1\n')
+        fields = self.receipt()
+        tag = fields['previous']
+        old = json.loads((self.folder / tag / (tag + '-Cell1.sbp-inputs')).read_bytes())
+        old_row, = [r for r in old['paths'] if Path(r[0]) == binary]
+        self.assertTrue(old_row[2])
+
+        def capture(channel, new_tag):
+            reply = channel.send('process', script_key='2' * 64, code=SCRIPT.replace('VALUE +', '1 + VALUE +'))
+            self.assertTrue(reply['ok'], reply)
+            self.assertTrue(reply['script_proof'])
+            saved = json.loads((self.folder / new_tag / (new_tag + '-Cell1.sbp-inputs')).read_bytes())
+            row, = [r for r in saved['paths'] if Path(r[0]) == binary]
+            channel.close()
+            return reply['capture_binary_usn_hits'], row
+
+        channel, new_tag = self.start()
+        check = channel.send('check_script_inputs', **fields)
+        self.assertTrue(check['match'])
+        hits, row = capture(channel, new_tag)
+        self.assertEqual(row, old_row)
+        self.assertEqual(hits, check['binary_usn_hits'])
+
+        # An invalid later member, or a failed second check in the same
+        # child, must not leak any validation from the first successful hit.
+        bad = dict(fields, script_proof='0' * 64)
+        for rejected in (bad, dict(members=[fields, bad])):
+            channel, new_tag = self.start()
+            self.assertTrue(channel.send('check_script_inputs', **fields)['match'])
+            self.assertFalse(channel.send('check_script_inputs', **rejected)['match'])
+            self.assertEqual(capture(channel, new_tag), (0, old_row))
+
+        with patch.dict(os.environ, UECLING_NO_SBP_INPUT_USN='1'):
+            channel, new_tag = self.start()
+        self.assertTrue(channel.send('check_script_inputs', **fields)['match'])
+        self.assertEqual(capture(channel, new_tag), (0, old_row))
+
+        channel, new_tag = self.start()
+        check = channel.send('check_script_inputs', members=[fields, fields])
+        self.assertTrue(check['match'])
+        with binary.open('r+b'):
+            hits, row = capture(channel, new_tag)
+        self.assertEqual(row, old_row)
+        if binary in map(Path, old.get('binary_usn', {})):
+            self.assertLess(hits, check['binary_usn_hits'])
+
+        # Change after the old image was validated, preserving mtime and
+        # length. The next receipt must describe the newly read bytes.
+        channel, new_tag = self.start()
+        check = channel.send('check_script_inputs', members=[fields, fields])
+        self.assertTrue(check['match'])
+        before = binary.stat()
+        binary.write_bytes(b'BBBB')
+        os.utime(binary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        hits, row = capture(channel, new_tag)
+        self.assertNotEqual(row[2], old_row[2])
+        if binary in map(Path, old.get('binary_usn', {})):
+            self.assertLess(hits, check['binary_usn_hits'])
+        next_channel, _ = self.start()
+        self.assertEqual(next_channel.send('check_script_inputs', **fields)['reason'], 'changed-input')
 
     def test_binary_usn_is_optional_and_never_masks_a_same_stamp_change(self):
         from unittest.mock import patch
