@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 import sys
 import time
@@ -48,12 +49,17 @@ def resolve_surface(build, node, index):
     return {node["id"]: dict(matches=found, modules=owners, libraries=[index.library(m) for m in owners])}
 
 
+@lru_cache(maxsize=4)
+def _public_names(roots):
+    return frozenset(path.parent.name for path in map(Path, roots) if path.name == "Public")
+
+
 def validate_context(context):
     if not context or not context.get("identity") or not context.get("pcm"):
         raise ValueError("No native Editor PCM was produced")
     validate_environment(context, EDITOR_IMPORTS)
     args = context["arguments"]
-    public = {Path(v).parent.name for k, v in zip(args, args[1:]) if k == "-I" and Path(v).name == "Public"}
+    public = _public_names(tuple(v for k, v in zip(args, args[1:]) if k == "-I"))
     for module in EDITOR_IMPORTS:
         if module not in public or f"-D{module.upper()}_API=DLLIMPORT" not in args:
             raise ValueError(f"Incomplete Editor inputs for {module}")
@@ -166,7 +172,7 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         report(f"Editor inventories reused={build.native_search.roots} scanned={build.native_search.scans}")
     if script:
         context = ScriptModuleImports.bind(context, script, index, build.native_search, EDITOR_IMPORTS, report,
-                                           resolved_headers=headers)
+                                           resolved_headers=headers, cache=build.cache)
         validate_context(context)
         verify_target(plan)
     if promotions and script:

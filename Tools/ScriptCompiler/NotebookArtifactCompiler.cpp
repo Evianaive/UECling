@@ -1,5 +1,5 @@
 #include "NotebookArtifactCompiler.h"
-#include "ScriptModuleWarm.h"
+#include "ScriptTemplateWarm.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclTemplate.h"
@@ -470,15 +470,33 @@ struct NotebookArtifactCompiler::State
         if (Next != 1 || Evaluate || !uecling::sbp::hex(ScriptKey))
             Inputs.Active = false;
         const std::string Entry = "UEClingNotebookValue" + std::to_string(Next);
-        const std::string Input = Evaluate ?
+        std::string Input = Evaluate ?
             "extern \"C\" __declspec(dllexport) long long " + Entry + "(){ return static_cast<long long>((" + Code.str() + ")); }" : Code.str();
         Messages->Text.clear();
         const bool Measure = Request.getBoolean("measure_phases").value_or(false);
         const bool Trace = Request.getBoolean("trace_frontend").value_or(false) && !llvm::timeTraceProfilerEnabled();
         if (Trace)
             llvm::timeTraceProfilerInitialize(250, "UECling Notebook frontend", true);
+        uecling::sbp::templates::Learn* Learn = nullptr;
+        if (bScript && !Warm.Count && Next == 1 && Scope.empty() && Inputs.Active && !Trace &&
+            Request.getBoolean("script_template_warm").value_or(false) &&
+            !Request.getBoolean("script_delta").value_or(false) && Request.get("script_context"))
+        {
+            auto Observer = std::make_unique<uecling::sbp::templates::Learn>();
+            Learn = Observer.get();
+            Interpreter->getCompilerInstance()->getSema().TemplateInstCallbacks.push_back(std::move(Observer));
+        }
         const auto ParseStart = Measure ? Clock::now() : Clock::time_point{};
+        if (Templates.IR)
+        {
+            // Warm.accepts has matched these exact bytes. Keep line numbers
+            // without including the headers (and initializing globals) twice.
+            const auto Prefix = uecling::sbp::ModuleWarm::prefix(Code);
+            for (size_t I = 0; I != Prefix.size(); ++I)
+                if (Input[I] != '\n') Input[I] = ' ';
+        }
         auto Unit = Interpreter->Parse(Input);
+        if (Learn) Learn->Active = false;
         const double FrontendMs = Measure ? MillisecondsSince(ParseStart) : 0.0;
         Object Phases;
         if (Measure)
@@ -505,7 +523,20 @@ struct NotebookArtifactCompiler::State
         if (!Unit->TheModule)
             return Fail("The compiler did not produce an incremental translation unit.");
 
+        if (Templates.IR)
+        {
+            const auto Start = Clock::now();
+            if (!Templates.join(Unit->TheModule))
+            {
+                Templates.Retry = true;
+                return Fail("The prewarmed script changed its initialization contract.");
+            }
+            Phases["script_template_hits"] = static_cast<int64_t>(Templates.Methods);
+            Phases["script_range_hits"] = static_cast<int64_t>(Templates.Ranges);
+            if (Measure) Phases["script_merge_ms"] = MillisecondsSince(Start);
+        }
         auto& Module = *Unit->TheModule;
+        const auto Init = Learn ? uecling::sbp::templates::initializers(Module) : std::string();
         std::vector<std::string> Exports;
         for (auto& Value : Module.global_values())
         {
@@ -566,7 +597,15 @@ struct NotebookArtifactCompiler::State
                 auto Plan = uecling::sbp::ModuleWarm::learn(*Interpreter->getCompilerInstance(), Code,
                     Request.getString("script_context").value_or(""));
                 if (!Plan.empty())
+                {
+                    if (Learn)
+                    {
+                        Learn->observeRanges(Unit->TUPart, Interpreter->getCompilerInstance()->getSourceManager());
+                        auto Hints = Learn->plan(*Interpreter->getCompilerInstance(), Inputs, Code, Init);
+                        if (!Hints.empty()) Plan["templates"] = std::move(Hints);
+                    }
                     Phases["script_warm_plan"] = std::move(Plan);
+                }
             }
             if (Warm.Count)
             {
@@ -637,6 +676,7 @@ struct NotebookArtifactCompiler::State
     Diagnostics* Messages = nullptr;
     uecling::sbp::Inputs Inputs;
     std::unique_ptr<CompilerOnlyInterpreter> Interpreter;
+    uecling::sbp::templates::Warm Templates;
     std::string Directory;
     std::vector<std::string> SystemLibraries, EngineLibraries, PreviousImports, ScopeNames;
     std::vector<std::string> PendingExports;
@@ -676,11 +716,32 @@ Object NotebookArtifactCompiler::Run(const Object& Request)
             return Result;
         // The optional parent always keeps its original interpreter. Any
         // mismatch below can fall back without a retry or another round trip.
-        auto Candidate = std::make_unique<State>();
-        if (!Candidate->Create(Request).getBoolean("ok").value_or(false) ||
-            !Candidate->Warm.load(*Candidate->Interpreter->getCompilerInstance(), Candidate->Inputs, *Plan) ||
-            !Candidate->Messages->Text.empty())
-            return Fail("The script module prefetch was unavailable.");
+        std::unique_ptr<State> Candidate;
+        auto Load = [&]()
+        {
+            Candidate = std::make_unique<State>();
+            return Candidate->Create(Request).getBoolean("ok").value_or(false) &&
+                Candidate->Warm.load(*Candidate->Interpreter->getCompilerInstance(), Candidate->Inputs, *Plan) &&
+                Candidate->Messages->Text.empty();
+        };
+        if (!Load()) return Fail("The script module prefetch was unavailable.");
+        if (auto* Hints = Plan->getObject("templates"))
+        {
+            if (!Candidate->Templates.prepare(*Candidate->Interpreter, Candidate->Warm, Candidate->Inputs, *Hints) ||
+                !Candidate->Messages->Text.empty())
+            {
+                // Never continue in a partially primed Sema. A fresh module-only
+                // parent is still useful when a header or template is unsuitable.
+                Candidate.reset();
+                if (!Load()) return Fail("The script module prefetch was unavailable.");
+                Result["script_template_skipped"] = true;
+            }
+            else
+            {
+                Result["script_templates_ready"] = static_cast<int64_t>(Candidate->Templates.Methods);
+                Result["script_ranges_ready"] = static_cast<int64_t>(Candidate->Templates.Ranges);
+            }
+        }
         Result["script_warm_ready"] = static_cast<int64_t>(Candidate->Warm.Count);
         Result["script_warm_inputs"] = static_cast<int64_t>(Candidate->Inputs.Paths.size());
         Result["script_warm_via_dependency"] = static_cast<int64_t>(Candidate->Warm.ViaDependency);
@@ -703,13 +764,30 @@ Object NotebookArtifactCompiler::Run(const Object& Request)
         const auto Code = Request.getString("code");
         if (Prepared && Operation == "process" && Code && Compiler->bScript && !Compiler->Generation &&
             !Compiler->bMemory && !Compiler->bPending && !Compiler->bFailed && Compiler->Inputs.Active &&
-            Prepared->Warm.accepts(*Code, Request))
+            (!Prepared->Templates.IR || (Request.getBoolean("script_template_warm").value_or(false) &&
+                !Code->contains("__uecling_warm_const_range"))) && Prepared->Warm.accepts(*Code, Request))
         {
             Prepared->Warm.Verified = false;
             Prepared->Directory = Compiler->Directory;
             Prepared->EngineLibraries = Compiler->EngineLibraries;
             Prepared->bScript = true;
             Prepared->Inputs.Verified = std::move(Compiler->Inputs.Verified);
+            if (Prepared->Templates.IR)
+            {
+                auto Result = Prepared->Build(*Code, false, Request, Batch);
+                if (!Prepared->Templates.Retry)
+                {
+                    Compiler = std::move(Prepared);
+                    return Result;
+                }
+                // No partial object has been emitted. Retry the original input
+                // with the untouched interpreter in this very same clone.
+                Compiler->Inputs.Verified = std::move(Prepared->Inputs.Verified);
+                Prepared.reset();
+                Result = Compiler->Build(*Code, false, Request, Batch);
+                Result["script_template_fallback"] = true;
+                return Result;
+            }
             Compiler.swap(Prepared);
             Prepared.reset();
         }

@@ -293,6 +293,9 @@ struct FClingInterpreterWorker::FProcess
 			int32 Count = 0;
 			bModulesReady = Reply.bSuccess && Reply.Fields &&
 				Reply.Fields->TryGetNumberField(TEXT("script_warm_ready"), Count) && Count > 0;
+			bool bSkipped = false;
+			if (bModulesReady && Reply.Fields->TryGetBoolField(TEXT("script_template_skipped"), bSkipped) && bSkipped)
+				UE_LOG(LogTemp, Display, TEXT("UECling SBP template prefetch skipped, using modules only asset=%s"), *Owner);
 			UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u ready=%d asset=%s"),
 				Pid, Count, *Owner);
 		}
@@ -597,6 +600,18 @@ FClingWorkerReply FClingInterpreterWorker::Send(const TCHAR* Operation, const TS
 		if (Reply.Fields->TryGetObjectField(TEXT("script_warm_plan"), Plan))
 		{
 			Process->LearnModules(*Plan, Request->GetBoolField(TEXT("script_delta")));
+		}
+		int32 Methods = 0, Ranges = 0;
+		bool bFallback = false;
+		if (Reply.Fields->TryGetNumberField(TEXT("script_template_hits"), Methods))
+		{
+			Reply.Fields->TryGetNumberField(TEXT("script_range_hits"), Ranges);
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP prewarmed definitions=%d ranges=%d asset=%s"),
+				Methods, Ranges, *Process->Owner);
+		}
+		else if (Reply.Fields->TryGetBoolField(TEXT("script_template_fallback"), bFallback) && bFallback)
+		{
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP initialization changed, using unsplit input asset=%s"), *Process->Owner);
 		}
 		int32 Hits = 0, ViaDependency = 0;
 		Reply.Fields->TryGetNumberField(TEXT("script_warm_hits"), Hits);

@@ -221,10 +221,15 @@ def _prior_imports(visible, hidden):
     return replay
 
 
+@lru_cache(maxsize=4)
+def _root_paths(ordered):
+    return tuple(dict.fromkeys(map(Path, ordered)))
+
+
 def _roots(args):
     # Includes are already in target search order. Track even currently empty
     # directories: a new file there can shadow a previously resolved header.
-    return list(dict.fromkeys(Path(v) for k, v in zip(args, args[1:]) if k in ("-I", "-isystem", "-iquote")))
+    return list(_root_paths(tuple(v for k, v in zip(args, args[1:]) if k in ("-I", "-isystem", "-iquote"))))
 
 
 def _inventory(build, roots):

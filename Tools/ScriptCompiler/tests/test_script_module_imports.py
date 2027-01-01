@@ -54,6 +54,33 @@ class ScriptModuleImports(unittest.TestCase):
         return imports.bind(env or self.context, dict(includes=includes, bases=bases),
                             ModuleIndex(self.target, self.manifest), self.search, ["Core"], lambda _: None)
 
+    def test_warm_script_paths_follow_the_current_request_inventory(self):
+        header = self.plugin / "Public/Panel.h"
+        header.touch()
+        optional = self.plugin / "Optional"
+        self.target["Modules"]["Panel"]["PublicIncludePaths"].append(str(optional))
+        cache = self.root / "Cache"
+        index = ModuleIndex(self.target, self.manifest)
+        search = self.search
+        search.expansions = {}
+
+        def resolve():
+            return imports.bind(self.context, dict(includes='#include "Panel.h"', bases=[]),
+                                index, search, ["Core"], lambda _: None, cache=cache)
+
+        def guarded(root, directory):
+            self.assertEqual(directory, cache)
+            return root if root == self.plugin / "Public" else None
+
+        search.resolved_directory = guarded
+        cold = self.resolve('#include "Panel.h"')
+        self.assertEqual(resolve(), cold)
+        self.assertFalse(search.expansions)  # A missing root must be probed again.
+        optional.mkdir()
+        self.assertIn(optional.as_posix(), resolve()["arguments"])
+        optional.rmdir()
+        self.assertEqual(resolve(), cold)
+
     def test_many_names_preserve_search_order_in_both_passes(self):
         roots = [self.root / f"Search Root {i}" for i in range(70)]
         names = [f"Nested/Item{i}.h" for i in range(12)]

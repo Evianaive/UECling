@@ -83,7 +83,7 @@ target_include_directories(UEClingScriptCompiler SYSTEM PRIVATE
   "${cppinterop_include}" ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 target_link_libraries(UEClingScriptCompiler PRIVATE
   "${cppinterop_lib}" lldCOFF lldCommon clangInterpreter clangSerialization
-  clangCodeGen clangFrontend LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser LLVMSupport)
+  clangCodeGen clangFrontend LLVMLinker LLVMOrcJIT LLVMObject LLVMX86CodeGen LLVMX86AsmParser LLVMSupport)
 
 add_custom_command(TARGET UEClingScriptCompiler POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different

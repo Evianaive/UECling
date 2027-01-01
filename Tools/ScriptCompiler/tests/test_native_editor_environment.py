@@ -48,6 +48,18 @@ class EditorEnvironment(unittest.TestCase):
         return dict(identity="example", pcm=[str(self.pcm)], arguments=readonly_module_args(self.args, [str(self.pcm)]),
                     libraries=list(map(str, self.libs.values())))
 
+    def test_repeated_bindings_recheck_required_libraries_on_disk(self):
+        ctx = self.context()
+        extra = self.root / "Plugin" / self.libs["UMG"].name
+        ctx["libraries"].extend([str(extra), "UnrealEditor-UMG.lib", "other.lib"])
+        validate_context(ctx)
+        self.libs["UMG"].unlink()
+        with self.assertRaisesRegex(ValueError, "Missing Editor import library for UMG"):
+            validate_context(ctx)
+        extra.parent.mkdir()
+        extra.touch()
+        validate_context(ctx)
+
     def test_editor_graph_is_explicit_and_separate(self):
         for value, expected in (("", None), ("off", None), ("Direct", "direct"), (" observed ", "observed")):
             with patch.dict(os.environ, {"UECLING_EDITOR_PCM_GRAPH": value}):

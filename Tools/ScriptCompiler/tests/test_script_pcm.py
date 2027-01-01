@@ -43,6 +43,16 @@ class ScriptPcmTest(unittest.TestCase):
                          pcm=[str(self.core)])
         self.log = []
 
+    def test_cached_roots_preserve_order_and_never_share_a_mutable_result(self):
+        a, b = self.root / "A", self.root / "B"
+        args = ["-I", str(a), "-isystem", str(b), "-iquote", str(a)]
+        roots = imports._roots(args)
+        self.assertEqual(roots, [a, b])
+        roots.clear()
+        self.assertEqual(imports._roots(args), [a, b])
+        args[1], args[3] = args[3], args[1]
+        self.assertEqual(imports._roots(args), [b, a])
+
     def test_supplemental_header_group_rechecks_bytes_and_controls(self):
         self.plan["win64_usn_cache"] = True
         folder = self.pool.cache / "supplement"

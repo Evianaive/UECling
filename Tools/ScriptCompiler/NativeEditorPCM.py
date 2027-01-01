@@ -1,5 +1,6 @@
 """Read-only generation and input checks shared by the native Editor service and its tests."""
 
+from functools import lru_cache
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -68,6 +69,12 @@ def verify_target(plan):
             raise ValueError(f"Editor target changed while preparing PCM: {path}")
 
 
+@lru_cache(maxsize=2048)
+def _library_info(spelling):
+    path = Path(spelling)
+    return path.name.casefold(), path
+
+
 def validate_environment(env, modules):
     if not env or not env.get("identity") or not env.get("pcm") or not modules:
         raise ValueError("No complete native Editor PCM environment")
@@ -87,7 +94,11 @@ def validate_environment(env, modules):
     bindings = [a for a in args if a.startswith("-fmodule-file")]
     if len(bindings) != len(pins) or set(bindings) != pins:
         raise ValueError("Unbound PCM or bindings outside the verified generation")
-    libs = {p.name.casefold() for p in map(Path, env["libraries"]) if p.is_absolute() and p.is_file()}
-    for name in modules:
-        if f"UnrealEditor-{name}.lib".casefold() not in libs:
+    # A single asset can bind many libraries. Verify the specific imports
+    # required by this layer, always checking their current presence.
+    required = {f"UnrealEditor-{name}.lib".casefold(): name for name in modules}
+    libs = {file for file, path in map(_library_info, env["libraries"])
+            if file in required and path.is_absolute() and path.is_file()}
+    for file, name in required.items():
+        if file not in libs:
             raise ValueError(f"Missing Editor import library for {name}")

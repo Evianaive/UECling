@@ -164,17 +164,25 @@ public:
 		const auto* Out = CastField<FArrayProperty>(Function->GetReturnProperty());
 		const auto* Vector = In ? CastField<FStructProperty>(In->Inner) : nullptr;
 		if (!Vector || Vector->Struct != TBaseStructure<FVector>::Get() || !Out || !CastField<FIntProperty>(Out->Inner)) return false;
-		FStructOnScope Args(Function);
-		auto* Mem = Args.GetStructMemory();
-		*In->ContainerPtrToValuePtr<TArray<FVector>>(Mem) = {FVector::ZeroVector, FVector(15., 0., 150.)};
-		FEditorScriptExecutionGuard ScriptGuard;
-		Instance->ProcessEvent(Function, Mem);
-		const auto& Result = *Out->ContainerPtrToValuePtr<TArray<int32>>(Mem);
-		if (Result.Num() != 2 || Result[0] != Expected || Result[1] != Expected)
+		// A method-only change must work on both the original actor and one
+		// allocated through the current class binding after the edit.
+		AActor* Fresh = Instance->GetWorld()->SpawnActor<AActor>(BP->GeneratedClass);
+		if (!IsValid(Fresh)) return false;
+		ON_SCOPE_EXIT { Fresh->Destroy(); };
+		for (AActor* Target : {Instance, Fresh})
 		{
-			AddError(FString::Printf(TEXT("%s expected two values of %d, got count=%d first=%d"),
-				Label, Expected, Result.Num(), Result.IsEmpty() ? -1 : Result[0]));
-			return false;
+			FStructOnScope Args(Function);
+			auto* Mem = Args.GetStructMemory();
+			*In->ContainerPtrToValuePtr<TArray<FVector>>(Mem) = {FVector::ZeroVector, FVector(15., 0., 150.)};
+			FEditorScriptExecutionGuard ScriptGuard;
+			Target->ProcessEvent(Function, Mem);
+			const auto& Result = *Out->ContainerPtrToValuePtr<TArray<int32>>(Mem);
+			if (Result.Num() != 2 || Result[0] != Expected || Result[1] != Expected)
+			{
+				AddError(FString::Printf(TEXT("%s expected two values of %d, got count=%d first=%d"),
+					Label, Expected, Result.Num(), Result.IsEmpty() ? -1 : Result[0]));
+				return false;
+			}
 		}
 		UE_LOG(LogTemp, Display, TEXT("SBP-Spacing label=%s elapsed_ms=%.2f result=%d success=%d timeline=%s"),
 			Label, Ms, Expected, bOK, *Notifications.Last());
@@ -197,6 +205,8 @@ public:
 	const FString Weighted = Source.Replace(TEXT("100.0;"), TEXT("200.0;")).Replace(TEXT("return 1;"), TEXT("return 3;"));
 	const FString Both = Weighted.Replace(TEXT("return 3;"), TEXT("return 4;")).Replace(TEXT("200.0;"), TEXT("210.0;"));
 	return Run(TEXT("second-slot"), Weighted, 3) &&
+		Run(TEXT("third-slot"), Weighted.Replace(TEXT("return Weight();"), TEXT("return Weight() + 1;")), 3) &&
+		Run(TEXT("third-slot-restore"), Weighted, 3) &&
 		Run(TEXT("template"), Weighted.Replace(TEXT("return 3;"), TEXT("TArray<int32> A = {5}; return A[0];")), 5) &&
 		Run(TEXT("two-new-bodies"), Both, 4) &&
 		Run(TEXT("includes"), TEXT("#include \"Math/Vector.h\"\n") + Both, 4);

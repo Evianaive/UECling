@@ -5,6 +5,7 @@
 #include "ClingMethodSignature.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
 #include "Hash/Blake3.h"
 #include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
@@ -84,6 +85,9 @@ struct FClingScriptVersion
 	};
 	FString Context;
 	TMap<FString, FSlot> Active, Previous;
+	// Class construction is shared by all slots. Keep its proof even after
+	// every method in the original image has been replaced.
+	TSharedPtr<const FImage> ClassImage;
 };
 
 FString FClingScriptEdit::FPart::BodyKey(const FString& Source) const
@@ -109,13 +113,15 @@ bool FClingScriptEdit::MayNeedCompiler(const FString& Source) const
 	return false;
 }
 
-FString FClingScriptEdit::Project(const FString& Source, const FString& Keep, bool bDropExports) const
+FString FClingScriptEdit::Project(const FString& Source, const FString& Keep, bool bDropExports, bool bReuseConstructor) const
 {
 	FString Code = Source;
 	// All exports come after all method definitions. Process both blocks
 	// backwards so offsets always refer to the original string.
 	if (bDropExports)
 	{
+		if (bReuseConstructor)
+			Code.RemoveAt(ConstructorBegin, ConstructorEnd - ConstructorBegin, EAllowShrinking::No);
 		for (int32 I = Parts.Num() - 1; I >= 0; --I)
 		{
 			const auto& P = Parts[I];
@@ -186,6 +192,8 @@ void FClingScriptArtifact::DescribeEdit(const TSharedRef<FJsonObject>& Request) 
 		// including the owner, toolchain, arguments and environment identity.
 		Request->SetStringField(TEXT("script_context"), Draft->Context);
 		Request->SetBoolField(TEXT("script_delta"), bPartial);
+		if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptTemplateWarm")))
+			Request->SetBoolField(TEXT("script_template_warm"), true);
 	}
 }
 
@@ -218,6 +226,14 @@ bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObj
 		}
 		Images.AddUnique(Pair.Value.Image);
 	}
+	// Only an already accepted full image can supply the constructor. Its
+	// inputs must pass the same check as every method, including on rollback.
+	if (Base.ClassImage && Edit->ConstructorBegin >= 0 && Edit->ConstructorEnd > Edit->ConstructorBegin &&
+		Edit->ConstructorEnd <= Source.Len() && FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+	{
+		Draft->ClassImage = Base.ClassImage;
+		Images.AddUnique(Draft->ClassImage);
+	}
 	if (Images.IsEmpty() || Images.Num() > 8) return false; // Worker proof batch limit
 	TArray<TSharedPtr<FJsonValue>> Members;
 	for (const auto& Image : Images)
@@ -229,7 +245,7 @@ bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObj
 		if (Images.Num() > 1) Members.Add(MakeShared<FJsonValueObject>(Item));
 	}
 	if (!Members.IsEmpty()) Check->SetArrayField(TEXT("members"), MoveTemp(Members));
-	if (!Changed.IsEmpty()) Delta = Edit->Project(Source, Changed, true);
+	if (!Changed.IsEmpty()) Delta = Edit->Project(Source, Changed, true, Draft->ClassImage.IsValid());
 	return true;
 }
 
@@ -251,15 +267,35 @@ void FClingScriptArtifact::AcceptPlan(const TSharedRef<FJsonObject>& Request, vo
 		Key = LexToString(Fragment.Finalize());
 		Request->SetStringField(TEXT("code"), Delta);
 	}
-	UE_LOG(LogTemp, Display, TEXT("UECling SBP methods asset=%s compiled=%d reused=%d changed=%s"),
-		*Owner, Changed.IsEmpty() ? 0 : 1, Draft->Active.Num() - (Changed.IsEmpty() ? 0 : 1), *Changed);
+	UE_LOG(LogTemp, Display, TEXT("UECling SBP methods asset=%s compiled=%d reused=%d changed=%s constructor_reused=%d"),
+		*Owner, Changed.IsEmpty() ? 0 : 1, Draft->Active.Num() - (Changed.IsEmpty() ? 0 : 1), *Changed, Draft->ClassImage.IsValid());
 }
 
 void* FClingScriptArtifact::MethodImage(const TCHAR* Symbol) const
 {
 	if (!bPartial || !Draft) return nullptr;
+	if (Draft->ClassImage && FCString::Strcmp(Symbol, TEXT("UEClingConstruct_V1")) == 0)
+		return Draft->ClassImage->Handle;
 	const auto* Slot = Draft->Active.Find(Symbol);
 	return Slot && Slot->Image ? Slot->Image->Handle : nullptr;
+}
+
+bool FClingScriptArtifact::MatchesConstructor(const TArray<uint32>& ClassLayout, const TArray<uint32>& MethodLayout) const
+{
+	if (!bPartial || !Draft || !Draft->ClassImage) return true;
+	// Keep fresh layout queries in every delta. Compare the complete layout
+	// (including inherited fields and call frame) before publishing the binding.
+	auto Matches = [&](const TCHAR* Symbol, const TArray<uint32>& Layout)
+	{
+		using FQuery = void (*)(uint32*);
+		const auto Query = reinterpret_cast<FQuery>(FPlatformProcess::GetDllExport(Draft->ClassImage->Handle, Symbol));
+		if (!Query) return false;
+		TArray<uint32> Original;
+		Original.SetNumZeroed(Layout.Num());
+		Query(Original.GetData());
+		return Original == Layout;
+	};
+	return Matches(TEXT("UEClingClassLayout_V1"), ClassLayout) && Matches(TEXT("UEClingMethodLayout_V4"), MethodLayout);
 }
 
 void FClingScriptArtifact::Capture(const FString& Proof, const FString& Session, void* Handle)
@@ -270,7 +306,11 @@ void FClingScriptArtifact::Capture(const FString& Proof, const FString& Session,
 	Image->Key = Key;
 	Image->Proof = Proof;
 	Image->Handle = Handle;
-	if (!bPartial) Draft->Previous.Reset();
+	if (!bPartial)
+	{
+		Draft->Previous.Reset();
+		Draft->ClassImage = Image;
+	}
 	for (auto& Pair : Draft->Active)
 		if (!bPartial || Pair.Key == Changed) Pair.Value.Image = Image;
 	Version = Draft;

@@ -14,9 +14,10 @@ struct FClingScriptEdit
 		FString BodyKey(const FString& Source) const;
 	};
 	TArray<FPart> Parts;
+	int32 ConstructorBegin = INDEX_NONE, ConstructorEnd = INDEX_NONE;
 	TSharedPtr<const struct FClingScriptVersion> Base;
 	bool MayNeedCompiler(const FString& Source) const;
-	FString Project(const FString& Source, const FString& Keep, bool bDropExports) const;
+	FString Project(const FString& Source, const FString& Keep, bool bDropExports, bool bReuseConstructor = false) const;
 };
 
 // Only an already accepted SBP may read the receipt. A newly linked DLL
@@ -36,6 +37,7 @@ struct FClingScriptArtifact
 	bool Plan(const FString& Source, const TSharedRef<class FJsonObject>& Check);
 	void AcceptPlan(const TSharedRef<class FJsonObject>& Request, void*& Existing);
 	void* MethodImage(const TCHAR* Symbol) const;
+	bool MatchesConstructor(const TArray<uint32>& ClassLayout, const TArray<uint32>& MethodLayout) const;
 	TSharedPtr<const FClingScriptVersion> Version;
 	TSharedPtr<const FClingScriptVersion> Expected;
 	void Publish(const FString& Asset);

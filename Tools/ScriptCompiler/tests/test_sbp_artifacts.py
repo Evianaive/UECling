@@ -288,21 +288,48 @@ class ScriptArtifacts(unittest.TestCase):
     def test_prebuilt_dependency_can_become_a_direct_import(self):
         self.check_module_warm_edit(True)
 
-    def check_module_warm_edit(self, indirect):
+    def test_primed_template_preserves_initializers_and_recovers(self):
+        self.check_module_warm_edit(False, templates=True)
+
+    def test_range_with_both_iterator_bodies_already_in_pcm(self):
+        self.check_module_warm_edit(False, templates=True, in_pcm=True)
+
+    def check_module_warm_edit(self, indirect, templates=False, in_pcm=False):
         # Keep this self contained. No Unreal installation or project PCM is
         # required. Only the current prebuilt module map may provide names.
         from BuildIncremental import write_response
         source = self.low / 'CoreMinimal.h'
         include = '#include "UObject/Object.h"\n' if indirect else ''
         source.write_text(include + '#pragma once\n#define FROM_CORE 7\ntemplate<class T> struct Box { T V; };\n')
+        module = 'UECore' if templates else 'Fixture'
+        if templates:
+            # A complete specialization in the PCM, with member bodies that
+            # are first requested by the consumer. No UE installation needed.
+            source.write_text('''#pragma once
+struct Default {};
+template<class T, class Allocator = Default> struct TArray {
+    T Values[2];
+    const T* begin() const { return Values; }
+    const T* end() const { return Values + 2; }
+    int scale(T x) const { return x * 3; }
+};
+static_assert(sizeof(TArray<int>) == 2*sizeof(int));
+''')
+            if in_pcm:
+                # Force the header itself to use begin/end. No new method
+                # instantiation for either is required by the script.
+                with source.open('a') as f:
+                    f.write('inline bool HasValues(const TArray<int>& a) { return a.begin() != a.end(); }\n'
+                            'struct Other {};\n'
+                            'inline bool HasOther(const TArray<double, Other>& a) { return a.begin() != a.end(); }\n')
         obj = self.low / 'UObject' / 'Object.h'
         obj.parent.mkdir()
         obj.write_text('#pragma once\n')
         mod = self.low / 'fixture.modulemap'
         dependency = 'module Prerequisite { header "UObject/Object.h" export * }\n' if indirect else ''
-        mod.write_text(dependency + 'module Fixture { header "CoreMinimal.h" export * }\n')
+        mod.write_text(dependency + 'module ' + module + ' { header "CoreMinimal.h" export * }\n')
         unit = self.folder / 'use.cpp'
-        unit.write_text('#include "CoreMinimal.h"\nBox<int> Value;\n')
+        unit.write_text('#include "CoreMinimal.h"\n' + ('TArray<int>' if templates else 'Box<int>') + ' Value;\n')
         flags = [*self.args, '-fmodules', '-fcxx-modules', '-fno-delayed-template-parsing',
                  '-fmodule-map-file=' + mod.as_posix()]
         rsp = self.folder / 'module.rsp'
@@ -312,8 +339,8 @@ class ScriptArtifacts(unittest.TestCase):
         made = subprocess.run([self.worker, '--compile-only', rsp], cwd=self.folder,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
         self.assertEqual(made.returncode, 0, made.stdout)
-        pcm, = cache.rglob('Fixture-*.pcm')
-        flags.extend(['-fno-implicit-modules', '-fmodule-file=Fixture=' + str(pcm)])
+        pcm, = cache.rglob(module + '-*.pcm')
+        flags.extend(['-fno-implicit-modules', '-fmodule-file=' + module + '=' + str(pcm)])
         if indirect:
             other, = cache.rglob('Prerequisite-*.pcm')
             flags.append('-fmodule-file=Prerequisite=' + str(other))
@@ -321,6 +348,15 @@ class ScriptArtifacts(unittest.TestCase):
                   '#ifdef UECLING_SBP_CONTAINER_PCM\n#pragma clang module import UESBPContainerTemplates\n'
                   '#endif\n#pragma clang diagnostic error "-Wreturn-type"\n')
         body = 'extern "C" int Probe() { return Box<int>{FROM_CORE}.V + 2; }\n'
+        if templates:
+            body = ('extern "C" int Probe() { const TArray<int> values{{3, 5}}; int result = 0; '
+                    'for (auto v : values) result += values.scale(v); return result + 2; }\n')
+        if in_pcm:
+            body = ('class Panel { public: static int Count() { const TArray<int> values{{3, 5}}; '
+                    'const TArray<double, Other> custom{{1, 2}}; int result = 0; '
+                    'for (auto x : custom) result += int(x); '
+                    'for (auto v : values) result += values.scale(v); return result + 2; } };\n'
+                    'extern "C" int Probe() { return Panel::Count(); }\n')
         context = '7' * 64
 
         def create(**fields):
@@ -341,16 +377,46 @@ class ScriptArtifacts(unittest.TestCase):
         ordinary, opened = create()
         self.assertTrue(opened['ok'], opened)
         first, tag = child(ordinary)
-        result = first.send('process', script_key=KEY, code=prefix + body, script_context=context)
+        result = first.send('process', script_key=KEY, code=prefix + body, script_context=context,
+                            script_template_warm=templates)
         self.assertTrue(result['ok'], result)
         plan = result['script_warm_plan']
         expected = ['Prerequisite'] if indirect else []
-        self.assertEqual(plan['modules'], ['Fixture', *expected])
+        self.assertEqual(plan['modules'], [module, *expected])
         self.assertEqual(plan['via_dependency'], expected)
         proof = dict(previous=tag, script_key=KEY, script_proof=result['script_proof'])
         warm, opened = create(script_warm_plan=plan)
         self.assertEqual(opened.get('script_warm_ready'), len(plan["modules"]), opened)
         self.assertEqual(opened.get('script_warm_via_dependency'), len(expected))
+        if templates:
+            self.assertGreater(opened.get('script_templates_ready', 0), 0, opened)
+            self.assertEqual(opened.get('script_ranges_ready'), 1)
+            hints = plan['templates']
+            if in_pcm:
+                # The scale method still requires instantiation. Both
+                # default iterator declarations should also be in the
+                # plan. The custom allocator must not synthesize a range.
+                self.assertEqual(len(hints['decls']), 3, hints)
+            for field, value in [('headers', prefix + '#error arbitrary input\n'), ('initializers', '0' * 64),
+                                 ('decls', [['UECore', '0' * 64, 1]]),
+                                 ('decls', [[module, hints['decls'][0][1], 1 << 32]])]:
+                with self.subTest(invalid=field, value=value):
+                    invalid = dict(plan, templates=dict(hints, **{field: value}))
+                    other, fallback = create(script_warm_plan=invalid)
+                    self.assertTrue(fallback.get('ok') and fallback.get('script_template_skipped'), fallback)
+                    self.assertNotIn('script_templates_ready', fallback)
+                    other.close()
+            # A new dynamic initializer in the second PTU must use an
+            # unsplit compile, with a fresh proof, in this same child.
+            worker, _ = child(warm)
+            self.assertTrue(worker.send('check_script_inputs', **proof)['match'])
+            retry = worker.send('process', code=prefix + body + 'int Extra = Probe();\n',
+                                script_key='4' * 64, script_context=context,
+                                script_delta=True, script_template_warm=True)
+            self.assertTrue(retry.get('ok') and retry.get('script_template_fallback'), retry)
+            self.assertNotIn('script_template_hits', retry)
+            self.assertTrue(retry.get('script_proof'))
+            worker.close()
         for case in ('same', 'unverified', 'invalidated', 'different-context', 'full', 'new-prefix'):
             with self.subTest(case=case):
                 worker, _ = child(warm)
@@ -362,10 +428,11 @@ class ScriptArtifacts(unittest.TestCase):
                 text = ('\n' if case == 'new-prefix' else '') + prefix + body.replace('+ 2', '+ 8')
                 reply = worker.send('process', code=text, script_key='2' * 64,
                                     script_context=('3' * 64 if case == 'different-context' else context),
-                                    script_delta=case != 'full')
+                                    script_delta=case != 'full', script_template_warm=templates)
                 self.assertTrue(reply['ok'], reply)
                 self.assertTrue(reply.get('script_proof'), reply)
                 self.assertEqual(reply.get('script_warm_hits', 0), len(plan['modules']) if case == 'same' else 0)
+                self.assertEqual('script_template_hits' in reply, templates and case == 'same')
                 self.assertEqual(reply.get('script_warm_via_dependency', 0), len(expected) if case == 'same' else 0)
                 worker.close()
         # A lookup that starts finding a different file must not be hidden by
@@ -378,12 +445,12 @@ class ScriptArtifacts(unittest.TestCase):
                                 script_context=context, script_delta=True)
         self.assertFalse(rejected['ok'], rejected)
         self.assertIn('earlier include directory', rejected['diagnostics'])
-        for invalid in (['Missing'], ['Fixture'], ['Prerequisite', 'Prerequisite']):
+        for invalid in (['Missing'], [module], ['Prerequisite', 'Prerequisite']):
             self.assertFalse(create(script_warm_plan=dict(plan, via_dependency=invalid))[1]['ok'])
         if indirect:
             self.assertFalse(create(script_warm_plan=dict(plan, modules=list(reversed(plan['modules']))))[1]['ok'])
         self.assertFalse(create(script_warm_plan=dict(plan, modules=['Missing']))[1]['ok'])
-        self.assertFalse(create(script_warm_plan=dict(plan, modules=['Fixture', 'Fixture']))[1]['ok'])
+        self.assertFalse(create(script_warm_plan=dict(plan, modules=[module, module]))[1]['ok'])
 
 
     def test_partial_capture_rechecks_previous_binary_proof(self):

@@ -3,6 +3,7 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -135,7 +136,12 @@ def _probe(roots, names, errors=None):
     return {name: find(name) for name in names}
 
 
-def bind(context, request, index, search, standard, report, *, resolved_headers=None):
+@lru_cache(maxsize=8)
+def _search_paths(ordered):
+    return tuple(map(Path, ordered))
+
+
+def bind(context, request, index, search, standard, report, *, resolved_headers=None, cache=None):
     """Add the missing public compile/link inputs to a copy of ONE validated environment.
 
     Keep the original PCM list, module map, flags and header order. In particular
@@ -144,7 +150,7 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
     args = list(context["arguments"])
     regular = [path for flag, path in zip(args, args[1:]) if flag == "-I"]
     system = [path for flag, path in zip(args, args[1:]) if flag == "-isystem"]
-    roots = list(map(Path, regular + system))
+    roots = _search_paths(tuple(regular + system))
     parents = {}
     for base in request["bases"]:
         spelling = Path(base["header"]).as_posix()
@@ -177,7 +183,12 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
     direct = sorted({name for name, _ in resolved.values() if name not in standard})
     node = dict(arguments=args, include_dirs=regular, system_include_dirs=system)
     counts = len(regular), len(system)
-    index.expand(node, direct)
+    # Reuse only roots covered by this request's verified inventory.
+    # An adopted file package has its own cache and still probes directly.
+    if cache is None:
+        index.expand(node, direct)
+    else:
+        index.expand(node, direct, native_search=search, cache=cache)
     for name, header in parents.values():
         if header.parent == Path(index.modules[name]["Directory"]) and header.parent not in map(Path, regular):
             regular.append(str(header.parent))
@@ -185,7 +196,7 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
         for folder in paths[count:]:
             args.extend([flag, Path(folder).as_posix()])
 
-    expanded = list(map(Path, regular + system))
+    expanded = _search_paths(tuple(regular + system))
     # Newly inserted -I paths can shadow a system header found above.
     final_roots = _visible_roots(expanded, resolved, search, expanded=True)
     for spelling, (name, expected) in resolved.items():

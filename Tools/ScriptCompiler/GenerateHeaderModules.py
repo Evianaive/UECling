@@ -23,8 +23,10 @@ EDITOR_HEADERS = (
 )
 
 
-def import_library_path(dll, name, *, search=None):
-    """Use the target DLL's own engine or plugin root, including UBT's BinariesSubFolder."""
+@lru_cache(maxsize=2048)
+def _library_layout(dll_path, name):
+    """Cache path arithmetic only. The target and its ShortName can change on disk."""
+    dll = Path(dll_path)
     win64 = next((p for p in dll.parents if p.name.casefold() == "win64"
                   and p.parent.name.casefold() == "binaries"), None)
     if win64 is None or ".." in dll.parts or not name or name in (".", "..") or Path(name).name != name:
@@ -33,6 +35,12 @@ def import_library_path(dll, name, *, search=None):
     folder = base / dll.parent.relative_to(win64)
     filename = dll.with_suffix(".lib").name
     normal = folder / name / filename
+    return folder, filename, normal
+
+
+def import_library_path(dll, name, *, search=None):
+    """Use the target DLL's own engine or plugin root, including UBT's BinariesSubFolder."""
+    folder, filename, normal = _library_layout(str(dll), name)
     if normal.is_file() or not folder.is_dir():
         return normal
 

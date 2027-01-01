@@ -670,8 +670,14 @@ static void UEClingDispatchVirtual(const UObject* Object, const TCHAR* Owner, co
 	}
 #endif
 	Code += Exports;
+#if PLATFORM_WINDOWS
+	if (Output.Edit) Output.Edit->ConstructorBegin = Code.Len();
+#endif
 	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingConstruct_V1(const FObjectInitializer& Init, const uint8* Zero) {\n")
 		TEXT("    ::new(static_cast<void*>(Init.GetObj())) ") + Own + TEXT("(Init, Zero);\n}\n");
+#if PLATFORM_WINDOWS
+	if (Output.Edit) Output.Edit->ConstructorEnd = Code.Len();
+#endif
 	Code += TEXT("#pragma clang diagnostic ignored \"-Winvalid-offsetof\"\n")
 		TEXT("extern \"C\" __declspec(dllexport) void UEClingClassLayout_V1(unsigned* P) {\n");
 	for (const auto& C : Output.Classes)
@@ -791,6 +797,13 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 	TArray<uint32> Storage;
 	for (const auto& C : Source.Classes) Storage.AddZeroed(4 + C.Fields.Num());
 	ClassQuery(Storage.GetData());
+#if PLATFORM_WINDOWS
+	if (const auto Artifact = Session.GetScriptArtifact(); Artifact && !Artifact->MatchesConstructor(Storage, Layouts))
+	{
+		Error = TEXT("Script Blueprint method layout disagrees with the retained constructor. Previous version kept.");
+		return false;
+	}
+#endif
 	int32 At = 0;
 	TMap<FString, TSharedPtr<const FClingScriptClassLayout>> Classes;
 	for (const auto& C : Source.Classes)

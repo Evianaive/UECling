@@ -120,6 +120,10 @@ struct ModuleWarm {
     }
     if (ViaDependency != Indirect.size())
       return false;
+    return freeze(CI, Seen);
+  }
+
+  static bool freeze(clang::CompilerInstance &CI, Inputs &Seen) {
     SmallVector<clang::OptionalFileEntryRef, 128> Entries;
     CI.getFileManager().GetUniqueIDMapping(Entries);
     for (auto &F : Entries)
