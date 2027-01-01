@@ -140,7 +140,7 @@ bool FClingScriptDelegate::ReadField(FClingMethodDeclarationReader& Reader, FCli
 	if (!D)
 	{
 		FString Reason;
-		return ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason, &Reader.FieldClasses) || Reader.Fail(Reason);
+		return ClingScriptMethodEditor::MakeFieldPin(Type, Pin, Reason, &Reader.VisibleClasses) || Reader.Fail(Reason);
 	}
 	Pin.PinCategory = UEdGraphSchema_K2::PC_MCDelegate;
 	Property.Metadata.Add(FClingCppClass::DelegateTypeKey, Type);

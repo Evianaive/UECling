@@ -14,7 +14,8 @@ struct FEdGraphPinType;
 
 namespace ClingSignatureGraph
 {
-	bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error);
+	bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error,
+		TMap<FString, FString>* ScriptClassPaths = nullptr);
 }
 
 // The real Kismet inspector is free to reconstruct nodes and change pin types.

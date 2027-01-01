@@ -42,7 +42,8 @@ static FString ClassName(const UClass* Class)
 	return FString(Class->GetPrefixCPP()) + Class->GetName();
 }
 
-static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bool bStored = false)
+static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bool bStored = false,
+	const FClingMethodSignature* Signature = nullptr)
 {
 	if (!P || P->ArrayDim != 1) return {};
 	FString Type;
@@ -86,7 +87,17 @@ static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bo
 		if (Struct->Struct && Struct->Struct->GetCppStructOps()) Type = Struct->Struct->GetStructCPPName();
 	}
 	else if (const auto* Class = CastField<FClassProperty>(P))
-		Type = TEXT("TSubclassOf<") + ClassName(Class->MetaClass) + TEXT(">");
+	{
+		const FString Name = ClassName(Class->MetaClass);
+		if (Signature && Class->MetaClass && !Class->MetaClass->HasAnyClassFlags(CLASS_Native))
+		{
+			// Equal C++ spellings and layout are insufficient for two SBPs from
+			// different packages. Check the exact constraint, including map values.
+			const FString* Path = Signature->ScriptClassPaths.Find(Name);
+			if (!Path || !Class->MetaClass->ClassGeneratedBy || *Path != Class->MetaClass->ClassGeneratedBy->GetPathName()) return {};
+		}
+		Type = TEXT("TSubclassOf<") + Name + TEXT(">");
+	}
 	else if (const auto* SoftClass = CastField<FSoftClassProperty>(P))
 		Type = TEXT("TSoftClassPtr<") + ClassName(SoftClass->MetaClass) + TEXT(">");
 	else if (const auto* SoftObject = CastField<FSoftObjectProperty>(P))
@@ -94,11 +105,12 @@ static FString TypeOf(const FProperty* P, const FClingMethodBinding* Binding, bo
 	else if (const auto* Object = CastField<FObjectProperty>(P))
 		Type = bStored ? TEXT("TObjectPtr<") + ClassName(Object->PropertyClass) + TEXT(">") : ClassName(Object->PropertyClass) + TEXT("*");
 	else if (const auto* Array = CastField<FArrayProperty>(P))
-		Type = TEXT("TArray<") + TypeOf(Array->Inner, Binding, true) + TEXT(">");
+		Type = TEXT("TArray<") + TypeOf(Array->Inner, Binding, true, Signature) + TEXT(">");
 	else if (const auto* Set = CastField<FSetProperty>(P))
-		Type = TEXT("TSet<") + TypeOf(Set->ElementProp, Binding, true) + TEXT(">");
+		Type = TEXT("TSet<") + TypeOf(Set->ElementProp, Binding, true, Signature) + TEXT(">");
 	else if (const auto* Map = CastField<FMapProperty>(P))
-		Type = TEXT("TMap<") + TypeOf(Map->KeyProp, Binding, true) + TEXT(", ") + TypeOf(Map->ValueProp, Binding, true) + TEXT(">");
+		Type = TEXT("TMap<") + TypeOf(Map->KeyProp, Binding, true, Signature) + TEXT(", ") +
+			TypeOf(Map->ValueProp, Binding, true, Signature) + TEXT(">");
 
 	if (!Binding) return Type;
 	const FIntPoint* Layout = Binding->Layouts.Find(Type);
@@ -181,7 +193,7 @@ static bool CheckFunction(const FClingMethodBinding& Binding, const FClingMethod
 		const bool bConst = P && P->HasAnyPropertyFlags(CPF_ConstParm);
 		if (!P || !P->HasAnyPropertyFlags(CPF_Parm) || P->HasAnyPropertyFlags(CPF_ReturnParm) != bReturn ||
 			(bOutput ? !bOut : (bOut && !bRef)) || (bMutable && (!bRef || !bOut || bConst)) ||
-			TypeOf(P, &Binding) != Type)
+			TypeOf(P, &Binding, false, &Method) != Type)
 		{
 			Error = FString::Printf(TEXT("Incompatible pin %s.%s. Expected %s. Found %s (out=%d, ref=%d, const=%d, size=%d, alignment=%d)."),
 				*Method.Name, *Name.ToString(), *Type, P ? *P->GetCPPType() : TEXT("missing"),
@@ -1025,6 +1037,7 @@ bool UClingScriptBlueprint::ResolveInterface(UObject* Instance, const FClingMeth
 		}
 		if (!Target || !Target->Invoke || Method.IsCppOnly() || Target->Signature.IsCppOnly() ||
 			!Method.Declaration(false, false).Equals(Target->Signature.Declaration(false, false), ESearchCase::CaseSensitive) ||
+			!Method.ScriptClassPaths.OrderIndependentCompareEqual(Target->Signature.ScriptClassPaths) ||
 			!Function || Function->GetOuterUClass() != Owner->GeneratedClass || Method.bPure != Target->Signature.bPure ||
 			!ClingScriptMethod::CheckFunction(Caller, Method, Function, Error))
 		{

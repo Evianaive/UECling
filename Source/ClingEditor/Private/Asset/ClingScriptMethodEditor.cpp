@@ -73,7 +73,7 @@ TArray<FString> FieldPresets()
 	return Types;
 }
 
-bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, const TMap<FString, UClass*>* FieldClasses)
+bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, const TMap<FString, FString>* VisibleClasses)
 {
 	if (Type.Contains(TEXT("::")))
 	{
@@ -94,7 +94,7 @@ bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, co
 		Reason = TEXT("Use TObjectPtr<T> for reflected object fields. Raw pointers are not allowed in stored data.");
 		return false;
 	}
-	return MakeMethodPin(Type, Pin, Reason, FieldClasses);
+	return MakeMethodPin(Type, Pin, Reason, VisibleClasses);
 }
 
 bool IsMemberName(const FString& Name)
@@ -157,8 +157,18 @@ static UEdGraph* FindGraph(const UClingScriptBlueprint& Asset, FName Name)
 
 static FString GraphSignature(const FClingMethodSignature& Method)
 {
-	return FString(Method.bOverride ? TEXT("Override ") : TEXT("")) +
-		(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration(false, false) + TEXT(" | ");
+	FString Stamp = FString(Method.bOverride ? TEXT("Override ") : TEXT("")) +
+		(Method.bPure ? TEXT("Pure ") : TEXT("Callable ")) + Method.Declaration(false, false);
+	// Two different packages can export the same C++ name. A changed constraint
+	// must rebuild the graph, even if the written declaration is identical.
+	if (!Method.ScriptClassPaths.IsEmpty())
+	{
+		TArray<FString> Keys;
+		Method.ScriptClassPaths.GetKeys(Keys);
+		Keys.Sort();
+		for (const FString& Type : Keys) Stamp += TEXT("\nclass ") + Type + TEXT("=") + Method.ScriptClassPaths[Type];
+	}
+	return Stamp + TEXT(" | ");
 }
 
 static FString GraphDeclaration(const FClingMethodSignature& Method)
@@ -311,7 +321,8 @@ bool CheckGraphs(UClingScriptBlueprint& Asset, TConstArrayView<FClingMethodSigna
 	return true;
 }
 
-bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error)
+bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error,
+	const TMap<FString, FString>* VisibleClasses)
 {
 	if (!Param.ScriptPath.IsEmpty())
 	{
@@ -324,7 +335,7 @@ bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, 
 		Pin.PinCategory = K2::PC_Object;
 		Pin.PinSubCategoryObject = Other->GeneratedClass;
 	}
-	else if (!MakeMethodPin(Param.Type, Pin, Error)) return false;
+	else if (!MakeMethodPin(Param.Type, Pin, Error, VisibleClasses)) return false;
 	if (!Param.IsOutput())
 	{
 		Pin.bIsReference = Param.Mode != EClingParameterMode::Value || Pin.IsContainer();
@@ -372,7 +383,8 @@ static bool FillGraph(UEdGraph& Graph, UClingScriptBlueprint& Asset, const FClin
 	auto Add = [&](FName Name, const FString& Type, bool bOut, const FClingMethodParameter* Param)
 	{
 		FEdGraphPinType Pin;
-		if (Param ? !MakeParameterPin(*Param, Pin, Error) : !MakeMethodPin(Type, Pin, Error)) return false;
+		if (Param ? !MakeParameterPin(*Param, Pin, Error, &Method.ScriptClassPaths) :
+			!MakeMethodPin(Type, Pin, Error, &Method.ScriptClassPaths)) return false;
 		FEdGraphPinType BridgeType = Pin;
 		BridgeType.bIsReference = BridgeType.bIsConst = false;
 		TypesForCall.Add(MoveTemp(BridgeType));

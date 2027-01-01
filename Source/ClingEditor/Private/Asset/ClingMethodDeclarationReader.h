@@ -13,9 +13,8 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 	using FClingScriptDeclarationReader::FClingScriptDeclarationReader;
 
 	TMap<FString, FString> Imports;
-	// Only during synchronous declaration parsing. Includes visible C++ bases
-	// and the owner, which must never become imports of their own document.
-	TMap<FString, UClass*> FieldClasses;
+	// A script's own class and bases are visible without importing themselves.
+	TMap<FString, FString> VisibleClasses;
 	// A Script Struct can refer to a reflected type in the same UHT batch,
 	// before that type has a registered object from which to make a K2 pin.
 	TFunction<bool(const FString&, FString&)> TypeResolver;
@@ -131,7 +130,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		return true;
 	}
 
-	bool ReadType(FString& Type, bool bReturn, FClingMethodParameter* Param = nullptr)
+	bool ReadType(FString& Type, bool bReturn, FClingMethodParameter* Param = nullptr, FClingMethodSignature* Method = nullptr)
 	{
 		if (!TypeSpelling(Type)) return false;
 		if (auto* Path = Imports.Find(Type))
@@ -144,7 +143,8 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		FString Reason;
 		if (TypeResolver) return TypeResolver(Type, Reason) || Fail(Reason);
 		FEdGraphPinType Pin;
-		return ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason) || Fail(Reason);
+		return ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason, Method ? &VisibleClasses : nullptr,
+			Method ? &Method->ScriptClassPaths : nullptr) || Fail(Reason);
 	}
 
 	bool ReadDefault(FClingMethodParameter& Param)
@@ -209,7 +209,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 			bool bInOut = false;
 			if (!ReadParameterSpecifiers(Param, bInOut)) return false;
 			const bool bConst = Accept(TEXT("const"));
-			if (!ReadType(Param.Type, false, &Param)) return false;
+			if (!ReadType(Param.Type, false, &Param, &Method)) return false;
 			const bool bRef = Accept(TEXT("&"));
 			if (!Param.ScriptPath.IsEmpty() && (bRef || bConst || bInOut)) return Fail(TEXT("Pass Script Blueprint objects as pointers by value."));
 			if (bInOut && (!bRef || bConst)) return Fail(TEXT("UPARAM(ref) requires a mutable T& input."));
@@ -337,7 +337,7 @@ struct FClingMethodDeclarationReader : FClingScriptDeclarationReader
 		}
 		Skip();
 		Member.SignatureBegin = At;
-		if (!ReadType(Member.Type, true)) return false;
+		if (!ReadType(Member.Type, true, nullptr, &Member)) return false;
 		Member.Name = Identifier();
 		if (!ReadParameters(Member)) return false;
 		const int32 Close = At;

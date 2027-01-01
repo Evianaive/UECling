@@ -131,7 +131,7 @@ UE_LOG(LogTemp, Display, TEXT("Cling type %s"), *UUserWidget::StaticClass()->Get
 
 用 **Members** 编辑变量、函数签名和 C++ 函数体，或在 **C++ Source** 中编辑整份声明。按 **F7** 发布到当前编辑器会话，保存资产可保留源码和草稿。
 
-用 [`TSubclassOf` 声明类引用](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#选择类引用)，在 **Class Defaults** 中选择具体的类。例如，`TSubclassOf<AActor>` 允许选择 Actor 子类，`TSubclassOf<ABP_Weapon>` 将选择范围限定在内嵌脚本 `BP_Weapon` 及其子类。
+用 [`TSubclassOf` 声明类引用](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#选择类引用)，在 **Class Defaults** 中选择具体的类。例如，`TSubclassOf<AActor>` 允许选择 Actor 子类，`TSubclassOf<ABP_Weapon>` 将选择范围限定在内嵌脚本 `BP_Weapon` 及其子类。[函数参数和返回值](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#在函数中传递类引用)也可以使用同样的约束，普通蓝图会得到相应的类引用引脚。
 
 编译失败会自动打开 **编译结果**。点击消息或按 **F8 / Shift+F8** 定位错误。在成员列表里右击变量或函数，可[查找类内引用和全局引用](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#查找引用)。在代码里也能把光标放在名字上，按 **Alt+Shift+F** 查当前类，按 **Shift+F12** 查项目。
 

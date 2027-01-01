@@ -19,13 +19,14 @@ namespace ClingScriptMethodEditor
 	TArray<FString> LegacyFieldTypes();
 	TArray<FString> FieldPresets();
 	bool MakeFieldPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason,
-		const TMap<FString, UClass*>* FieldClasses = nullptr);
+		const TMap<FString, FString>* VisibleClasses = nullptr);
 	UDelegateFunction* FindNativeMulticast(const FString& Type);
 	UDelegateFunction* FindNativeGetter(const FString& Type, const UClass* Scope = nullptr);
 	bool MakePin(const FString& Type, FEdGraphPinType& Pin);
 	bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason,
-		const TMap<FString, UClass*>* FieldClasses = nullptr);
-	bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error);
+		const TMap<FString, FString>* VisibleClasses = nullptr, TMap<FString, FString>* UsedClasses = nullptr);
+	bool MakeParameterPin(const FClingMethodParameter& Param, FEdGraphPinType& Pin, FString& Error,
+		const TMap<FString, FString>* VisibleClasses = nullptr);
 	bool SetMethodDefault(FClingMethodParameter& Parameter);
 	bool IsParameterName(const FString& Name);
 	bool IsMemberName(const FString& Name);

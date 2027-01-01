@@ -48,6 +48,8 @@ struct FClingScriptDocument
 	FString DisplayName;
 	FString ToolTip;
 	TMap<FString, FString> Imports;
+	// The owner and its script ancestors never need an explicit include.
+	TSet<FString> LocalClassPaths;
 	TArray<FClingScriptDelegate> Delegates;
 	int32 DelegateInsertAt = 0;
 	const FClingScriptDelegate* FindDelegate(const FString& Type) const;

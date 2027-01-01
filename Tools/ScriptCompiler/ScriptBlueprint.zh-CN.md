@@ -602,7 +602,7 @@ Win64 Development Editor 下，原生父类的 `/Script/模块.类名` 和源码
 | `FVector2D`、`FVector`、`FRotator`、`FLinearColor`、`FColor`、`FTransform` 等 | 可解析已加载、名字唯一且有原生 C++ 操作的蓝图结构体 |
 | 原生枚举 | 蓝图允许的 `enum class`，底层为 `uint8` |
 | `UObject*`、`AActor*` 等 | 原生对象参数、返回值。字段用 `TObjectPtr<AActor>` 等由 UE 跟踪的引用 |
-| `TSubclassOf<T>` | 蓝图的类引用。原生约束可用于字段和函数签名。内嵌脚本类约束支持 `UPROPERTY` 字段及其单层容器 |
+| `TSubclassOf<T>` | 蓝图的类引用。原生类和内嵌脚本类都可约束 `UPROPERTY` 字段、`UFUNCTION` 参数与返回值，包括对应的单层容器 |
 | `TSoftObjectPtr<T>`、`TSoftClassPtr<T>` | 软引用，目标类型使用可用于蓝图的原生类 |
 | `TArray<T>`、`TSet<T>`、`TMap<K, V>` | 单层容器。集合元素和映射键要可哈希。对象元素用 `TObjectPtr<T>`，如 `TArray<TObjectPtr<AActor>>` |
 | 另一脚本类 | 作为带具体蓝图类型的指针输入，在当前同步调用中访问它的字段和方法 |
@@ -637,7 +637,23 @@ bool HasItemClass() const
 
 遇到同名资产时，在 **C++ Source** 手动指定路径。类型名使用资产名和对应的 `U` 或 `A` 前缀，例如 Actor 脚本 `BP_Weapon` 对应 `ABP_Weapon`。不要加生成类的 `_C` 后缀，也不要包含 `Saved/UECling/EditorDocuments` 下的文件。
 
-脚本类约束目前只用于反射字段。需要从 `UFUNCTION` 返回类引用时，可以使用可兼容的原生基类，例如 `TSubclassOf<AActor>`。声明里的初值可以省略，或显式写成 `nullptr` 或 `{}`。需要指定某个具体类时使用 **Class Defaults**，声明解析器不会执行 `SomeClass::StaticClass()` 作为初值。
+字段的初值可以省略，也可以写成 `nullptr` 或 `{}`。需要指定某个具体类时使用 **Class Defaults**，声明解析器不会执行 `SomeClass::StaticClass()` 作为初值。
+
+### 在函数中传递类引用
+
+沿用背包示例，在同一个类中添加这个方法。
+
+```cpp
+UFUNCTION(BlueprintPure)
+TSubclassOf<UBP_Item> ChooseItem(TSubclassOf<UBP_Item> Candidate = nullptr) const
+{
+    return Candidate.Get() ? Candidate : ItemClass;
+}
+```
+
+普通蓝图上的 **Candidate** 和 **Return Value** 都是以 `BP_Item` 为基类的类引用引脚。传入 `BP_Potion` 就返回该类。留空时输入为 `None`，示例会返回背包的 `ItemClass`。用签名编辑器更改类引用时，源码会保留脚本类的约束并添加所需的逻辑头。
+
+在另一个 SBP 中调用这个方法时，导入背包的逻辑头即可使用它公开的类引用签名。如果调用方也要在自己的字段或函数签名里声明 `TSubclassOf<UBP_Item>`，需要显式引入道具的逻辑头或启用自动 include。传递已有实例的 `UBP_Item*` 仍只支持作为同步调用的借用输入。
 
 ### UPROPERTY 与默认值
 

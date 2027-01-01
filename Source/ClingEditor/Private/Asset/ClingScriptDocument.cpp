@@ -191,17 +191,23 @@ static FClingMethodInterface Interface(const FClingScriptDocument& Doc, const UC
 	return API;
 }
 
-// A peer's public C++ layout can name a third script inside TSubclassOf.
-// Follow only published class pins, never all the includes in a peer's draft.
+// A peer's field or public method can name a third script inside TSubclassOf.
+// Follow only published constraints, never all the includes in a peer's draft.
 static TArray<const UClingScriptBlueprint*> ClassConstraints(const FClingMethodInterface& API)
 {
 	TArray<const UClingScriptBlueprint*> Result;
-	auto Add = [&](FName Category, const UObject* Object)
+	auto Require = [&](const UClingScriptBlueprint* Target)
 	{
-		if (Category != UEdGraphSchema_K2::PC_Class) return;
-		const auto* Target = UClingScriptBlueprintFactory::InlineParent(Cast<UClass>(Object));
 		if (Target && !API.Classes.ContainsByPredicate([&](const auto& C) { return C.AssetPath == Target->GetPathName(); }))
 			Result.AddUnique(Target);
+	};
+	for (const auto& Method : API.Methods)
+		for (const auto& Ref : Method.ScriptClassPaths)
+			Require(FindObject<UClingScriptBlueprint>(nullptr, *Ref.Value));
+	auto Add = [&](FName Category, const UObject* Object)
+	{
+		if (Category == UEdGraphSchema_K2::PC_Class)
+			Require(UClingScriptBlueprintFactory::InlineParent(Cast<UClass>(Object)));
 	};
 	for (const auto& C : API.Classes)
 	{
@@ -341,7 +347,8 @@ static bool MakeProgram(const FClingScriptDocument& Doc, const UClingScriptBluep
 				const auto* Base = Program.Parent.Methods.FindByPredicate([&](const auto& M)
 					{ return M.Name.Equals(Member.Name, ESearchCase::CaseSensitive); });
 				if (!Base || Base->IsCppOnly() || !Member.Type.Equals(Base->Type, ESearchCase::CaseSensitive) || Member.bPure != Base->bPure ||
-					Member.bConst != Base->bConst || Member.Parameters.Num() != Base->Parameters.Num())
+					Member.bConst != Base->bConst || Member.Parameters.Num() != Base->Parameters.Num() ||
+					!Member.ScriptClassPaths.OrderIndependentCompareEqual(Base->ScriptClassPaths))
 				{
 					Error = TEXT("Override must match the inherited signature of ") + Member.Name;
 					return false;

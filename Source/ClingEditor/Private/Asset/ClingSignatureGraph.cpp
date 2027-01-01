@@ -16,7 +16,8 @@
 namespace ClingSignatureGraph
 {
 using K2 = UEdGraphSchema_K2;
-static FString Spelling(const FEdGraphPinType& Pin, bool bElement, FString& ScriptPath)
+static FString Spelling(const FEdGraphPinType& Pin, bool bElement, FString& ScriptPath,
+	TMap<FString, FString>* ScriptClassPaths)
 {
 	const FName Kind = Pin.PinCategory;
 	const auto* Object = Pin.PinSubCategoryObject.Get();
@@ -46,9 +47,18 @@ static FString Spelling(const FEdGraphPinType& Pin, bool bElement, FString& Scri
 		if (!Class->HasAnyClassFlags(CLASS_Native))
 		{
 			const auto* Peer = Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy);
-			if (bElement || Kind != K2::PC_Object || !Peer || !Peer->bNativeMethod || !Peer->ParentClass || !Peer->IsAsset()) return {};
+			if (!Peer || !Peer->bNativeMethod || !Peer->ParentClass || !Peer->IsAsset() || Peer->GeneratedClass != Class) return {};
+			const FString Type = FString(Peer->ParentClass->GetPrefixCPP()) + Peer->GetName();
+			if (Kind == K2::PC_Class && ScriptClassPaths)
+			{
+				const FString Path = Peer->GetPathName();
+				if (const auto* Other = ScriptClassPaths->Find(Type); Other && *Other != Path) return {};
+				ScriptClassPaths->Add(Type, Path);
+				return TEXT("TSubclassOf<") + Type + TEXT(">");
+			}
+			if (bElement || Kind != K2::PC_Object) return {};
 			ScriptPath = Peer->GetPathName();
-			return FString(Peer->ParentClass->GetPrefixCPP()) + Peer->GetName() + TEXT("*");
+			return Type + TEXT("*");
 		}
 		const FString Native = FString(Class->GetPrefixCPP()) + Class->GetName();
 		if (Kind == K2::PC_Object) return bElement ? TEXT("TObjectPtr<") + Native + TEXT(">") : Native + TEXT("*");
@@ -59,12 +69,13 @@ static FString Spelling(const FEdGraphPinType& Pin, bool bElement, FString& Scri
 	return {};
 }
 
-bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error)
+bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FString& Error,
+	TMap<FString, FString>* ScriptClassPaths)
 {
-	const FString Key = Spelling(Pin, Pin.IsContainer(), Param.ScriptPath);
+	const FString Key = Spelling(Pin, Pin.IsContainer(), Param.ScriptPath, ScriptClassPaths);
 	FString Value;
 	if (Pin.IsMap())
-		Value = Spelling(FEdGraphPinType::GetPinTypeForTerminalType(Pin.PinValueType), true, Param.ScriptPath);
+		Value = Spelling(FEdGraphPinType::GetPinTypeForTerminalType(Pin.PinValueType), true, Param.ScriptPath, ScriptClassPaths);
 	if (Key.IsEmpty() || (Pin.IsMap() && Value.IsEmpty()) || Pin.bIsWeakPointer)
 	{
 		Error = TEXT("No C++ representation for pin ") + Param.Name + TEXT(". Choose a Blueprint type with a native declaration.");
@@ -78,7 +89,7 @@ bool TypeFromPin(const FEdGraphPinType& Pin, FClingMethodParameter& Param, FStri
 	// Reuse the compiler's type checks. Never turn an unrelated Blueprint
 	// class with the same short name into a native class.
 	FEdGraphPinType Check;
-	if (!ClingScriptMethodEditor::MakeMethodPin(Param.Type, Check, Error)) return false;
+	if (!ClingScriptMethodEditor::MakeMethodPin(Param.Type, Check, Error, ScriptClassPaths)) return false;
 	if (Check.PinSubCategoryObject != Pin.PinSubCategoryObject ||
 		(Pin.IsMap() && Check.PinValueType.TerminalSubCategoryObject != Pin.PinValueType.TerminalSubCategoryObject))
 	{
@@ -120,7 +131,7 @@ static bool DefaultFromPin(const FString& Value, FClingMethodParameter& Param)
 	}
 	else if (Type == TEXT("FRotator") || Type == TEXT("FVector")) Param.Default = Type + TEXT("(") + Value + TEXT(")");
 	else if (Type.StartsWith(TEXT("E"))) Param.Default = Type + TEXT("::") + Value;
-	else if (Type.EndsWith(TEXT("*")) && Value == TEXT("None")) Param.Default = TEXT("nullptr");
+	else if ((Type.EndsWith(TEXT("*")) || Type.StartsWith(TEXT("TSubclassOf<"))) && Value == TEXT("None")) Param.Default = TEXT("nullptr");
 	else if (Type == TEXT("bool")) Param.Default = Value == TEXT("1") ? TEXT("true") :
 		Value == TEXT("0") ? TEXT("false") : Value.ToLower();
 	else Param.Default = Value;
@@ -194,7 +205,7 @@ bool FClingSignatureGraph::AddPin(FClingMethodParameter Param, FString& Error)
 	auto* Start = Entry();
 	if (!Start) return false;
 	FEdGraphPinType Type;
-	if (!ClingScriptMethodEditor::MakeParameterPin(Param, Type, Error)) return false;
+	if (!ClingScriptMethodEditor::MakeParameterPin(Param, Type, Error, &Original.ScriptClassPaths)) return false;
 	if (!Param.Default.IsEmpty() && !ClingScriptMethodEditor::SetMethodDefault(Param)) return false;
 	UK2Node_EditablePinBase* Node = Start;
 	if (Param.IsOutput()) Node = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Start);
@@ -253,6 +264,7 @@ bool FClingSignatureGraph::Read(FClingMethodSignature& Signature, FString& Error
 	}
 	Signature = Original;
 	Signature.Parameters.Reset();
+	Signature.ScriptClassPaths.Reset();
 	Signature.Type = TEXT("void");
 	if (!ClingFunctionMetadata::Read(*Start, Signature, Error)) return false;
 	TArray<FClingMethodParameter> Inputs, Outputs;
@@ -268,7 +280,7 @@ bool FClingSignatureGraph::Read(FClingMethodSignature& Signature, FString& Error
 			const auto& Pin = Info->PinType;
 			FClingMethodParameter P;
 			P.Name = Info->PinName.ToString();
-			if (!TypeFromPin(Pin, P, Error)) return false;
+			if (!TypeFromPin(Pin, P, Error, &Signature.ScriptClassPaths)) return false;
 			if (bOutput && Info->PinName == K2::PN_ReturnValue)
 			{
 				if (!P.ScriptPath.IsEmpty())

@@ -40,7 +40,8 @@ static bool Unwrap(const FString& Type, const TCHAR* Prefix, FString& Inner)
 	return !Inner.IsEmpty();
 }
 
-static bool Scalar(const FString& Type, FEdGraphPinType& Pin, const TMap<FString, UClass*>* FieldClasses)
+static bool Scalar(const FString& Type, FEdGraphPinType& Pin, const TMap<FString, FString>* VisibleClasses,
+	TMap<FString, FString>* UsedClasses)
 {
 	if (MakePin(Type, Pin)) return true;
 	if (Type == TEXT("uint8")) Pin.PinCategory = K2::PC_Byte;
@@ -82,17 +83,18 @@ static bool Scalar(const FString& Type, FEdGraphPinType& Pin, const TMap<FString
 		// A class reference stores a UClass, not an instance of the peer. Use
 		// the exact logical import already resolved by the declaration reader.
 		// Never guess a *_C name or silently widen the constraint to its base.
-		if (Pin.PinCategory == K2::PC_Class && FieldClasses)
+		if (Pin.PinCategory == K2::PC_Class && VisibleClasses)
 		{
-			if (UClass* const* Found = FieldClasses->Find(ClassName))
+			if (const FString* Path = VisibleClasses->Find(ClassName))
 			{
-				UClass* Class = *Found;
-				const auto* Asset = IsValid(Class) ? Cast<UClingScriptBlueprint>(Class->ClassGeneratedBy) : nullptr;
-				if (!IsValid(Asset) || !Asset->bNativeMethod || !Asset->ParentClass || Asset->GeneratedClass != Class ||
+				const auto* Asset = FindObject<UClingScriptBlueprint>(nullptr, **Path);
+				UClass* Class = IsValid(Asset) ? Asset->GeneratedClass.Get() : nullptr;
+				if (!IsValid(Class) || !Asset->bNativeMethod || !Asset->ParentClass || Class->ClassGeneratedBy != Asset ||
 					!ClassName.Equals(FString(Asset->ParentClass->GetPrefixCPP()) + Asset->GetName(), ESearchCase::CaseSensitive) ||
 					Asset->ConflictsWithNativeClassName() || !K2::IsAllowableBlueprintVariableType(Class, true)) return false;
 				Pin.PinSubCategoryObject = Class;
 				Pin.bIsUObjectWrapper = true;
+				if (UsedClasses) UsedClasses->Add(ClassName, *Path);
 				return true;
 			}
 		}
@@ -144,7 +146,8 @@ UDelegateFunction* FindNativeMulticast(const FString& Type)
 	});
 }
 
-bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, const TMap<FString, UClass*>* FieldClasses)
+bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason,
+	const TMap<FString, FString>* VisibleClasses, TMap<FString, FString>* UsedClasses)
 {
 	using namespace MethodTypes;
 	Pin = {};
@@ -180,9 +183,10 @@ bool MakeMethodPin(const FString& Type, FEdGraphPinType& Pin, FString& Reason, c
 		if (!Element(Key) || !Element(Value)) return false;
 	}
 	FEdGraphPinType ValuePin;
-	if (!Scalar(Key, Pin, FieldClasses) || (Container == EPinContainerType::Map && !Scalar(Value, ValuePin, FieldClasses)))
+	if (!Scalar(Key, Pin, VisibleClasses, UsedClasses) ||
+		(Container == EPinContainerType::Map && !Scalar(Value, ValuePin, VisibleClasses, UsedClasses)))
 	{
-		if (FieldClasses && Type.Contains(TEXT("TSubclassOf<"), ESearchCase::CaseSensitive))
+		if (VisibleClasses && Type.Contains(TEXT("TSubclassOf<"), ESearchCase::CaseSensitive))
 		{
 			Reason = TEXT("Cannot resolve class constraint in '") + Type + TEXT("'. Use a native Blueprint type or include the published ")
 				TEXT("Script Blueprint (e.g. #include \"ScriptBlueprint/Game/BP_Item.h\" for UBP_Item). Use its U/A prefix without _C.");
@@ -220,7 +224,7 @@ bool SetMethodDefault(FClingMethodParameter& Param)
 	const FString& Type = Param.Type;
 	const FString& Literal = Param.Default;
 	if (Param.IsMutable()) return false;
-	if (Type.EndsWith(TEXT("*")) && Literal == TEXT("nullptr"))
+	if ((Type.EndsWith(TEXT("*")) || Type.StartsWith(TEXT("TSubclassOf<"))) && Literal == TEXT("nullptr"))
 	{
 		Param.PinDefault = TEXT("None");
 		return true;

@@ -266,7 +266,7 @@ struct FReader : FClingMethodDeclarationReader
 				if (!ClingScriptMethodEditor::IsMemberName(Type) || (Imports.Contains(Type + TEXT("*")) && Imports[Type + TEXT("*")] != Path))
 					return Fail(TEXT("Invalid or ambiguous Script Blueprint type: ") + Type);
 				Imports.Add(Type + TEXT("*"), Path);
-				FieldClasses.Add(Type, Other->GeneratedClass.Get());
+				VisibleClasses.Add(Type, Path);
 				Doc.Includes += Source.Mid(Start, Directive - Start);
 				Start = At;
 			}
@@ -311,9 +311,11 @@ struct FReader : FClingMethodDeclarationReader
 			// must still refer to the native class in a field constraint.
 			if (Owner->ConflictsWithNativeClassName()) continue;
 			const FString Type = FString(Owner->ParentClass->GetPrefixCPP()) + Owner->GetName();
-			if (const auto* Imported = FieldClasses.Find(Type); Imported && *Imported != Owner->GeneratedClass.Get())
+			const FString Path = Owner->GetPathName();
+			if (const auto* Imported = VisibleClasses.Find(Type); Imported && *Imported != Path)
 				return Fail(TEXT("Ambiguous Script Blueprint class in the inheritance chain: ") + Type);
-			FieldClasses.Add(Type, Owner->GeneratedClass.Get());
+			VisibleClasses.Add(Type, Path);
+			Doc.LocalClassPaths.Add(Path);
 		}
 		if (!Expect(TEXT("{")) ||
 			!Expect(TEXT("GENERATED_BODY")) || !Expect(TEXT("(")) || !Expect(TEXT(")")) ||
@@ -524,16 +526,18 @@ FString FClingScriptDocument::WriteMethod(const FMember* Member, const FClingMet
 	// explicit, static includes and never rewrites the accepted document.
 	FString Prefix;
 	TSet<FString> Added;
-	for (const auto& Param : Signature.Parameters)
+	auto Require = [&](const FString& Type, const FString& Path)
 	{
-		if (Param.ScriptPath.IsEmpty() || Imports.Contains(Param.Type) || Added.Contains(Param.ScriptPath)) continue;
-		const FString Package = FPackageName::ObjectPathToPackageName(Param.ScriptPath);
+		if (Path.IsEmpty() || LocalClassPaths.Contains(Path) || Added.Contains(Path) || Imports.FindRef(Type) == Path) return;
+		const FString Package = FPackageName::ObjectPathToPackageName(Path);
 		if (Package.StartsWith(TEXT("/Game/")) && FPackageName::IsValidLongPackageName(Package))
 		{
 			Prefix += TEXT("#include \"ScriptBlueprint") + Package + TEXT(".h\"\n");
-			Added.Add(Param.ScriptPath);
+			Added.Add(Path);
 		}
-	}
+	};
+	for (const auto& Param : Signature.Parameters) Require(Param.Type, Param.ScriptPath);
+	for (const auto& Ref : Signature.ScriptClassPaths) Require(Ref.Key + TEXT("*"), Ref.Value);
 	if (!Member && (Signature.bOverride || Signature.bCppOverride))
 	{
 		FClingMethodSignature Override = Signature;
@@ -626,7 +630,7 @@ FString FClingScriptDocument::WithTypeIncludes(const FMember& Member) const
 		if (Type == TEXT("void") || Imports.Contains(Type)) return;
 		FString Reason;
 		FEdGraphPinType Pin;
-		if (ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason)) AddPin(Pin);
+		if (ClingScriptMethodEditor::MakeMethodPin(Type, Pin, Reason, &Member.ScriptClassPaths)) AddPin(Pin);
 	};
 	if (const auto* Delegate = !Member.bMethod && !Member.bCppField ? FindDelegate(Member.Type) : nullptr)
 	{

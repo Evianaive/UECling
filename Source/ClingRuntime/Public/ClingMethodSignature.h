@@ -75,6 +75,11 @@ struct CLINGRUNTIME_API FClingMethodSignature
 	bool bCppOverride = false;
 	bool bCppFinal = false;
 	bool bCppNoexcept = false;
+
+	// Only the script constraints actually used by this reflected signature.
+	// A class value travels by value, never through the borrowed UObject* path.
+	// Keep the declaring asset's path across K2 regeneration, not a stale UClass*.
+	TMap<FString, FString> ScriptClassPaths;
 	FString VirtualDeclaration(const FString& FunctionName) const;
 	bool HasCallFrame() const { return !IsCppOnly() || bCppPeer; }
 	bool IsCppOnly() const { return !CppSignature.IsEmpty(); }
