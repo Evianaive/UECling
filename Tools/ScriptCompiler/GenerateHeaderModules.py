@@ -23,7 +23,7 @@ EDITOR_HEADERS = (
 )
 
 
-def import_library_path(dll, name):
+def import_library_path(dll, name, *, search=None):
     """Use the target DLL's own engine or plugin root, including UBT's BinariesSubFolder."""
     win64 = next((p for p in dll.parents if p.name.casefold() == "win64"
                   and p.parent.name.casefold() == "binaries"), None)
@@ -39,7 +39,9 @@ def import_library_path(dll, name):
     # UBT's JSON export omits ModuleRules.ShortName. It changes just the
     # intermediate directory. Match the exact filename and target, without
     # interpreting Build.cs or searching other plugins and configurations.
-    candidates = sorted(p / filename for p in folder.iterdir() if (p / filename).is_file())
+    candidates = search.library_candidates(folder, filename) if search is not None else None
+    if candidates is None:
+        candidates = sorted(p / filename for p in folder.iterdir() if (p / filename).is_file())
     if not candidates:
         return normal
     if len(candidates) != 1:

@@ -17,6 +17,7 @@ import stat
 import time
 
 from BuildIncremental import canonical_json, digest, locked_cache
+from NativeSearch import prove_headers
 
 
 @lru_cache(maxsize=1)
@@ -116,17 +117,6 @@ class DirectoryCache:
                 pass
             self.entries.pop(key)
             watch.close()
-
-
-def _prove_headers(expected):
-    # Same NTFS protocol as native UHT inputs, with private journal cursors.
-    # During the initial read each file must exclude writers and agree with
-    # both its actual file ID and the digest from the validated PCM action.
-    from NativeSearch import UhtHeaders
-    proof = UhtHeaders()
-    if proof.verify(expected) and proof.reusable() == expected:
-        return proof
-    return None
 
 
 class SurfaceCache:
@@ -242,7 +232,7 @@ class SurfaceCache:
                     if not self.executor:
                         self.executor = ThreadPoolExecutor(1, thread_name_prefix="editor-header-check")
                     self.headers = headers
-                    self.pending = self.executor.submit(_prove_headers, headers)
+                    self.pending = self.executor.submit(prove_headers, headers)
         except (KeyError, IndexError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
             # Failure to run the optional worker must leave the ordinary
             # byte-verification path available, including during shutdown.

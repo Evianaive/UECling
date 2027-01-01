@@ -20,6 +20,7 @@ class NativeSearch:
         self.cursors = {}
         self.records = {}
         self.paths = {}
+        self.visible = {}
         self._uht = None
         self.live_directories = None
 
@@ -75,6 +76,7 @@ class NativeSearch:
             self.live_directories.close()
         self.cursors, self.records, self.paths = self.old_cursors, self.old, self.old_paths
         self.verified_paths.clear()
+        self.visible.clear()
         self.expansions.clear()
         self._uht = self.old_uht
         # A scanner may already have observed this failed build. Force a
@@ -193,6 +195,56 @@ class NativeSearch:
             match = result.copy() if Path(result["header"]).drive in guard else {}
             self.records[key] = guard, match
         return result
+
+    def library_candidates(self, folder, filename):
+        """Cache the fallback search only. The caller always checks the normal
+        location first and still reads the winning import library on each hit.
+        """
+        if not self.volume(folder.drive):
+            return None
+        key = ("import-libraries", str(folder), filename)
+        hit = self.get(key)
+        if hit is not None:
+            return hit
+        try:
+            # Watch the parent for new module directories, and each child
+            # for a newly competing .lib. One reparse point or unreadable
+            # entry makes the entire enumeration ineligible for reuse.
+            dirs = list(folder.iterdir())
+            guard = self.guard([folder, *dirs])
+            matches = []
+            for directory in dirs:
+                path = directory / filename
+                try:
+                    status = path.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if status.st_reparse_tag:
+                    return None
+                if stat.S_ISREG(status.st_mode):
+                    matches.append(path)
+            result = sorted(matches)
+            self.records[key] = guard, result
+            return result
+        except (OSError, ValueError):
+            return None
+
+    def guarded_prefix(self, roots):
+        # Only inventories verified during this request count. A successful
+        # journal replay carries the same guard object forward. A fresh scan,
+        # a journal gap or rollback cannot inherit that identity by accident.
+        # Enumeration skips the build cache itself, so the names below
+        # any ancestor of it may not be complete.
+        excluded = {parent for cache in {cache for _, cache in self.paths} for parent in cache.parents}
+        verified = {name: self.records[root, cache][0] for (name, cache), root in self.paths.items()
+                    if root not in excluded and root != cache and name == str(root)}
+        prefix = []
+        for root in roots:
+            guard = verified.get(str(root))
+            if guard is None:
+                break
+            prefix.append(guard)
+        return prefix
 
     def resolved_directory(self, path, cache):
         # Only a canonical spelling which was itself enumerated can skip
@@ -320,3 +372,13 @@ class UhtHeaders:
             self.watch.records.clear()
             return matches(expected)
         return True
+
+
+def prove_headers(expected):
+    # Same NTFS protocol as native UHT inputs, with private journal cursors.
+    # During the initial read each file must exclude writers and agree with
+    # both its actual file ID and the digest from the validated PCM action.
+    proof = UhtHeaders()
+    if proof.verify(expected) and proof.reusable() == expected:
+        return proof
+    return None

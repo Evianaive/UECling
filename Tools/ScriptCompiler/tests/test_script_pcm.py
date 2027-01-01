@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ScriptPcm as imports
-from BuildIncremental import Build
+from BuildIncremental import Build, digest
 
 
 class ScriptPcmTest(unittest.TestCase):
@@ -42,6 +42,80 @@ class ScriptPcmTest(unittest.TestCase):
                                     "-fno-implicit-modules", "-fmodule-file=UECore=" + str(self.core)],
                          pcm=[str(self.core)])
         self.log = []
+
+    def test_supplemental_header_group_rechecks_bytes_and_controls(self):
+        self.plan["win64_usn_cache"] = True
+        folder = self.pool.cache / "supplement"
+        headers = [self.header.parent / f"Header{i}.h" for i in range(96)]
+        for p in headers:
+            p.write_bytes(b"int a;")
+        inputs = {str(p): digest(p) for p in [*headers, self.core]}
+        record = dict(generation="a" * 32, inputs=inputs)
+
+        def check(**hashes):
+            build = imports._build(self.project, self.pool.cache, self.plan)
+            build.hashes.update(hashes)
+            return self.pool._verified_inputs(folder, self.plan, build, record, self.log.append)
+
+        self.assertTrue(check())
+        proof = self.pool.header_proof[1].result(timeout=10)
+        self.assertTrue(check())
+        self.assertEqual("SBP headers verified as a group=96" in self.log, proof is not None)
+        # A prior observation in this request always wins over a cached hash.
+        self.assertFalse(check(**{str(headers[1]): "0" * 64}))
+        self.core.write_bytes(b"V002")
+        self.assertFalse(check())
+        self.core.write_bytes(b"Core")
+        self.assertTrue(check())
+        p = headers[0]
+        stamp = p.stat()
+        p.write_bytes(b"int b;")
+        os.utime(p, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertFalse(check())
+        p.write_bytes(b"int a;")
+        self.assertTrue(check())
+        self.pool.header_proof[1].result(timeout=10)
+        replacement = self.root / "new.h"
+        replacement.write_bytes(b"int c;")
+        os.replace(replacement, p)
+        self.assertFalse(check())
+        # Without a journal the ordinary check still detects changed bytes.
+        with patch("NativeSearch.volume_delta", side_effect=OSError):
+            p.write_bytes(b"int a;")
+            self.assertTrue(check())
+            self.pool.header_proof[1].result(timeout=10)
+            p.write_bytes(b"int d;")
+            self.assertFalse(check())
+
+    def test_supplemental_header_group_does_not_block_or_cross_generations(self):
+        from concurrent.futures import Future
+        self.plan["win64_usn_cache"] = True
+        folder = self.pool.cache / "supplement"
+        inputs = {}
+        for i in range(96):
+            p = self.header.parent / f"Test{i}.h"
+            p.touch()
+            inputs[str(p)] = digest(p)
+        record = dict(generation="a" * 32, inputs=inputs)
+
+        def check():
+            build = imports._build(self.project, self.pool.cache, self.plan)
+            return self.pool._verified_inputs(folder, self.plan, build, record, self.log.append)
+
+        pending = Future()
+        with patch.object(self.pool.executor, "submit", return_value=pending) as submit:
+            self.assertTrue(check())
+            with patch.object(pending, "result", side_effect=AssertionError("must not wait")) as result:
+                self.assertTrue(check())
+                result.assert_not_called()
+            submit.assert_called_once()
+        record["generation"] = "b" * 32
+        with patch.object(self.pool.executor, "submit", side_effect=RuntimeError):
+            self.assertTrue(check())
+            self.assertTrue(pending.cancelled())
+            self.assertIsNone(self.pool.header_proof)
+            p.write_bytes(b"int d;")
+            self.assertFalse(check())
 
     def request_pcm(self, request=None, base=None):
         return self.pool.apply(base or self.base, request or self.request, self.headers, self.index,

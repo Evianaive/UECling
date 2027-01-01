@@ -20,7 +20,7 @@ from BuildIncremental import (Build, canonical_json, covered_queries, initialize
 from NativeEditorPCM import validate_environment, verify_target
 from GenerateHeaderModules import parse_includes, textual_reason
 from HeaderModuleGraph import IncludeGraph, imports_from_graph, make_plan, render
-from NativeSearch import NativeSearch
+from NativeSearch import NativeSearch, prove_headers
 import SearchSnapshot
 from ScriptModuleImports import includes
 
@@ -250,7 +250,7 @@ def _adopted_reader(project, cache, plan, search):
     return build
 
 
-def _unchanged(project, folder, plan, build, record, report):
+def _unchanged(project, folder, plan, build, record, report, headers=None):
     """Verify the supplemental inputs without changing the shared surface's checkpoint."""
     inputs = record["inputs"]
     if plan.get("win64_usn_cache") is not True:
@@ -282,6 +282,14 @@ def _unchanged(project, folder, plan, build, record, report):
                 if build.header_journal:
                     from HeaderJournal import HeaderJournal
                     check.header_journal = HeaderJournal(check.header_cache, map(Path, check.header_prefixes))
+            elif headers:
+                # A grouped Editor surface deliberately skips the per-file
+                # header cache. Its proof does not cover the extra imports.
+                # Give those headers a separate cursor and require the exact
+                # published digests. Keep binaries and control files on the
+                # normal verifier, including the first hit after a rebuild.
+                for path, expected in headers.items():
+                    check.hashes.setdefault(path, expected)
             if not check.unchanged(inputs):
                 return False
             try:
@@ -571,6 +579,7 @@ class Pool:
         self.file_search = NativeSearch()  # Used only on the single producer thread.
         self.file_reader = NativeSearch()  # Owned by the foreground request thread.
         self.jobs = {}
+        self.header_proof = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="SBP-PCM")
 
     def close(self):
@@ -591,6 +600,44 @@ class Pool:
         write_json(self.session / (job + ".imports.result.json"), result)
         checkpoint = self.file_search.fork_inventories(cache) if result["ok"] and reader is None else None
         return (0 if result["ok"] else time.monotonic() + 60), checkpoint
+
+    def _verified_inputs(self, folder, plan, build, record, report):
+        # One bounded, opportunistic proof per service. Only the foreground
+        # consumes it, and only after the producer has verified the bytes
+        # against this exact generation and published its journal cursors.
+        if plan.get("win64_usn_cache") is not True or len(record["inputs"]) < 96:
+            return _unchanged(self.project, folder, plan, build, record, report)
+        headers = {p: h for p, h in record["inputs"].items()
+                   if p.endswith((".h", ".hpp", ".inl", ".inc"))}
+        key = (folder, record["generation"], headers)
+        verified = None
+        if self.header_proof is not None:
+            old, task = self.header_proof
+            if key != old:
+                task.cancel()
+                self.header_proof = None
+            elif task.done() and not build.header_cache:
+                try:
+                    proof = task.result()
+                    if proof is not None:
+                        if proof.reusable() == headers:
+                            verified = headers
+                        else:
+                            self.header_proof = None
+                except Exception:
+                    # A failed optional job cannot authorize reuse. Do not
+                    # queue it again on every edit of the same generation.
+                    pass
+        if not _unchanged(self.project, folder, plan, build, record, report, verified):
+            return False
+        if verified is not None:
+            report(f"SBP headers verified as a group={len(verified)}")
+        if self.header_proof is None and len(headers) >= 96:
+            try:
+                self.header_proof = key, self.executor.submit(prove_headers, headers)
+            except (OSError, RuntimeError):
+                pass  # Thread creation failed or service is shutting down.
+        return True
 
     def _templates(self, pinned, prefix, request, plan, parent, build, report):
         header = _template_header(request.get("containers"))
@@ -691,7 +738,7 @@ class Pool:
                     native = tuple(os.path.join(str(p), "") for p in roots)
                     if (record["token"] == token and record["inventory"] == _inventory(build, roots)
                             and record.get("lookup_proof") == lookup_proof(token, native, record["inputs"])
-                            and _unchanged(self.project, folder, plan, build, record, report)):
+                            and self._verified_inputs(folder, plan, build, record, report)):
                         pinned = _bind(context, folder, names, record)
                         if pinned["identity"] in request.get("rejected", ()):
                             report("SBP PCM rejected by consumer, keeping text")

@@ -8,6 +8,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from HeaderJournal import volume_delta
 from NativeSearch import NativeSearch
+import ScriptModuleImports
+from GenerateHeaderModules import import_library_path
 from ResolveUeModules import ModuleIndex
 from TypedBuildService import ensure_profile
 
@@ -31,6 +33,81 @@ class NativeSearchTests(unittest.TestCase):
     def lookup(self):
         self.search.begin()
         return self.search.owner(self.index, "Local/Header.h")["module"]
+
+    def test_script_search_reuses_only_the_journalled_prefix(self):
+        roots = [self.root / f"Include{i}" for i in range(64)]
+        for p in roots:
+            p.mkdir()
+        names = tuple(f"Field{i}.h" for i in range(8))
+        (roots[20] / names[0]).touch()
+        (roots[-1] / names[1]).touch()
+
+        def lookup(order=roots, expanded=False):
+            self.search.begin()
+            for root in roots[:-1]:
+                if not self.search.resolved_directory(root, self.b):
+                    self.search.remember(root, self.b, [root], "hash", set())
+            return ScriptModuleImports._visible_roots(order, names, self.search, expanded=expanded)
+
+        self.assertEqual(lookup()[names[0]], roots[20])
+        tracked = bool(self.search.visible)
+        (roots[-1] / names[1]).unlink()
+        with patch.object(ScriptModuleImports, "_probe", wraps=ScriptModuleImports._probe) as probe:
+            self.assertIsNone(lookup()[names[1]])
+            self.assertEqual([c.args[0] for c in probe.call_args_list], [roots[-1:] if tracked else roots])
+        # Added and removed shadow, negative lookup, and order changes.
+        (roots[0] / names[0]).touch()
+        (roots[2] / names[2]).touch()
+        hit = lookup()
+        self.assertEqual((hit[names[0]], hit[names[2]]), (roots[0], roots[2]))
+        self.assertEqual(lookup(roots[1:-1] + roots[:1] + roots[-1:])[names[0]], roots[20])
+        self.assertEqual(lookup(expanded=True)[names[0]], roots[0])
+        (roots[0] / names[0]).unlink()
+        with patch("NativeSearch.volume_delta", side_effect=PermissionError):
+            self.assertEqual(lookup()[names[0]], roots[20])
+        self.search.rollback()
+        self.assertFalse(self.search.visible)
+        self.assertEqual(lookup()[names[0]], roots[20])
+
+    def test_script_imports_recheck_contents_candidates_and_normal_path(self):
+        dll = self.root / "Binaries/Win64/UnrealEditor-Display.dll"
+        normal = import_library_path(dll, "Alias")
+        alternative = normal.parent.parent / "Display" / normal.name
+        alternative.parent.mkdir(parents=True)
+        archive = b"!<arch>\n" + dll.name.encode() + b"\0"
+        alternative.write_bytes(archive)
+
+        def lookup():
+            self.search.begin()
+            return import_library_path(dll, "Alias", search=self.search)
+
+        self.assertEqual(lookup(), alternative)
+        if self.search.records:
+            with patch.object(Path, "iterdir", side_effect=AssertionError("unexpected rescan")):
+                self.assertEqual(lookup(), alternative)
+        else:
+            self.assertEqual(lookup(), alternative)
+        alternative.write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "does not identify"):
+            lookup()
+        alternative.write_bytes(archive)
+        competing = alternative.parent.parent / "Third" / normal.name
+        competing.parent.mkdir()
+        self.assertEqual(lookup(), alternative)
+        competing.touch()
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            lookup()
+        competing.unlink()
+        self.assertEqual(lookup(), alternative)
+        normal.parent.mkdir()
+        normal.touch()
+        self.assertEqual(lookup(), normal)
+        normal.unlink()
+        with patch("NativeSearch.volume_delta", side_effect=PermissionError):
+            self.assertEqual(lookup(), alternative)
+            competing.touch()
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                lookup()
 
     def test_new_competing_header_invalidates_negative_result(self):
         self.assertEqual(self.lookup(), "Alpha")

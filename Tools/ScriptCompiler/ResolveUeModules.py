@@ -172,11 +172,11 @@ class ModuleIndex:
             raise ValueError(f"Ambiguous nested UE system include {spelling}: {detail}")
         return next(iter(hits))[0] if hits else None
 
-    def library(self, name):
+    def library(self, name, *, search=None):
         dll = self.binaries.get(name)
         if not dll or not dll.is_file() or dll.suffix.lower() != ".dll":
             raise ValueError(f"No Win64 module DLL for {name}: {dll}")
-        lib = import_library_path(dll, name)
+        lib = import_library_path(dll, name, search=search)
         if not lib.is_file():
             raise ValueError(f"No matching import library for {name}: {lib}")
         return str(lib)

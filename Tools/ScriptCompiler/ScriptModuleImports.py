@@ -83,9 +83,30 @@ def _visible_owner(index, root, header):
     return None
 
 
-def _visible_roots(roots, spellings):
-    """Search in compiler order for each name, with no state shared across the two passes."""
-    names = list(spellings)
+def _visible_roots(roots, spellings, search=None, *, expanded=False):
+    """Reuse the guarded part of a search, never an unchecked trailing root."""
+    names = tuple(spellings)
+    if len(names) < 8 or len(roots) < 64 or not hasattr(search, "guarded_prefix"):
+        return _probe(roots, names)
+    prefix = search.guarded_prefix(roots)
+    if not prefix:
+        return _probe(roots, names)
+    key = (tuple(str(root) for root in roots[:len(prefix)]), names)
+    previous = search.visible.get(expanded)
+    if previous and previous[0] == key and all(a is b for a, b in zip(prefix, previous[1])):
+        first = previous[2]
+    else:
+        errors = []
+        first = _probe(roots[:len(prefix)], names, errors)
+        if not errors:
+            search.visible[expanded] = (key, prefix, first)
+    missing = [name for name in names if first[name] is None]
+    if not missing or len(prefix) == len(roots):
+        return first.copy()
+    return {**first, **_probe(roots[len(prefix):], missing)}
+
+
+def _probe(roots, names, errors=None):
     # Both callers provide normalized relative include spellings. Build the
     # directory prefix once, rather than a new Path for each negative lookup.
     dirs = [(root, os.path.join(str(root), "")) for root in roots]
@@ -99,6 +120,8 @@ def _visible_roots(roots, spellings):
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError:
+                if errors is not None:
+                    errors.append(name)
                 # Preserve pathlib's handling of inaccessible and unusual paths.
                 if (root / name).is_file():
                     return root
@@ -130,7 +153,7 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
             raise ValueError(f"Conflicting native SBP parent headers for {spelling}")
     resolved = {}
     spellings = dict.fromkeys([*parents, *includes(request["includes"])])
-    visible_roots = _visible_roots(roots, (name for name in spellings if name not in parents))
+    visible_roots = _visible_roots(roots, (name for name in spellings if name not in parents), search)
     for spelling in spellings:
         if spelling in parents:
             resolved[spelling] = parents[spelling]
@@ -164,7 +187,7 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
 
     expanded = list(map(Path, regular + system))
     # Newly inserted -I paths can shadow a system header found above.
-    final_roots = _visible_roots(expanded, resolved)
+    final_roots = _visible_roots(expanded, resolved, search, expanded=True)
     for spelling, (name, expected) in resolved.items():
         root = final_roots[spelling]
         actual = root / spelling if root is not None else None
@@ -177,7 +200,7 @@ def bind(context, request, index, search, standard, report, *, resolved_headers=
     libraries = list(context["libraries"])
     linked = {Path(lib) for lib in libraries}
     for name in _link_modules(index, direct, standard):
-        library = index.library(name)
+        library = index.library(name, search=search if hasattr(search, "library_candidates") else None)
         if Path(library) not in linked:
             linked.add(Path(library))
             libraries.append(library)
