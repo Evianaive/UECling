@@ -310,8 +310,12 @@ struct FClingInterpreterSession::FExternal final : FState
 			}
 			ObjectLinker = &Bridge;
 		}
+		const bool bWarmEdit = Script && Script->Edit && !Script->bRestoreAccepted &&
+			FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")) &&
+			Script->Edit->MayNeedCompiler(Script->Code);
 		if (!Worker.Open(Settings.ProfileName, PCH, Arguments, OutputDirectory, OutError, Environment.Libraries,
-			Environment.Identity, ObjectLinker != nullptr, Consumer)) return false;
+			Environment.Identity, ObjectLinker != nullptr, Consumer,
+			bWarmEdit ? Script->CacheOwner : FString())) return false;
 		if (Script && !ObjectLinker && PCH.IsEmpty())
 		{
 			ScriptArtifact = FClingScriptArtifact::Create(*Script, Environment.Identity, Arguments, Worker.GetAllocationLibrary());
@@ -553,6 +557,7 @@ private:
 				}
 			}
 			Request->SetStringField(TEXT("script_key"), ScriptArtifact->Key);
+			ScriptArtifact->DescribeEdit(Request);
 		}
 		if (bMeasurePhases)
 		{

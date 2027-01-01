@@ -86,6 +86,29 @@ struct FClingScriptVersion
 	TMap<FString, FSlot> Active, Previous;
 };
 
+FString FClingScriptEdit::FPart::BodyKey(const FString& Source) const
+{
+	FBlake3 Hash;
+	ClingScriptArtifact::Append(Hash, Source.Mid(Begin, End - Begin));
+	return LexToString(Hash.Finalize());
+}
+
+// This is only a clone-size hint. The real plan still verifies the complete
+// context and every input in the selected images before any code can run.
+bool FClingScriptEdit::MayNeedCompiler(const FString& Source) const
+{
+	if (!Base) return true;
+	for (const auto& Part : Parts)
+	{
+		const FString Body = Part.BodyKey(Source);
+		const auto* Current = Base->Active.Find(Part.Symbol);
+		if (Current && Current->Body == Body) continue;
+		const auto* Prior = Base->Previous.Find(Part.Symbol);
+		if (!Prior || Prior->Body != Body) return true;
+	}
+	return false;
+}
+
 FString FClingScriptEdit::Project(const FString& Source, const FString& Keep, bool bDropExports) const
 {
 	FString Code = Source;
@@ -145,15 +168,25 @@ TSharedPtr<FClingScriptArtifact> FClingScriptArtifact::Create(const FClingMethod
 		Result->Draft->Context = MakeKey(Source.Edit->Project(Source.Code, {}, false));
 		for (const auto& P : Source.Edit->Parts)
 		{
-			FBlake3 Body;
-			Append(Body, Source.Code.Mid(P.Begin, P.End - P.Begin));
-			Result->Draft->Active.Add(P.Symbol).Body = LexToString(Body.Finalize());
+			Result->Draft->Active.Add(P.Symbol).Body = P.BodyKey(Source.Code);
 		}
 	}
 	Result->bRestore = Source.bRestoreAccepted;
 	Result->Receipt = FPaths::ConvertRelativePathToFull(FPaths::ProjectIntermediateDir()) /
 		TEXT("UECling/ScriptBlueprint/Compiled") / (Result->Key + TEXT(".txt"));
 	return Result;
+}
+
+void FClingScriptArtifact::DescribeEdit(const TSharedRef<FJsonObject>& Request) const
+{
+	if (Draft && !Draft->Context.IsEmpty() && !bRestore &&
+		FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+	{
+		// Context hashes the complete generated source without method bodies,
+		// including the owner, toolchain, arguments and environment identity.
+		Request->SetStringField(TEXT("script_context"), Draft->Context);
+		Request->SetBoolField(TEXT("script_delta"), bPartial);
+	}
 }
 
 bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObject>& Check)

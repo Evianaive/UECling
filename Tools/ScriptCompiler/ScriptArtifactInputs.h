@@ -49,6 +49,17 @@ struct Observation {
   std::string Kind, Hash;
 };
 
+// Optional read-only checks in a non-cloning service. It never receives
+// script code or a write destination. A transport miss runs the same checks
+// in the calling thread as before.
+struct PathCheck {
+  StringRef Full, Kind, Hash;
+};
+struct CheckService {
+  virtual ~CheckService() = default;
+  virtual std::optional<size_t> firstMismatch(ArrayRef<PathCheck> Paths) = 0;
+};
+
 struct Inputs {
   static constexpr size_t MaxPaths = 300000, MaxBytes = 64 * 1024 * 1024;
   struct BinaryProof {
@@ -156,6 +167,19 @@ struct Inputs {
     return Item.Hash == Hash;
   }
 
+  static const PathCheck *firstMismatch(ArrayRef<PathCheck> Rows, CheckService *Service) {
+    if (Service && Rows.size() >= 384) {
+      if (auto At = Service->firstMismatch(Rows); At && *At <= Rows.size())
+        return *At == Rows.size() ? nullptr : &Rows[*At];
+    }
+    for (const PathCheck &Row : Rows) {
+      Observation Item{Row.Kind.str(), Row.Hash.str()};
+      if (!check(Row.Full, Item))
+        return &Row;
+    }
+    return nullptr;
+  }
+
   // LLD is invoked separately. Bind the ordered library list and the actual
   // import libraries, including earlier candidates that did not exist.
   void libraries(const std::vector<std::string> &Search, const std::vector<std::string> &Imports) {
@@ -203,23 +227,32 @@ struct Inputs {
     return digest(List);
   }
 
-  std::string save(StringRef Path, StringRef Key, StringRef Link) {
+  std::string save(StringRef Path, StringRef Key, StringRef Link, CheckService *Service = nullptr) {
     if (!Active || Paths.empty() || !hex(Key) || Link.empty())
       return {};
     json::Array Rows;
     json::Object Stamps;
+    SmallVector<PathCheck, 0> Deferred;
     for (auto &Pair : Paths) {
       auto &Item = Pair.getValue();
       std::string Stamp;
       auto I = Verified.find(Pair.getKey());
       const auto *Prior = I == Verified.end() ? nullptr : &I->getValue();
-      if (!check(Pair.getKey(), Item, &Stamp, {}, &Reused, Prior)) {
+      // Only defer immutable comparisons. Digest capture and NTFS proofs
+      // (including the recheck after a compile) remain in this process.
+      if (Service && (Item.Kind == "-" || Item.Kind == "d"))
+        Deferred.push_back({Pair.getKey(), Item.Kind, Item.Hash});
+      else if (!check(Pair.getKey(), Item, &Stamp, {}, &Reused, Prior)) {
         stop((Twine("changed-during-compile:") + Pair.getKey()).str());
         return {};
       }
       if (!Stamp.empty())
         Stamps[Pair.getKey()] = std::move(Stamp);
       Rows.push_back(json::Array{Pair.getKey().str(), Item.Kind, Item.Hash});
+    }
+    if (auto *Bad = firstMismatch(Deferred, Service)) {
+      stop((Twine("changed-during-compile:") + Bad->Full).str());
+      return {};
     }
     std::string Bytes;
     json::Object Manifest{{"version", 1}, {"key", Key.str()}, {"link", Link.str()}, {"paths", std::move(Rows)}};
@@ -253,7 +286,7 @@ struct Inputs {
   // Always check the digest, key and ordered link inputs of each manifest.
   static StringRef verify(StringRef Path, StringRef Key, StringRef Link, StringRef Expected,
                           size_t &Count, StringMap<Observation> *Checked = nullptr, size_t *Hits = nullptr,
-                          BinaryProofs *Candidates = nullptr) {
+                          BinaryProofs *Candidates = nullptr, CheckService *Service = nullptr) {
     uint64_t Size;
     if (!hex(Key) || !hex(Expected) || Link.empty() || sys::fs::file_size(Path, Size) ||
         !Size || Size > MaxBytes)
@@ -272,6 +305,7 @@ struct Inputs {
         Root->getString("key") != Key || Root->getString("link") != Link)
       return "environment";
     auto *Stamps = Root->getObject("binary_usn");
+    SmallVector<PathCheck, 0> Deferred;
     for (const auto &Value : *Rows) {
       auto *Row = Value.getAsArray();
       if (!Row || Row->size() != 3)
@@ -294,13 +328,17 @@ struct Inputs {
       ++Count;
       const StringRef Stamp = Stamps ? Stamps->getString(*Full).value_or("") : StringRef();
       const size_t Before = Hits ? *Hits : 0;
-      if (!check(*Full, Item, nullptr, Stamp, Hits))
+      if (Service && Stamp.empty())
+        Deferred.push_back({*Full, *Kind, *Hash});
+      else if (!check(*Full, Item, nullptr, Stamp, Hits))
         return *Kind == "-" ? "new-include" : "changed-input";
       if (Candidates && Hits && *Hits != Before)
         Candidates->try_emplace(*Full, BinaryProof{Item.Hash, Stamp.str()});
       if (Checked)
         Checked->try_emplace(*Full, std::move(Item));
     }
+    if (auto *Bad = firstMismatch(Deferred, Service))
+      return Bad->Kind == "-" ? "new-include" : "changed-input";
     return "hit";
   }
 };

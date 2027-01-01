@@ -1,5 +1,5 @@
 #include "NotebookArtifactCompiler.h"
-#include "ScriptArtifactInputs.h"
+#include "ScriptModuleWarm.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclTemplate.h"
@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <vector>
 #include <windows.h>
+#include "ScriptPathChecks.h"
 
 LLD_HAS_DRIVER(coff);
 
@@ -265,6 +266,8 @@ bool Link(const std::vector<std::string>& Arguments, std::string& Error)
 
 Object LinkNotebookArtifact(const Object& Request)
 {
+    if (Request.getString("operation") == "check_script_paths")
+        return uecling::sbp::PathChecks::serve(Request);
     std::vector<std::string> Args;
     if (!ReadStrings(Request.getArray("arguments"), Args) || Args.size() < 2 || Args.front() != "lld-link")
         return Fail("Missing Notebook link arguments.");
@@ -381,8 +384,10 @@ struct NotebookArtifactCompiler::State
         return Object{{"ok", true}, {"scope", Token}, {"name", Name}};
     }
 
-    Object CheckScriptInputs(const Object& Request)
+    Object CheckScriptInputs(const Object& Request, State* Candidate, uecling::sbp::PathChecks& Batch)
     {
+        if (Candidate)
+            Candidate->Warm.Verified = false;
         if (Generation || bMemory || bPending || bFailed || !Inputs.Active || !bScript ||
             !llvm::sys::path::is_absolute(Directory))
             return Object{{"ok", true}, {"match", false}, {"reason", "unsupported-session"}};
@@ -400,7 +405,7 @@ struct NotebookArtifactCompiler::State
             llvm::sys::path::append(Parent, Previous);
             return uecling::sbp::Inputs::verify(ArtifactPath(Parent, 1, ".sbp-inputs"),
                 Item.getString("script_key").value_or(""), Link,
-                Item.getString("script_proof").value_or(""), Count, Group ? &Checked : nullptr, &BinaryHits, &Candidates);
+                Item.getString("script_proof").value_or(""), Count, (Group || Candidate) ? &Checked : nullptr, &BinaryHits, &Candidates, Batch.service());
         };
         llvm::StringRef Reason = "invalid-batch";
         if (const auto* Members = Request.getArray("members"))
@@ -418,9 +423,15 @@ struct NotebookArtifactCompiler::State
             Reason = Verify(Request, false);
         // Discard every candidate on an incomplete multi-image validation.
         if (Reason == "hit")
+        {
             Inputs.Verified = std::move(Candidates);
-        return Object{{"ok", true}, {"match", Reason == "hit"}, {"reason", Reason.str()},
+            if (Candidate)
+                Candidate->Warm.Verified = Candidate->Warm.matches(Candidate->Inputs, Checked);
+        }
+        Object Reply{{"ok", true}, {"match", Reason == "hit"}, {"reason", Reason.str()},
             {"input_count", static_cast<int64_t>(Count)}, {"binary_usn_hits", static_cast<int64_t>(BinaryHits)}};
+        Batch.report(Reply);
+        return Reply;
     }
 
     std::vector<std::string> LinkArguments(unsigned Next) const
@@ -447,7 +458,7 @@ struct NotebookArtifactCompiler::State
         return Object{{"ok", true}, {"arguments", std::move(Plan)}};
     }
 
-    Object Build(llvm::StringRef Code, bool Evaluate, const Object& Request)
+    Object Build(llvm::StringRef Code, bool Evaluate, const Object& Request, uecling::sbp::PathChecks& Batch)
     {
         if (Directory.empty() || Code.contains('\0') || bFailed || bPending)
             return Fail("The interpreter output session is unavailable. Restart the Notebook to replay its cells.");
@@ -539,7 +550,29 @@ struct NotebookArtifactCompiler::State
             if (Inputs.Active)
                 Inputs.libraries(SystemLibraries, EngineLibraries);
             const auto Proof = Inputs.save(ArtifactPath(Directory, Next, ".sbp-inputs"), ScriptKey,
-                Inputs.linkKey(SystemLibraries, EngineLibraries));
+                Inputs.linkKey(SystemLibraries, EngineLibraries), Batch.service());
+            Batch.report(Phases);
+            // A primed compiler may have read a module before the child
+            // existed. Never publish its object without a second successful
+            // check over the inputs captured by that compiler.
+            if (Warm.Count && Proof.empty())
+            {
+                bFailed = true;
+                return Fail("Script module inputs changed during compilation. Retry the edit.");
+            }
+            if (bScript && !Proof.empty() && Request.get("script_context") && !Warm.Count &&
+                !Trace && Scope.empty())
+            {
+                auto Plan = uecling::sbp::ModuleWarm::learn(*Interpreter->getCompilerInstance(), Code,
+                    Request.getString("script_context").value_or(""));
+                if (!Plan.empty())
+                    Phases["script_warm_plan"] = std::move(Plan);
+            }
+            if (Warm.Count)
+            {
+                Phases["script_warm_hits"] = static_cast<int64_t>(Warm.Count);
+                Phases["script_warm_via_dependency"] = static_cast<int64_t>(Warm.ViaDependency);
+            }
             Phases["script_proof"] = Proof;
             Phases["script_skip"] = Inputs.Reason;
             Phases["input_count"] = static_cast<int64_t>(Inputs.Paths.size());
@@ -600,6 +633,7 @@ struct NotebookArtifactCompiler::State
         return Object{{"ok", true}, {"pid", static_cast<int64_t>(GetCurrentProcessId())}};
     }
 
+    uecling::sbp::ModuleWarm Warm;
     Diagnostics* Messages = nullptr;
     uecling::sbp::Inputs Inputs;
     std::unique_ptr<CompilerOnlyInterpreter> Interpreter;
@@ -635,21 +669,51 @@ Object NotebookArtifactCompiler::Run(const Object& Request)
 {
     const auto Operation = Request.getString("operation");
     if (Operation == "create")
-        return Compiler->Create(Request);
+    {
+        auto Result = Compiler->Create(Request);
+        const auto* Plan = Request.getObject("script_warm_plan");
+        if (!Plan || !Result.getBoolean("ok").value_or(false) || !Compiler->Inputs.Active)
+            return Result;
+        // The optional parent always keeps its original interpreter. Any
+        // mismatch below can fall back without a retry or another round trip.
+        auto Candidate = std::make_unique<State>();
+        if (!Candidate->Create(Request).getBoolean("ok").value_or(false) ||
+            !Candidate->Warm.load(*Candidate->Interpreter->getCompilerInstance(), Candidate->Inputs, *Plan) ||
+            !Candidate->Messages->Text.empty())
+            return Fail("The script module prefetch was unavailable.");
+        Result["script_warm_ready"] = static_cast<int64_t>(Candidate->Warm.Count);
+        Result["script_warm_inputs"] = static_cast<int64_t>(Candidate->Inputs.Paths.size());
+        Result["script_warm_via_dependency"] = static_cast<int64_t>(Candidate->Warm.ViaDependency);
+        Prepared = std::move(Candidate);
+        return Result;
+    }
     if (Operation == "attach")
         return Compiler->Attach(Request);
     if (Operation == "commit")
         return Compiler->Commit(Request);
     if (!Compiler->Interpreter || Compiler->Directory.empty())
         return Fail("The compiler has not been attached to a Notebook session.");
+    uecling::sbp::PathChecks Batch(Request, Wire, Sequence);
     if (Operation == "check_script_inputs")
-        return Compiler->CheckScriptInputs(Request);
+        return Compiler->CheckScriptInputs(Request, Prepared.get(), Batch);
     if (Operation == "script_link_plan")
         return Compiler->ScriptLinkPlan();
     if (Operation == "process" || Operation == "evaluate_integer")
     {
         const auto Code = Request.getString("code");
-        return Code ? Compiler->Build(*Code, Operation == "evaluate_integer", Request) : Fail("Missing Notebook source.");
+        if (Prepared && Operation == "process" && Code && Compiler->bScript && !Compiler->Generation &&
+            !Compiler->bMemory && !Compiler->bPending && !Compiler->bFailed && Compiler->Inputs.Active &&
+            Prepared->Warm.accepts(*Code, Request))
+        {
+            Prepared->Warm.Verified = false;
+            Prepared->Directory = Compiler->Directory;
+            Prepared->EngineLibraries = Compiler->EngineLibraries;
+            Prepared->bScript = true;
+            Prepared->Inputs.Verified = std::move(Compiler->Inputs.Verified);
+            Compiler.swap(Prepared);
+            Prepared.reset();
+        }
+        return Code ? Compiler->Build(*Code, Operation == "evaluate_integer", Request, Batch) : Fail("Missing Notebook source.");
     }
     if (Operation == "get_scope")
     {

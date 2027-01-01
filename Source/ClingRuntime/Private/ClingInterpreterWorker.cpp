@@ -19,6 +19,7 @@ FString FindClingCompilerWorker()
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/ScopeTryLock.h"
 #include "Serialization/JsonSerializer.h"
 #include "Windows/WindowsHWrapper.h"
 #include "ClingInterpreterChannelWin.h"
@@ -151,6 +152,25 @@ struct FClingInterpreterWorker::FProcess
 	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request, DWORD Timeout = 180000)
 	{
 		FScopeLock Lock(&WireMutex);
+		const bool bCheck = CheckJobs >= 2 && (FCString::Strcmp(Operation, TEXT("check_script_inputs")) == 0 ||
+			(FCString::Strcmp(Operation, TEXT("process")) == 0 && Request->HasField(TEXT("script_key"))));
+		if (bCheck) Request->SetBoolField(TEXT("script_parallel_checks"), true);
+		FClingWorkerReply Sent = Submit(Operation, Request);
+		if (!Sent.Error.IsEmpty()) return Sent;
+		auto Result = Receive(Channel.WaitForReply(Handle.Get(), Timeout), bCheck ? 8 : 0, Timeout);
+		int32 Paths = 0;
+		if (bCheck && Result.Fields && Result.Fields->TryGetNumberField(TEXT("script_parallel_paths"), Paths))
+		{
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP checked operation=%s parallel_paths=%d fallback=%d"),
+				Operation, Paths, Result.Fields->GetBoolField(TEXT("script_check_failed")));
+		}
+		return Result;
+	}
+
+	// The caller owns the wire until Receive. A spare template is private
+	// during its asynchronous create and cannot be cloned until it replies.
+	FClingWorkerReply Submit(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request)
+	{
 		if (!Handle.IsValid())
 		{
 			return {nullptr, TEXT("The interpreter Worker has exited. Restart the session to restore its state.")};
@@ -174,7 +194,30 @@ struct FClingInterpreterWorker::FProcess
 			return {nullptr, TEXT("Could not write the interpreter request into the shared channel.")};
 		}
 
-		const DWORD Signal = Channel.WaitForReply(Handle.Get(), Timeout);
+		return {};
+	}
+
+	// Only the existing non-cloned link process may start verification
+	// threads. A busy or missing linker must never block or disable a build.
+	std::string CheckInputs(const std::string& Paths)
+	{
+		FScopeTryLock Try(&LinkerMutex);
+		if (!Try.IsLocked() || !Linker || !Linker->IsRunning()) return "{}";
+		auto Request = MakeShared<FJsonObject>();
+		const FUTF8ToTCHAR Text(Paths.data(), static_cast<int32>(Paths.size()));
+		Request->SetStringField(TEXT("paths"), FString(Text.Length(), Text.Get()));
+		Request->SetNumberField(TEXT("jobs"), CheckJobs);
+		auto Result = Linker->Send(TEXT("check_script_paths"), Request, 5000);
+		FString Message;
+		auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Message);
+		if (!Result.bSuccess || !Result.Fields || !FJsonSerializer::Serialize(Result.Fields.ToSharedRef(), Writer))
+			return "{}";
+		const FTCHARToUTF8 Utf8(*Message);
+		return std::string(Utf8.Get(), Utf8.Length());
+	}
+
+	FClingWorkerReply Receive(DWORD Signal, int32 RemainingBatches = 0, DWORD Timeout = 0)
+	{
 		if (Signal == WAIT_OBJECT_0)
 		{
 			int32 Code = 0;
@@ -197,6 +240,18 @@ struct FClingInterpreterWorker::FProcess
 		FClingWorkerReply Reply;
 		if (Channel.ReadReply(Bytes, ReplySequence) && ReplySequence == Sequence)
 		{
+			// Query frames are arrays. Ordinary replies are always objects.
+			// Keep the original request sequence for all intermediate traffic.
+			if (RemainingBatches > 0 && !Bytes.empty() && Bytes.front() == '[')
+			{
+				const auto Checked = CheckInputs(Bytes);
+				if (!Channel.WriteRequest(Checked.data(), Checked.size(), Sequence))
+				{
+					Close();
+					return {nullptr, TEXT("Cannot return the script input check to the compiler.")};
+				}
+				return Receive(Channel.WaitForReply(Handle.Get(), Timeout), RemainingBatches - 1, Timeout);
+			}
 			const auto Split = Bytes.find('\0');
 			const auto JsonSize = Split == std::string::npos ? Bytes.size() : Split;
 			const FUTF8ToTCHAR Text(Bytes.data(), static_cast<int32>(JsonSize));
@@ -221,6 +276,57 @@ struct FClingInterpreterWorker::FProcess
 		}
 		Close();
 		return {nullptr, TEXT("The external interpreter sent an invalid reply.")};
+	}
+
+	// Called under TemplatesMutex. Keep the ordinary compiler available for
+	// Notebook, unrelated assets, first use and all unverified deltas.
+	bool ReadyForEdit()
+	{
+		FScopeLock Lock(&WireMutex);
+		if (!Handle.IsValid()) return false;
+		if (bWaitingForModules)
+		{
+			const DWORD Signal = Channel.WaitForReply(Handle.Get(), 0);
+			if (Signal == WAIT_TIMEOUT) return false;
+			bWaitingForModules = false;
+			const FClingWorkerReply Reply = Receive(Signal);
+			int32 Count = 0;
+			bModulesReady = Reply.bSuccess && Reply.Fields &&
+				Reply.Fields->TryGetNumberField(TEXT("script_warm_ready"), Count) && Count > 0;
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u ready=%d asset=%s"),
+				Pid, Count, *Owner);
+		}
+		return bModulesReady && FPlatformProcess::IsProcRunning(Handle);
+	}
+
+	void LearnModules(const TSharedPtr<FJsonObject>& Plan, bool bDelta)
+	{
+		FString Context;
+		if (!Plan || !Plan->TryGetStringField(TEXT("context"), Context) || Context.Len() != 64) return;
+		FScopeLock Lock(&TemplatesMutex);
+		const auto Primary = SourceTemplate.Pin();
+		if (!Primary || !Primary->InitArguments || !Primary->IsRunning()) return;
+		auto& Spare = Primary->EditTemplate;
+		// Bound speculative work to one active asset per profile. A passive
+		// load of a different asset must not evict the one being edited.
+		if (Spare && (Spare->EditContext == Context || (!bDelta && Spare->Owner != Owner))) return;
+		const auto Candidate = MakeShared<FProcess, ESPMode::ThreadSafe>();
+		Candidate->Owner = Owner;
+		Candidate->EditContext = Context;
+		const auto Init = MakeShared<FJsonObject>();
+		Init->Values = Primary->InitArguments->Values;
+		Init->SetObjectField(TEXT("script_warm_plan"), Plan);
+		FString Error;
+		if (Candidate->Start(Primary->Identity[0], TEXT("--notebook-interpreter-template"), Error))
+		{
+			Error = Candidate->Submit(TEXT("create"), Init).Error;
+			Candidate->bWaitingForModules = Error.IsEmpty();
+		}
+		// Remember failed attempts too, so one unsupported input cannot
+		// cause an unbounded sequence of Worker launches.
+		Spare = Candidate;
+		UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u queued=%d asset=%s %s"),
+			Spare->Pid, Spare->bWaitingForModules, *Owner, *Error);
 	}
 
 	bool IsRunning()
@@ -251,9 +357,16 @@ struct FClingInterpreterWorker::FProcess
 	FString ChannelName;
 	TArray<FString> Identity;
 	TSharedPtr<FProcess, ESPMode::ThreadSafe> ParentTemplate;
+	TSharedPtr<FJsonObject> InitArguments;
+	TSharedPtr<FProcess, ESPMode::ThreadSafe> EditTemplate;
+	TWeakPtr<FProcess, ESPMode::ThreadSafe> SourceTemplate;
+	FString Owner, EditContext;
+	bool bWaitingForModules = false;
+	bool bModulesReady = false;
 	FCriticalSection WireMutex;
 	uint32 Pid = 0;
 	LONG Sequence = 0;
+	int32 CheckJobs = 0;
 };
 
 FCriticalSection FClingInterpreterWorker::FProcess::TemplatesMutex;
@@ -329,7 +442,7 @@ FClingWorkerReply FClingInterpreterWorker::Link(const TSharedRef<FJsonObject>& R
 
 bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments,
 	const FString& OutputDirectory, FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink,
-	const TCHAR* Consumer)
+	const TCHAR* Consumer, const FString& ScriptOwner)
 {
 	const FString Worker = FindClingCompilerWorker();
 	if (!FPaths::FileExists(Worker))
@@ -361,7 +474,7 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	}
 	Identity.Append(Arguments);
 	FString CloneError;
-	TSharedPtr<FProcess, ESPMode::ThreadSafe> Template;
+	TSharedPtr<FProcess, ESPMode::ThreadSafe> Template, Primary;
 	{
 		FScopeLock Lock(&FProcess::TemplatesMutex);
 		auto& Found = FProcess::Templates.FindOrAdd(Profile);
@@ -376,6 +489,11 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 				if (Reply.bSuccess)
 				{
 					NewTemplate->Identity = MoveTemp(Identity);
+					if (Init->GetBoolField(TEXT("record_script_inputs")) &&
+						FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+					{
+						NewTemplate->InitArguments = Init;
+					}
 					Found = NewTemplate;
 					UE_LOG(LogTemp, Display, TEXT("%s compiler template profile=%s PID %u warm_ms=%.3f inputs=%s"),
 						Consumer, *Profile.ToString(), Found->Pid, (FPlatformTime::Seconds() - WarmStart) * 1000.0,
@@ -388,11 +506,29 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 			}
 		}
 		Template = Found;
+		if (Found && Found->InitArguments && !bMemoryLink && !ScriptOwner.IsEmpty() &&
+			Attach->GetBoolField(TEXT("script_blueprint")))
+		{
+			Primary = Found;
+			if (Found->EditTemplate && Found->EditTemplate->Owner == ScriptOwner &&
+				Found->EditTemplate->ReadyForEdit())
+			{
+				Template = Found->EditTemplate;
+			}
+		}
 	}
 	if (Template)
 	{
 		const double CloneStart = FPlatformTime::Seconds();
 		Process = MakeUnique<FProcess>();
+		if (!bMemoryLink && Init->GetBoolField(TEXT("record_script_inputs")) && Attach->GetBoolField(TEXT("script_blueprint")))
+		{
+			int32 Jobs = 0;
+			if (FParse::Value(FCommandLine::Get(), TEXT("UEClingScriptCheckJobs="), Jobs) && Jobs >= 2)
+			{
+				Process->CheckJobs = FMath::Min3(Jobs, 8, FMath::Max(1, FPlatformMisc::NumberOfCores() / 2));
+			}
+		}
 		if (Process->Prepare(CloneError))
 		{
 			const auto Clone = MakeShared<FJsonObject>();
@@ -410,6 +546,11 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 				{
 					Process->Handle = FProcHandle(Handle);
 					Process->ParentTemplate = Template;
+					if (Primary)
+					{
+						Process->SourceTemplate = Primary;
+						Process->Owner = ScriptOwner;
+					}
 					const auto ChildReady = Process->Send(TEXT("attach"), Attach, 5000);
 					if (ChildReady.bSuccess)
 					{
@@ -448,6 +589,22 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 FClingWorkerReply FClingInterpreterWorker::Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request)
 {
 	FScopeLock Lock(&Mutex);
-	return Process ? Process->Send(Operation, Request) : FClingWorkerReply{nullptr, TEXT("The interpreter Worker is unavailable.")};
+	if (!Process) return {nullptr, TEXT("The interpreter Worker is unavailable.")};
+	auto Reply = Process->Send(Operation, Request);
+	if (!Process->Owner.IsEmpty() && Reply.bSuccess && Reply.Fields && Request->HasField(TEXT("script_context")))
+	{
+		const TSharedPtr<FJsonObject>* Plan = nullptr;
+		if (Reply.Fields->TryGetObjectField(TEXT("script_warm_plan"), Plan))
+		{
+			Process->LearnModules(*Plan, Request->GetBoolField(TEXT("script_delta")));
+		}
+		int32 Hits = 0, ViaDependency = 0;
+		Reply.Fields->TryGetNumberField(TEXT("script_warm_hits"), Hits);
+		Reply.Fields->TryGetNumberField(TEXT("script_warm_via_dependency"), ViaDependency);
+		UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch hits=%d via_dependency=%d mode=%s asset=%s"),
+			Hits, ViaDependency, Hits ? TEXT("prefetched") :
+				(Request->GetBoolField(TEXT("script_delta")) ? TEXT("regular-edit") : TEXT("full")), *Process->Owner);
+	}
+	return Reply;
 }
 #endif

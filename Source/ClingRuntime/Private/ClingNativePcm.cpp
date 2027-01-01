@@ -118,7 +118,14 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 	if (!bTextImports)
 	{
 		auto Hints = ContainerHints(*Source);
-		if (!Hints.IsEmpty()) Request->SetArrayField(TEXT("containers"), MoveTemp(Hints));
+		if (!Hints.IsEmpty())
+		{
+			Request->SetArrayField(TEXT("containers"), MoveTemp(Hints));
+			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+			{
+				Request->SetBoolField(TEXT("warm_container_lifetime"), true);
+			}
+		}
 	}
 	TArray<TSharedPtr<FJsonValue>> Bases;
 	for (const auto& C : Source->Classes)

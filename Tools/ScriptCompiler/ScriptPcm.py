@@ -320,7 +320,9 @@ def _bind(context, folder, names, record):
     args = readonly_module_args([*context["arguments"], "-fmodule-map-file=" + module_map.as_posix()], pcms)
     result = dict(context, arguments=args, pcm=[*context["pcm"], *pcms],
                   identity=_key([context["identity"], generation, [inputs[p] for p in pcms]]))
-    validate_environment(result, [name.removeprefix("UESBP") for name in names])
+    public_names = [name.removeprefix("UESBP") for name in names]
+    validate_environment(result, public_names)
+    result["script_pcm_modules"] = ",".join(public_names)
     return result
 
 
@@ -429,6 +431,7 @@ def _produce(project, folder, plan, context, surface, token, cache, search):
                 SearchSnapshot.save(fresh, config)
         # Consumers never touch the producer lock or an in-progress map.
         write_json(folder / "current.json", record, compact=True)
+        return pinned, record
 
 
 # A template overlay never owns the native headers. It imports a fixed set of
@@ -442,7 +445,7 @@ _KEYS = frozenset("int8 int16 int32 int64 uint8 uint16 uint32 uint64 FName FStri
 _VALUES = _KEYS | frozenset("float double bool FVector FVector2D FColor FLinearColor FQuat FTransform".split())
 
 
-def _template_header(hints, *, companion=False):
+def _template_header(hints, *, companion=False, lifetime=False):
     if not isinstance(hints, list) or not 0 < len(hints) <= 8:
         return ""
     # The carrier must be emitted, but must never become an external symbol
@@ -469,7 +472,12 @@ def _template_header(hints, *, companion=False):
         op = f"{func}(::{text}& M, const ::{match[1]}& K"
         if match[3]:
             op += f", const {match[3]}& V"
-        op += ") { (void)M.Find(K); "
+        op += ") { "
+        # A by-reference seed alone does not exercise creation or destruction.
+        # Keep one local in both the PCM and its independently checked object.
+        if lifetime and match[3]:
+            op += f"::{text} Local; (void)Local; "
+        op += "(void)M.Find(K); "
         if companion:
             # UE_FORCEINLINE_HINT may inline the call and leave no COMDAT in
             # the companion. Give Clang a real address use for those overloads.
@@ -568,6 +576,20 @@ def _produce_templates(project, folder, plan, pinned, prefix, header, companion,
         write_json(folder / "current.json", record, compact=True)
 
 
+def _template_seed(request):
+    if request.get("adopted") or request.get("generated_arguments"):
+        return None
+    lifetime = request.get("warm_container_lifetime") is True
+    header = _template_header(request.get("containers"), lifetime=lifetime)
+    if not header:
+        return None
+    return header, _template_header(request["containers"], companion=True, lifetime=lifetime)
+
+
+def _template_token(pinned, prefix, seed):
+    return _key(["containers-4", _CORE_IMPORT, pinned["identity"], pinned["arguments"], prefix, *seed])
+
+
 class Pool:
     """One optional producer per resident Editor service. Only the request
     thread touches the queue, cache of failures or foreground Build objects.
@@ -590,7 +612,7 @@ class Pool:
         try:
             if shutil.disk_usage(self.session).free < 256 * 1024 ** 2:
                 raise ValueError("Low disk space")
-            _produce(self.project, folder, plan, context, surface, token, cache, reader or self.file_search)
+            published = _produce(self.project, folder, plan, context, surface, token, cache, reader or self.file_search)
             result = dict(ok=True)
         except Exception as error:
             if reader is None:
@@ -599,7 +621,7 @@ class Pool:
         result.update(seconds=round(time.monotonic() - start, 3), modules=surface[0])
         write_json(self.session / (job + ".imports.result.json"), result)
         checkpoint = self.file_search.fork_inventories(cache) if result["ok"] and reader is None else None
-        return (0 if result["ok"] else time.monotonic() + 60), checkpoint
+        return (0, checkpoint, published) if result["ok"] else (time.monotonic() + 60, None, None)
 
     def _verified_inputs(self, folder, plan, build, record, report):
         # One bounded, opportunistic proof per service. Only the foreground
@@ -639,12 +661,34 @@ class Pool:
                 pass  # Thread creation failed or service is shutting down.
         return True
 
+    def _run_templates(self, job, plan, prefix, seed, *, published=None, preceding=None):
+        start = time.monotonic()
+        try:
+            if preceding is not None:
+                # Both tasks use the same single-producer queue. Never wait
+                # on the Editor thread and never read an unverified pointer
+                # to "current" from another producer.
+                published = preceding.result()[2]
+                if not published:
+                    raise ValueError("Supplemental PCM build did not publish an environment")
+            pinned, parent = published
+            if shutil.disk_usage(self.session).free < 256 * 1024 ** 2:
+                raise ValueError("Low disk space")
+            token = _template_token(pinned, prefix, seed)
+            _produce_templates(self.project, self.cache / token[:24], plan, pinned,
+                               prefix, *seed, token, parent)
+            result = dict(ok=True)
+        except Exception as error:
+            result = dict(ok=False, error=str(error)[-1800:])
+        result.update(seconds=round(time.monotonic() - start, 3), modules=[_TEMPLATE_MODULE])
+        write_json(self.session / (job + ".imports.result.json"), result)
+        return (0 if result["ok"] else time.monotonic() + 60), None, None
+
     def _templates(self, pinned, prefix, request, plan, parent, build, report):
-        header = _template_header(request.get("containers"))
-        if not header or request.get("adopted") or request.get("generated_arguments"):
+        seed = _template_seed(request)
+        if not seed:
             return pinned
-        companion = _template_header(request["containers"], companion=True)
-        token = _key(["containers-4", _CORE_IMPORT, pinned["identity"], pinned["arguments"], prefix, header, companion])
+        token = _template_token(pinned, prefix, seed)
         folder = self.cache / token[:24]
         if token in self.jobs:
             job, task = self.jobs[token]
@@ -662,24 +706,17 @@ class Pool:
                         return bound
             except (KeyError, TypeError, OSError, ValueError) as error:
                 report("SBP template PCM invalid: " + str(error)[:160])
+        # The speculative job key only coalesces scheduling. Reuse must
+        # pass the exact generation token and input checks above.
+        follow = self.jobs.get((parent["token"], seed))
+        if follow:
+            job, task = follow
+            return dict(pinned, template_pcm="cooldown" if task.done() else "pending", template_job=job)
         if sum(not t.done() for _, t in self.jobs.values()) >= 8:
             return pinned
         job = uuid.uuid4().hex
-
-        def run():
-            start = time.monotonic()
-            try:
-                if shutil.disk_usage(self.session).free < 256 * 1024 ** 2:
-                    raise ValueError("Low disk space")
-                _produce_templates(self.project, folder, plan, pinned, prefix, header, companion, token, parent)
-                result = dict(ok=True)
-            except Exception as error:
-                result = dict(ok=False, error=str(error)[-1800:])
-            result.update(seconds=round(time.monotonic() - start, 3), modules=[_TEMPLATE_MODULE])
-            write_json(self.session / (job + ".imports.result.json"), result)
-            return (0 if result["ok"] else time.monotonic() + 60), None
-
-        self.jobs[token] = job, self.executor.submit(run)
+        self.jobs[token] = job, self.executor.submit(self._run_templates, job, plan, prefix, seed,
+                                                     published=(pinned, parent))
         report("SBP template PCM queued " + token[:12] + " " + job)
         return dict(pinned, template_pcm="queued", template_job=job)
 
@@ -715,7 +752,7 @@ class Pool:
             state = dict(script_pcm_modules=",".join(n.removeprefix("UESBP") for n in names))
             for key, (job, task) in list(self.jobs.items()):
                 if task.done():
-                    retry, checkpoint = (0, None) if task.exception() else task.result()
+                    retry, checkpoint, _ = (0, None, None) if task.exception() else task.result()
                     if checkpoint:
                         self.file_reader = checkpoint
                     if time.monotonic() >= retry:
@@ -758,6 +795,22 @@ class Pool:
             task = self.executor.submit(self._run, folder, plan, context, surface, token, job, cache, reader)
             self.jobs[token] = job, task
             report("SBP PCM queued " + state["script_pcm_modules"] + " " + job)
+            # Queue the known container work now. The parent can be used
+            # while it runs and a bad template never poisons its parent.
+            if request.get("warm_container_lifetime") is True and not request.get("rejected"):
+                seed = _template_seed(request)
+                if (seed and (token, seed) not in self.jobs and
+                        sum(not t.done() for _, t in self.jobs.values()) < 8):
+                    follow = uuid.uuid4().hex
+                    try:
+                        future = self.executor.submit(self._run_templates, follow, plan, surface[2],
+                                                      seed, preceding=task)
+                    except (OSError, RuntimeError):
+                        pass  # Normal on-demand scheduling remains available.
+                    else:
+                        self.jobs[token, seed] = follow, future
+                        state.update(template_pcm="queued", template_job=follow)
+                        report("SBP template PCM queued after imports " + follow)
             return dict(base, script_pcm="queued", script_pcm_job=job, **state)
         except Exception as error:
             report("SBP optional PCM unavailable: " + str(error)[:180])

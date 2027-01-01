@@ -49,6 +49,9 @@ class Session(FileLinker):
         struct.pack_into("<ii", self.memory, 4, len(packet), self.sequence)
         if not win.SetEvent(self.events[0]):
             raise ct.WinError(ct.get_last_error())
+        return self.receive(fields.get('script_parallel_checks', False))
+
+    def receive(self, checking=False):
         deadline = time.monotonic() + 45
         while True:
             signal = win.WaitForSingleObject(self.events[1], 100)
@@ -61,7 +64,17 @@ class Session(FileLinker):
         length, sequence = struct.unpack_from("<ii", self.memory, 12)
         if not 0 < length <= CAPACITY or sequence != self.sequence:
             raise ValueError("Mismatched SBP response")
-        return json.loads(self.memory[OFFSET + CAPACITY:OFFSET + CAPACITY + length])
+        data = self.memory[OFFSET + CAPACITY:OFFSET + CAPACITY + length]
+        if checking and data[:1] == b'[':
+            service = getattr(self, 'checker', None)
+            checked = service.send('check_script_paths', paths=data.decode(), jobs=3) if service else {}
+            packet = json.dumps(checked).encode()
+            self.memory[OFFSET:OFFSET + len(packet)] = packet
+            struct.pack_into("<ii", self.memory, 4, len(packet), self.sequence)
+            if not win.SetEvent(self.events[0]):
+                raise ct.WinError(ct.get_last_error())
+            return self.receive(checking)
+        return json.loads(data)
 
 
 class ChildSession(Session):
@@ -223,6 +236,155 @@ class ScriptArtifacts(unittest.TestCase):
                     made = child.send('process', script_key=KEY, code=SCRIPT.replace('VALUE +', f'{i} + VALUE +'))
                     self.assertTrue(made['ok'], made)
                     fields = dict(previous=tag, script_key=KEY, script_proof=made['script_proof'])
+
+    def test_clone_checks_paths_via_idle_linker_and_falls_back(self):
+        # A non-cloned linker handles batches. An unavailable linker never
+        # authorizes reuse, and no thread may be started in the clone.
+        self.header.write_text(''.join(f'#if __has_include("n{i}.h")\n#error shadow\n#endif\n'
+                                       for i in range(412)) + '#define VALUE 1\n')
+        parent = self.enterContext(Session())
+        parent.open(self.folder, self.worker, '--notebook-interpreter-template')
+        self.assertTrue(parent.send('create', arguments=self.args, controller_pid=os.getpid(),
+                                    record_script_inputs=True)['ok'])
+        linker = self.enterContext(Session())
+        linker.open(self.folder, self.worker, '--notebook-artifact-linker')
+        proof = None
+        for i in range(3):
+            with ChildSession() as child:
+                child.clone(parent)
+                child.checker = linker if i != 1 else None
+                tag = uuid.uuid4().hex.upper()
+                self.assertTrue(child.send('attach', directory=str(self.folder / tag),
+                                           libraries=[], script_blueprint=True)['ok'])
+                if proof:
+                    def verify():
+                        return child.send('check_script_inputs', members=[proof, proof],
+                                          script_parallel_checks=True)
+
+                    hit = verify()
+                    self.assertTrue(hit['match'], hit)
+                    self.assertEqual(hit['script_check_failed'], i == 1)
+                    self.assertEqual(hit['script_parallel_paths'] > 384, i == 2)
+                    changed = self.high / 'n317.h'
+                    changed.touch()
+                    self.assertEqual(verify()['reason'], 'new-include')
+                    changed.unlink()
+                    data, stat = self.header.read_bytes(), self.header.stat()
+                    self.header.write_bytes(data.replace(b'VALUE 1', b'VALUE 2'))
+                    os.utime(self.header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    self.assertEqual(verify()['reason'], 'changed-input')
+                    self.header.write_bytes(data)
+                    self.assertTrue(verify()['match'])
+                result = child.send('process', script_key=KEY, code=SCRIPT,
+                                    script_parallel_checks=True)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['script_check_failed'], i == 1)
+                self.assertEqual(result['script_parallel_paths'] > 384, i != 1)
+                proof = dict(previous=tag, script_key=KEY, script_proof=result['script_proof'])
+
+    def test_module_warm_edit_rechecks_inputs_and_keeps_normal_parse(self):
+        self.check_module_warm_edit(False)
+
+    def test_prebuilt_dependency_can_become_a_direct_import(self):
+        self.check_module_warm_edit(True)
+
+    def check_module_warm_edit(self, indirect):
+        # Keep this self contained. No Unreal installation or project PCM is
+        # required. Only the current prebuilt module map may provide names.
+        from BuildIncremental import write_response
+        source = self.low / 'CoreMinimal.h'
+        include = '#include "UObject/Object.h"\n' if indirect else ''
+        source.write_text(include + '#pragma once\n#define FROM_CORE 7\ntemplate<class T> struct Box { T V; };\n')
+        obj = self.low / 'UObject' / 'Object.h'
+        obj.parent.mkdir()
+        obj.write_text('#pragma once\n')
+        mod = self.low / 'fixture.modulemap'
+        dependency = 'module Prerequisite { header "UObject/Object.h" export * }\n' if indirect else ''
+        mod.write_text(dependency + 'module Fixture { header "CoreMinimal.h" export * }\n')
+        unit = self.folder / 'use.cpp'
+        unit.write_text('#include "CoreMinimal.h"\nBox<int> Value;\n')
+        flags = [*self.args, '-fmodules', '-fcxx-modules', '-fno-delayed-template-parsing',
+                 '-fmodule-map-file=' + mod.as_posix()]
+        rsp = self.folder / 'module.rsp'
+        cache = self.folder / 'cache'
+        write_response(rsp, ['clang', *flags, '-fmodules-cache-path=' + cache.as_posix(),
+                             '-fsyntax-only', unit.as_posix()])
+        made = subprocess.run([self.worker, '--compile-only', rsp], cwd=self.folder,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout)
+        pcm, = cache.rglob('Fixture-*.pcm')
+        flags.extend(['-fno-implicit-modules', '-fmodule-file=Fixture=' + str(pcm)])
+        if indirect:
+            other, = cache.rglob('Prerequisite-*.pcm')
+            flags.append('-fmodule-file=Prerequisite=' + str(other))
+        prefix = ('#include "CoreMinimal.h"\n#include "UObject/Object.h"\n'
+                  '#ifdef UECLING_SBP_CONTAINER_PCM\n#pragma clang module import UESBPContainerTemplates\n'
+                  '#endif\n#pragma clang diagnostic error "-Wreturn-type"\n')
+        body = 'extern "C" int Probe() { return Box<int>{FROM_CORE}.V + 2; }\n'
+        context = '7' * 64
+
+        def create(**fields):
+            parent = self.enterContext(Session())
+            parent.open(self.folder, self.worker, '--notebook-interpreter-template')
+            reply = parent.send('create', arguments=flags, controller_pid=os.getpid(),
+                                record_script_inputs=True, **fields)
+            return parent, reply
+
+        def child(parent):
+            session = self.enterContext(ChildSession())
+            session.clone(parent)
+            tag = uuid.uuid4().hex.upper()
+            reply = session.send('attach', directory=str(self.folder / tag), libraries=[], script_blueprint=True)
+            self.assertTrue(reply['ok'], reply)
+            return session, tag
+
+        ordinary, opened = create()
+        self.assertTrue(opened['ok'], opened)
+        first, tag = child(ordinary)
+        result = first.send('process', script_key=KEY, code=prefix + body, script_context=context)
+        self.assertTrue(result['ok'], result)
+        plan = result['script_warm_plan']
+        expected = ['Prerequisite'] if indirect else []
+        self.assertEqual(plan['modules'], ['Fixture', *expected])
+        self.assertEqual(plan['via_dependency'], expected)
+        proof = dict(previous=tag, script_key=KEY, script_proof=result['script_proof'])
+        warm, opened = create(script_warm_plan=plan)
+        self.assertEqual(opened.get('script_warm_ready'), len(plan["modules"]), opened)
+        self.assertEqual(opened.get('script_warm_via_dependency'), len(expected))
+        for case in ('same', 'unverified', 'invalidated', 'different-context', 'full', 'new-prefix'):
+            with self.subTest(case=case):
+                worker, _ = child(warm)
+                if case != 'unverified':
+                    self.assertTrue(worker.send('check_script_inputs', **proof)['match'])
+                if case == 'invalidated':
+                    stale = dict(proof, script_proof='0' * 64)
+                    self.assertFalse(worker.send('check_script_inputs', **stale)['match'])
+                text = ('\n' if case == 'new-prefix' else '') + prefix + body.replace('+ 2', '+ 8')
+                reply = worker.send('process', code=text, script_key='2' * 64,
+                                    script_context=('3' * 64 if case == 'different-context' else context),
+                                    script_delta=case != 'full')
+                self.assertTrue(reply['ok'], reply)
+                self.assertTrue(reply.get('script_proof'), reply)
+                self.assertEqual(reply.get('script_warm_hits', 0), len(plan['modules']) if case == 'same' else 0)
+                self.assertEqual(reply.get('script_warm_via_dependency', 0), len(expected) if case == 'same' else 0)
+                worker.close()
+        # A lookup that starts finding a different file must not be hidden by
+        # a module loaded in the parent. Failed verification clears any hit.
+        shadow = self.high / 'CoreMinimal.h'
+        shadow.write_text('#error The earlier include directory is visible\n')
+        changed, _ = child(warm)
+        self.assertFalse(changed.send('check_script_inputs', **proof)['match'])
+        rejected = changed.send('process', code=prefix + body, script_key=KEY,
+                                script_context=context, script_delta=True)
+        self.assertFalse(rejected['ok'], rejected)
+        self.assertIn('earlier include directory', rejected['diagnostics'])
+        for invalid in (['Missing'], ['Fixture'], ['Prerequisite', 'Prerequisite']):
+            self.assertFalse(create(script_warm_plan=dict(plan, via_dependency=invalid))[1]['ok'])
+        if indirect:
+            self.assertFalse(create(script_warm_plan=dict(plan, modules=list(reversed(plan['modules']))))[1]['ok'])
+        self.assertFalse(create(script_warm_plan=dict(plan, modules=['Missing']))[1]['ok'])
+        self.assertFalse(create(script_warm_plan=dict(plan, modules=['Fixture', 'Fixture']))[1]['ok'])
+
 
     def test_partial_capture_rechecks_previous_binary_proof(self):
         from unittest.mock import patch

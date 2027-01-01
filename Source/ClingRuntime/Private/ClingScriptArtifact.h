@@ -11,9 +11,11 @@ struct FClingScriptEdit
 	{
 		FString Symbol;
 		int32 Begin, End, ExportBegin, ExportEnd;
+		FString BodyKey(const FString& Source) const;
 	};
 	TArray<FPart> Parts;
 	TSharedPtr<const struct FClingScriptVersion> Base;
+	bool MayNeedCompiler(const FString& Source) const;
 	FString Project(const FString& Source, const FString& Keep, bool bDropExports) const;
 };
 
@@ -30,6 +32,7 @@ struct FClingScriptArtifact
 	void JoinGroup(const FString& Group);
 	void Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session, void* Handle = nullptr);
 	void Capture(const FString& Proof, const FString& Session, void* Handle);
+	void DescribeEdit(const TSharedRef<class FJsonObject>& Request) const;
 	bool Plan(const FString& Source, const TSharedRef<class FJsonObject>& Check);
 	void AcceptPlan(const TSharedRef<class FJsonObject>& Request, void*& Existing);
 	void* MethodImage(const TCHAR* Symbol) const;

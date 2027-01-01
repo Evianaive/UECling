@@ -55,6 +55,8 @@ ScriptSourceDirectory=Gameplay/Abilities
 
 会话收到一套只读的模块绑定。日志中 `using native Editor environment` 表示使用独立环境，`using adopted file environment` 表示使用文件脚本环境。`prepare_ms` 只计服务内准备，`bytes_reused` 是本次免于重复读取的字节数。准备失败时会报告错误，修复输入后可重试。没有 Editor 目标导出时仍使用原配置。启动参数 `-UEClingLegacyPCH` 可关闭独立准备，已接收的兼容文件环境仍优先。自定义的命名 PCH、嵌入式解释器和 UBT 自身的 PCH 不受此开关影响。
 
+Win64 上反复修改同一个 Script Blueprint 时，可用 `-UEClingWarmScriptModules` 后台预读模块，或用 `-UEClingScriptCheckJobs=4` 并行复核输入。两项实验默认关闭，要求配套的 Runtime、脚本工具和 Worker。内存代价和命中条件见[缓存分层说明](CacheLayers.zh-CN.md)。
+
 ### 预编译头配置
 
 **Project Settings → Plugins → Cling → PCH** 管理预编译头配置。它与文件脚本和交互会话共享的原生 PCM 缓存分开管理。详见[编译环境说明](ScriptBlueprint.zh-CN.md)。

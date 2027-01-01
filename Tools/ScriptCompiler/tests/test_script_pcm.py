@@ -178,6 +178,15 @@ class ScriptPcmTest(unittest.TestCase):
         text = imports._template_header([simple, "TSet<FName>"])
         self.assertIn("FindOrAdd(K).Add(V)", text)
         self.assertIn("S.Contains(K)", text)
+        for as_obj in (False, True):
+            self.assertNotIn(" Local;", imports._template_header([simple], companion=as_obj))
+            usage = imports._template_header([simple, simple], lifetime=True, companion=as_obj)
+            self.assertEqual(usage.count("::" + simple + " Local; (void)Local;"), 1)
+            self.assertEqual(imports._template_header(["TMap<int32,int32>", "TSet<FName>"], companion=as_obj),
+                             imports._template_header(["TMap<int32,int32>", "TSet<FName>"],
+                                                      companion=as_obj, lifetime=True))
+            self.assertEqual(imports._template_header(["TMap<int32,TArray<NotApproved>>"],
+                                                      companion=as_obj, lifetime=True), "")
         companion = imports._template_header([simple, "TSet<FName>"], companion=True)
         self.assertIn("::FindOrAdd);", companion)
         self.assertIn("::Add);", companion)
@@ -193,6 +202,85 @@ class ScriptPcmTest(unittest.TestCase):
                         ["TMap<FIntPoint,FOverlay>"], ["TMap<int32,int32>; void foo(){}"],
                         [simple + "\n#error X"], [simple] * 9, [None], "TSet<FName>", []):
             self.assertEqual(imports._template_header(invalid), "")
+
+    def test_seed_can_finish_before_second_edit_without_publishing_unchecked_inputs(self):
+        self.stub_worker()
+        request = dict(self.request, warm_container_lifetime=True,
+                       containers=["TMap<FIntPoint,TArray<int32>>"])
+        first = self.request_pcm(request)
+        self.assertEqual((first["script_pcm"], first["template_pcm"]), ("queued", "queued"))
+        self.assertNotEqual(first["script_pcm_job"], first["template_job"])
+        self.assertEqual(first["pcm"], self.base["pcm"])
+        self.assertTrue(self.finish(first)["ok"])
+        ready = self.finish(dict(script_pcm_job=first["template_job"]))
+        self.assertTrue(ready["ok"], ready)
+        hot = self.request_pcm(request)
+        self.assertEqual((hot["script_pcm"], hot["template_pcm"]), ("hit", "hit"))
+        self.assertEqual(len(hot["pcm"]), len(self.base["pcm"]) + 2)
+        self.assertEqual(Path(hot["libraries"][-1]).name, "Containers.obj")
+        self.assertEqual(self.request_pcm(dict(request, rejected=[hot["identity"]]))["pcm"], hot["pcm"][:-1])
+        Path(hot["libraries"][-1]).write_bytes(b"changed")
+        broken = self.request_pcm(request)
+        self.assertEqual(broken["pcm"], hot["pcm"][:-1])
+        self.assertEqual(broken["template_pcm"], "queued")
+        self.assertTrue(self.finish(dict(script_pcm_job=broken["template_job"]))["ok"])
+
+    def test_seed_in_progress_never_blocks_validated_modules_or_queues_duplicates(self):
+        self.stub_worker()
+        request = dict(self.request, warm_container_lifetime=True, containers=["TSet<FName>"])
+        entered, resume = Event(), Event()
+        produce = imports._produce_templates
+
+        def hold(*args):
+            entered.set()
+            if not resume.wait(10):
+                raise AssertionError("Template job blocked request thread")
+            produce(*args)
+
+        with patch.object(imports, "_produce_templates", side_effect=hold) as wrapped:
+            first = self.request_pcm(request)
+            try:
+                self.assertTrue(self.finish(first)["ok"])
+                self.assertTrue(entered.wait(5))
+                pending = self.request_pcm(request)
+                self.assertEqual((pending["script_pcm"], pending["template_pcm"]), ("hit", "pending"))
+                self.assertEqual(pending["template_job"], first["template_job"])
+                self.assertEqual(len(pending["pcm"]), len(self.base["pcm"]) + 1)
+                other = self.request_pcm(dict(request, containers=["TSet<int32>"]))
+                self.assertNotEqual(other["template_job"], first["template_job"])
+                self.assertEqual(other["template_pcm"], "queued")
+            finally:
+                resume.set()
+            for item in (first, other):
+                result = self.finish(dict(script_pcm_job=item["template_job"]))
+                self.assertTrue(result["ok"], result)
+            self.assertEqual(wrapped.call_count, 2)
+        self.assertEqual(self.request_pcm(request)["template_pcm"], "hit")
+
+    def test_failed_seed_keeps_valid_imports_and_failed_imports_never_seed(self):
+        self.stub_worker()
+        req = dict(self.request, warm_container_lifetime=True, containers=["TSet<FName>"])
+        with patch.object(imports, "_produce_templates", side_effect=ValueError("bad seed")) as produce:
+            first = self.request_pcm(req)
+            self.assertTrue(self.finish(first)["ok"])
+            self.assertFalse(self.finish(dict(script_pcm_job=first["template_job"]))["ok"])
+            hit = self.request_pcm(req)
+            self.assertEqual((hit["script_pcm"], hit["template_pcm"]), ("hit", "cooldown"))
+            with patch.object(imports, "_produce", side_effect=ValueError("bad imports")):
+                modified = self.request_pcm(req, dict(self.base, identity="other"))
+                self.assertFalse(self.finish(modified)["ok"])
+                self.assertFalse(self.finish(dict(script_pcm_job=modified["template_job"]))["ok"])
+            produce.assert_called_once()
+
+    def test_cold_without_opt_in_remains_on_demand(self):
+        self.stub_worker()
+        first = self.request_pcm(dict(self.request, containers=["TSet<FName>"]))
+        self.assertNotIn("template_job", first)
+        self.assertTrue(self.finish(first)["ok"])
+        for bad in (dict(adopted=True), dict(generated_arguments=[".."]), dict(containers=["TSet<UObject*>"])):
+            request = dict(self.request, warm_container_lifetime=True, containers=["TSet<FName>"])
+            request.update(bad)
+            self.assertIsNone(imports._template_seed(request))
 
     def test_template_overlay_restarts_and_rejects_changed_or_corrupt_inputs(self):
         self.stub_worker()

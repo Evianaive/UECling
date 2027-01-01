@@ -23,7 +23,8 @@ public:
 	~FClingInterpreterWorker();
 
 	bool Open(FName Profile, const FString& PCH, const TArray<FString>& Arguments, const FString& OutputDirectory,
-		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink, const TCHAR* Consumer);
+		FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink, const TCHAR* Consumer,
+		const FString& ScriptOwner = FString());
 	FClingWorkerReply Send(const TCHAR* Operation, const TSharedRef<FJsonObject>& Request);
 	FClingWorkerReply Link(const TSharedRef<FJsonObject>& Request, FJsonObject& Timing);
 	const FString& GetAllocationLibrary() const { return AllocationLibrary; }

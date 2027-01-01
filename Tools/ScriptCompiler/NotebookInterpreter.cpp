@@ -198,6 +198,8 @@ int ServeSharedSession(Service& Interpreter, UEClingIPC::FChannel& Channel)
         LONG Sequence = 0;
         if (Signal != WAIT_OBJECT_0 + 1 || !Channel.ReadRequest(Request, Sequence))
             return 2;
+        if constexpr (std::is_same_v<Service, NotebookArtifactCompiler>)
+            Interpreter.BindChannel(Channel, Sequence);
         std::string Reply = EncodeReply(Dispatch(Interpreter, Request));
         // A single publication covers both JSON metadata and optional COFF.
         if constexpr (std::is_same_v<Service, NotebookArtifactCompiler>)
