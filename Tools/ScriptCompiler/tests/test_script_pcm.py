@@ -56,6 +56,22 @@ class ScriptPcmTest(unittest.TestCase):
         # Keep the real producer, guards, journal, publication and pin handling.
         # Only replace the external Clang processes.
         def compile_only(build, out, step, args):
+            if (out / "Containers.h").is_file():
+                if step == "produce":
+                    self.assertNotIn("-fno-implicit-modules", args)
+                    self.assertTrue(any(a.startswith("-fmodule-file=UESBPPanel=") for a in args))
+                    seed = (out / "Containers.h").read_text()
+                    self.assertTrue(seed.startswith("#pragma clang module import UECore\n"))
+                    self.assertNotIn("Test.h", seed)
+                    self.assertIn('#include "Test.h"', (out / "Use.cpp").read_text())
+                    pcm = out / "pcm/ctx/UESBPContainerTemplates-f.pcm"
+                    pcm.parent.mkdir(parents=True)
+                    pcm.write_bytes(b"template")
+                elif step == "verify":
+                    self.assertIn("-fno-implicit-modules", args)
+                    self.assertTrue(any(a.startswith("-fmodule-file=UESBPContainerTemplates=") for a in args))
+                    return "remark: importing module 'UESBPContainerTemplates'"
+                return ""
             if step == "text":
                 self.assertIn("-fno-implicit-modules", args)
                 (out / "text.macros").write_text("#define PANEL_VISIBLE 1\n")
@@ -75,8 +91,87 @@ class ScriptPcmTest(unittest.TestCase):
                 self.assertIn("#ifndef PANEL_VISIBLE", (out / "Use.cpp").read_text())
                 return "remark: importing module 'UESBPPanel'"
             return ""
+        def companion(build, out, args, header):
+            obj = out / "Containers.obj"
+            obj.write_bytes(b"container implementation")
+            return obj
+        self.enterContext(patch.object(imports, "_container_object", side_effect=companion))
         self.enterContext(patch.object(imports, "_compile", side_effect=compile_only))
         self.enterContext(patch.object(Build, "module_inputs", return_value={self.header}))
+
+    def test_container_hints_never_replay_script_code(self):
+        simple = "TMap<FIntPoint,TArray<int32>>"
+        text = imports._template_header([simple, "TSet<FName>"])
+        self.assertIn("FindOrAdd(K).Add(V)", text)
+        self.assertIn("S.Contains(K)", text)
+        companion = imports._template_header([simple, "TSet<FName>"], companion=True)
+        self.assertIn("::FindOrAdd);", companion)
+        self.assertIn("::Add);", companion)
+        self.assertIn("::Contains;", companion)
+        self.assertIn("static __attribute__((used)) void Anchor(", companion)
+        self.assertNotIn("void Use(", companion)
+        for keyword in ("bool", "double", "float"):
+            scalar = imports._template_header(["TMap<int32," + keyword + ">"], companion=True)
+            self.assertIn("static_cast<" + keyword + "&", scalar)
+            self.assertNotIn("::" + keyword, scalar)
+        self.assertEqual(imports._template_header(["TSet<FName>", simple, simple]), text)
+        for invalid in (["TMap<FScriptPoint,TArray<int32>>"], ["TSet<UObject*>"],
+                        ["TMap<FIntPoint,FOverlay>"], ["TMap<int32,int32>; void foo(){}"],
+                        [simple + "\n#error X"], [simple] * 9, [None], "TSet<FName>", []):
+            self.assertEqual(imports._template_header(invalid), "")
+
+    def test_template_overlay_restarts_and_rejects_changed_or_corrupt_inputs(self):
+        self.stub_worker()
+        self.assertTrue(self.finish(self.request_pcm())["ok"])
+        base = self.request_pcm()
+        request = dict(self.request, containers=["TMap<FIntPoint,TArray<int32>>"])
+        queued = self.request_pcm(request)
+        self.assertEqual((queued["script_pcm"], queued["template_pcm"]), ("hit", "queued"))
+        self.assertEqual(queued["pcm"], base["pcm"])
+        result = self.finish(dict(script_pcm_job=queued["template_job"]))
+        self.assertTrue(result["ok"], result)
+        hot = self.request_pcm(request)
+        self.assertEqual(hot["template_pcm"], "hit", self.log)
+        self.assertEqual(hot["pcm"][:-1], base["pcm"])
+        self.assertEqual(hot["libraries"][:-1], base["libraries"])
+        self.assertEqual(Path(hot["libraries"][-1]).name, "Containers.obj")
+        self.assertIn("-DUECLING_SBP_CONTAINER_PCM=1", hot["arguments"])
+        self.assertEqual(self.request_pcm(dict(request, rejected=[hot["identity"]]))["pcm"], base["pcm"])
+        other = imports.Pool(self.project, self.session)
+        self.addCleanup(other.close)
+        restarted = other.apply(self.base, request, self.headers, self.index, self.plan, None, self.log.append)
+        self.assertEqual(restarted["identity"], hot["identity"])
+        Path(hot["pcm"][-1]).write_bytes(b"corrupt seed")
+        miss = self.request_pcm(request)
+        self.assertEqual(miss["pcm"], base["pcm"])
+        self.assertEqual(miss["template_pcm"], "queued")
+        self.assertTrue(self.finish(dict(script_pcm_job=miss["template_job"]))["ok"])
+        repaired = self.request_pcm(request)
+        self.assertNotEqual(repaired["identity"], hot["identity"])
+        Path(repaired["libraries"][-1]).write_bytes(b"truncated companion")
+        missing = self.request_pcm(request)
+        self.assertEqual(missing["libraries"], base["libraries"])
+        self.assertEqual(missing["template_pcm"], "queued")
+        self.assertTrue(self.finish(dict(script_pcm_job=missing["template_job"]))["ok"])
+        self.header.write_text("#pragma once\nint NewValue();\n")
+        stale = self.request_pcm(request)
+        self.assertNotIn("template_pcm", stale)
+        self.assertEqual(stale["script_pcm"], "queued")
+        self.finish(stale)
+
+    def test_bad_template_never_drops_the_imports(self):
+        self.stub_worker()
+        self.assertTrue(self.finish(self.request_pcm())["ok"])
+        base = self.request_pcm()
+        request = dict(self.request, containers=["TSet<FName>"])
+        with patch.object(imports, "_produce_templates", side_effect=ValueError("unsupported type")):
+            queued = self.request_pcm(request)
+            result = self.finish(dict(script_pcm_job=queued["template_job"]))
+            self.assertFalse(result["ok"])
+        after = self.request_pcm(request)
+        self.assertEqual(after["template_pcm"], "cooldown")
+        self.assertEqual(after["pcm"], base["pcm"])
+        self.assertEqual(after["script_pcm"], "hit")
 
     @unittest.skipUnless(os.getenv("UECLING_TEST_WORKER"), "Set UECLING_TEST_WORKER to the Win64 Worker")
     def test_worker_tracks_header_under_a_system_path_with_spaces(self):
@@ -243,6 +338,18 @@ class ScriptPcmTest(unittest.TestCase):
         self.assertEqual(sum(s.startswith("define ") for s in lines), 2, lines)
         self.assertFalse(any(s.startswith("declare ") for s in lines), lines)
 
+    def test_probe_ignores_blank_lines_but_preserves_order_and_duplicates(self):
+        def probe(text):
+            return imports._surface(dict(self.request, includes=text), self.headers,
+                                    self.index, self.base["arguments"])
+        a, b = '#include "Test.h"', '#include "Base.h"'
+        regular = probe(a + "\n" + b)
+        self.assertIsNotNone(regular)
+        self.assertEqual(regular, probe(a + "\r\n\r\n   \r\n// Blank\n" + b))
+        self.assertNotEqual(regular, probe(b + "\n" + a))
+        self.assertNotEqual(regular, probe(a + "\n" + a + "\n" + b))
+        self.assertNotEqual(regular, probe("#include <Test.h>\n" + b))
+
     def test_non_literal_and_non_public_includes_remain_textual(self):
         for include in ('#if IS_TEST\n#include "Test.h"\n#endif', '#define X 1\n#include "Test.h"',
                         '#include HEADER', '#include "Other.h"', '// #include "Test.h"'):
@@ -310,6 +417,55 @@ class ScriptPcmTest(unittest.TestCase):
                     direct.replace("UEPanel", "UEOther").replace("base dir/", "") + first):
             with self.subTest(log=log):
                 self.assertEqual(prior(log), {})
+
+    def test_only_move_late_pins_over_proven_duplicate_text_in_the_same_tree(self):
+        pins = {"UEBase": "project/UEBase.pcm"}
+        entries = {"SBPEditor": ["Editor.h"], "SBPOther": ["Other.h"]}
+        text = ". Editor.h\n.. EngineTypes.h\n... Leaf.h\n.. EditorEngine.h\n"
+        remark = "EditorEngine.h:9:2: remark: importing module 'UEBase' from 'project/UEBase.pcm' [-Rmodule-import]\n"
+        def replay(log, provider="EngineTypes.h"):
+            late = {}
+            imports._visible_pins(entries, pins, log, late=late)
+            return imports._overlapping_pins(late, {"UEBase": {Path(provider)}})
+        self.assertEqual(replay(text + remark), {"SBPEditor": {"UEBase": Path(os.path.normcase("EngineTypes.h")).as_posix()}})
+        self.assertEqual(replay(text + remark, "Leaf.h"), {})
+        for line in (remark.replace("project/", "stale/"), remark.replace(" from ", " into 'Other' from "),
+                     remark.replace("EditorEngine.h", "Use.cpp"), ". Other.h\n.. EditorEngine.h\n" + remark):
+            self.assertEqual(replay(text + line), {})
+        self.assertEqual(replay(text.replace("... Leaf.h\n", "") + remark), {})
+
+    def test_sibling_edge_requires_a_previously_opened_public_subtree(self):
+        public = self.root / "Runtime/Public"
+        base, peer = public / "Data.h", self.root / "Editor/Public/Panel.h"
+        entries = {"SBPRuntime": [str(base)], "SBPEditor": [str(peer)]}
+        common = public / "Types.h"
+        one = f". {base}\n.. {common}\n... {public / 'Nested.h'}\n"
+        two = f". {peer}\n.. {common}\n"
+        self.assertEqual(imports._sibling_headers(entries, {}, one + two),
+                         {"SBPRuntime": [common.as_posix()]})
+        # A future provider, a skipped visit, private or third-party headers
+        # and pre-existing base pins must not acquire an inferred edge.
+        for trace in [two + one, one.split("...")[0] + two,
+                      (one + two).replace(str(common), str(self.root / "Runtime/Private/Types.h")),
+                      (one + two).replace(str(common), str(self.root / "Other/Public/Types.h")),
+                      f". {peer}\n" + one + two]:
+            with self.subTest(trace=trace):
+                self.assertEqual(imports._sibling_headers(entries, {}, trace), {})
+        self.assertEqual(imports._sibling_headers(entries, {"UERuntime": "pinned"}, one + two), {})
+
+    def test_sibling_edge_is_in_graph_but_keeps_the_original_entry_list(self):
+        public = self.root / "Runtime/Public"
+        base, peer = public / "Data.h", self.root / "Editor/Public/Panel.h"
+        common = public / "Types.h"
+        entries = {"SBPRuntime": [str(base)], "SBPEditor": [str(peer)]}
+        trace = f". {base}\n.. {common}\n... {public / 'Nested.h'}\n. {peer}\n.. {common}\n"
+        out = self.root / "siblings"
+        out.mkdir()
+        modules, _ = imports._generate_map(None, out, entries, {}, trace)
+        self.assertEqual(set(modules), {"UESBPEditor", "UESBPRuntime"})
+        self.assertEqual((out / "UESBPEditor.imports.h").read_text(), "#pragma clang module import UESBPRuntime\n")
+        self.assertNotIn("Types.h", (out / "module.modulemap").read_text())
+        self.assertEqual(json.loads((out / "graph.json").read_bytes())["edges"][0]["include"], common.as_posix())
 
     def test_unproven_native_coverage_keeps_pinned_module_textual(self):
         base, request, manifest = self.partial_base()

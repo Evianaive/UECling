@@ -199,6 +199,30 @@ namespace
 	}
 }
 
+namespace
+{
+void InjectSlateVocabulary(IHostedCppEditor& Editor)
+{
+	using EKind = FCppCompletionEntry::EKind;
+	TArray<FCppCompletionEntry> Entries;
+	Entries.Reserve(UE_ARRAY_COUNT(ClingSlate::Macros) + UE_ARRAY_COUNT(ClingSlate::Widgets));
+	for (const auto& Macro : ClingSlate::Macros)
+		Entries.Add({Macro.Name, EKind::Macro, Macro.Parameters, Macro.Header, Macro.TypeArgument});
+	for (const auto& Widget : ClingSlate::Widgets)
+		Entries.Add({Widget.Name, EKind::Type, {}, Widget.Header});
+	if (Editor.SetCompletionVocabulary(Entries)) return;
+
+	// 2026.12.31 providers only understand the original input metadata.
+	if (const auto Input = Editor.GetTextWidget())
+	{
+		auto Legacy = MakeShared<FCppCompletionHintsV1>();
+		for (const auto& Entry : Entries)
+			Legacy->Entries.Add({Entry.Name, Entry.Parameters, Entry.Header});
+		Input->AddMetadata(Legacy);
+	}
+}
+}
+
 void SClingCodeEditor::Construct(const FArguments& Args)
 {
 	SetCanTick(false);
@@ -256,19 +280,7 @@ void SClingCodeEditor::Construct(const FArguments& Args)
 	const FString Version = Plugin ? TEXT("UECppEditor ") + Plugin->GetDescriptor().VersionName : FString(TEXT("UECppEditor"));
 	if (Hosted)
 	{
-		if (const auto Input = Hosted->GetTextWidget())
-		{
-			static const auto Hints = []
-			{
-				auto Names = MakeShared<FCppCompletionHintsV1>();
-				for (const auto& Macro : ClingSlate::Macros)
-					Names->Entries.Add({Macro.Name, Macro.Parameters, Macro.Header});
-				for (const auto& Widget : ClingSlate::Widgets)
-					Names->Entries.Add({Widget.Name, Widget.Parameters, Widget.Header});
-				return Names;
-			}();
-			Input->AddMetadata(Hints);
-		}
+		InjectSlateVocabulary(*Hosted);
 		ProviderDetail = FText::FromString(Version + (bFile ? TEXT(" · file editor") : TEXT(" · embedded C++ editor")));
 		ChildSlot[Hosted->GetWidget()];
 		return;

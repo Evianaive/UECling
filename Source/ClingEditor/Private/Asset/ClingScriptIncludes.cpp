@@ -105,12 +105,16 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 	FReferences Result;
 	const int32 End = Text.Len();
 	int32 Depth = 0;
-	FString Last;
+	// Both drafts are scanned on each edit. Keep transient tokens as views of
+	// this input and own only the names or completion tokens that escape it.
+	const FStringView Source(Text);
+	FStringView Last;
 	bool bDeclaration = false;
 	bool bSubclassArgument = false;
 	bool bTypeOperand = false;
 	int32 ParenDepth = 0;
-	int32 AssignDepth = INDEX_NONE;
+	struct FTypeSlot { int32 Depth, Remaining; };
+	TArray<FTypeSlot, TInlineAllocator<4>> TypeSlots;
 	bool bWidgetOperand = false;
 	for (int32 I = 0; I < End; )
 	{
@@ -161,37 +165,46 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 		{
 			bDeclaration = false;
 			bSubclassArgument = bScriptBlueprint && C == '<' && Last.Equals(TEXT("TSubclassOf"), ESearchCase::CaseSensitive);
-			// SNew takes the widget first. SAssignNew takes an output expression
-			// first, which may itself contain a call with commas.
+			// Reuse the injected argument positions. Nested commas belong to
+			// the innermost call only, including in an output expression.
 			bWidgetOperand = false;
 			if (C == '(')
 			{
 				++ParenDepth;
-				bWidgetOperand = Last.Equals(TEXT("SNew"), ESearchCase::CaseSensitive);
-				if (Last.Equals(TEXT("SAssignNew"), ESearchCase::CaseSensitive)) AssignDepth = ParenDepth;
+				for (const auto& Macro : ClingSlate::Macros)
+				{
+					if (Macro.TypeArgument < 0 || !Last.Equals(Macro.Name, ESearchCase::CaseSensitive)) continue;
+					if (Macro.TypeArgument == 0) bWidgetOperand = true;
+					else TypeSlots.Add({ParenDepth, Macro.TypeArgument});
+					break;
+				}
 			}
-			else if (C == ',' && AssignDepth == ParenDepth)
+			else if (C == ',' && !TypeSlots.IsEmpty() && TypeSlots.Last().Depth == ParenDepth)
 			{
-				bWidgetOperand = true;
-				AssignDepth = INDEX_NONE;
+				if (--TypeSlots.Last().Remaining == 0)
+				{
+					bWidgetOperand = true;
+					TypeSlots.Pop(EAllowShrinking::No);
+				}
 			}
 			else if (C == ')')
 			{
-				if (AssignDepth == ParenDepth) AssignDepth = INDEX_NONE;
+				if (!TypeSlots.IsEmpty() && TypeSlots.Last().Depth == ParenDepth) TypeSlots.Pop(EAllowShrinking::No);
 				ParenDepth = FMath::Max(0, ParenDepth - 1);
 			}
-			bTypeOperand = C == TEXT('(') && (Last == TEXT("sizeof") || Last == TEXT("alignof"));
+			bTypeOperand = C == TEXT('(') && (Last.Equals(TEXT("sizeof"), ESearchCase::IgnoreCase) ||
+				Last.Equals(TEXT("alignof"), ESearchCase::IgnoreCase));
 			const bool bPair = I + 1 < End && ((C == TEXT('-') && Text[I+1] == TEXT('>')) ||
 				(C == TEXT(':') && Text[I+1] == TEXT(':')));
-			Last = bPair ? Text.Mid(I, 2) : FString::Chr(C);
-			if (Tokens) Tokens->Add(Last);
+			Last = Source.Mid(I, bPair ? 2 : 1);
+			if (Tokens) Tokens->Emplace(Last);
 			I += bPair ? 2 : 1;
 			continue;
 		}
 		const int32 Begin = I++;
 		while (I < End && IsIdent(Text[I])) ++I;
-		const FString Word = Text.Mid(Begin, I-Begin);
-		if (Tokens) Tokens->Add(Word);
+		const FStringView Word = Source.Mid(Begin, I-Begin);
+		if (Tokens) Tokens->Emplace(Word);
 		if (bSubclassArgument)
 		{
 			// In TSubclassOf<class X> the field needs X's reflected identity.
@@ -200,19 +213,20 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 			bSubclassArgument = false;
 			if (Word.Equals(TEXT("class"), ESearchCase::CaseSensitive)) continue;
 		}
-		if (Word == TEXT("class") || Word == TEXT("struct") || Word == TEXT("enum") || Word == TEXT("union"))
+		if (Word.Equals(TEXT("class"), ESearchCase::IgnoreCase) || Word.Equals(TEXT("struct"), ESearchCase::IgnoreCase) ||
+			Word.Equals(TEXT("enum"), ESearchCase::IgnoreCase) || Word.Equals(TEXT("union"), ESearchCase::IgnoreCase))
 		{
 			bDeclaration = true;
 		}
 		else if (bDeclaration)
 		{
 			if (Word.EndsWith(TEXT("_API"))) continue;
-			Result.Declared.Add(Word);
+			Result.Declared.Emplace(Word);
 			int32 Next = I;
 			while (Next < End && FChar::IsWhitespace(Text[Next])) ++Next;
 			if (Next < End && (Text[Next] == TEXT('{') || Text[Next] == TEXT(':') || Text[Next] == TEXT('f')))
 			{
-				Result.Defined.Add(Word);
+				Result.Defined.Emplace(Word);
 			}
 			bDeclaration = false;
 		}
@@ -222,16 +236,17 @@ FReferences References(const FString& Text, TArray<FString>* Tokens = nullptr, c
 			// halfway through typing UWidgetTree.
 			int32 Next = I;
 			while (Next < End && FChar::IsWhitespace(Text[Next])) ++Next;
+			const bool bPublic = Last.Equals(TEXT("public"), ESearchCase::IgnoreCase);
 			const bool bQualifier = Next+1 < End && Text[Next] == TEXT(':') && Text[Next+1] == TEXT(':');
 			const bool bWidget = bWidgetOperand && Next < End && (Text[Next] == ')' || Text[Next] == ',');
 			const bool bType = bWidget || bQualifier || (bTypeOperand && Next < End && Text[Next] == TEXT(')')) ||
 				(Next < End && (IsIdent(Text[Next]) ||
 				FCString::Strchr(TEXT("*&<>{("), Text[Next]))) ||
-				Last == TEXT("public") || Last == TEXT("<");
+				bPublic || Last == TEXT("<");
 			// The editor supplies the base header for the class declaration.
 			// Other uses still require a logical import, even in the same file.
-			const bool bImplicitBase = Last == TEXT("public") && Word == ScriptParent;
-			if (bType && !bImplicitBase && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Add(Word);
+			const bool bImplicitBase = bPublic && Word.Equals(ScriptParent, ESearchCase::IgnoreCase);
+			if (bType && !bImplicitBase && Last != TEXT(".") && Last != TEXT("::") && Last != TEXT("->")) Result.Types.Emplace(Word);
 		}
 		bTypeOperand = false;
 		bWidgetOperand = false;
@@ -389,6 +404,7 @@ static FIncludeEdit FindIncludesImpl(const TArray<FSource>& Files, const FSource
 	const FIncludeBlock Block = ReadIncludes(Now);
 	if (!Block.bSafe) return Edit;
 	const FReferences After = References(Now, nullptr, ScriptParent, Interfaces != nullptr);
+	if (After.Types.IsEmpty()) return Edit;
 	const FReferences Old = References(Before, nullptr, ScriptParent, Interfaces != nullptr);
 	TSet<FString> Added = After.Types.Difference(Old.Types).Difference(After.Declared);
 	if (Added.IsEmpty()) return Edit;

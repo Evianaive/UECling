@@ -126,6 +126,7 @@ struct FClingMethodSource
 	TMap<FString, int32> BodyOffsets;
 	TArray<FName> DispatchNames;
 	FString CacheOwner;
+	TSharedPtr<struct FClingScriptEdit> Edit;
 	bool bRestoreAccepted = false;
 };
 

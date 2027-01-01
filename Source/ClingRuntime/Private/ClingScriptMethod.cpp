@@ -6,6 +6,7 @@
 #include "ClingInterpreterSession.h"
 #include "ClingScriptArtifact.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/CommandLine.h"
 #include "UObject/UnrealType.h"
 #include "UObject/StructOnScope.h"
 
@@ -407,7 +408,10 @@ bool UClingScriptBlueprint::GenerateMethodSource(const FClingMethodProgram& Prog
 		if (C.BaseHeader == TEXT("GameFramework/Actor.h")) { Preamble += TEXT("#include \"GameFramework/Actor.h\"\n"); break; }
 	if (bAssetAccess) Preamble += TEXT("#include \"UObject/SoftObjectPtr.h\"\n");
 	Output.NativeIncludes = Preamble + Headers + Program.Includes;
-	Code += Output.NativeIncludes + TEXT("\n#pragma clang diagnostic error \"-Wreturn-type\"\n");
+	Output.NativeIncludes.ReplaceInline(TEXT("\r\n"), TEXT("\n"), ESearchCase::CaseSensitive);
+	Code += Output.NativeIncludes +
+		TEXT("\n#ifdef UECLING_SBP_CONTAINER_PCM\n#pragma clang module import UESBPContainerTemplates\n#endif\n")
+		TEXT("#pragma clang diagnostic error \"-Wreturn-type\"\n");
 	for (const auto& C : Output.Classes) Code += TEXT("class ") + C.Type + TEXT(";\n");
 	const FString Local = Own.Left(1) + TEXT("Script");
 	auto Alias = [&](const FString& Name)
@@ -540,6 +544,34 @@ static void UEClingDispatchVirtual(const UObject* Object, const TCHAR* Owner, co
     }
 )cpp");
 	}
+#if PLATFORM_WINDOWS
+	// Only reflected calls have a stable dispatcher here. C++ helpers, virtuals
+	// and preprocessing across bodies need a single translation unit.
+	// Keep method boundaries available for the template producer even in a
+	// class with only one method. The artifact planner is independent of it.
+	if (!Output.CacheOwner.IsEmpty() && !bHasVirtuals && !Program.Methods.IsEmpty() &&
+		!Program.Methods.ContainsByPredicate([](const auto& M)
+		{
+			if (M.IsCppOnly() || !M.HasCallFrame() || M.Body.Contains(TEXT("#")) ||
+				M.Body.Contains(TEXT("UEClingBody_")) || M.Body.Contains(TEXT("__COUNTER__")) ||
+				M.Body.Contains(TEXT("_Pragma")) || M.Body.Contains(TEXT("__pragma")) ||
+				M.Body.Contains(TEXT("thread_local")) || M.Body.Contains(TEXT("__declspec"))) return true;
+			// Reject local static storage, including comments or a line break
+			// after the keyword. static_cast and static_assert are harmless.
+			for (int32 At = 0; ; At += 6)
+			{
+				At = M.Body.Find(TEXT("static"), ESearchCase::CaseSensitive, ESearchDir::FromStart, At);
+				if (At == INDEX_NONE) return false;
+				auto Identifier = [](TCHAR Ch) { return FChar::IsAlnum(Ch) || Ch == TCHAR('_'); };
+				if ((!At || !Identifier(M.Body[At - 1])) &&
+					(At + 6 == M.Body.Len() || !Identifier(M.Body[At + 6]))) return true;
+			}
+		}))
+	{
+		Output.Edit = MakeShared<FClingScriptEdit>();
+		if (const auto* Current = ActiveBinding()) Output.Edit->Base = Current->Version;
+	}
+#endif
 	FString Exports;
 	auto PublicMethod = [&](const FClingMethodSignature& M)
 	{
@@ -571,11 +603,27 @@ static void UEClingDispatchVirtual(const UObject* Object, const TCHAR* Owner, co
 			for (auto& Param : Body.Parameters) Param.Default.Reset();
 			Code += TEXT("    ") + Body.Declaration(true) + (Method.bPure && !Method.bConst ? TEXT(" const") : TEXT("")) + TEXT(" {\n");
 		}
+#if PLATFORM_WINDOWS
+		if (Output.Edit)
+		{
+			auto& Part = Output.Edit->Parts.AddDefaulted_GetRef();
+			Part.Symbol = TEXT("UEClingMethod_") + Method.Name;
+			Part.Begin = Code.Len() - 3; // opening " {\n" after the declaration
+			Part.ExportBegin = Exports.Len();
+		}
+#endif
 		if (Method.Body.Contains(TEXT("Self"), ESearchCase::CaseSensitive) && !Method.CppSignature.StartsWith(TEXT("static ")))
 			Code += TEXT("        [[maybe_unused]] auto* const Self = this;\n");
 		Code += FString::Printf(TEXT("#line %d \"%s\"\n"), Method.Line, *File);
 		Output.BodyOffsets.Add(Method.Name, Code.Len());
-		Code += Method.Body + TEXT("\n    }\n");
+		// A Slate method tab can turn only this body into CRLF while the
+		// asset remains LF. Give the Worker and the slot comparison the
+		// exact same source without rewriting the user's document.
+		Code += Method.Body.Replace(TEXT("\r\n"), TEXT("\n"), ESearchCase::CaseSensitive);
+		Code += TEXT("\n    }\n");
+#if PLATFORM_WINDOWS
+		if (Output.Edit) Output.Edit->Parts.Last().End = Code.Len();
+#endif
 		if (!Method.HasCallFrame()) continue;
 		Collect(Method);
 		Exports += TEXT("extern \"C\" __declspec(dllexport) void UEClingMethod_") + Method.Name +
@@ -606,8 +654,22 @@ static void UEClingDispatchVirtual(const UObject* Object, const TCHAR* Owner, co
 		if (bHasPeers)
 			Exports += TEXT("#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n    } catch (const FClingMissingResult&) { return; }\n#endif\n");
 		Exports += TEXT("}\n");
+#if PLATFORM_WINDOWS
+		if (Output.Edit) Output.Edit->Parts.Last().ExportEnd = Exports.Len();
+#endif
 	}
-	Code += TEXT("};\n") + Exports;
+	Code += TEXT("};\n");
+#if PLATFORM_WINDOWS
+	if (Output.Edit)
+	{
+		for (auto& Part : Output.Edit->Parts)
+		{
+			Part.ExportBegin += Code.Len();
+			Part.ExportEnd += Code.Len();
+		}
+	}
+#endif
+	Code += Exports;
 	Code += TEXT("extern \"C\" __declspec(dllexport) void UEClingConstruct_V1(const FObjectInitializer& Init, const uint8* Zero) {\n")
 		TEXT("    ::new(static_cast<void*>(Init.GetObj())) ") + Own + TEXT("(Init, Zero);\n}\n");
 	Code += TEXT("#pragma clang diagnostic ignored \"-Winvalid-offsetof\"\n")
@@ -862,6 +924,18 @@ bool UClingScriptBlueprint::PrepareMethods(const FClingMethodProgram& Program, F
 		});
 	}
 	Candidate.Artifact = Session.GetScriptArtifact();
+#if PLATFORM_WINDOWS
+	if (Candidate.Artifact)
+	{
+		const auto& Expected = Candidate.Artifact->Expected;
+		if (Expected && (!ActiveBinding() || ActiveBinding()->Version != Expected))
+		{
+			Error = TEXT("A newer Script Blueprint method set was published during compilation. Compile again.");
+			return false;
+		}
+		Candidate.Version = Candidate.Artifact->Version;
+	}
+#endif
 	Candidate.bReady = true;
 	if (Local) Local->Finish(TEXT("prepared"));
 	return true;

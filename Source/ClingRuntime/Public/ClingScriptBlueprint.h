@@ -70,6 +70,7 @@ private:
 	friend class UClingScriptBlueprint;
 
 	TSharedPtr<struct FClingScriptArtifact> Artifact;
+	TSharedPtr<const struct FClingScriptVersion> Version;
 
 	// Only pointers to live, initialized values cross the DLL boundary.
 	using FInvoke = void (*)(UObject*, const FClingMethodCall*, void**, void*);

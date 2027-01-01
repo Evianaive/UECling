@@ -16,6 +16,8 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingNativePcm.h"
 #include "Misc/App.h"
+#include "Misc/FileHelper.h"
+#include "Serialization/JsonSerializer.h"
 #include "Misc/ScopedSlowTask.h"
 #include "ClingFileScriptWorkspace.h"
 #include "Dom/JsonObject.h"
@@ -45,8 +47,10 @@ ClingCoro::TClingTask<void> CompleteInterpreterCall(Work Operation, TPromise<Res
 	co_return;
 }
 
+enum class EInterpreterWait { None, EditorPcm, ScriptPcm };
+
 template <typename Work>
-auto RunInterpreterCallOnBackground(Work Operation, bool bWaitForPcm = false)
+auto RunInterpreterCallOnBackground(Work Operation, EInterpreterWait WaitFor = EInterpreterWait::None)
 {
 	if (!IsInGameThread() || !FTaskGraphInterface::IsRunning())
 	{
@@ -60,16 +64,17 @@ auto RunInterpreterCallOnBackground(Work Operation, bool bWaitForPcm = false)
 #if WITH_EDITOR && PLATFORM_WINDOWS
 	// Interactive requests normally yield to the editor. A synchronous caller
 	// cannot tick Slate notifications while waiting for this future.
-	if (bWaitForPcm && GIsEditor && !IsRunningCommandlet() && !FApp::IsUnattended() && !GIsSlowTask &&
+	if (WaitFor != EInterpreterWait::None && GIsEditor && !IsRunningCommandlet() && !FApp::IsUnattended() && !GIsSlowTask &&
 		!Future.WaitFor(FTimespan::FromMilliseconds(250)))
 	{
+		const auto Queue = WaitFor == EInterpreterWait::ScriptPcm ? ClingPcm::EQueue::Imports : ClingPcm::EQueue::Editor;
 		TUniquePtr<FScopedSlowTask> Wait;
 		do
 		{
-			const auto Activity = ClingPcm::GetActivity(ClingPcm::EQueue::Editor);
+			const auto Activity = ClingPcm::GetActivity(Queue);
 			if (Activity.IsActive())
 			{
-				const auto Label = Activity.Describe(ClingPcm::EQueue::Editor, FPlatformTime::Seconds());
+				const auto Label = Activity.Describe(Queue, FPlatformTime::Seconds());
 				if (!Wait)
 				{
 					Wait = MakeUnique<FScopedSlowTask>(0, Label);
@@ -114,7 +119,9 @@ struct FClingInterpreterSession::FState
 {
 	FString CompilerLabel;
 	FString CompilerDetail;
-	FString OptionalPcm;
+	FString OptionalPcm, PendingPcm;
+	bool bCompilerExited = false;
+	bool bContainerPcm = false;
 	TSharedPtr<FClingScriptArtifact> ScriptArtifact;
 	bool bFailedBeforeLoad = false;
 	virtual ~FState() = default;
@@ -335,6 +342,11 @@ struct FClingInterpreterSession::FExternal final : FState
 		{
 			return ObjectLinker->Find(ObjectSession, TCHAR_TO_UTF8(Name));
 		}
+		if (ScriptArtifact)
+		{
+			if (void* Image = ScriptArtifact->MethodImage(Name))
+				return FPlatformProcess::GetDllExport(Image, Name);
+		}
 		if (!LatestArtifact) return nullptr;
 		return ExportPrefix.IsEmpty() ? FPlatformProcess::GetDllExport(LatestArtifact, Name) :
 			FPlatformProcess::GetDllExport(LatestArtifact, *(ExportPrefix + Name));
@@ -486,6 +498,7 @@ private:
 			return false;
 		}
 		Generation = 1;
+		ScriptArtifact->Capture(Check->GetStringField(TEXT("script_proof")), Check->GetStringField(TEXT("previous")), LatestArtifact);
 		CompilerDetail += TEXT("\nReused a verified Script Blueprint DLL.");
 		UE_LOG(LogTemp, Display, TEXT("UECling SBP DLL hit asset=%s inputs=%d check_ms=%.2f load_ms=%.2f run_ms=%.2f file=%s"),
 			*ScriptArtifact->Owner, Count, Ms, Load, Run, *Dll);
@@ -512,6 +525,33 @@ private:
 		if (ScriptArtifact && Generation == 0 && !OutValue)
 		{
 			if (ScriptArtifact->bRestore && TryRestoreScript(Trace, Call)) return {true, {}, {}};
+			const auto Check = MakeShared<FJsonObject>();
+			if (ScriptArtifact->Plan(Code, Check))
+			{
+				Trace.Step(TEXT("Validate unchanged script methods"));
+				const FReply Verified = Send(TEXT("check_script_inputs"), Check);
+				bool bMatch = false;
+				if (Verified.bSuccess && Verified.Fields && Verified.Fields->TryGetBoolField(TEXT("match"), bMatch) && bMatch)
+				{
+					ScriptArtifact->AcceptPlan(Request, LatestArtifact);
+					if (LatestArtifact)
+					{
+						Generation = 1;
+						Trace.Step(TEXT("Reuse verified method images"));
+						CompilerDetail += TEXT("\nReused all verified Script Blueprint methods.");
+						return {true, {}, {}};
+					}
+					Trace.Step(TEXT("Compile changed script method"));
+					CompilerDetail += TEXT("\nCompiled one method and reused verified Script Blueprint methods.");
+				}
+				else
+				{
+					FString Reason;
+					if (Verified.Fields) Verified.Fields->TryGetStringField(TEXT("reason"), Reason);
+					UE_LOG(LogTemp, Display, TEXT("UECling SBP method reuse miss asset=%s reason=%s"),
+						*ScriptArtifact->Owner, *Reason);
+				}
+			}
 			Request->SetStringField(TEXT("script_key"), ScriptArtifact->Key);
 		}
 		if (bMeasurePhases)
@@ -536,6 +576,7 @@ private:
 		{
 			bool bReplay = false;
 			bFailedBeforeLoad = true;
+			bCompilerExited = Reply.bExited;
 			bArtifactFailed = Reply.Fields && Reply.Fields->TryGetBoolField(TEXT("replay_required"), bReplay) && bReplay;
 			return {false, {}, Reply.Error};
 		}
@@ -663,7 +704,7 @@ private:
 		if (ScriptArtifact && Published == 1)
 		{
 			FClingScriptArtifact::Reserve(Dll);
-			ScriptArtifact->Record(Reply.Fields, Dll, Id);
+			ScriptArtifact->Record(Reply.Fields, Dll, Id, LatestArtifact);
 		}
 		Generation = Published;
 		return {true, {}, Reply.Error};
@@ -884,6 +925,8 @@ FClingInterpreterSession FClingInterpreterSession::CreateImpl(EClingInterpreterB
 				if (Worker->Open(Profile, Arguments, OutError, Environment, Consumer, Script))
 				{
 					Worker->CompilerLabel = Label;
+					Worker->PendingPcm = Environment.ImportResult;
+					Worker->bContainerPcm = Environment.Arguments.Contains(TEXT("-DUECLING_SBP_CONTAINER_PCM=1"));
 					if (Environment.ImportStatus == TEXT("hit")) Worker->OptionalPcm = Environment.Identity;
 					Worker->CompilerDetail = Action.IsEmpty() ? Reason : Reason + TEXT("\n") + Action;
 					UE_LOG(LogTemp, Display, TEXT("UECling compiler [%s] ready: %s. %s %s"), Consumer, *Label, *Reason, *Action);
@@ -905,7 +948,7 @@ FClingInterpreterSession FClingInterpreterSession::CreateImpl(EClingInterpreterB
 		}
 		if (Session.State) Session.State->ConsumerName = Consumer;
 		return Session;
-	}, Backend == EClingInterpreterBackend::ExternalWorker);
+	}, Backend == EClingInterpreterBackend::ExternalWorker ? EInterpreterWait::EditorPcm : EInterpreterWait::None);
 }
 
 FString FClingInterpreterSession::GetCompilerLabel() const
@@ -940,21 +983,110 @@ TSharedPtr<FClingScriptArtifact> FClingInterpreterSession::GetScriptArtifact() c
 	return State ? State->ScriptArtifact : nullptr;
 }
 
+// A module failure can surface while processing a script include. Only
+// suppress text retries for unambiguous diagnostics in generated method files.
+static bool ClingIsScriptBodyError(const FClingMethodSource& Source, const FString& Diagnostics)
+{
+	FString Name;
+	if (!Source.CacheOwner.Split(TEXT("."), nullptr, &Name, ESearchCase::CaseSensitive, ESearchDir::FromEnd) ||
+		Diagnostics.Contains(TEXT("must be imported")) || Diagnostics.Contains(TEXT("could not build module")) ||
+		Diagnostics.Contains(TEXT("not visible")) || Diagnostics.Contains(TEXT("fatal error:")) ||
+		Diagnostics.Contains(TEXT(".pcm:"))) return false;
+	TArray<FString> Lines;
+	Diagnostics.ParseIntoArrayLines(Lines);
+	bool bBody = false;
+	for (const auto& Line : Lines)
+	{
+		FString Prefix, Detail;
+		if (!Line.Split(TEXT(": error: "), &Prefix, &Detail)) continue;
+		if (!Detail.StartsWith(TEXT("no member named '")) && !Detail.StartsWith(TEXT("expected ")) &&
+			!Detail.StartsWith(TEXT("extraneous ")) && !Detail.StartsWith(TEXT("unterminated "))) return false;
+		bool bFound = false;
+		for (const auto& Body : Source.BodyOffsets)
+		{
+			if (Prefix.Contains(Name + TEXT(".") + Body.Key + TEXT(".cpp:"), ESearchCase::CaseSensitive))
+			{
+				bFound = true;
+				break;
+			}
+		}
+		if (!bFound) return false;
+		bBody = true;
+	}
+	return bBody;
+}
+
+#if PLATFORM_WINDOWS
+// The notification file is advisory. The caller creates a fresh session
+// through the normal resolver after this signal and requires a real PCM hit.
+static bool ClingAwaitScriptImports(const FString& ResultFile, FClingConsoleCall* Call, FClingCompileTrace& Trace)
+{
+	Trace.Step(TEXT("Wait for additional Script Blueprint PCM"));
+	return RunInterpreterCallOnBackground([&]()
+	{
+		const double Start = FPlatformTime::Seconds();
+		while (!ClingNativePcm::IsStopping() && !IsEngineExitRequested() && (!Call || !Call->IsCancelled()) &&
+			FPlatformTime::Seconds() - Start < 120.)
+		{
+			if (FPaths::FileExists(ResultFile))
+			{
+				FString Json;
+				TSharedPtr<FJsonObject> Result;
+				bool bOK = false;
+				if (!FFileHelper::LoadFileToString(Json, *ResultFile) ||
+					!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Result) || !Result ||
+					!Result->TryGetBoolField(TEXT("ok"), bOK)) return false;
+				UE_LOG(LogTemp, Display, TEXT("UECling SBP additional PCM ready=%d wait_ms=%.2f"),
+					bOK, (FPlatformTime::Seconds() - Start) * 1000.);
+				return bOK;
+			}
+			FPlatformProcess::SleepNoStats(.05f);
+		}
+		return false;
+	}, EInterpreterWait::ScriptPcm);
+}
+#endif
+
 bool FClingInterpreterSession::CompileMethod(const FClingMethodSource& Source, FClingCompileTrace& Trace,
 	FString& Error, FString& Messages, FClingConsoleCall* Call)
 {
 	// Header probes cannot exercise every template use in the real TU.
 	// Only retry before loading any code into UE, never after an initializer
 	// or an in-process linker might have produced side effects.
-	FString Rejected;
+	FString Rejected, RejectedTemplate;
+	TOptional<FClingMethodSource> WithoutTemplates;
+#if PLATFORM_WINDOWS
+	FString FirstFailure;
+	bool bWaited = false;
+	TSet<FString> WaitedImports;
+#endif
 	for (;;)
 	{
 		if (Call && Call->IsCancelled()) return false;
 		const bool bText = !Rejected.IsEmpty();
 		Trace.Step(bText ? TEXT("Retry optional headers as text") : TEXT("Prepare interpreter and Worker"));
 		*this = CreateImpl(EClingInterpreterBackend::ExternalWorker, TEXT("Default"), Error, false,
-			TEXT("Script Blueprint"), &Trace, &Source, bText);
+			TEXT("Script Blueprint"), &Trace, WithoutTemplates ? &WithoutTemplates.GetValue() : &Source, bText);
 		if (!IsValid() || (Call && Call->IsCancelled())) return false;
+#if PLATFORM_WINDOWS
+		if (!FirstFailure.IsEmpty() && State->OptionalPcm.IsEmpty())
+		{
+			Error = FirstFailure;
+			return false;
+		}
+		if (!State->PendingPcm.IsEmpty() && WaitedImports.Num() < 2 && !WaitedImports.Contains(State->PendingPcm) &&
+			(FParse::Param(FCommandLine::Get(), TEXT("UEClingWaitForScriptPCM")) || !FirstFailure.IsEmpty()))
+		{
+			WaitedImports.Add(State->PendingPcm);
+			bWaited = true;
+			if (ClingAwaitScriptImports(State->PendingPcm, Call, Trace))
+			{
+				State.Reset();
+				continue;
+			}
+			if (Call && Call->IsCancelled()) return false;
+		}
+#endif
 		auto Result = ProcessTraced(Source.Code, Trace, Call);
 		if (Result.bSuccess)
 		{
@@ -962,11 +1094,45 @@ bool FClingInterpreterSession::CompileMethod(const FClingMethodSource& Source, F
 			// An ordinary script error fails both ways and must not disable a
 			// good PCM. Only exclude this exact generation after text succeeds.
 			if (bText) ClingNativePcm::PreferTextFor(Rejected);
+			else if (!RejectedTemplate.IsEmpty()) ClingNativePcm::PreferTextFor(RejectedTemplate);
 #endif
 			Messages = MoveTemp(Result.Diagnostics);
 			return true;
 		}
-		if (bText || State->OptionalPcm.IsEmpty() || !State->bFailedBeforeLoad)
+#if PLATFORM_WINDOWS
+		// Keep fast first-use textual compilation. If that isolated compiler
+		// exits, wait for this exact background job and try a verified import
+		// once. Never run a failed textual input a second time.
+		if (!bWaited && State->bCompilerExited && State->bFailedBeforeLoad && !State->PendingPcm.IsEmpty())
+		{
+			bWaited = true;
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP waiting for pending PCM after %s"), *Result.Diagnostics);
+			if (ClingAwaitScriptImports(State->PendingPcm, Call, Trace))
+			{
+				FirstFailure = Result.Diagnostics;
+				State.Reset();
+				continue;
+			}
+		}
+		if (State->bContainerPcm && State->bFailedBeforeLoad && !WithoutTemplates &&
+			!ClingIsScriptBodyError(Source, Result.Diagnostics))
+		{
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP retry without template PCM, retaining native imports. %s"),
+				*Result.Diagnostics.Left(480));
+			Trace.Step(TEXT("Retry without template PCM"));
+			RejectedTemplate = State->OptionalPcm;
+			WithoutTemplates.Emplace(Source);
+			WithoutTemplates->Edit.Reset();
+			State.Reset();
+			continue;
+		}
+		if (!FirstFailure.IsEmpty())
+		{
+			Error = Result.Diagnostics;
+			return false;
+		}
+#endif
+		if (bText || State->OptionalPcm.IsEmpty() || !State->bFailedBeforeLoad || ClingIsScriptBodyError(Source, Result.Diagnostics))
 		{
 			Error = Result.Diagnostics.IsEmpty() ? FString(TEXT("C++ compilation failed.")) : MoveTemp(Result.Diagnostics);
 			return false;

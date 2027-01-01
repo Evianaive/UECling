@@ -20,6 +20,7 @@ public:
 
 private:
 	friend class FClingClassDefaultsTest;
+	friend class FClingScriptClassFilterTest;
 	friend class FClingScriptViewsTest;
 	friend class FClingMethodTabsTest;
 	using EGroup = FClingPropertySpecifiers::EGroup;
@@ -36,6 +37,8 @@ private:
 	TSharedPtr<SEditableTextBox> NewKey;
 	TSharedPtr<SEditableTextBox> NewValue;
 	TArray<FString> NewChoices;
+	TMap<FString, FString> ScriptClassPaths, ScriptObjectPaths;
+	FString DisplayFilter(const FString& Value) const;
 	FText NewHelp;
 	bool bCustomKey = false;
 	bool bNewFlag = false;

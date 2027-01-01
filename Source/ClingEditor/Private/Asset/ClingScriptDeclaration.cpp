@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
+#include "Asset/ClingScriptClassFilter.h"
 #include "Asset/ClingScriptDeclarationReader.h"
 #include "Asset/ClingScriptInstanceState.h"
 #include "Asset/ClingMethodDeclarationReader.h"
@@ -65,6 +66,7 @@ static FString FieldText(const FString& Type, const FString& Name, const FString
 struct FReader : FClingMethodDeclarationReader
 {
 	using FClingMethodDeclarationReader::FClingMethodDeclarationReader;
+	FClingScriptClassFilter ClassFilters;
 
 	bool ReadClassOptions(const UClingScriptBlueprint& Asset, FClingScriptDocument& Doc)
 	{
@@ -194,6 +196,9 @@ struct FReader : FClingMethodDeclarationReader
 		auto& Pin = Member.FieldPin;
 		if (!FClingScriptDelegate::ReadField(*this, Doc, Member.Type, Member.Property, Pin)) return false;
 		Member.Name = Identifier();
+		FString FilterError;
+		if (!ClassFilters.Resolve(Pin, Member.Property, VisibleClasses, FilterError))
+			return Fail(Member.Name + TEXT(": ") + FilterError);
 		Member.SignatureBegin = At - Member.Name.Len();
 		Member.SignatureEnd = At;
 		Member.Line = Line(At);

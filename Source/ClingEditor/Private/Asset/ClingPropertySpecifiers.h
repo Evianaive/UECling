@@ -10,6 +10,8 @@ struct FClingPropertySpecifiers
 {
 	uint64 Flags = 0;
 	TMap<FName, FString> Metadata;
+	// Source spelling stays in Metadata. Only the Blueprint variable needs UE class paths.
+	TMap<FName, FString> ResolvedClassFilters;
 	static constexpr uint64 DelegateFlags = CPF_BlueprintAssignable | CPF_BlueprintCallable | CPF_BlueprintAuthorityOnly;
 
 	// The editor and parser must agree about mutually exclusive spellings.

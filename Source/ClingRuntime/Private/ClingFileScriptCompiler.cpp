@@ -2370,6 +2370,31 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 	}
 	Result->TryGetStringField(TEXT("script_pcm"), Next.ImportStatus);
 	Result->TryGetStringField(TEXT("script_pcm_modules"), Next.ImportModules);
+	FString ImportId;
+	FGuid ImportGuid;
+	FString Templates;
+	if (Result->TryGetStringField(TEXT("template_pcm"), Templates))
+	{
+		if (Templates == TEXT("hit")) Next.ImportModules += TEXT(",ContainerTemplates");
+		else if ((Templates == TEXT("queued") || Templates == TEXT("pending")) &&
+			Result->TryGetStringField(TEXT("template_job"), ImportId) &&
+			FGuid::ParseExact(ImportId, EGuidFormats::Digits, ImportGuid))
+		{
+			Next.ImportResult = NativeEditorService.GetDirectory() / (ImportId + TEXT(".imports.result.json"));
+			if (Templates == TEXT("queued"))
+			{
+				FJsonObject Notice;
+				Notice.SetStringField(TEXT("script_pcm"), Templates);
+				Notice.SetStringField(TEXT("script_pcm_job"), ImportId);
+				Notice.SetStringField(TEXT("script_pcm_modules"), TEXT("ContainerTemplates"));
+				ClingNativePcm::TrackImports(NativeEditorService.GetDirectory(), Notice);
+			}
+		}
+	}
+	if ((Next.ImportStatus == TEXT("queued") || Next.ImportStatus == TEXT("pending")) &&
+		Result->TryGetStringField(TEXT("script_pcm_job"), ImportId) &&
+		FGuid::ParseExact(ImportId, EGuidFormats::Digits, ImportGuid))
+		Next.ImportResult = NativeEditorService.GetDirectory() / (ImportId + TEXT(".imports.result.json"));
 	Out = MoveTemp(Next);
 	bReady = true;
 	return true;

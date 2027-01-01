@@ -4,6 +4,7 @@
 #include "ClingInterpreterWorker.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingMethodSignature.h"
+#include "ClingScriptArtifact.h"
 #include "ClingSetting.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
@@ -43,6 +44,49 @@ void PreferTextFor(const FString& Identity)
 	if (RejectedImports.Num() > 32) RejectedImports.RemoveAt(0);
 }
 
+// These are hints only. Never transmit an old function body to the module
+// generator. The service independently parses and restricts every type.
+static TArray<TSharedPtr<FJsonValue>> ContainerHints(const FClingMethodSource& Source)
+{
+	TArray<TSharedPtr<FJsonValue>> Hints;
+	if (!Source.Edit || FParse::Param(FCommandLine::Get(), TEXT("UEClingNoTemplatePCM"))) return Hints;
+	TSet<FString> Seen;
+	for (const auto& Part : Source.Edit->Parts)
+	{
+		const FString Body = Source.Code.Mid(Part.Begin, Part.End - Part.Begin);
+		if (Body.Contains(TEXT("GetTypeHash")) || Body.Contains(TEXT("template<")) ||
+			Body.Contains(TEXT("template ")) || Body.Contains(TEXT("operator "))) return {};
+		for (int32 I = 0; I + 5 < Body.Len(); ++I)
+		{
+			if (Body[I] != TCHAR('T') || (I && (FChar::IsAlnum(Body[I - 1]) || Body[I - 1] == TCHAR('_'))) ||
+				(FCString::Strncmp(*Body + I, TEXT("TMap<"), 5) && FCString::Strncmp(*Body + I, TEXT("TSet<"), 5))) continue;
+			int32 Depth = 1;
+			FString Hint = Body.Mid(I, 5);
+			for (int32 J = I + 5; J < Body.Len() && J - I < 128; ++J)
+			{
+				const TCHAR C = Body[J];
+				if (FChar::IsWhitespace(C)) continue;
+				if (C == TCHAR('<')) ++Depth;
+				else if (C == TCHAR('>')) --Depth;
+				else if (C != TCHAR(',') && !FChar::IsAlnum(C)) break;
+				Hint.AppendChar(C);
+				if (!Depth)
+				{
+					if (!Seen.Contains(Hint))
+					{
+						if (Hints.Num() == 8) return {};
+						Seen.Add(Hint);
+						Hints.Add(MakeShared<FJsonValueString>(Hint));
+					}
+					I = J;
+					break;
+				}
+			}
+		}
+	}
+	return Hints;
+}
+
 FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted, bool bTextImports)
 {
 	if (!Source) return {};
@@ -71,6 +115,11 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 	Request->SetStringField(TEXT("script_directory"), FPaths::ConvertRelativePathToFull(
 		FPaths::ProjectDir() / ClingFileScripts::SourceDirectory()));
 	Request->SetStringField(TEXT("includes"), Source->NativeIncludes);
+	if (!bTextImports)
+	{
+		auto Hints = ContainerHints(*Source);
+		if (!Hints.IsEmpty()) Request->SetArrayField(TEXT("containers"), MoveTemp(Hints));
+	}
 	TArray<TSharedPtr<FJsonValue>> Bases;
 	for (const auto& C : Source->Classes)
 	{

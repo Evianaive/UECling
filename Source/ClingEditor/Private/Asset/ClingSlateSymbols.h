@@ -15,11 +15,12 @@ struct FSymbol
 	const TCHAR* Name;
 	const TCHAR* Header;
 	const TCHAR* Parameters = TEXT("");
+	int32 TypeArgument = INDEX_NONE; // Zero-based, shared by completion and include discovery.
 };
 
 inline constexpr FSymbol Macros[] = {
-	{TEXT("SNew"), TEXT("Widgets/DeclarativeSyntaxSupport.h"), TEXT("(WidgetType, ...)")},
-	{TEXT("SAssignNew"), TEXT("Widgets/DeclarativeSyntaxSupport.h"), TEXT("(ExposeAs, WidgetType, ...)")},
+	{TEXT("SNew"), TEXT("Widgets/DeclarativeSyntaxSupport.h"), TEXT("(WidgetType, ...)"), 0},
+	{TEXT("SAssignNew"), TEXT("Widgets/DeclarativeSyntaxSupport.h"), TEXT("(ExposeAs, WidgetType, ...)"), 1},
 };
 
 inline constexpr FSymbol Widgets[] = {

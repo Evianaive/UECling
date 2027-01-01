@@ -180,7 +180,10 @@ struct FClingInterpreterWorker::FProcess
 			int32 Code = 0;
 			FPlatformProcess::GetProcReturnCode(Handle, &Code);
 			Close();
-			return {nullptr, FString::Printf(TEXT("The external interpreter exited (code %d)."), Code)};
+			FClingWorkerReply Exited;
+			Exited.Error = FString::Printf(TEXT("The external interpreter exited (code %d)."), Code);
+			Exited.bExited = true;
+			return Exited;
 		}
 		if (Signal != WAIT_OBJECT_0 + 1)
 		{

@@ -49,6 +49,7 @@ public:
 private:
 	friend class FClingScriptVariableDetails;
 	friend class FClingClassDefaultsTest;
+	friend class FClingScriptClassFilterTest;
 	friend class FClingScriptSubclassTest;
 	friend class FClingScriptViewsTest;
 	friend class FClingDispatcherViewTest;

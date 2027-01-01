@@ -51,6 +51,9 @@ bool FClingSlateSymbolsTest::RunTest(const FString&)
 	TestEqual(TEXT("Exact public headers"), Includes(TEXT("return SNew(SButton);")), Macro + Button);
 	TestEqual(TEXT("Already included"), Includes(Macro + Button + TEXT("SNew(SButton);")), FString());
 	TestEqual(TEXT("Second argument"), Includes(TEXT("SAssignNew(Find(A, B), SButton, Arg)")), Macro + Button);
+	TestEqual(TEXT("Nested widget calls keep independent argument positions"),
+		Includes(TEXT("SAssignNew(Get(SAssignNew(Inner, SButton)), SBox)")),
+		Macro + Button + TEXT("#include \"Widgets/Layout/SBox.h\"\n"));
 	TestEqual(TEXT("Deduplicate sibling slots"), Includes(TEXT("SNew(SHorizontalBox)[SNew(SVerticalBox)]")),
 		Macro + TEXT("#include \"Widgets/SBoxPanel.h\"\n"));
 	TestEqual(TEXT("Not all calls are widget constructors"), Includes(TEXT("Get(SButton);")), FString());
@@ -139,6 +142,13 @@ bool FClingSlateKeysTest::RunTest(const FString&)
 		else if (Step == 2)
 		{
 			TestEqual(TEXT("Only one provider"), View->ShowAssistPanel(), !Host.IsValid());
+			if (Host)
+			{
+				const bool bNew = Host->GetWidget()->GetMetaData<FCppCompletionVocabularyV1>().IsValid();
+				TestEqual(TEXT("Use input metadata only on legacy providers"),
+					Input->GetMetaData<FCppCompletionHintsV1>().IsValid(), !bNew);
+				AddInfo(bNew ? TEXT("Vocabulary via editor API") : TEXT("Vocabulary via legacy input"));
+			}
 			Capture(TEXT("slate-macro.png"));
 			Key(EKeys::Tab);
 			if (!TestEqual(TEXT("Accept SNew"), Text(), FString(TEXT("\t\tSNew()")))) return Finish();

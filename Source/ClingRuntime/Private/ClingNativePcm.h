@@ -24,6 +24,8 @@ struct FEnvironment
 	TArray<FString> Modules;
 	// Optional, diagnostic only. The list of validated pins is authoritative.
 	FString ImportStatus, ImportModules;
+	// Completion signal only. Always ask the service to revalidate before binding.
+	FString ImportResult;
 	// Only the currently adopted script package can supply these declarations.
 	TArray<FString> ScriptHeaderArguments;
 };

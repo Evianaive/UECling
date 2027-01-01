@@ -13,6 +13,7 @@ struct FClingWorkerReply
 	FString Error;
 	bool bSuccess = false;
 	TArray<uint8> Object;
+	bool bExited = false;
 };
 
 class FClingInterpreterWorker

@@ -303,9 +303,16 @@ TArray<FOption> Describe(const FEdGraphPinType& Pin, uint64 PropertyFlags, const
 	{
 		Section = LOCTEXT("Classes", "Class filters");
 		if (bClassPath || bObjectPath)
-			Add(TEXT("MetaClass"), E::Text, LOCTEXT("MetaClass", "Base class path, e.g. /Script/Engine.Actor."));
-		Add(TEXT("AllowedClasses"), E::Text, LOCTEXT("Allowed", "Comma-separated allowed class paths, e.g. /Script/Engine.Texture2D."));
-		Add(TEXT("DisallowedClasses"), E::Text, LOCTEXT("Disallowed", "Comma-separated class paths to exclude from the picker."));
+		{
+			Add(TEXT("MetaClass"), E::Text, LOCTEXT("SoftBase", "Select a Script Blueprint base class or enter a UE class path."));
+			Add(TEXT("AllowedClasses"), E::Text, LOCTEXT("SoftAllowed", "Select Script Blueprint classes or enter a list such as UBP_Item,/Script/Engine.Texture2D."));
+			Add(TEXT("DisallowedClasses"), E::Text, LOCTEXT("SoftDisallowed", "Exclude Script Blueprint classes or UE class paths, separated by commas."));
+		}
+		else
+		{
+			Add(TEXT("AllowedClasses"), E::Text, LOCTEXT("Allowed", "Comma-separated allowed class paths, e.g. /Script/Engine.Texture2D."));
+			Add(TEXT("DisallowedClasses"), E::Text, LOCTEXT("Disallowed", "Comma-separated class paths to exclude from the picker."));
+		}
 	}
 	if (bClass || bClassPath)
 	{

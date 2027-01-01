@@ -3,6 +3,20 @@
 #include "CoreMinimal.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
+// Generated boundaries, never guessed from C++ text. The complete source is
+// still used for editor diagnostics, stale-result detection and disk receipts.
+struct FClingScriptEdit
+{
+	struct FPart
+	{
+		FString Symbol;
+		int32 Begin, End, ExportBegin, ExportEnd;
+	};
+	TArray<FPart> Parts;
+	TSharedPtr<const struct FClingScriptVersion> Base;
+	FString Project(const FString& Source, const FString& Keep, bool bDropExports) const;
+};
+
 // Only an already accepted SBP may read the receipt. A newly linked DLL
 // remains private to its candidate until the generated class accepts it.
 struct FClingScriptArtifact
@@ -14,7 +28,13 @@ struct FClingScriptArtifact
 	bool ReadObject(const TSharedRef<class FJsonObject>& Request, FString& Object, FGuid& Session) const;
 	const FString& InputKey() const { return ObjectKey.IsEmpty() ? Key : ObjectKey; }
 	void JoinGroup(const FString& Group);
-	void Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session);
+	void Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session, void* Handle = nullptr);
+	void Capture(const FString& Proof, const FString& Session, void* Handle);
+	bool Plan(const FString& Source, const TSharedRef<class FJsonObject>& Check);
+	void AcceptPlan(const TSharedRef<class FJsonObject>& Request, void*& Existing);
+	void* MethodImage(const TCHAR* Symbol) const;
+	TSharedPtr<const FClingScriptVersion> Version;
+	TSharedPtr<const FClingScriptVersion> Expected;
 	void Publish(const FString& Asset);
 	void Invalidate() const;
 	static bool Reserve(const FString& Dll);
@@ -25,6 +45,10 @@ struct FClingScriptArtifact
 private:
 	bool ReadTicket(const TSharedRef<class FJsonObject>& Request, FString& File, FGuid* ObjectSession) const;
 	FString ObjectKey, ObjectReceipt, PendingObject;
+	TSharedPtr<const FClingScriptEdit> Edit;
+	TSharedPtr<FClingScriptVersion> Draft;
+	FString Delta, Changed;
+	bool bPartial = false;
 	FString Receipt, Pending;
 };
 #endif

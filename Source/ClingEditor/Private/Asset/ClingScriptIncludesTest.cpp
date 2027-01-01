@@ -296,6 +296,12 @@ bool FClingScriptIncludeTest::RunTest(const FString&)
 		Find(TEXT("// FBarHelper Foo;\n/* FBarHelper Foo; */\n\"FBarHelper Foo;\"\nR\"x(FBarHelper Foo;)x\"\n")
 			TEXT("#define A FBarHelper Foo;\n#if A\nFBarHelper Foo;\n#endif\n")).Count, 0);
 	TestEqual(TEXT("Wait for token boundary"), Find(TEXT("FBarHelper")).Count, 0);
+	TestEqual(TEXT("Type operand after punctuation"), Find(TEXT("sizeof(FBarHelper) + alignof(FBarHelper)")).Count, 1);
+	TestEqual(TEXT("Removal adds nothing"), FindIncludes(Files, 0, TEXT("FBarHelper X;"), TEXT("int x;")).Count, 0);
+	TArray<FString> CompletionTokens;
+	TestTrue(TEXT("Completion owns its tokens after the temporary input goes away"),
+		TokensBeforeCaret(TEXT("Foo::Bar()->Field"), CompletionTokens) &&
+		FString::Join(CompletionTokens, TEXT("|")) == TEXT("Foo|::|Bar|(|)|->|Field"));
 	TestEqual(TEXT("Skip qualified members"), Find(TEXT("P->FBarHelper(); P.FBarHelper(); Other::FBarHelper X;")).Count, 0);
 	TestEqual(TEXT("Preserve a continued macro on Windows"), Find(TEXT("#define SAMPLE \\\r\nFBarHelper Value;\r\n")).Count, 0);
 	TestEqual(TEXT("Recognize an unqualified base"), Find(TEXT("struct FDerived : FBarHelper {};")).Count, 1);

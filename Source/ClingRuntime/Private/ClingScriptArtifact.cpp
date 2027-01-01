@@ -68,6 +68,47 @@ static bool Tool(FBlake3& Hash, const FString& Path)
 }
 }
 
+// Every image is already resident for the lifetime of this Editor. Only two
+// revisions per slot are indexed. No UObject or compiler context is retained.
+struct FClingScriptVersion
+{
+	struct FImage
+	{
+		FString Key, Proof, Session;
+		void* Handle = nullptr;
+	};
+	struct FSlot
+	{
+		FString Body;
+		TSharedPtr<const FImage> Image;
+	};
+	FString Context;
+	TMap<FString, FSlot> Active, Previous;
+};
+
+FString FClingScriptEdit::Project(const FString& Source, const FString& Keep, bool bDropExports) const
+{
+	FString Code = Source;
+	// All exports come after all method definitions. Process both blocks
+	// backwards so offsets always refer to the original string.
+	if (bDropExports)
+	{
+		for (int32 I = Parts.Num() - 1; I >= 0; --I)
+		{
+			const auto& P = Parts[I];
+			if (P.Symbol != Keep) Code.RemoveAt(P.ExportBegin, P.ExportEnd - P.ExportBegin, EAllowShrinking::No);
+		}
+	}
+	for (int32 I = Parts.Num() - 1; I >= 0; --I)
+	{
+		const auto& P = Parts[I];
+		if (P.Symbol == Keep) continue;
+		Code.RemoveAt(P.Begin, P.End - P.Begin, EAllowShrinking::No);
+		Code.InsertAt(P.Begin, TEXT(";\n"));
+	}
+	return Code;
+}
+
 TSharedPtr<FClingScriptArtifact> FClingScriptArtifact::Create(const FClingMethodSource& Source,
 	const FString& Environment, const TArray<FString>& Arguments, const FString& AllocationLibrary)
 {
@@ -76,30 +117,137 @@ TSharedPtr<FClingScriptArtifact> FClingScriptArtifact::Create(const FClingMethod
 		FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptDLLCache")) ||
 		FParse::Param(FCommandLine::Get(), TEXT("UEClingNotebookFrontendTrace"))) return {};
 
-	FBlake3 Hash;
-	Append(Hash, TEXT("UECling.SBP.DLL.1"));
-	Append(Hash, FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
-	Append(Hash, FEngineVersion::Current().ToString());
-	Append(Hash, Source.CacheOwner);
-	Append(Hash, Source.Code);
-	Append(Hash, Environment);
-	for (const FString& Arg : Arguments) Append(Hash, Arg);
-	const FString Worker = FindClingCompilerWorker();
-	if (!Tool(Hash, Worker) || !Tool(Hash, FPaths::GetPath(Worker) / TEXT("clangCppInterOp.dll")) ||
-		!Tool(Hash, FModuleManager::Get().GetModuleFilename(TEXT("ClingRuntime"))) ||
-		(!AllocationLibrary.IsEmpty() && !Tool(Hash, AllocationLibrary))) return {};
-
+	auto MakeKey = [&](const FString& Code) -> FString
+	{
+		FBlake3 Hash;
+		Append(Hash, TEXT("UECling.SBP.DLL.1"));
+		Append(Hash, FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
+		Append(Hash, FEngineVersion::Current().ToString());
+		Append(Hash, Source.CacheOwner);
+		Append(Hash, Code);
+		Append(Hash, Environment);
+		for (const FString& Arg : Arguments) Append(Hash, Arg);
+		const FString Worker = FindClingCompilerWorker();
+		if (!Tool(Hash, Worker) || !Tool(Hash, FPaths::GetPath(Worker) / TEXT("clangCppInterOp.dll")) ||
+			!Tool(Hash, FModuleManager::Get().GetModuleFilename(TEXT("ClingRuntime"))) ||
+			(!AllocationLibrary.IsEmpty() && !Tool(Hash, AllocationLibrary))) return {};
+		return LexToString(Hash.Finalize());
+	};
 	auto Result = MakeShared<FClingScriptArtifact>();
 	Result->Owner = Source.CacheOwner;
-	Result->Key = LexToString(Hash.Finalize());
+	Result->Key = MakeKey(Source.Code);
+	if (Result->Key.IsEmpty()) return {};
+	if (Source.Edit && Source.Edit->Parts.Num() > 1 &&
+		!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptMethodReuse")))
+	{
+		Result->Edit = Source.Edit;
+		Result->Draft = MakeShared<FClingScriptVersion>();
+		Result->Draft->Context = MakeKey(Source.Edit->Project(Source.Code, {}, false));
+		for (const auto& P : Source.Edit->Parts)
+		{
+			FBlake3 Body;
+			Append(Body, Source.Code.Mid(P.Begin, P.End - P.Begin));
+			Result->Draft->Active.Add(P.Symbol).Body = LexToString(Body.Finalize());
+		}
+	}
 	Result->bRestore = Source.bRestoreAccepted;
 	Result->Receipt = FPaths::ConvertRelativePathToFull(FPaths::ProjectIntermediateDir()) /
 		TEXT("UECling/ScriptBlueprint/Compiled") / (Result->Key + TEXT(".txt"));
 	return Result;
 }
 
+bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObject>& Check)
+{
+	if (!Edit || !Edit->Base || bRestore || !Draft || Draft->Context.IsEmpty() ||
+		Draft->Context != Edit->Base->Context) return false;
+	const auto& Base = *Edit->Base;
+	TArray<TSharedPtr<const FClingScriptVersion::FImage>> Images;
+	for (auto& Pair : Draft->Active)
+	{
+		const auto* Current = Base.Active.Find(Pair.Key);
+		if (!Current || !Current->Image) return false;
+		const auto* Prior = Base.Previous.Find(Pair.Key);
+		if (Current->Body == Pair.Value.Body)
+		{
+			Pair.Value.Image = Current->Image;
+			if (Prior) Draft->Previous.Add(Pair.Key, *Prior);
+		}
+		else
+		{
+			Draft->Previous.Add(Pair.Key, *Current);
+			if (Prior && Prior->Body == Pair.Value.Body) Pair.Value.Image = Prior->Image;
+			else
+			{
+				if (!Changed.IsEmpty()) return false;
+				Changed = Pair.Key;
+				continue;
+			}
+		}
+		Images.AddUnique(Pair.Value.Image);
+	}
+	if (Images.IsEmpty() || Images.Num() > 8) return false; // Worker proof batch limit
+	TArray<TSharedPtr<FJsonValue>> Members;
+	for (const auto& Image : Images)
+	{
+		const auto Item = Images.Num() == 1 ? Check : MakeShared<FJsonObject>();
+		Item->SetStringField(TEXT("previous"), Image->Session);
+		Item->SetStringField(TEXT("script_key"), Image->Key);
+		Item->SetStringField(TEXT("script_proof"), Image->Proof);
+		if (Images.Num() > 1) Members.Add(MakeShared<FJsonValueObject>(Item));
+	}
+	if (!Members.IsEmpty()) Check->SetArrayField(TEXT("members"), MoveTemp(Members));
+	if (!Changed.IsEmpty()) Delta = Edit->Project(Source, Changed, true);
+	return true;
+}
+
+void FClingScriptArtifact::AcceptPlan(const TSharedRef<FJsonObject>& Request, void*& Existing)
+{
+	bPartial = true;
+	Expected = Edit->Base;
+	if (Changed.IsEmpty())
+	{
+		Version = Draft;
+		Existing = Draft->Active.CreateConstIterator().Value().Image->Handle;
+	}
+	else
+	{
+		FBlake3 Fragment;
+		ClingScriptArtifact::Append(Fragment, TEXT("UECling.SBP.Method.1"));
+		ClingScriptArtifact::Append(Fragment, Draft->Context);
+		ClingScriptArtifact::Append(Fragment, Delta);
+		Key = LexToString(Fragment.Finalize());
+		Request->SetStringField(TEXT("code"), Delta);
+	}
+	UE_LOG(LogTemp, Display, TEXT("UECling SBP methods asset=%s compiled=%d reused=%d changed=%s"),
+		*Owner, Changed.IsEmpty() ? 0 : 1, Draft->Active.Num() - (Changed.IsEmpty() ? 0 : 1), *Changed);
+}
+
+void* FClingScriptArtifact::MethodImage(const TCHAR* Symbol) const
+{
+	if (!bPartial || !Draft) return nullptr;
+	const auto* Slot = Draft->Active.Find(Symbol);
+	return Slot && Slot->Image ? Slot->Image->Handle : nullptr;
+}
+
+void FClingScriptArtifact::Capture(const FString& Proof, const FString& Session, void* Handle)
+{
+	if (!Draft || !Handle || Draft->Context.IsEmpty() || !ObjectKey.IsEmpty()) return;
+	auto Image = MakeShared<FClingScriptVersion::FImage>();
+	Image->Session = Session;
+	Image->Key = Key;
+	Image->Proof = Proof;
+	Image->Handle = Handle;
+	if (!bPartial) Draft->Previous.Reset();
+	for (auto& Pair : Draft->Active)
+		if (!bPartial || Pair.Key == Changed) Pair.Value.Image = Image;
+	Version = Draft;
+}
+
 void FClingScriptArtifact::JoinGroup(const FString& Group)
 {
+	// A grouped image has prefixed exports, never mix with standalone images.
+	Edit.Reset();
+	Draft.Reset();
 	// A scoped object belongs only to its script. A DLL belongs to an
 	// exact sorted group. Neither can use a standalone script's receipt.
 	const FString Root = FPaths::GetPath(Receipt);
@@ -181,7 +329,7 @@ bool FClingScriptArtifact::Reserve(const FString& Dll)
 	return !bExists;
 }
 
-void FClingScriptArtifact::Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session)
+void FClingScriptArtifact::Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session, void* Handle)
 {
 	FString Proof, Why;
 	int32 Count = 0;
@@ -195,6 +343,8 @@ void FClingScriptArtifact::Record(const TSharedPtr<FJsonObject>& Fields, const F
 			Why.IsEmpty() ? TEXT("no-proof") : *Why, Count);
 		return;
 	}
+	Capture(Proof, Session.ToString(EGuidFormats::Digits), Handle);
+	if (bPartial) return; // Never publish a single method as a full asset DLL.
 	const FString Hash = ClingScriptArtifact::FileDigest(Dll);
 	if (Hash.IsEmpty()) return;
 	const FString Id = Session.ToString(EGuidFormats::Digits);
@@ -245,6 +395,6 @@ void FClingScriptArtifact::Publish(const FString& Asset)
 
 void FClingScriptArtifact::Invalidate() const
 {
-	IFileManager::Get().Delete(*Receipt);
+	if (!bPartial) IFileManager::Get().Delete(*Receipt);
 }
 #endif

@@ -18,7 +18,7 @@ import uuid
 from BuildIncremental import (Build, canonical_json, covered_queries, initialize_caches, locked_cache, lookup_proof,
                               read_dependencies, readonly_module_args, save_caches, write_json, write_response)
 from NativeEditorPCM import validate_environment, verify_target
-from GenerateHeaderModules import textual_reason
+from GenerateHeaderModules import parse_includes, textual_reason
 from HeaderModuleGraph import IncludeGraph, imports_from_graph, make_plan, render
 from NativeSearch import NativeSearch
 import SearchSnapshot
@@ -67,6 +67,10 @@ def _surface(request, headers, index, arguments):
             any(not re.fullmatch(r'\s*#\s*include\s*(?:"[^"\r\n]+"|<[^>\r\n]+>)\s*', line)
                 for line in plain.splitlines() if line.strip())):
         return None
+    # Only the generated include probe is canonicalized. Editor buffers
+    # and disk files can differ by CRLF expansion. Keep order, duplicates,
+    # quote style and the original script (including its line numbers).
+    plain = "\n".join(line for line in plain.splitlines() if line.strip())
     available = dict.fromkeys(includes(plain))
     result = {}
     pins = {}
@@ -119,29 +123,92 @@ def _surface(request, headers, index, arguments):
     return ["UE" + name for name in result], result, '#include "CoreMinimal.h"\n#include "UObject/Object.h"\n' + plain.strip() + '\n'
 
 
-def _visible_pins(entries, pins, trace):
-    """Record only the pins visible before each first supplemental header.
+def _visible_pins(entries, pins, trace, *, late=None):
+    """Record the pins visible before the first supplemental header.
 
-    Clang builds each PCM in isolation. A previous include can already have
-    imported the base in the original TU. Do not infer visibility from all
-    loaded PCMs, including imports made inside a different PCM.
+    A direct import inside that header can also duplicate definitions read
+    as text earlier in the same include tree. Keep that evidence separate:
+    never replay a future import based on its presence in the TU alone.
     """
     def key(path):
         return os.path.normcase(os.path.normpath(path))
 
     owners = {key(path): name for name, paths in entries.items() for path in paths}
     visible, earlier = {}, {}
+    stack, visited = [], {}
     for line in trace.splitlines():
-        header = re.fullmatch(r'\.+ (.+)', line)
+        header = re.fullmatch(r'(\.+) (.+)', line)
         if header:
-            name = owners.get(key(header[1]))
+            depth, path = len(header[1]), key(header[2])
+            del stack[depth - 1:]
+            if not stack:
+                visited.clear()
+            elif late is not None:
+                # A nested include proves its parent was opened. A visit
+                # logged only by -fshow-skipped-includes is insufficient.
+                visited[stack[-1]] = None
+            stack.append(path)
+            name = owners.get(path)
             if name and name not in earlier:
                 earlier[name] = tuple(visible)
             continue
-        direct = re.search(r": remark: importing module '(\w+)' from '(.+)' \[-Rmodule-import\]$", line)
-        if direct and direct[1] in pins and key(direct[2]) == key(pins[direct[1]]):
-            visible[direct[1]] = None
+        direct = re.fullmatch(r"(.+):\d+:\d+: remark: importing module '(\w+)' from '(.+)' \[-Rmodule-import\]", line)
+        if not direct or direct[2] not in pins or key(direct[3]) != key(pins[direct[2]]):
+            continue
+        pin, caller = direct[2], key(direct[1])
+        if late is not None and visited and caller in stack and pin not in visible:
+            name = owners.get(stack[0])
+            if name and not any(h in owners and owners[h] != name for h in stack[1:]):
+                late.setdefault(name, {})[pin] = tuple(visited)
+        visible[pin] = None
     return earlier
+
+
+def _overlapping_pins(late, providers):
+    """Move a direct pin forward only for a confirmed double definition source."""
+    by_name = {}
+    for name, imports in late.items():
+        for pin, preceding in imports.items():
+            proven = {os.path.normcase(os.path.normpath(h)) for h in providers.get(pin, ())}
+            witness = next((h for h in preceding if h in proven), None)
+            if witness:
+                by_name.setdefault(name, {})[pin] = Path(witness).as_posix()
+    return by_name
+
+
+def _sibling_headers(entries, pins, trace):
+    """Find public, non-entry headers shared by two supplemental imports.
+
+    A skipped include alone is not proof of ownership. Require an opened
+    subtree in the earlier module, within its own public root. Never pull a
+    later module forward, or infer ownership for a partial base PCM.
+    """
+    roots = {Path(h): name for name, paths in entries.items() for h in paths}
+    public = {}
+    for h, name in roots.items():
+        owner = name.removeprefix("SBP")
+        if "UE" + owner not in pins:
+            public.setdefault(name, set()).update(
+                p for p in h.parents if p.name in ("Public", "Classes") and p.parent.name == owner)
+    first, seen, opened, shared = {}, {}, {}, {}
+    stack = []
+    for i, (depth, h) in enumerate(parse_includes(trace, resolve_parents=True)):
+        del stack[depth - 1:]
+        via = roots.get(h, stack[-1][0] if stack else None)
+        if stack:
+            name, parent = stack[-1]
+            if name in public and parent not in roots and seen[parent][0] == name:
+                opened.setdefault(parent, name)
+        stack.append((via, h))
+        seen.setdefault(h, (via, i))
+        if via is None:
+            continue
+        first.setdefault(via, i)
+        source = opened.get(h)
+        if (source and source != via and seen[h][1] < first[via]
+                and any(h.is_relative_to(root) for root in public[source])):
+            shared.setdefault(source, {}).setdefault(h.as_posix(), None)
+    return {k: list(v) for k, v in shared.items()}
 
 
 def _prior_imports(visible, hidden):
@@ -266,18 +333,25 @@ def _generate_map(build, out, entries, pins, trace):
     if missing:
         raise ValueError(f"Unobserved SBP header: {missing[0]}")
     # ClingNativePcm::ExtendsFile only accepts supplemental UESBP pins.
-    plan = graph.plan(entries, group_prefix="UESBP")
+    # The additional boundaries are graph evidence, not new public entry
+    # points. Keep the include order and run SCC condensation on all edges.
+    siblings = _sibling_headers(entries, pins, trace)
+    boundaries = {name: [*paths, *siblings.get(name, ())] for name, paths in entries.items()}
+    plan = graph.plan(boundaries, group_prefix="UESBP")
     imports = imports_from_graph(plan)
-    visible = _visible_pins(entries, pins, trace)
-    required = sorted({pin for names in visible.values() for pin in names})
+    late = {}
+    visible = _visible_pins(entries, pins, trace, late=late)
+    required = sorted({pin for names in (*visible.values(), *late.values()) for pin in names})
     providers = {pin: build.module_inputs(Path(pins[pin]), inspection=out) for pin in required}
     hidden = graph.pinned_dependencies(entries, visible, providers)
-    for name, earlier in _prior_imports(visible, hidden).items():
-        imports[name] = earlier + imports.get(name, [])
+    overlaps = _overlapping_pins(late, providers)
+    prior = _prior_imports(visible, hidden)
+    for name in sorted(set(prior) | set(overlaps)):
+        imports[name] = [*prior.get(name, ()), *overlaps.get(name, ()), *imports.get(name, ())]
     code, files = render(entries, plan, out, header_sizes=False, imports=imports)
     files[out / "module.modulemap"] = code
-    files[out / "graph.json"] = json.dumps(dict(**plan, imports=imports, pinned_edges=hidden),
-                                           indent=2, ensure_ascii=False) + "\n"
+    details = dict(**plan, imports=imports, pinned_edges=hidden, overlaps=overlaps, sibling_headers=siblings)
+    files[out / "graph.json"] = json.dumps(details, indent=2, ensure_ascii=False) + "\n"
     for path, text in files.items():
         path.write_text(text, encoding="utf-8")
     return plan["modules"], set(files)
@@ -349,6 +423,143 @@ def _produce(project, folder, plan, context, surface, token, cache, search):
         write_json(folder / "current.json", record, compact=True)
 
 
+# A template overlay never owns the native headers. It imports a fixed set of
+# already verified modules and serializes only operations on UE core types.
+# In particular never paste arbitrary user expressions, overloads, classes or
+# specializations from the previous translation unit into this module.
+_TEMPLATE_MODULE = "UESBPContainerTemplates"
+_CORE_IMPORT = "#pragma clang module import UECore\n"
+_KEYS = frozenset("int8 int16 int32 int64 uint8 uint16 uint32 uint64 FName FString FGuid "
+                  "FIntPoint FIntVector FIntVector2 FIntVector3".split())
+_VALUES = _KEYS | frozenset("float double bool FVector FVector2D FColor FLinearColor FQuat FTransform".split())
+
+
+def _template_header(hints, *, companion=False):
+    if not isinstance(hints, list) or not 0 < len(hints) <= 8:
+        return ""
+    # The carrier must be emitted, but must never become an external symbol
+    # shared by two SBP groups or conflict with an inline PCM seed function.
+    func = "static __attribute__((used)) void Anchor" if companion else "inline void Use"
+    ops = {}
+    for text in hints:
+        if not isinstance(text, str) or len(text) > 128:
+            continue
+        key = re.fullmatch(r"TSet<([A-Za-z0-9]+)>", text)
+        if key and key[1] in _KEYS:
+            op = f"{func}(::{text}& S, const ::{key[1]}& K) {{ "
+            if companion:
+                op += (f"auto C = &::{text}::Contains; "
+                       f"auto A = static_cast<::FSetElementId (::{text}::*)(const ::{key[1]}&, bool*)>(&::{text}::Add); "
+                       "(void)(S.*C)(K); (S.*A)(K, nullptr); }")
+            else:
+                op += "(void)S.Contains(K); S.Add(K); }"
+            ops[text] = op
+            continue
+        match = re.fullmatch(r"TMap<([A-Za-z0-9]+),(TArray<([A-Za-z0-9]+)>|[A-Za-z0-9]+)>", text)
+        if not match or match[1] not in _KEYS or (match[3] or match[2]) not in _VALUES:
+            continue
+        op = f"{func}(::{text}& M, const ::{match[1]}& K"
+        if match[3]:
+            op += f", const {match[3]}& V"
+        op += ") { (void)M.Find(K); "
+        if companion:
+            # UE_FORCEINLINE_HINT may inline the call and leave no COMDAT in
+            # the companion. Give Clang a real address use for those overloads.
+            value_type = match[2] if match[2] in {"bool", "float", "double"} else "::" + match[2]
+            op += (f"auto F = static_cast<{value_type}& (::{text}::*)(const ::{match[1]}&)>"
+                   f"(&::{text}::FindOrAdd); ")
+            if match[3]:
+                op += (f"auto A = static_cast<::{match[2]}::SizeType (::{match[2]}::*)(const ::{match[3]}&)>"
+                       f"(&::{match[2]}::Add); ((M.*F)(K).*A)(V); }}")
+            else:
+                op += "(M.*F)(K); }"
+        else:
+            op += "M.FindOrAdd(K)" + (".Add(V); }" if match[3] else "; }")
+        ops[text] = op
+    if not ops:
+        return ""
+    return "namespace UEClingContainerSeed {\n" + "\n".join(ops[k] for k in sorted(ops)) + "\n}\n"
+
+
+def _template_binding(pinned, folder, record):
+    generation, inputs = record["generation"], record["inputs"]
+    if not re.fullmatch(r"[a-f0-9]{32}", generation):
+        raise ValueError("Invalid template generation")
+    out = folder / generation
+    header, module_map, obj = out / "Containers.h", out / "module.modulemap", out / "Containers.obj"
+    files = list((out / "pcm").rglob("*.pcm"))
+    if (len(files) != 1 or files[0].stem.split("-")[0] != _TEMPLATE_MODULE or
+            set(inputs) != {str(header), str(module_map), str(files[0]), str(obj)}):
+        raise ValueError("Incomplete template generation")
+    args = readonly_module_args([*pinned["arguments"], "-fmodule-map-file=" + module_map.as_posix(),
+                                 "-DUECLING_SBP_CONTAINER_PCM=1"], [str(files[0])])
+    env = dict(pinned, arguments=args, pcm=[*pinned["pcm"], str(files[0])], libraries=[*pinned["libraries"], str(obj)],
+               identity=_key([pinned["identity"], generation, inputs]), template_pcm="hit")
+    validate_environment(env, pinned["script_pcm_modules"].split(","))
+    return env
+
+
+def _container_object(build, out, args, header):
+    # A PCM may deserialize a specialization as a declaration. Compile the
+    # matching definitions once, from UECore only. Never instantiate editor
+    # headers here: some contain global registration and static constructors.
+    from PcmCoff import headers
+    src, obj = out / "Containers.cpp", out / "Containers.obj"
+    src.write_text(_CORE_IMPORT + header, encoding="utf-8")
+    _compile(build, out, "companion", [*args, "-ffunction-sections", "-c", src.as_posix(), "-o", obj.as_posix()])
+    data = obj.read_bytes()
+    sections, _, _ = headers(data)
+    if not any(name == b".text" and size for name, size, *_ in sections):
+        raise ValueError("Empty container implementation")
+    for name, size, start, _, _, flags in sections:
+        if not size:
+            continue
+        if (flags & 0x80000000 or name not in {b".text", b".xdata", b".pdata", b".rdata", b".debug$S",
+                                               b".debug$T", b".drectve", b".llvm_addrsig"} or
+                (name == b".drectve" and b"/export:" in data[start:start + size].lower())):
+            raise ValueError("Stateful container implementation")
+    return obj
+
+
+def _produce_templates(project, folder, plan, pinned, prefix, header, companion, token, parent):
+    # No implicit discovery in the consumer. If the overlay pulls in any
+    # additional files outside the validated include graph, discard it.
+    with locked_cache(folder):
+        out = folder / uuid.uuid4().hex
+        out.mkdir()
+        build = _build(project, folder, plan)
+        h, mod, use = out / "Containers.h", out / "module.modulemap", out / "Use.cpp"
+        # Keep the seed and its object in the same scope. Importing all
+        # script headers into the seed would also serialize unrelated editor
+        # types and make them reachable twice. Verify the full prefix below.
+        h.write_text(_CORE_IMPORT + header, encoding="utf-8")
+        mod.write_text('module ' + _TEMPLATE_MODULE + ' { header "Containers.h" }\n', encoding="utf-8")
+        text = prefix + "#pragma clang module import " + _TEMPLATE_MODULE + "\n"
+        use.write_text(text, encoding="utf-8")
+        args = [a for a in pinned["arguments"] if a != "-fno-implicit-modules"]
+        _compile(build, out, "produce", [*args, "-fmodule-map-file=" + mod.as_posix(),
+                                         "-fmodules-cache-path=" + (out / "pcm").as_posix(),
+                                         "-Werror=undefined-inline", "-fsyntax-only", use.as_posix()])
+        pcm, = (out / "pcm").rglob("*.pcm")
+        known = {h, mod, *map(Path, parent["inputs"]), *map(Path, pinned["pcm"])}
+        known.update(Path(a.split("=", 1)[1]) for a in args if a.startswith("-fmodule-map-file="))
+        extra = build.module_inputs(pcm) - known
+        if extra:
+            raise ValueError("New template header dependency: " + str(next(iter(extra))))
+        obj = _container_object(build, out, pinned["arguments"], companion)
+        record = dict(token=token, generation=out.name, inputs=build.snapshot({h, mod, pcm, obj}))
+        bound = _template_binding(pinned, folder, record)
+        log = _compile(build, out, "verify", [*bound["arguments"], "-Werror=undefined-inline",
+                                              "-fsyntax-only", "-Rmodule-import", use.as_posix()])
+        if "importing module '" + _TEMPLATE_MODULE + "'" not in log:
+            raise ValueError("Template PCM not imported")
+        verify_target(plan)
+        check = _build(project, folder, plan)
+        if not check.unchanged(parent["inputs"]) or not check.unchanged(record["inputs"]):
+            raise ValueError("Inputs changed during template preparation")
+        write_json(folder / "current.json", record, compact=True)
+
+
 class Pool:
     """One optional producer per resident Editor service. Only the request
     thread touches the queue, cache of failures or foreground Build objects.
@@ -381,6 +592,50 @@ class Pool:
         checkpoint = self.file_search.fork_inventories(cache) if result["ok"] and reader is None else None
         return (0 if result["ok"] else time.monotonic() + 60), checkpoint
 
+    def _templates(self, pinned, prefix, request, plan, parent, build, report):
+        header = _template_header(request.get("containers"))
+        if not header or request.get("adopted") or request.get("generated_arguments"):
+            return pinned
+        companion = _template_header(request["containers"], companion=True)
+        token = _key(["containers-4", _CORE_IMPORT, pinned["identity"], pinned["arguments"], prefix, header, companion])
+        folder = self.cache / token[:24]
+        if token in self.jobs:
+            job, task = self.jobs[token]
+            return dict(pinned, template_pcm="cooldown" if task.done() else "pending", template_job=job)
+        path = folder / "current.json"
+        if path.is_file():
+            try:
+                record = json.loads(path.read_bytes())
+                if record["token"] == token:
+                    bound = _template_binding(pinned, folder, record)
+                    if bound["identity"] in request.get("rejected", ()):
+                        return pinned
+                    if build.unchanged(record["inputs"]):
+                        report("SBP template PCM hit " + token[:12])
+                        return bound
+            except (KeyError, TypeError, OSError, ValueError) as error:
+                report("SBP template PCM invalid: " + str(error)[:160])
+        if sum(not t.done() for _, t in self.jobs.values()) >= 8:
+            return pinned
+        job = uuid.uuid4().hex
+
+        def run():
+            start = time.monotonic()
+            try:
+                if shutil.disk_usage(self.session).free < 256 * 1024 ** 2:
+                    raise ValueError("Low disk space")
+                _produce_templates(self.project, folder, plan, pinned, prefix, header, companion, token, parent)
+                result = dict(ok=True)
+            except Exception as error:
+                result = dict(ok=False, error=str(error)[-1800:])
+            result.update(seconds=round(time.monotonic() - start, 3), modules=[_TEMPLATE_MODULE])
+            write_json(self.session / (job + ".imports.result.json"), result)
+            return (0 if result["ok"] else time.monotonic() + 60), None
+
+        self.jobs[token] = job, self.executor.submit(run)
+        report("SBP template PCM queued " + token[:12] + " " + job)
+        return dict(pinned, template_pcm="queued", template_job=job)
+
     def apply(self, context, request, headers, index, plan, search, report, build=None):
         if not request or not headers or not request.get("warm", True):
             return context
@@ -407,7 +662,7 @@ class Pool:
             if surface is None:
                 return base
             names = surface[0]
-            token = _key([4, context["identity"], context["arguments"], context["pcm"],
+            token = _key([5, context["identity"], context["arguments"], context["pcm"],
                           plan["target_inputs"], surface])
             folder = self.cache / token[:24]
             state = dict(script_pcm_modules=",".join(n.removeprefix("UESBP") for n in names))
@@ -443,7 +698,8 @@ class Pool:
                             return dict(base, script_pcm="rejected", **state)
                         report("SBP PCM hit " + state["script_pcm_modules"] +
                                f" scanned={build.native_search.scans if build.native_search else 0}")
-                        return dict(pinned, script_pcm="hit", **state)
+                        pinned = dict(pinned, script_pcm="hit", **state)
+                        return self._templates(pinned, surface[2], request, plan, record, build, report)
                     report("SBP PCM stale")
                 except (KeyError, TypeError, OSError, ValueError) as error:
                     report("SBP PCM invalid: " + str(error)[:160])

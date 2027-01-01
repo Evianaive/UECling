@@ -14,6 +14,7 @@
 #include "ClingScriptBlueprint.h"
 #include "ClingCompileTrace.h"
 #include "ClingCompileTimeline.h"
+#include "ClingScriptCompileEvents.h"
 #include "ClingMethodBuild.h"
 #include "Editor.h"
 #include "EditorUndoClient.h"
@@ -1006,11 +1007,25 @@ bool FClingScriptDocument::PreviewWorker(const UClingScriptBlueprint& Asset, FCl
 	return Asset.GenerateMethodSource(Program, Out, Error);
 }
 
+ClingScriptCompileEvents::FFinished& ClingScriptCompileEvents::OnFinished()
+{
+	static FFinished Finished;
+	return Finished;
+}
+
 bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error, FClingMethodBuild* Build)
 {
 	TUniquePtr<FClingMethodBuild> Local;
 	if (!Build) Local = MakeUnique<FClingMethodBuild>(Asset.GetPathName());
 	auto& Trace = Build ? Build->Trace : Local->Trace;
+	bool bQueued = false;
+	bool bSucceeded = false;
+	ON_SCOPE_EXIT
+	{
+		// The first half of an asynchronous compile only queues the Worker.
+		if (!bQueued)
+			ClingScriptCompileEvents::OnFinished().Broadcast(&Asset, bSucceeded, Trace.GetId());
+	};
 	if (!Build || !Build->HasStarted())
 		ClingCompileTimeline::ScriptStarted(Asset.GetPathName(), Trace.GetDirectory());
 	Trace.Step(Build && Build->HasStarted() ? TEXT("Revalidate inputs") : TEXT("Parse and validate"));
@@ -1035,6 +1050,7 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 		FClingMethodSource Source;
 		if (!Asset.GenerateMethodSource(Program, Source, Error)) return false;
 		Build->Launch(MoveTemp(Source));
+		bQueued = true;
 		return true;
 	}
 	FClingMethodBinding Candidate;
@@ -1257,5 +1273,6 @@ bool FClingScriptDocument::Compile(UClingScriptBlueprint& Asset, FString& Error,
 	if (bLayoutChange) ClingScriptDocument::RefreshChildren(Asset);
 	FClingScriptCatalog::Invalidate();
 	Trace.Finish();
+	bSucceeded = true;
 	return true;
 }

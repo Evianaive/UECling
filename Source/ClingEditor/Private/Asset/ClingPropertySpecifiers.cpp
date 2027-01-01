@@ -219,6 +219,8 @@ bool FClingPropertySpecifiers::ApplyTo(FBPVariableDescription& Variable, const F
 	}
 	for (const auto& Pair : Metadata)
 	{
+		const FString* Filter = ResolvedClassFilters.Find(Pair.Key);
+		const FString& Value = Filter ? *Filter : Pair.Value;
 		if (Pair.Key == Category || Pair.Key == DisplayName)
 		{
 			if (Variable.HasMetaData(Pair.Key))
@@ -227,9 +229,9 @@ bool FClingPropertySpecifiers::ApplyTo(FBPVariableDescription& Variable, const F
 				bChanged = true;
 			}
 		}
-		else if (!Variable.HasMetaData(Pair.Key) || !Variable.GetMetaData(Pair.Key).Equals(Pair.Value, ESearchCase::CaseSensitive))
+		else if (!Variable.HasMetaData(Pair.Key) || !Variable.GetMetaData(Pair.Key).Equals(Value, ESearchCase::CaseSensitive))
 		{
-			Variable.SetMetaData(Pair.Key, Pair.Value);
+			Variable.SetMetaData(Pair.Key, Value);
 			bChanged = true;
 		}
 	}

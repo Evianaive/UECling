@@ -7,9 +7,10 @@
 #include "Features/IModularFeature.h"
 #include "Input/Events.h"
 #include "Input/Reply.h"
+#include "Types/ISlateMetaData.h"
+#include "Widgets/SWidget.h"
 
 class SMultiLineEditableText;
-class SWidget;
 
 // Shared contract only. Each plugin can be built without the other.
 // Change the feature name on ABI changes, never reinterpret an older version.
@@ -24,9 +25,38 @@ struct FCppEditorHost
     TDelegate<void()> ExpandIncludes;
 };
 
+// Declarative input only. The editor owns matching, ranking and insertion.
+// TypeArgument is a zero-based argument index. Display text is never parsed.
+struct FCppCompletionEntry
+{
+    enum class EKind : uint8 { Identifier, Type, Function, Macro };
+
+    FString Name;
+    EKind Kind = EKind::Identifier;
+    FString Parameters;
+    FString Header;
+    int32 TypeArgument = INDEX_NONE;
+};
+
+// Optional capability on the stable editor widget, not the replaceable input.
+// Keep the Hosted.v1 and Fragment.v1 virtual interfaces and host layout intact.
+struct FCppCompletionVocabularyV1 final : ISlateMetaData
+{
+    SLATE_METADATA_TYPE(FCppCompletionVocabularyV1, ISlateMetaData)
+    TDelegate<void(TConstArrayView<FCppCompletionEntry>)> Replace;
+};
+
 class IHostedCppEditor
 {
 public:
+    // Slate thread. Copies this editor's vocabulary until replaced or cleared
+    // with an empty view. False means an older provider lacks the capability.
+    bool SetCompletionVocabulary(TConstArrayView<FCppCompletionEntry> Entries)
+    {
+        const auto Vocabulary = GetWidget()->GetMetaData<FCppCompletionVocabularyV1>();
+        return Vocabulary && Vocabulary->Replace.ExecuteIfBound(Entries);
+    }
+
     virtual ~IHostedCppEditor() = default;
     virtual TSharedRef<SWidget> GetWidget() = 0;
     virtual TSharedPtr<SMultiLineEditableText> GetTextWidget() const = 0;

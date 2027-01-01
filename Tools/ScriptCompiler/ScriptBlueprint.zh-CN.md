@@ -427,6 +427,35 @@ double Scale(double Base, float Multiplier = 1.5f) const
 
 重开 UE 后，首次请求重新校验磁盘缓存。已打开的 Notebook 保持原会话，重建会话后重新选择。新建会话发现已发布的 PCM 缺失或绑定不完整时，优先重新准备独立环境。文件脚本自己的缓存由文件编译修复。独立 PCM 准备失败时查看 Output Log 中的 `UECling native Editor PCM`，检查构建输入并重试。排查时可以加 `-UEClingLegacyPCH`，该开关只关闭独立构建，不禁用兼容的已发布文件环境。
 
+### 监听脚本编译结果
+
+编辑器工具可以在游戏线程订阅 `ClingScriptCompileEvents::OnFinished()`。包含 `ClingScriptCompileEvents.h`，原生编辑器模块需要依赖 `ClingEditor`。成功时新方法已发布，失败时应保留已有显示。只改方法体也会收到通知。示例中的 `Script` 是目标资产的弱引用，`Handle` 由工具持有。
+
+```cpp
+TWeakObjectPtr<UObject> Script = GetClass()->ClassGeneratedBy;
+Handle = ClingScriptCompileEvents::OnFinished().AddLambda(
+    [Script](UObject* Asset, bool bSuccess, const FString& JobId)
+    {
+        if (Asset != Script.Get() || !bSuccess) return;
+        // 在这里请求重读数据。JobId 可关联 Compile Timeline。
+    });
+```
+
+在工具关闭时调用 `ClingScriptCompileEvents::OnFinished().Remove(Handle)`。需要稍后使用任务编号时请复制字符串。回调内不要再发起编译。该接口针对脚本文档编译，异步提交时不触发，最终提交或编译失败时通知一次。取消、被新草稿取代、加载已保存方法和撤销不触发此事件。普通蓝图编译和文件脚本不在范围内。
+
+### 连续修改同一份 Script Blueprint
+
+Win64 Editor 默认在首次成功编译后记录可复用的方法。再次点击 **Compile C++** 时，插件比较类定义、方法签名、编译环境和每个方法体，再让 Worker 复查保留实现用到的头文件与链接输入。
+
+- 只改一个反射方法时，编译器保留类声明、调用入口和布局检查，只生成这个方法的新实现。其余方法沿用已加载的 DLL。调用同类其它方法仍经过当前绑定。
+- 每个方法最多索引当前和上一份实现。切回可用的旧实现时可以跳过 Worker 的代码生成和链接。这个索引仅在当前 UE 进程内有效。单方法 DLL 不会作为完整脚本资产写入恢复缓存。
+- 新增两个及以上未缓存的方法体、声明或依赖变化、混合普通 C++ 方法和虚函数、方法体含预处理指令或局部静态存储等情况会走完整编译。源码行号变化也可能使后续方法失效。输入证明缺失或涉及超过 8 份不同的旧产物时同样完整编译。
+- **Compile Timeline** 中的 `Compile changed script method` 表示只编一个方法，`Reuse verified method images` 表示全部复用。日志 `compiled=1 reused=2` 表示有三个方法，其中两个复用。是否成功还要看最终编译结果。编译失败时保留上次可用绑定。
+
+独立原生 Editor 环境命中补充模块后，可以后台生成额外的 `ContainerTemplates` 模块。插件只传递有限的引擎容器类型提示，例如 `TMap<FIntPoint, TArray<int32>>` 和 `TSet<FName>`。服务在同一份 `UECore` 环境里生成模板 PCM 和配套 OBJ，再用脚本的实际头文件校验。两份产物都通过输入验证才会一起使用。这里不保存脚本方法体、用户模板或编译器进程的内存镜像。编译设置和输入一致时，生成的模板缓存可跨 Editor 重启复用。检测到新依赖、缺少定义或链接失败时，插件可以退回原生模块。
+
+首次编译默认可以在额外 PCM 准备期间使用文本头文件。录制演示时可加 `-UEClingWaitForScriptPCM` 等待当前后台任务，时间线中会单列等待。后台准备失败或超时仍会尝试可用的编译路径。`-UEClingNoScriptMethodReuse` 和 `-UEClingNoTemplatePCM` 分别关闭方法和模板复用，适合做同输入对照。`-UEClingNoScriptPCM` 会关闭补充模块，因而也没有这层模板缓存。
+
 ### 参数精度和元数据
 
 在 **Signature** 里增加输入、输出和返回值，设置引用与只读选项。切到 **Parameters & precision** 可以为每个实数引脚选 **float (32-bit)** 或 **double (64-bit)**。数组和集合可选元素精度，映射分别选择键和值。已有的 C++ 声明保留原精度。修改精度会改变公开签名，已有调用方时需要先迁移调用方。
@@ -638,6 +667,36 @@ bool HasItemClass() const
 遇到同名资产时，在 **C++ Source** 手动指定路径。类型名使用资产名和对应的 `U` 或 `A` 前缀，例如 Actor 脚本 `BP_Weapon` 对应 `ABP_Weapon`。不要加生成类的 `_C` 后缀，也不要包含 `Saved/UECling/EditorDocuments` 下的文件。
 
 字段的初值可以省略，也可以写成 `nullptr` 或 `{}`。需要指定某个具体类时使用 **Class Defaults**，声明解析器不会执行 `SomeClass::StaticClass()` 作为初值。
+
+### 用脚本类筛选软路径
+
+在 **Members → Variables** 选中一个 `FSoftObjectPath` 或 `FSoftClassPath` 变量，点击 **+ Metadata**。选择 `AllowedClasses`、`DisallowedClasses` 或 `MetaClass`，用值框旁的下拉菜单搜索脚本类，再点击 **Add**。已有的条目也能从值框旁继续选。前两项可以追加多个类，用逗号分隔。`MetaClass` 只指定一个基类。
+
+假设工程 Content 根目录下的 `BP_Item` 是继承 `UPrimaryDataAsset` 的 Script Blueprint，`DA_Sword` 是用这个类创建的数据资产。
+
+```cpp
+// 在 Class Defaults 里挑选 DA_Sword 这样的资产实例。
+UPROPERTY(EditAnywhere, meta=(AllowedClasses="/Game/BP_Item.BP_Item"))
+FSoftObjectPath ItemAsset;
+
+// 在 Class Defaults 里挑选 BP_Item 的生成类或其子类。
+UPROPERTY(EditAnywhere, meta=(MetaClass="/Game/BP_Item.BP_Item"))
+FSoftClassPath ItemType;
+```
+
+从菜单选择后，源码保存资产对象路径。点左边是包名，右边是包内对象名。编译时根据资产查出生成类，把真正的类路径（例如 `/Game/BP_Item.BP_Item_C`）写进蓝图的筛选元数据。面板显示可读名称，悬停可查看原路径。仅查看或切换变量不会修改源码。
+
+| 资产位置 | 源码里的筛选值 |
+| --- | --- |
+| 工程 `Content/BP_Item.uasset` | `/Game/BP_Item.BP_Item` |
+| 工程 `Content/Items/BP_Item.uasset` | `/Game/Items/BP_Item.BP_Item` |
+| 工程 `Content/UBP_Item.uasset` | `/Game/UBP_Item.UBP_Item` |
+
+不要使用磁盘相对路径 `../`。资产本身若叫 `UBP_Item`，点两边都写 `UBP_Item`。不要额外添加 C++ 的 U 或 A 前缀。
+
+- 只做筛选不需要 include。保留原有短类名 `UBP_Item`、完整生成类路径和原生路径写法。可混用 `AllowedClasses="/Game/BP_Item.BP_Item,/Script/Engine.Texture2D"`。
+- 短名优先使用已导入的脚本类。重名时建议从菜单选择具体资产。
+- 筛选只约束编辑器选择器。它不会设置默认值或创建运行时检查。源码中的字符串不会随资产移动自动改写，移动或重命名后请重新选择目标。
 
 ### 在函数中传递类引用
 

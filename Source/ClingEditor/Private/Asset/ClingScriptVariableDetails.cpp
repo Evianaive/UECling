@@ -1,5 +1,6 @@
 #include "Asset/ClingScriptVariableDetails.h"
 
+#include "Asset/ClingScriptClassFilter.h"
 #include "Asset/ClingScriptDefaults.h"
 #include "Asset/ClingScriptMethodEditor.h"
 #include "Asset/SClingScriptViews.h"
@@ -186,8 +187,12 @@ void FClingScriptVariableDetails::AddAccess(IDetailCategoryBuilder& Category, EG
 
 void FClingScriptVariableDetails::AddText(IDetailCategoryBuilder& Category, FName Key, const FText& Label, bool bRemovable)
 {
-	const FString Value = Metadata.FindRef(Key);
+	const FString SourceValue = Metadata.FindRef(Key);
+	const bool bFilter = FClingScriptClassFilter::Supports(Pin, Key);
+	const FString Value = bFilter ? DisplayFilter(SourceValue) : SourceValue;
 	const auto* Option = ClingPropertyMetadata::Find(Presets, Key.ToString());
+	const FText Help = Option ? Option->Help : Label;
+	const FText Tip = SourceValue == Value ? Help : FText::Format(LOCTEXT("SourceFilter", "{0}\n{1}"), Help, FText::FromString(SourceValue));
 	const bool bFixed = Option && ((Option->Input == ClingPropertyMetadata::EInput::Flag && Value.IsEmpty()) ||
 		(Option->Input == ClingPropertyMetadata::EInput::Enabled && Value == TEXT("true")));
 	auto& Row = Category.AddCustomRow(FText::FromString(Key.ToString() + TEXT(" ") + Label.ToString()));
@@ -199,7 +204,7 @@ void FClingScriptVariableDetails::AddText(IDetailCategoryBuilder& Category, FNam
 		.Tag(FName(*(TEXT("UECling.Metadata.") + Key.ToString())))
 		.Text(FText::FromString(Value))
 		.IsReadOnly(bFixed)
-		.ToolTipText(Option ? Option->Help : Label)
+		.ToolTipText(Tip)
 		.HintText(bRemovable ? LOCTEXT("Flag", "Flag (no value)") : FText::GetEmpty())
 		.OnTextCommitted_Lambda([this, Key, bRemovable, Value](const FText& Text, ETextCommit::Type)
 		{
@@ -263,6 +268,11 @@ TArray<FString> FClingScriptVariableDetails::Suggestions(const ClingPropertyMeta
 	TArray<FString> Choices;
 	const auto Editor = View.Pin();
 	if (!Editor || !Editor->Asset.IsValid()) return Choices;
+	if (FClingScriptClassFilter::Supports(Pin, FName(*Key)))
+	{
+		ScriptClassPaths.GenerateKeyArray(Choices);
+		return Choices;
+	}
 	if (Key == TEXT("Units") || Key == TEXT("ForceUnits"))
 	{
 		for (int32 I = 0; I < static_cast<int32>(EUnit::Unspecified); ++I)
@@ -329,30 +339,55 @@ TArray<FString> FClingScriptVariableDetails::Suggestions(const ClingPropertyMeta
 	return Choices;
 }
 
+// Shorten only known generated paths. An unchanged textbox must never rewrite
+// an explicit path in the source, even if it is the only choice at the moment.
+FString FClingScriptVariableDetails::DisplayFilter(const FString& Value) const
+{
+	if (!Value.Contains(TEXT("/"))) return Value;
+	TArray<FString> Tokens;
+	Value.ParseIntoArrayWS(Tokens, TEXT(","), true);
+	bool bShortened = false;
+	for (auto& Token : Tokens)
+	{
+		const FString* Choice = ScriptObjectPaths.FindKey(Token);
+		if (!Choice) Choice = ScriptClassPaths.FindKey(Token);
+		if (Choice)
+		{
+			Token = *Choice;
+			bShortened = true;
+		}
+	}
+	return bShortened ? FString::Join(Tokens, TEXT(", ")) : Value;
+}
+
 TSharedRef<SWidget> FClingScriptVariableDetails::ValueMenu(FString ExistingKey)
 {
 	FMenuBuilder Menu(true, nullptr);
 	const auto* Option = ClingPropertyMetadata::Find(Presets, ExistingKey);
 	const TArray<FString> Choices = Option ? Suggestions(*Option) : NewChoices;
 	const FString Key = ExistingKey.IsEmpty() ? NewKey->GetText().ToString() : ExistingKey;
-	const bool bList = Key == TEXT("ValidEnumValues") || Key == TEXT("InvalidEnumValues");
+	const bool bClassFilter = FClingScriptClassFilter::Supports(Pin, FName(*Key));
+	const bool bList = Key == TEXT("ValidEnumValues") || Key == TEXT("InvalidEnumValues") ||
+		(bClassFilter && Key != TEXT("MetaClass"));
 	FString Prefix;
 	TArray<FString> Selected;
 	if (bList)
 	{
 		Prefix = ExistingKey.IsEmpty() ? NewValue->GetText().ToString() : Metadata.FindRef(FName(*ExistingKey));
 		Prefix.TrimEndInline();
-		Prefix.ParseIntoArray(Selected, TEXT(","));
+		(bClassFilter ? DisplayFilter(Prefix) : Prefix).ParseIntoArray(Selected, TEXT(","));
 		for (FString& Item : Selected) Item.TrimStartAndEndInline();
 		if (!Prefix.IsEmpty() && !Prefix.EndsWith(TEXT(","))) Prefix += TEXT(",");
 	}
-	if (Choices.Num() > 8) Menu.AddSearchWidget();
+	if (bClassFilter || Choices.Num() > 8) Menu.AddSearchWidget();
 	for (const FString& Choice : Choices)
 	{
-		// Picking another enumerator must not drop a list already entered by hand.
+		// Picking another class or enumerator must not drop a list already entered by hand.
 		const bool bSelected = bList && Selected.Contains(Choice);
-		const FString Value = Prefix + Choice;
-		Menu.AddMenuEntry(FText::FromString(Choice), FText(), FSlateIcon(),
+		const FString& Spelling = bClassFilter ? ScriptObjectPaths.FindChecked(Choice) : Choice;
+		const FString Value = Prefix + Spelling;
+		const FText ToolTip = bClassFilter ? FText::FromString(Spelling) : FText();
+		Menu.AddMenuEntry(FText::FromString(Choice), ToolTip, FSlateIcon(),
 			FUIAction(FExecuteAction::CreateSPLambda(this, [this, ExistingKey, Value]
 			{
 				if (ExistingKey.IsEmpty()) NewValue->SetText(FText::FromString(Value));
@@ -475,6 +510,8 @@ void FClingScriptVariableDetails::CustomizeDetails(IDetailLayoutBuilder& Layout)
 	Macro = Options(Editor->Doc, *Field);
 	Type = Field->Type;
 	Metadata = Field->Property.Metadata;
+	if (FClingScriptClassFilter::Supports(Pin, TEXT("AllowedClasses")))
+		ScriptClassPaths = FClingScriptClassFilter().Choices(&ScriptObjectPaths);
 	Presets = ClingPropertyMetadata::Describe(Pin, Field->Property.Flags, Metadata, Editor->Asset->ParentClass);
 	Utilities = Layout.GetPropertyUtilities();
 	auto& BP = *Editor->Asset;
