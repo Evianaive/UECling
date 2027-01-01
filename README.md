@@ -25,11 +25,15 @@
 
 开发当前分支可以用 `git clone --single-branch --no-tags --branch integration/uecling-script-assets https://github.com/Evianaive/UECling.git UECling`，跳过早期 DLL 所在的历史。已有仓库可以先用[本地分支检查和工作树迁移指南](Tools/GitHistory/README.zh-CN.md)判断是否需要操作。
 
-**[2026.12.31 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20261231)** 支持从 `UDataAsset`、`AInfo` 等[没有 Blueprintable 的兼容原生类](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#原生父类的范围)创建 Script Blueprint 或换父。已有脚本与可用 PCM 的工程会在后台预读目录索引，加快[重开地图时的脚本恢复](Tools/ScriptCompiler/CacheLayers.zh-CN.md#重新打开已保存的-script-blueprint)。可用 `-NoClingIndexWarmup` 关闭预读。
+**[2027.01.01 预览版](https://github.com/Evianaive/UECling/releases/tag/ue59-llvm22-script-assets-20270101)** 修复了 Win64 Clang 在模块与文本头混用时处理成员指针可能退出的问题。请一起更新插件源码和同一版 SDK，关闭编辑器后再更换。首次使用可能需要重新准备 PCM。
+
+Script Blueprint 增加了类默认值、变量元数据和脚本类筛选。软路径的 `AllowedClasses` 可写成 `"/Game/UBP_Item.UBP_Item"`。修改符合条件的单个反射方法时，编译器可复用其他方法以及引擎容器模板。详见[增量编译与缓存](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#方法体修改与缓存)。
+
+可以从 `UDataAsset`、`AInfo` 等[没有 Blueprintable 的兼容原生类](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#原生父类的范围)创建 Script Blueprint 或换父。已有脚本与可用 PCM 的工程会在后台预读目录索引，加快[重开地图时的脚本恢复](Tools/ScriptCompiler/CacheLayers.zh-CN.md#重新打开已保存的-script-blueprint)。可用 `-NoClingIndexWarmup` 关闭预读。
 
 在 [UMG 设计器中绑定脚本控件](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#从-widget-blueprint-绑定脚本里的-slate-控件)时，可以继承 `UNativeWidgetHost` 编写 Slate，用 `Score` 和 `FGetInt32 ScoreDelegate` 暴露属性。外层 Widget Blueprint 可以直接选变量，也可以用 **Create Binding** 创建取值函数。需要向蓝图广播事件时，用[事件分发器](Tools/ScriptCompiler/ScriptBlueprint.zh-CN.md#让普通蓝图监听脚本事件)。
 
-**UE 5.8.4 用户**请用本标签的源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。完整安装包面向 5.9。不要在两个版本间复制插件模块 DLL、项目编译信息或 PCM。5.8.4 验证使用内置编辑器。5.9 组合包提供 [UECppEditor](https://github.com/Evianaive/UECppEditor/commit/712ebba317d612939c08b5f4ab35f8d2048165ad) 和 clice 1.0.0。两种编辑器都支持 `SNew` 和 `SAssignNew` 补全。
+**UE 5.8.4 用户**请用本标签的源码和配套脚本工具，在项目所用引擎上重新构建 Editor 目标。完整安装包面向 5.9。不要在两个版本间复制插件模块 DLL、项目编译信息或 PCM。5.8.4 验证使用内置编辑器。5.9 组合包提供 [UECppEditor](https://github.com/Evianaive/UECppEditor/commit/c53bfcc7a209618fb371ce1d4392764d4f725097) 和 clice 1.0.0。两种编辑器都支持 `SNew` 和 `SAssignNew` 补全。
 
 用 `Weapon->GetAm` 补全时，若 clice 同时返回 `GetAmmo()` 和 `GetAmmo_Implementation()`，组合包优先选择能触发蓝图覆写的 `GetAmmo()`。仍可输入 `GetAmmo_I` 明确选择实现。`Super::` 的候选次序保持不变。
 
@@ -225,7 +229,7 @@ UE 5.8 没有 5.9 的脚本包导入回调。对地图以外的资产，5.8 在�
 预览包的克隆 Worker 使用带本地 `FileManager` 修正的 Clang 22.1.1，并启用 PCM 调试信息复用。该 LLVM 修正尚未发布。以下步骤用于自行构建工具，无法逐字节复现预览包。要使用经过本版验证的工具，请选择同一标签的二进制附件。配置可选的 PCM 功能时请参阅[编译器构建条件](Tools/ScriptCompiler/README.md)。
 
 - 准备 Visual Studio 2022 C++ 工具链、Windows SDK、CMake 3.24 以上、Python 3.12 以上和匹配的 LLVM、Clang、LLD 22.1.1。测试使用了引擎自带的 Python 3.13。初始化 [CppInterOp 子模块](.gitmodules)，对照[版本记录](Source/ThirdParty/ClingLibrary/CppInterOp.lock.json)准备同一代 Win64 RelWithDebInfo SDK。
-- 对 LLVM 22.1.1 的 Clang 应用[错误清理修正](Tools/ScriptCompiler/patches/llvm22-using-directive-cleanup.patch)，重建 clangInterpreter 及其依赖后构建下列工具。下面的 PowerShell 示例从插件根目录运行。将 `$Llvm` 指向有三个 CMake 包的构建或安装根目录，`$Sdk` 指向已准备的 CppInterOp SDK。
+- 对 Clang 22.1.1 应用[错误清理修正](Tools/ScriptCompiler/patches/llvm22-using-directive-cleanup.patch)和[跨模块继承属性修正](Tools/ScriptCompiler/patches/llvm22-ms-inheritance-redecl.patch)，重新构建 clangSema、clangInterpreter 及其依赖，再用同一套库构建 CppInterOp 和下列工具。下面的 PowerShell 示例从插件根目录运行。将 `$Llvm` 指向有三个 CMake 包的构建或安装根目录，`$Sdk` 指向已准备的 CppInterOp SDK。
 
 ```powershell
 cmake -S Tools/ScriptCompiler -B build/ScriptCompiler -G "Visual Studio 17 2022" -A x64 `

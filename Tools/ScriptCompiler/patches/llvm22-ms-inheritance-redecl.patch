@@ -1,0 +1,64 @@
+diff --git a/clang/lib/Sema/SemaDecl.cpp b/clang/lib/Sema/SemaDecl.cpp
+index d67220a2f170d520659220c23db25bf273ee76cd..9ae076769d76b630aec2d0e31ec3a633f30fe0d1 100644
+--- a/clang/lib/Sema/SemaDecl.cpp
++++ b/clang/lib/Sema/SemaDecl.cpp
+@@ -18784,6 +18784,18 @@ CreateNewDecl:
+     mergeDeclAttributes(New, PrevDecl);
+
+   if (auto *CXXRD = dyn_cast<CXXRecordDecl>(New)) {
++    // With modules, tag lookup can select a visible forward declaration
++    // predating a member pointer use in another module. Keep the Microsoft
++    // representation already assigned to the preceding redeclaration. Only
++    // merge this ABI attribute, not unrelated attributes from hidden tags.
++    if (PrevDecl && getLangOpts().Modules &&
++        Context.getTargetInfo().getCXXABI().isMicrosoft() &&
++        !PrevDecl->hasAttr<MSInheritanceAttr>()) {
++      if (const auto *Prior = CXXRD->getPreviousDecl())
++        if (const auto *IA = Prior->getAttr<MSInheritanceAttr>())
++          mergeDeclAttribute(*this, CXXRD, IA, AvailabilityMergeKind::None);
++    }
++
+     inferGslOwnerPointerAttribute(CXXRD);
+     inferNullableClassAttribute(CXXRD);
+   }
+diff --git a/clang/test/Modules/ms-inheritance-redecl.cpp b/clang/test/Modules/ms-inheritance-redecl.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..af53d0f2fc966b5c47d2e6f416a04de3bdcc3e44
+--- /dev/null
++++ b/clang/test/Modules/ms-inheritance-redecl.cpp
+@@ -0,0 +1,35 @@
++// RUN: split-file %s %t
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++20 -fms-extensions \
++// RUN:   -fmodules -fimplicit-module-maps -fmodules-cache-path=%t/cache \
++// RUN:   -I%t -emit-llvm -o - %t/test.cpp | FileCheck %s
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++20 -fms-extensions \
++// RUN:   -fmodules -fimplicit-module-maps -fmodules-cache-path=%t/cache \
++// RUN:   -I%t -ast-dump-all %t/test.cpp | FileCheck %s --check-prefix=AST
++
++// CHECK: define {{.*}}@"?next@@
++// CHECK: define {{.*}}@"?step@
++// AST: CXXRecordDecl {{.*}} prev {{.*}} <line:2:1, col:7> col:7 referenced class Node
++// AST-NEXT: {{.*}}MSInheritanceAttr {{.*}} Inherited
++
++//--- module.modulemap
++module Fwd { header "fwd.h" export * }
++module Types { use Fwd header "node.h" export * }
++
++//--- fwd.h
++class Node;
++
++//--- node.h
++#include "fwd.h"
++template <class T, T *T::*Next> struct Walker {
++  T *step(T *p) { return p->*Next; }
++};
++class Node {
++  Node *next;
++public:
++  using Iter = Walker<Node, &Node::next>;
++};
++
++//--- test.cpp
++#include "node.h"
++class Node;
++Node *next(Node::Iter &it, Node *p) { return it.step(p); }

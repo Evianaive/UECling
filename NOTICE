@@ -27,7 +27,8 @@ When redistributing the kit, include its licenses directory and this notice.
   LLVM.txt, Clang.txt, LLD.txt and Support.txt. Resource headers retain their
   individual terms. Clang changes under Tools/ScriptCompiler/patches retain
   the LLVM terms. Binary builds include local Clang changes, including
-  FileManager fixes and UECling CodeGen integration. They are not stock
+  FileManager fixes, Microsoft inheritance attribute propagation and
+  UECling CodeGen integration. They are not stock
   LLVM binaries.
   https://github.com/llvm/llvm-project/tree/llvmorg-22.1.1
 * CppInterOp and its headers retain their upstream terms under

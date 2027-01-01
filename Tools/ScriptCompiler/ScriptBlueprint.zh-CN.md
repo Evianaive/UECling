@@ -882,3 +882,12 @@ TSubclassOf<AActor> WeaponClass() const
 | `-ClingAPIRead=<武器资产路径>` | 在 `UECling.ScriptBlueprint.SlateCompletion` 使用 ScriptAPI 保存的测试资产。加 `-UEClingBasicEditor` 验证内置输入，或使用带 clice 的 Fragment.v1 和 `-ClingTestSemanticCompletion` 验证接管、一次插入和恢复。另加 `-ClingTestFragmentIncludes` 时需示例文件 `Scripts/ScoreLedger.h`。 |
 
 测试断言见 [方法和签名](../../Source/ClingEditor/Private/Asset/ClingScriptSignatureTest.cpp)、[双视图](../../Source/ClingEditor/Private/Asset/ClingScriptViewsTest.cpp) 和 [声明读取](../../Source/ClingEditor/Private/Asset/ClingScriptDocumentTest.cpp)。
+
+## 方法体修改与缓存
+
+一个资产有多个可独立绑定的反射方法时，首次成功编译会建立方法索引。之后只改一个方法体，插件会检查签名、布局、编译参数、行号、依赖及已有产物。通过检查后只生成变动方法。日志 `compiled=1 reused=2` 表示本次编译一个、复用两个。用 **Compile Timeline** 确认最终结果。工具可以在游戏线程监听 `ClingScriptCompileEvents::OnFinished`，只在目标资产编译成功后刷新自己的数据。
+
+- 同一编辑器内，每个方法可切回最近两份通过验证的实现。`compiled=0 reused=3` 表示三个方法都已命中。编译失败会保留上一份有效实现。
+- 方法混有不受支持的普通 C++ 或虚函数、局部静态对象、方法内部预处理、同时出现多份未知实现、声明或依赖发生变化时，可能重新编译整个资产。后台补齐模块后，首次切到新的编译环境也会重新建立索引。
+- 部分来自引擎的 `TMap`、`TSet` 组合可以生成 `ContainerTemplates` PCM 和配套 OBJ。输入校验通过时，重开编辑器也能复用。日志中可见 `SBP template PCM hit`。自定义模板参数和任意脚本中的模板实例没有这个保证。
+- 默认在后台准备补充模块。首次演示可用 `-UEClingWaitForScriptPCM` 等待模块就绪。排查时可分别加 `-UEClingNoScriptMethodReuse` 或 `-UEClingNoTemplatePCM` 关闭对应优化。

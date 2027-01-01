@@ -4,16 +4,20 @@
   "branch": "integration/uecling-cppinterop",
   "commit": "c8ed73f16e4d14f0aa01ebab1fba1e0bdde908de",
   "base_commit": "38d2c6a61f3e7dd272116fbcdf938b15f6f4b620",
-  "build_id": "20261202-032020-cppinterop-jitpdb-paired",
+  "build_id": "20270101-uecling-abi-delivery",
   "configuration": "Win64 RelWithDebInfo",
   "dll_path": "bin/RelWithDebInfo/clangCppInterOp.dll",
-  "dll_sha256": "615301EBFBF667CA4A5F928154A3C270704B5AFB854306A4FC4EDB3C68324C09",
-  "source_run_id": "20261124-200004-stage5-jitpdb-runtime-function-build",
-  "source_patch_sha256": "6DA22EF093DD2666120A27D504EAEC43F1344B5854D28E2FCBD54FB33771D56C",
+  "dll_sha256": "DEDB4E43BE35DF0D3AFB341F898F2CE5E6D7F4DD4C32A8A05E000329273DC50F",
+  "source_run_id": "20270101-uecling-abi-delivery",
   "llvm": {
     "base_commit": "bf0a10baa993ec41b2413d6e5ef54f9eb9f22746",
-    "source_run_id": "20261124-125852-pch-reader-counters-build",
-    "source_patch_sha256": "41B50AEA0B080648DB364EB61025975741477D73EB03B892439915171B203753"
+    "source_run_id": "20270101-uecling-abi-delivery",
+    "version": "22.1.1",
+    "revision": "2cc3f78de433fe5af418713484d2a0dcbcc7ddf6",
+    "patches": {
+      "llvm22-ms-inheritance-redecl.patch": "61d41c69c9f949ccdbd95cbdceb5635f043f68beb21f69aae446033b73837d69",
+      "llvm22-using-directive-cleanup.patch": "c2259cff5e9e2c7dae034c9b7dff1815fbd57f67d2fab5d2c7e31d3f1ec96cc8"
+    }
   },
-  "source_build_id": "20261124-200004-llvm22-cppinterop-jitpdb-runtime-function"
+  "import_library_sha256": "322468B63F8622458C7141FE695BD429840711C9856D86633C776046451168FC"
 }
