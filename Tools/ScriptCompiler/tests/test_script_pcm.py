@@ -752,7 +752,22 @@ class ScriptPcmTest(unittest.TestCase):
             self.assertEqual(self.request_pcm()["pcm"], self.base["pcm"])
 
     def test_supplemental_header_journal_rechecks_content_and_shadowing(self):
-        pcm, checks = self.checked_pcm()
+        from HeaderJournal import volume_delta
+        try:
+            volume_delta(self.header.drive, None)
+        except OSError as error:
+            self.skipTest(f"No readable local NTFS journal: {error}")
+        self.check_supplemental_header_edits(journal=True)
+
+    def test_supplemental_header_edits_without_volume_access(self):
+        # The same-size edit and newly shadowing header must still be
+        # detected when neither journal nor per-file USN proofs are available.
+        with patch("HeaderJournal.volume_delta", side_effect=PermissionError("no journal")), \
+                patch("BinaryUsn.volume_journal", side_effect=PermissionError("no volume")):
+            self.check_supplemental_header_edits(journal=False)
+
+    def check_supplemental_header_edits(self, journal):
+        _, checks = self.checked_pcm()
         import BinaryUsn
         from HeaderJournal import HeaderJournal
         from NativeSearch import NativeSearch
@@ -769,8 +784,13 @@ class ScriptPcmTest(unittest.TestCase):
 
         self.assertEqual(read()["script_pcm"], "hit")
         self.assertEqual(read()["script_pcm"], "hit")
-        self.assertTrue(any(s.startswith("SBP header journal hits=") for s in self.log), self.log)
-        self.assertTrue((checks / "header-usn-v1.json").is_file())
+        index = checks / "header-usn-v1.json"
+        if journal:
+            self.assertTrue(json.loads(index.read_bytes()))
+            self.assertRegex("\n".join(self.log), r"SBP header journal hits=[1-9]\d* ")
+        else:
+            self.assertFalse(index.exists())
+            self.assertRegex("\n".join(self.log), r"SBP header USN hits=0 tracked=0 fallbacks=[1-9]")
         original, before = self.header.read_bytes(), self.header.stat()
         self.header.write_bytes(original.replace(b"Value", b"Other"))
         os.utime(self.header, ns=(before.st_atime_ns, before.st_mtime_ns))

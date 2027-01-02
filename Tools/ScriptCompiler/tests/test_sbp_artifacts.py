@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if os.name == "nt":
@@ -267,8 +268,12 @@ class ScriptArtifacts(unittest.TestCase):
                     self.assertEqual(hit['script_parallel_paths'] > 384, i == 2)
                     changed = self.high / 'n317.h'
                     changed.touch()
-                    self.assertEqual(verify()['reason'], 'new-include')
-                    changed.unlink()
+                    try:
+                        self.assertEqual(verify()['reason'], 'new-include')
+                        if child.checker:
+                            self.check_invalid_replies(linker, verify)
+                    finally:
+                        changed.unlink()
                     data, stat = self.header.read_bytes(), self.header.stat()
                     self.header.write_bytes(data.replace(b'VALUE 1', b'VALUE 2'))
                     os.utime(self.header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
@@ -282,6 +287,26 @@ class ScriptArtifacts(unittest.TestCase):
                 self.assertEqual(result['script_parallel_paths'] > 384, i != 1)
                 proof = dict(previous=tag, script_key=KEY, script_proof=result['script_proof'])
 
+    def check_invalid_replies(self, linker, verify):
+        # A reply for a different batch or a bad index must force serial
+        # checks, never a cache hit.
+        send = linker.send
+
+        def invalid_check(operation, **fields):
+            response = send(operation, **fields)
+            count = len(json.loads(fields['paths']))
+            if fault == 'digest':
+                return dict(response, checked='0' * 64, first_mismatch=count)
+            return dict(response, first_mismatch=count + 1)
+
+        for fault in ('digest', 'index'):
+            with self.subTest(fault=fault), patch.object(linker, 'send', invalid_check):
+                miss = verify()
+                self.assertFalse(miss['match'], miss)
+                self.assertEqual(miss['reason'], 'new-include')
+                self.assertTrue(miss['script_check_failed'], miss)
+                self.assertEqual(miss['script_parallel_paths'], 0)
+
     def test_module_warm_edit_rechecks_inputs_and_keeps_normal_parse(self):
         self.check_module_warm_edit(False)
 
@@ -291,10 +316,30 @@ class ScriptArtifacts(unittest.TestCase):
     def test_primed_template_preserves_initializers_and_recovers(self):
         self.check_module_warm_edit(False, templates=True)
 
+    def assert_linked_probe(self, reply, before, after, extra=None):
+        """Run the actual COFF output without pinning the DLL in the test runner."""
+        with Session() as linker:
+            linker.open(self.folder, self.worker, '--notebook-artifact-linker')
+            linked = linker.send('link', arguments=reply['arguments'])
+            self.assertTrue(linked['ok'], linked)
+        path = next(x[5:] for x in reply['arguments'] if x.startswith('/out:'))
+        script = """import ctypes, json, sys
+dll = ctypes.CDLL(sys.argv[1])
+before = dll.Probe()
+dll.UEClingNotebookInitialize.restype = None
+dll.UEClingNotebookInitialize()
+print(json.dumps([before, dll.Probe(), dll.ReadExtra() if hasattr(dll, 'ReadExtra') else None]))
+"""
+        output = subprocess.check_output([sys.executable, '-c', script, path], timeout=15)
+        self.assertEqual(json.loads(output), [before, after, extra])
+
     def test_range_with_both_iterator_bodies_already_in_pcm(self):
         self.check_module_warm_edit(False, templates=True, in_pcm=True)
 
-    def check_module_warm_edit(self, indirect, templates=False, in_pcm=False):
+    def test_dynamic_header_initialization_survives_partial_warmup(self):
+        self.check_module_warm_edit(False, templates=True, prefix_init=True)
+
+    def check_module_warm_edit(self, indirect, templates=False, in_pcm=False, prefix_init=False):
         # Keep this self contained. No Unreal installation or project PCM is
         # required. Only the current prebuilt module map may provide names.
         from BuildIncremental import write_response
@@ -306,6 +351,7 @@ class ScriptArtifacts(unittest.TestCase):
             # A complete specialization in the PCM, with member bodies that
             # are first requested by the consumer. No UE installation needed.
             source.write_text('''#pragma once
+extern "C" __declspec(dllimport) int __cdecl atoi(const char*);
 struct Default {};
 template<class T, class Allocator = Default> struct TArray {
     T Values[2];
@@ -325,6 +371,11 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
         obj = self.low / 'UObject' / 'Object.h'
         obj.parent.mkdir()
         obj.write_text('#pragma once\n')
+        if prefix_init:
+            # Header-side initialization must be retained exactly once even
+            # when the header and the method are parsed in separate PTUs.
+            obj.write_text('#pragma once\nint Initialized;\n'
+                           'struct Start { Start() { ++Initialized; } };\nStart Boot;\n')
         mod = self.low / 'fixture.modulemap'
         dependency = 'module Prerequisite { header "UObject/Object.h" export * }\n' if indirect else ''
         mod.write_text(dependency + 'module ' + module + ' { header "CoreMinimal.h" export * }\n')
@@ -358,6 +409,8 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
                     'for (auto v : values) result += values.scale(v); return result + 2; } };\n'
                     'extern "C" int Probe() { return Panel::Count(); }\n')
         context = '7' * 64
+        if prefix_init:
+            body = body.replace('return result + 2;', 'return result + 2 + 100 * Initialized;')
 
         def create(**fields):
             parent = self.enterContext(Session())
@@ -389,6 +442,15 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
         self.assertEqual(opened.get('script_warm_ready'), len(plan["modules"]), opened)
         self.assertEqual(opened.get('script_warm_via_dependency'), len(expected))
         if templates:
+            base = 29 if in_pcm else 26
+            initialized = base + (100 if prefix_init else 0)
+            self.assert_linked_probe(result, base, initialized)
+        if prefix_init:
+            # If Clang cannot preserve the initializer table, only the
+            # template component is discarded. The module is still usable.
+            self.assertTrue(opened.get('script_template_skipped'), opened)
+            self.assertNotIn('script_templates_ready', opened)
+        elif templates:
             self.assertGreater(opened.get('script_templates_ready', 0), 0, opened)
             self.assertEqual(opened.get('script_ranges_ready'), 1)
             hints = plan['templates']
@@ -410,13 +472,32 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
             # unsplit compile, with a fresh proof, in this same child.
             worker, _ = child(warm)
             self.assertTrue(worker.send('check_script_inputs', **proof)['match'])
-            retry = worker.send('process', code=prefix + body + 'int Extra = Probe();\n',
+            extra = 'int Extra = Probe();\nextern "C" int ReadExtra() { return Extra; }\n'
+            retry = worker.send('process', code=prefix + body + extra,
                                 script_key='4' * 64, script_context=context,
                                 script_delta=True, script_template_warm=True)
             self.assertTrue(retry.get('ok') and retry.get('script_template_fallback'), retry)
             self.assertNotIn('script_template_hits', retry)
             self.assertTrue(retry.get('script_proof'))
             worker.close()
+            self.assert_linked_probe(retry, base, initialized, initialized)
+            self.check_new_specialization(child, warm, proof, prefix, body, context, base)
+
+            # A header can shadow the verified include between the input
+            # check and code generation. Another child must recover below.
+            worker, _ = child(warm)
+            self.assertTrue(worker.send('check_script_inputs', **proof)['match'])
+            shadow = self.high / 'CoreMinimal.h'
+            shadow.write_text('#error New search result after check\n')
+            try:
+                stale = worker.send('process', code=prefix + body, script_key=KEY,
+                                    script_delta=True, script_context=context, script_template_warm=True)
+                self.assertFalse(stale['ok'], stale)
+                self.assertNotIn('arguments', stale)
+                self.assertNotIn('script_proof', stale)
+            finally:
+                shadow.unlink()
+                worker.close()
         for case in ('same', 'unverified', 'invalidated', 'different-context', 'full', 'new-prefix'):
             with self.subTest(case=case):
                 worker, _ = child(warm)
@@ -432,9 +513,11 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
                 self.assertTrue(reply['ok'], reply)
                 self.assertTrue(reply.get('script_proof'), reply)
                 self.assertEqual(reply.get('script_warm_hits', 0), len(plan['modules']) if case == 'same' else 0)
-                self.assertEqual('script_template_hits' in reply, templates and case == 'same')
+                self.assertEqual('script_template_hits' in reply, templates and not prefix_init and case == 'same')
                 self.assertEqual(reply.get('script_warm_via_dependency', 0), len(expected) if case == 'same' else 0)
                 worker.close()
+                if templates and case in ('same', 'full'):
+                    self.assert_linked_probe(reply, base + 6, initialized + 6)
         # A lookup that starts finding a different file must not be hidden by
         # a module loaded in the parent. Failed verification clears any hit.
         shadow = self.high / 'CoreMinimal.h'
@@ -452,10 +535,29 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
         self.assertFalse(create(script_warm_plan=dict(plan, modules=['Missing']))[1]['ok'])
         self.assertFalse(create(script_warm_plan=dict(plan, modules=[module, module]))[1]['ok'])
 
+    def check_new_specialization(self, child, warm, proof, prefix, body, context, base):
+        # One parent, three edits. First use a new specialization and an
+        # imported routine, then remove them and bring them back.
+        added = ('const TArray<long long> more{{4, 7}}; '
+                 'for (auto v : more) result += more.scale(v); '
+                 'return result + 2 + atoi("13");')
+        extra = (4 + 7) * 3 + 13
+        for i, offset in enumerate((extra, 0, extra)):
+            with self.subTest(edit=i):
+                worker, _ = child(warm)
+                self.assertTrue(worker.send('check_script_inputs', **proof)['match'])
+                text = body.replace('return result + 2;', added) if offset else body
+                output = worker.send('process', code=prefix + text, script_key=('5' if offset else '6') * 64,
+                                     script_delta=True, script_context=context, script_template_warm=True)
+                worker.close()
+                self.assertTrue(output['ok'], output)
+                self.assertTrue(output.get('script_template_hits'), output)
+                self.assertTrue(output.get('script_proof'), output)
+                obj = next(Path(x) for x in output['arguments'] if x.endswith('.obj'))
+                self.assertEqual(b'__imp_atoi\0' in obj.read_bytes(), bool(offset))
+                self.assert_linked_probe(output, base + offset, base + offset)
 
     def test_partial_capture_rechecks_previous_binary_proof(self):
-        from unittest.mock import patch
-
         binary = self.low / 'binary.pcm'
         binary.write_bytes(b'AAAA')
         self.header.write_text('#if !__has_include(<binary.pcm>)\n#error missing\n#endif\n#define VALUE 1\n')
@@ -520,8 +622,6 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
         self.assertEqual(next_channel.send('check_script_inputs', **fields)['reason'], 'changed-input')
 
     def test_binary_usn_is_optional_and_never_masks_a_same_stamp_change(self):
-        from unittest.mock import patch
-
         binary = self.low / 'binary.pcm'
         binary.write_bytes(b'AAAA')
         self.header.write_text('#if !__has_include(<binary.pcm>)\n#error missing\n#endif\n#define VALUE 1\n')

@@ -2,6 +2,8 @@
 
 适用范围为 Win64、UE 5.9 的脚本资产集成分支。下表列出插件初始化值，项目已有的 INI、手写编译计划和启动参数可能覆盖它们。旧的 `2026.12.24.1` 包没有统一目录选项和函数体页改动。
 
+如需区分默认能力、R2 已有选项和开发分支的 SBP 预热开关，请看[实验功能与分组验收](ExperimentalFeatures.zh-CN.md)。
+
 ## 改变文件脚本目录
 
 打开 **Project Settings → Plugins → Cling → Script Files**，把 **Script Source Directory** 改成相对于 `.uproject` 的目录，例如 `Gameplay/Abilities`。默认值是 `Scripts`。团队可提交以下项目配置。
