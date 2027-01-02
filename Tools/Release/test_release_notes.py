@@ -65,6 +65,22 @@ class TestReleaseNotes(unittest.TestCase):
         self.assertNotIn(notes.SUMS, body)
         self.assertNotIn("UE 5.9", body)
 
+    def test_sdk_instructions_must_identify_the_correct_build(self):
+        worker = notes.BIN + "UEClingScriptCompiler.exe"
+        tag = self.spec["tag"]
+        commit = "b" * 40
+        spec = dict(self.spec, tag=tag.removesuffix("-r2"))
+        data = dict(llvm_version=spec["llvm"], uecling_tag=spec["tag"], uecling_commit=commit,
+                    files=[dict(path=worker, sha256="d" * 64)])
+        kit = {worker: "d" * 64}
+        notes.verify_sdk(spec, kit, data, f"Use {commit} ({spec['tag']}).")
+        with self.assertRaisesRegex(ValueError, "Wrong release tag"):
+            notes.verify_sdk(self.spec, kit, data)
+        with self.assertRaisesRegex(ValueError, "Stale SDK instructions for uecling_tag"):
+            notes.verify_sdk(spec, kit, data, f"Use {commit} ({tag}).")
+        with self.assertRaisesRegex(ValueError, "Stale SDK instructions for uecling_commit"):
+            notes.verify_sdk(spec, kit, data, "Use the previous source tree.")
+
     def test_zip_contents(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

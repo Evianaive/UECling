@@ -17,6 +17,7 @@ SDK = "clangCppInterOp.zip"
 DEMO = "cling-demo.zip"
 TOOLCHAIN = "Source/ThirdParty/ClingLibrary/LLVM/"
 MANIFEST = TOOLCHAIN + "binary-manifest.json"
+SDK_NOTES = TOOLCHAIN + "README-clangCppInterOp.txt"
 BIN = TOOLCHAIN + "bin/RelWithDebInfo/"
 CLICE = "Plugins/UECppEditor/Binaries/ThirdParty/clice/bin/clice.exe"
 
@@ -100,14 +101,23 @@ def verify_contents(spec, tables):
         require(subset == plugin, "Bundle contains a different UECling build")
 
 
-def verify_sdk(spec, kit, manifest):
+def verify_sdk(spec, kit, manifest, readme=None):
     """Reject stale tool inventories even if all delivered archives agree with one another."""
     require(manifest["llvm_version"] == spec["llvm"], "LLVM version does not match the SDK")
+    if "uecling_tag" in manifest:
+        require(manifest["uecling_tag"] == spec["tag"], "Wrong release tag in the SDK")
+    if readme is not None:
+        # The human-readable guide is outside the manifest's hashed payload.
+        # Matching ZIP hashes alone cannot catch stale installation advice.
+        for field in ("uecling_commit", "uecling_tag", "package_version"):
+            if field in manifest:
+                value = line(manifest[field], field)
+                require(re.search(r"(?<![\w.-])" + re.escape(value) + r"(?![\w-]|\.\w)", readme),
+                        "Stale SDK instructions for " + field)
     files = manifest["files"]
     expected = {item["path"]: item["sha256"] for item in files}
     require(len(expected) == len(files), "Duplicate SDK manifest entry")
-    payload = {p: h for p, h in kit.items()
-               if p not in (MANIFEST, TOOLCHAIN + "README-clangCppInterOp.txt")}
+    payload = {p: h for p, h in kit.items() if p not in (MANIFEST, SDK_NOTES)}
     require(expected == payload, "SDK inventory does not match binary-manifest.json")
 
 
@@ -143,7 +153,8 @@ def verify_packages(spec, root):
                         tables[name][item.filename] = stream_digest(f)
     verify_contents(spec, tables)
     with ZipFile(root / SDK) as z:
-        verify_sdk(spec, tables[SDK], json.loads(z.read(MANIFEST)))
+        instructions = z.read(SDK_NOTES).decode("utf-8-sig") if SDK_NOTES in tables[SDK] else None
+        verify_sdk(spec, tables[SDK], json.loads(z.read(MANIFEST)), instructions)
 
 
 def render(spec):
