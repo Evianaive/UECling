@@ -119,15 +119,9 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         directory = directory / "Methods"
     if fast_debug:
         node["arguments"].append("-gmodules")
-    index.expand(node, EDITOR_IMPORTS)
     source = directory / "input" / "EditorSurface.cpp"
     node.update(id="EditorSurface", source=str(source))
     plan.update(directory=str(project.parent), cache=str(directory / "cache"), objects=[node], links=[])
-    configure_dynamic_crt(plan)
-    if method_codegen:
-        if set(node["arguments"]) & {"-fexceptions", "-fcxx-exceptions"}:
-            raise ValueError("Method compilation requires a no-exceptions profile")
-        node["arguments"].append("-fno-exceptions")
     build = EditorSurfaceBuild(directory / "profile.json", plan, None, report)
     build.editor_graph_scope = scope
     build.pcm_progress = progress
@@ -135,7 +129,6 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
     build.track_resolved_native_headers = True
     build.pcm_target = "Win64_Editor"
     build.use_header_sizes = lazy_headers
-    configure_ue_layout(build, plan)
 
     with locked_cache(build.cache, wait_seconds=180):
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -150,6 +143,16 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         build.native_search = search or NativeSearch()
         build.native_search.begin()
         SearchSnapshot.resume(build, modules)
+        # Expand public inputs only after the target and journal checkpoint
+        # are known. Untracked, missing or changed roots still go to disk.
+        # Keep the same argument order and validate flags supplied by modules.
+        index.expand(node, EDITOR_IMPORTS, native_search=build.native_search, cache=build.cache)
+        configure_dynamic_crt(plan)
+        if method_codegen:
+            if set(node["arguments"]) & {"-fexceptions", "-fcxx-exceptions"}:
+                raise ValueError("Method compilation requires a no-exceptions profile")
+            node["arguments"].append("-fno-exceptions")
+        configure_ue_layout(build, plan)
         check_ufunction_layout(index, [node])
         index.add_engine_source(node)
         summary = resolve_surface(build, node, index)

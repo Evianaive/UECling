@@ -15,6 +15,7 @@ sys.path.insert(0, str(TOOLS))
 from BuildIncremental import notebook_context, readonly_module_args
 import NativeEditorEnvironment as native
 from NativeSearch import NativeSearch
+from ResolveUeModules import ModuleIndex
 from TypedBuildService import configure_service, service_options
 from NativeEditorEnvironment import EDITOR_IMPORTS, SOURCE, SURFACE, resolve_surface, validate_context
 
@@ -48,6 +49,43 @@ class EditorEnvironment(unittest.TestCase):
     def context(self):
         return dict(identity="example", pcm=[str(self.pcm)], arguments=readonly_module_args(self.args, [str(self.pcm)]),
                     libraries=list(map(str, self.libs.values())))
+
+    def test_editor_expands_modules_under_the_current_journal_and_preserves_flag_order(self):
+        project = self.root / "Sample.uproject"
+        project.touch()
+        cache = self.root / "editor"
+        search = NativeSearch()
+        public = self.public["Core"]
+        optional = self.root / "NewPublic"
+        modules = {name: dict(Type="CPlusPlus", Directory=str(root.parent),
+                              PublicIncludePaths=[str(root)], PublicDefinitions=["LOCAL=1"],
+                              PublicDependencyModules=[]) for name, root in self.public.items()}
+        modules["Core"]["PublicIncludePaths"].append(str(optional))
+        index = ModuleIndex(dict(Name="SampleEditor", Platform="Win64", Configuration="Development",
+                                 Modules=modules, Binaries=[]), dict(TargetName="SampleEditor", Modules=[]))
+
+        def exercise():
+            plan = dict(version=1, worker="worker", win64_ue_modules={},
+                        win64_dynamic_crt=dict(vc_lib_dir="vc", ucrt_lib_dir="ucrt"))
+            node = dict(arguments=["-DLOCAL=0"])
+            with patch.object(native, "editor_inputs", return_value=(plan, node, index, None)), \
+                    patch.object(native, "check_ufunction_layout", side_effect=StopIteration), \
+                    self.assertRaises(StopIteration):
+                native.prepare(project, self.root / "worker", cache_root=cache, search=search,
+                               standard_only=True, method_codegen=True)
+            self.assertNotIn("-DLOCAL=1", node["arguments"])
+            self.assertEqual(node["arguments"][-2:], ["-fms-runtime-lib=dll", "-fno-exceptions"])
+            return node["include_dirs"]
+
+        root = cache / "Methods/cache"
+        search.paths[str(public), root] = public
+        search.records[public, root] = ({}, ("verified", set()))
+        self.assertNotIn(str(optional), exercise())
+        self.assertEqual(search.resolutions, 1)
+        optional.mkdir()
+        self.assertIn(str(optional), exercise())
+        self.assertEqual(search.epoch, 2)
+        self.assertEqual(search.resolutions, 1)
 
     def test_repeated_bindings_recheck_required_libraries_on_disk(self):
         ctx = self.context()

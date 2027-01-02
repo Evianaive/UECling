@@ -172,7 +172,7 @@ class SurfaceCache:
         item, self.entry = self.entry, None
         if not item or item[0] != key:
             return None
-        _, context, inventories, inputs, pointers, directory = item
+        _, context, inventories, inputs, pointers, directory, binaries = item
         try:
             # Keep the producer's lock order (action cache, then native generation).
             with locked_cache(directory.parent, wait_seconds=180):
@@ -182,6 +182,11 @@ class SurfaceCache:
                     return None
                 if set(directory.rglob("*.pcm")) != set(map(Path, context["pcm"])):
                     return None
+                # A hit skips module-map generation, including the step that
+                # identified import libraries as binary inputs. Restore only
+                # that classification. unchanged() must still check every
+                # digest through the USN reader or its normal byte fallback.
+                build.binary_paths.update(binaries)
                 if self.proof is not None:
                     # Pointer files, directory membership, PCM bytes, tools
                     # and input files outside the protected set still matter.
@@ -224,7 +229,7 @@ class SurfaceCache:
             if pcms != set(generation.rglob("*.pcm")):
                 return
             self.entry = (key, copy.deepcopy(context), dict(build.inventories),
-                          dict(build.hashes), pins, generation)
+                          dict(build.hashes), pins, generation, frozenset(build.binary_paths))
             if build.header_journal and build.header_journal.cursors:
                 headers = {p: build.hashes[p] for p in build.header_cache.current
                            if p in build.hashes and Path(p).drive in build.header_journal.cursors}

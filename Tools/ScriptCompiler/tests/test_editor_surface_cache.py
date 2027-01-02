@@ -43,12 +43,13 @@ class EditorSurfaceTests(unittest.TestCase):
             self.read_inputs.extend(files)
             return all(digest(Path(p)) == value for p, value in files.items())
         self.read_inputs = []
-        return SimpleNamespace(native_search=self.search, header_journal=None, hashes={},
+        return SimpleNamespace(native_search=self.search, header_journal=None, hashes={}, binary_paths=set(),
                                use_header_sizes=True, pcm_target="Win64_Editor", inventories=self.inventory,
                                inventory=self.inventory.__getitem__, unchanged=unchanged, report=lambda text: None)
 
-    def seed(self, grouped=False):
+    def seed(self, grouped=False, binaries=()):
         build = self.build()
+        build.binary_paths.update(binaries)
         key = self.cache.begin(build, self.plan, self.summary)
         build.hashes.update(self.expected)
         for i in ("map", "obj"):
@@ -102,6 +103,21 @@ class EditorSurfaceTests(unittest.TestCase):
             self.assertIsNone(self.read())
         self.seed()
         self.inventory[self.directory] = "new-shadow"
+        self.assertIsNone(self.read())
+
+    def test_library_classification_survives_a_hit_but_not_its_old_contents(self):
+        lib = self.root / "Core.lib"
+        lib.write_bytes(b"abc")
+        self.expected[str(lib)] = digest(lib)
+        key = self.seed(binaries=[lib])
+        build = self.build()
+        build.binary_paths.add(self.root / "worker.exe")
+        self.assertEqual(self.cache.read(key, build), self.context)
+        self.assertEqual(build.binary_paths, {lib, self.root / "worker.exe"})
+        self.assertIn(str(lib), self.read_inputs)
+        info = lib.stat()
+        lib.write_bytes(b"xyz")
+        os.utime(lib, ns=(info.st_atime_ns, info.st_mtime_ns))
         self.assertIsNone(self.read())
 
     def test_unprivileged_inventory_never_justifies_reusing_bytes(self):
