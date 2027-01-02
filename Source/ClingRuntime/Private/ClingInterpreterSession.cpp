@@ -555,7 +555,9 @@ private:
 						return {true, {}, {}};
 					}
 					Trace.Step(TEXT("Compile changed script method"));
-					CompilerDetail += TEXT("\nCompiled one method and reused verified Script Blueprint methods.");
+					CompilerDetail += ScriptArtifact->IsFragment()
+						? TEXT("\nCompiled one method and reused verified Script Blueprint methods.")
+						: TEXT("\nVerified previous inputs and compiled the single method with its constructor.");
 				}
 				else
 				{

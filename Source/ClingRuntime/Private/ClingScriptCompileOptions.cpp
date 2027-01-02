@@ -16,7 +16,10 @@ int32 FClingScriptCompileOptions::EditParentLimit(uint64 FreePhysical, uint64 Fr
 {
 	const uint64 Headroom = FMath::Min(FreePhysical, FreeCommit);
 	constexpr uint64 GiB = 1024ull * 1024 * 1024;
-	return Headroom < 2 * GiB ? 0 : Headroom < 8 * GiB ? 1 : 2;
+	if (Headroom < 2 * GiB) return 0;
+	// Budget one extra slot per 4 GiB of available memory. At most two
+	// slots are populated speculatively, the rest require a verified edit.
+	return FMath::Clamp<int32>(static_cast<int32>(Headroom / (4 * GiB)), 1, 8);
 }
 
 FString FClingScriptCompileOptions::EditorCacheDirectory() const
@@ -84,6 +87,9 @@ bool FClingScriptCompileOptionsTest::RunTest(const FString&)
 	TestEqual(TEXT("Preserve memory"), FClingScriptCompileOptions::EditParentLimit(GiB, 10 * GiB), 0);
 	TestEqual(TEXT("One edit parent"), FClingScriptCompileOptions::EditParentLimit(2 * GiB, 12 * GiB), 1);
 	TestEqual(TEXT("Two edit parents"), FClingScriptCompileOptions::EditParentLimit(9 * GiB, 8 * GiB), 2);
+	TestEqual(TEXT("Limited by physical memory"), FClingScriptCompileOptions::EditParentLimit(16 * GiB, 60 * GiB), 4);
+	TestEqual(TEXT("Limited by commit"), FClingScriptCompileOptions::EditParentLimit(80 * GiB, 12 * GiB), 3);
+	TestEqual(TEXT("Bound edit parents"), FClingScriptCompileOptions::EditParentLimit(80 * GiB, 64 * GiB), 8);
 	Settings->EditorPcmGraph = EClingEditorPcmGraph::Direct;
 	TestTrue(TEXT("Direct cache"), Read(TEXT("")).EditorCacheDirectory().EndsWith(TEXT("/Graph-direct/cache")));
 	TestTrue(TEXT("Safe cache"), Read(TEXT("-UEClingSafeScriptCompile")).EditorCacheDirectory().EndsWith(TEXT("/Win64_Editor/cache")));

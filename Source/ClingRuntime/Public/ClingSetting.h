@@ -204,7 +204,7 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, ClampMin = "0", ClampMax = "8", DisplayName = "Input Check Jobs"))
 	int32 ScriptInputCheckJobs = 0;
 
-	/** Retain up to two recently edited scripts per compiler profile when memory allows. A cold edit never waits for the prefetch. */
+	/** Preload up to two scripts and retain up to eight repeatedly edited scripts per profile when memory allows. A cold edit never waits for the prefetch. */
 	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, DisplayName = "Preload Imported Modules"))
 	bool bPreloadScriptModules = true;
 

@@ -167,7 +167,8 @@ TSharedPtr<FClingScriptArtifact> FClingScriptArtifact::Create(const FClingMethod
 	Result->Owner = Source.CacheOwner;
 	Result->Key = MakeKey(Source.Code);
 	if (Result->Key.IsEmpty()) return {};
-	if (Source.Edit && Source.Edit->Parts.Num() > 1 &&
+	if (Source.Edit && (Source.Edit->Parts.Num() > 1 ||
+		(Source.Edit->Parts.Num() == 1 && FClingScriptCompileOptions::Get().bPreloadModules)) &&
 		!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptMethodReuse")))
 	{
 		Result->Edit = Source.Edit;
@@ -192,7 +193,9 @@ void FClingScriptArtifact::DescribeEdit(const TSharedRef<FJsonObject>& Request) 
 		// Context hashes the complete generated source without method bodies,
 		// including the owner, toolchain, arguments and environment identity.
 		Request->SetStringField(TEXT("script_context"), Draft->Context);
-		Request->SetBoolField(TEXT("script_delta"), bPartial);
+		// A verified one-method edit may use the warm prefix even though
+		// its output is a complete, independently restorable DLL.
+		Request->SetBoolField(TEXT("script_delta"), Expected.IsValid());
 		if (Options.bPrewarmTemplates)
 			Request->SetBoolField(TEXT("script_template_warm"), true);
 	}
@@ -203,6 +206,8 @@ bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObj
 	if (!Edit || !Edit->Base || bRestore || !Draft || Draft->Context.IsEmpty() ||
 		Draft->Context != Edit->Base->Context) return false;
 	const auto& Base = *Edit->Base;
+	const bool bSingle = Edit->Parts.Num() == 1;
+	if (bSingle && (!bEditProtocol || !Base.ClassImage)) return false;
 	TArray<TSharedPtr<const FClingScriptVersion::FImage>> Images;
 	for (auto& Pair : Draft->Active)
 	{
@@ -227,9 +232,21 @@ bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObj
 		}
 		Images.AddUnique(Pair.Value.Image);
 	}
-	// Only an already accepted full image can supply the constructor. Its
-	// inputs must pass the same check as every method, including on rollback.
-	if (Base.ClassImage && Edit->ConstructorBegin >= 0 && Edit->ConstructorEnd > Edit->ConstructorBegin &&
+	if (bSingle)
+	{
+		// There is no other method to retain. Verify the full image that
+		// will actually run on undo, or the previous inputs for a fresh edit.
+		// Always keep the constructor in newly built single-method images.
+		if (Changed.IsEmpty())
+		{
+			if (Images.Num() != 1 || !Images[0]) return false;
+			Draft->ClassImage = Images[0];
+		}
+		else Images.Add(Base.ClassImage);
+	}
+	// Only an already accepted full image can supply a shared constructor.
+	// Its inputs must pass the same check as every method, including on rollback.
+	else if (Base.ClassImage && Edit->ConstructorBegin >= 0 && Edit->ConstructorEnd > Edit->ConstructorBegin &&
 		Edit->ConstructorEnd <= Source.Len() && bEditProtocol && FClingScriptCompileOptions::Get().bReuseConstructor)
 	{
 		Draft->ClassImage = Base.ClassImage;
@@ -246,20 +263,20 @@ bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObj
 		if (Images.Num() > 1) Members.Add(MakeShared<FJsonValueObject>(Item));
 	}
 	if (!Members.IsEmpty()) Check->SetArrayField(TEXT("members"), MoveTemp(Members));
-	if (!Changed.IsEmpty()) Delta = Edit->Project(Source, Changed, true, Draft->ClassImage.IsValid());
+	if (!bSingle && !Changed.IsEmpty()) Delta = Edit->Project(Source, Changed, true, Draft->ClassImage.IsValid());
 	return true;
 }
 
 void FClingScriptArtifact::AcceptPlan(const TSharedRef<FJsonObject>& Request, void*& Existing)
 {
-	bPartial = true;
+	bPartial = Edit->Parts.Num() > 1;
 	Expected = Edit->Base;
 	if (Changed.IsEmpty())
 	{
 		Version = Draft;
 		Existing = Draft->Active.CreateConstIterator().Value().Image->Handle;
 	}
-	else
+	else if (bPartial)
 	{
 		FBlake3 Fragment;
 		ClingScriptArtifact::Append(Fragment, TEXT("UECling.SBP.Method.1"));
@@ -314,7 +331,9 @@ void FClingScriptArtifact::Capture(const FString& Proof, const FString& Session,
 	Image->Handle = Handle;
 	if (!bPartial)
 	{
-		Draft->Previous.Reset();
+		// Keep one verified revision for single-method rollback. A failed
+		// plan may have populated Previous before a mismatch was detected.
+		if (!Expected) Draft->Previous.Reset();
 		Draft->ClassImage = Image;
 	}
 	for (auto& Pair : Draft->Active)

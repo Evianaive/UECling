@@ -211,4 +211,79 @@ public:
 		Run(TEXT("two-new-bodies"), Both, 4) &&
 		Run(TEXT("includes"), TEXT("#include \"Math/Vector.h\"\n") + Both, 4);
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClingSingleMethodTest, "UECling.ScriptBlueprint.SingleMethod",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClingSingleMethodTest::RunTest(const FString&)
+{
+	if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")))
+	{
+		AddInfo(TEXT("Run unattended with -ClingScriptMethodTest."));
+		return true;
+	}
+	const FString Name = TEXT("SBP_SingleMethod");
+	const FString Path = TEXT("/Game/ClingSingle_") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT("/") + Name;
+	auto* Factory = NewObject<UClingScriptBlueprintFactory>();
+	Factory->ParentClass = AActor::StaticClass();
+	TStrongObjectPtr<UClingScriptBlueprint> BP(Cast<UClingScriptBlueprint>(Factory->FactoryCreateNew(
+		UClingScriptBlueprint::StaticClass(), CreatePackage(*Path), FName(*Name), RF_Public | RF_Standalone, nullptr, GWarn)));
+	if (!BP.IsValid()) return false;
+	FAssetRegistryModule::AssetCreated(BP.Get());
+	AActor* First = nullptr;
+	ON_SCOPE_EXIT
+	{
+		if (IsValid(First)) First->Destroy();
+		FAssetRegistryModule::AssetDeleted(BP.Get());
+	};
+	const FString Source = TEXT(R"cpp(#include "GameFramework/Actor.h"
+UCLASS()
+class ASBP_SingleMethod : public AActor
+{
+    GENERATED_BODY()
+public:
+    UFUNCTION(BlueprintCallable)
+    int32 Score() const { return 11; }
+};
+)cpp");
+	auto Run = [&](const FString& Code, int32 Expected, bool bFail = false)
+	{
+		const auto Before = BP->MethodRevision;
+		FClingScriptDocument::SetDraft(*BP.Get(), Code);
+		FString Error;
+		const bool bOK = FClingScriptDocument::Compile(*BP.Get(), Error);
+		if (bOK == bFail || (bFail && (Before != BP->MethodRevision || !Error.Contains(TEXT("MissingScore")))))
+		{
+			AddError(TEXT("Unexpected single-method result. ") + Error);
+			return false;
+		}
+		if (bFail) FClingScriptDocument::DiscardDraft(*BP.Get());
+		UWorld* World = GEditor->GetEditorWorldContext().World();
+		if (!First) First = World->SpawnActor<AActor>(BP->GeneratedClass);
+		AActor* Fresh = World->SpawnActor<AActor>(BP->GeneratedClass);
+		ON_SCOPE_EXIT { if (IsValid(Fresh)) Fresh->Destroy(); };
+		for (AActor* Target : {First, Fresh})
+		{
+			if (!IsValid(Target) || Target->GetClass() != BP->GeneratedClass) return false;
+			UFunction* Fn = Target->FindFunction(TEXT("Score"));
+			const auto* Return = Fn ? CastField<FIntProperty>(Fn->GetReturnProperty()) : nullptr;
+			if (!Return) return false;
+			FStructOnScope Args(Fn);
+			FEditorScriptExecutionGuard Guard;
+			Target->ProcessEvent(Fn, Args.GetStructMemory());
+			if (!TestEqual(TEXT("Old and fresh actors run the accepted body"),
+				Return->GetPropertyValue_InContainer(Args.GetStructMemory()), Expected)) return false;
+		}
+		return true;
+	};
+	const FString NewBody = Source.Replace(TEXT("11;"), TEXT("22;"));
+	if (!Run(Source, 11) || !Run(NewBody, 22) ||
+		!Run(Source.Replace(TEXT("11;"), TEXT("MissingScore;")), 22, true) ||
+		!Run(Source, 11) || !Run(NewBody, 22)) return false;
+	// A changed prefix invalidates the reversible pair. A new template
+	// then exercises the full-image path again under the new context.
+	const FString Changed = TEXT("#include \"Containers/Array.h\"\n") + Source;
+	return Run(Changed, 11) &&
+		Run(Changed.Replace(TEXT("return 11;"), TEXT("TArray<int32> N = {33}; return N[0];")), 33);
+}
 #endif

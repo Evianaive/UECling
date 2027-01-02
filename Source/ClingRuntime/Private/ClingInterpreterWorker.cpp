@@ -324,8 +324,18 @@ struct FClingInterpreterWorker::FProcess
 	{
 		const auto Memory = FPlatformMemory::GetStats();
 		const int32 Limit = FClingScriptCompileOptions::EditParentLimit(Memory.AvailablePhysical, Memory.AvailableVirtual);
-		if (EditTemplates.Num() == 2 && EditTemplates[1]->Owner == Preferred)
-			EditTemplates.Swap(0, 1);
+		const int32 Index = EditTemplates.IndexOfByPredicate([&](const auto& Parent)
+		{
+			return Parent->Owner == Preferred;
+		});
+		if (Index > 0)
+		{
+			// Promote before shrinking and preserve the relative order of
+			// the other parents so that pressure evicts the oldest first.
+			auto Recent = MoveTemp(EditTemplates[Index]);
+			EditTemplates.RemoveAt(Index, 1, EAllowShrinking::No);
+			EditTemplates.Insert(MoveTemp(Recent), 0);
+		}
 		while (EditTemplates.Num() > Limit)
 			Retired.Add(EditTemplates.Pop(EAllowShrinking::No));
 		return Limit;
@@ -347,11 +357,11 @@ struct FClingInterpreterWorker::FProcess
 			return;
 		}
 		const auto Spare = !Parents.IsEmpty() && Parents[0]->Owner == Owner ? Parents[0] : nullptr;
-		// Full builds can fill a free slot, but only an active edit can
-		// displace an unrelated script. Do not cancel an in-flight warmup.
+		// Do not keep a parent for every script that was only opened once.
+		// Beyond two slots, admit only scripts with a verified follow-up edit.
+		if (!Spare && !bDelta && Parents.Num() >= FMath::Min(2, Limit)) return;
 		if (!Spare && Parents.Num() >= Limit)
 		{
-			if (!bDelta) return;
 			if (Parents.Last()->bWaitingForModules) Parents.Last()->ReadyForEdit();
 			if (Parents.Last()->bWaitingForModules) return;
 		}

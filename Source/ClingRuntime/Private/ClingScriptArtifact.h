@@ -36,6 +36,7 @@ struct FClingScriptArtifact
 	void DescribeEdit(const TSharedRef<class FJsonObject>& Request) const;
 	bool Plan(const FString& Source, const TSharedRef<class FJsonObject>& Check);
 	void AcceptPlan(const TSharedRef<class FJsonObject>& Request, void*& Existing);
+	bool IsFragment() const { return bPartial; }
 	bool ReusesConstructor() const;
 	void* MethodImage(const TCHAR* Symbol) const;
 	bool MatchesConstructor(const TArray<uint32>& ClassLayout, const TArray<uint32>& MethodLayout) const;

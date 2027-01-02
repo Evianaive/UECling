@@ -68,7 +68,7 @@ ScriptSourceDirectory=Gameplay/Abilities
 | 设置 | 默认 | 使用条件 | 本次启动关闭 |
 | --- | --- | --- | --- |
 | Input Check Jobs | 0 自动 | 默认最多 4 个任务，用户可填 1 到 8，最多使用物理核心数的一半。只借用空闲的链接 Worker，忙时回到串行 | `-UEClingScriptCheckJobs=1` |
-| Preload Imported Modules | 开 | 在一次成功编译后提前读取用到的 PCM。可用物理内存和可用提交量中较小的一项低于 2 GiB 时停止保留额外热父，2 至 8 GiB 保留一个，至少 8 GiB 保留至多两个 | `-UEClingNoWarmScriptModules` |
+| Preload Imported Modules | 开 | 在一次成功编译后提前读取用到的 PCM。首次编译最多填充两个预热位置。重复编辑会按内存余量保留最近使用的脚本，最多八个。可用物理内存和提交余量取较小值，低于 2 GiB 时停用，2 至 8 GiB 保留一个，达到 8 GiB 后每 4 GiB 可保留一个 | `-UEClingNoWarmScriptModules` |
 | Prewarm Template Definitions | 开 | 依赖模块预读，只提前实例化受支持的定义。输入不匹配时正常解析 | `-UEClingNoScriptTemplateWarm` |
 | Prepare Container Operations | 开 | 为支持的容器准备模板 PCM 和配套 OBJ，包括部分构造和析构。已有模板可能需要重新生成 | `-UEClingNoScriptContainerWarm` |
 | Reuse Verified Class Constructor | 开 | 方法体变化时核对已有 DLL 的输入和新旧布局，再采用已接受的构造入口 | `-UEClingNoScriptConstructorReuse` |
