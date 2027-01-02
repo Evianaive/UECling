@@ -269,6 +269,10 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 
 更多细节见[编辑器和调试](Tools/ScriptCompiler/TypedProfile.md)、[编译器与缓存](Tools/ScriptCompiler/README.md)及[驱动测试](Tools/ScriptCompiler/tests)。
 
+## 准备发布说明
+
+维护者可以用[英文优先的双语模板和本地校验工具](Tools/Release/README.md)生成 GitHub Release 草稿。它可核对安装包、SDK、校验文件和可选的 UECppEditor 组合包，所有操作都在本地完成。
+
 ## 授权范围
 
 本版 UECling 的原创部分按 [MIT-0](LICENSE) 授权，可商用、修改、闭源集成及再分发。MIT-0 本身没有强制署名条款。使用整套插件时请同时查看 [NOTICE](NOTICE)，保留随包分发的第三方声明。
