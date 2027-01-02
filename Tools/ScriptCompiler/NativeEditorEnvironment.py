@@ -1,8 +1,10 @@
 """Prepare a read-only Win64 Editor PCM environment without a file-script package."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 import sys
@@ -39,6 +41,30 @@ def graph_mode():
     return value
 
 
+class GraphUnavailable(RuntimeError):
+    """A requested alternate layout failed while constructing the common surface."""
+
+
+@contextmanager
+def graph_stage(scope):
+    # Never retry script errors, adopted packages, target changes, I/O errors
+    # or timeouts as a different graph. Only mark graph-dependent work.
+    try:
+        yield
+    except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        if not scope:
+            raise
+        # run_worker adds the response/log path to launch errors and
+        # timeouts by wrapping them in ValueError. Retrying those would
+        # spend another full Worker timeout on the same unavailable tool.
+        cause = exc.__cause__
+        while cause is not None:
+            if isinstance(cause, (OSError, subprocess.TimeoutExpired)):
+                raise
+            cause = cause.__cause__
+        raise GraphUnavailable(f"{scope}: {exc}") from exc
+
+
 def resolve_surface(build, node, index):
     """Only this fixed include list can bypass discovery. Still run the normal map and input checks."""
     source = build.path(node["source"])
@@ -67,7 +93,7 @@ def validate_context(context):
 
 def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=True, lazy_headers=False,
             report=lambda message: None, search=None, binaries=None, method_codegen=False, progress=None, script=None,
-            promotions=None, reuse=None):
+            promotions=None, reuse=None, standard_only=False):
     project = project.resolve(strict=True)
     directory = (cache_root or project.parent / "Saved/UECling/NativeEditor/Win64_Editor").resolve()
     plan, node, index, _ = editor_inputs(project, worker, engine_dir=engine_dir)
@@ -83,7 +109,7 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         return promotions.apply(context, script, headers, index, plan, search, report) if promotions else context
     # An alternate module graph must not repurpose either the default
     # surface's cache or a file package already adopted above.
-    scope = graph_mode()
+    scope = None if standard_only else graph_mode()
     if scope:
         directory = directory / ("Graph-" + scope)
     if method_codegen:
@@ -140,27 +166,30 @@ def prepare(project, worker, *, engine_dir=None, cache_root=None, fast_debug=Tru
         else:
             if grouped:
                 build.configure_header_cache(plan, before_discovery=True)
-            prepare_resolved_inputs(build, plan, summary, index)
-            # Use the very same native key as an isolated file build, including
-            # module order, flags, headers and lookup evidence. Never splice maps.
-            selected = summary[node["id"]]
-            names = (tuple(selected["physical_modules"]) if scope else
-                     tuple("UE" + name for name in selected["pcm_candidates"]))
-            if not names:
-                raise ValueError("No Editor PCM candidates")
-            build.native_module_sets[build.path(node["header_module_map"])] = names
-            build.objects([node], {})
+            with graph_stage(scope):
+                prepare_resolved_inputs(build, plan, summary, index)
+                # A separate map owns the entire surface, including its macros
+                # and module order. Never splice two cache generations.
+                selected = summary[node["id"]]
+                names = (tuple(selected["physical_modules"]) if scope else
+                         tuple("UE" + name for name in selected["pcm_candidates"]))
+                if not names:
+                    raise ValueError("No Editor PCM candidates")
+                build.native_module_sets[build.path(node["header_module_map"])] = names
+                build.objects([node], {})
             libs = [index.library(name) for name in EDITOR_IMPORTS] + summary[node["id"]]["libraries"]
             context = notebook_context(build, [node], dict(libraries=list(dict.fromkeys(libs))))
         if not hit or not script:
             # Only cache a validated environment. For hits with script-specific
             # imports the final context and target are checked after binding.
-            validate_context(context)
+            with graph_stage(scope):
+                validate_context(context)
             verify_target(plan)
         if method_codegen:
             context["method_inputs"] = list(dict.fromkeys([*plan["target_inputs"], *map(str, build.global_inputs)]))
         if not hit and sorted(Path(p).stem.split("-")[0] for p in context["pcm"]) != sorted(names):
-            raise ValueError("Incomplete native Editor module set")
+            with graph_stage(scope):
+                raise ValueError("Incomplete native Editor module set")
         if source.read_bytes() != SOURCE:
             raise ValueError("Editor PCM surface changed during preparation")
         save_caches(build)
@@ -184,10 +213,10 @@ def editor_worker():
     return Path(__file__).resolve().parents[2] / "Source/ThirdParty/ClingLibrary/LLVM/bin/RelWithDebInfo/UEClingScriptCompiler.exe"
 
 
-def prime_editor_index(project, engine_dir, search):
+def prime_editor_index(project, engine_dir, search, *, standard_only=False):
     """Warm the byte-keyed target index and decode an existing directory snapshot only."""
     directory = project.parent / "Saved/UECling/NativeEditor/Win64_Editor"
-    scope = graph_mode()
+    scope = None if standard_only else graph_mode()
     if scope:
         directory = directory / ("Graph-" + scope)
     plan, _, _, _ = editor_inputs(project, editor_worker(), engine_dir=engine_dir)
@@ -199,23 +228,43 @@ def prime_editor_index(project, engine_dir, search):
 
 
 def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_headers, search, binaries, progress=None,
-                   promotions=None, reuse=None):
+                   promotions=None, reuse=None, standard_only=False):
     """The Editor owns a separate serial queue. No shared script-state updates or UHT execution."""
     start = time.perf_counter()
     epoch, previous = search.epoch, binaries.bytes_reused
     messages = []
     worker = editor_worker()
-    try:
-        inputs = session.parent / f"{job}.imports.json"
-        script = json.loads(inputs.read_bytes()) if inputs.is_file() else None
-        response = prepare(project, worker, engine_dir=engine_dir, fast_debug=fast_debug,
-                           lazy_headers=lazy_headers, report=messages.append, search=search, binaries=binaries,
-                           progress=progress, script=script, promotions=promotions, reuse=reuse)
-    except Exception as error:
+
+    def restore():
         if reuse:
             reuse.close()
         if search.epoch != epoch:
             search.rollback()
+
+    try:
+        inputs = session.parent / f"{job}.imports.json"
+        script = json.loads(inputs.read_bytes()) if inputs.is_file() else None
+        options = dict(engine_dir=engine_dir, fast_debug=fast_debug, lazy_headers=lazy_headers, report=messages.append,
+                       search=search, binaries=binaries, progress=progress, script=script, promotions=promotions, reuse=reuse)
+        try:
+            response = prepare(project, worker, **options, standard_only=standard_only)
+        except GraphUnavailable as graph_error:
+            if standard_only or (script and "adopted" in script):
+                raise
+            restore()
+            epoch = search.epoch
+            messages.append(f"Alternate Editor PCM layout rejected ({str(graph_error)[:320]}). Retrying Standard.")
+            try:
+                response = prepare(project, worker, **options, standard_only=True)
+            except Exception as retry_error:
+                raise RuntimeError(f"Alternate Editor PCM failed ({str(graph_error)[:320]}). Standard: {retry_error}") from retry_error
+            # Pin the fallback only after successful verification and only
+            # in this service. The next Editor startup may retry the layout.
+            standard_only = True
+        if standard_only and not (script and "adopted" in script):
+            response = dict(response, editor_graph_fallback=True)
+    except Exception as error:
+        restore()
         response = {"error": str(error)[-3000:]}
     elapsed = (time.perf_counter() - start) * 1000
     if progress is not None and progress.markers:
@@ -223,6 +272,7 @@ def run_editor_job(project, session, job, *, engine_dir, fast_debug, lazy_header
     response.update(job=job, summary=f"prepare_ms={elapsed:.2f} bytes_reused={binaries.bytes_reused-previous} "
                     + " ".join(messages))
     write_json(session / f"{job}.json", response, compact=True)
+    return standard_only
 
 
 def main():

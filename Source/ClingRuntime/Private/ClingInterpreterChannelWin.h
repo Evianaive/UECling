@@ -12,6 +12,9 @@ constexpr DWORD MaxMessageBytes = 16 * 1024 * 1024;
 constexpr DWORD DataOffset = 64 * 1024;
 constexpr DWORD MappingBytes = DataOffset + 2 * MaxMessageBytes;
 constexpr LONG ProtocolVersion = 1;
+// Optional compiler features are negotiated separately from the channel.
+// Older Workers can still handle an ordinary script or Notebook request.
+constexpr int32_t ScriptEditRevision = 1;
 
 struct FHandle
 {

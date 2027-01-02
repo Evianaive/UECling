@@ -1,4 +1,5 @@
 #include "ClingScriptArtifact.h"
+#include "ClingScriptCompileOptions.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
@@ -185,14 +186,14 @@ TSharedPtr<FClingScriptArtifact> FClingScriptArtifact::Create(const FClingMethod
 
 void FClingScriptArtifact::DescribeEdit(const TSharedRef<FJsonObject>& Request) const
 {
-	if (Draft && !Draft->Context.IsEmpty() && !bRestore &&
-		FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+	const auto& Options = FClingScriptCompileOptions::Get();
+	if (bEditProtocol && Options.bPreloadModules && Draft && !Draft->Context.IsEmpty() && !bRestore)
 	{
 		// Context hashes the complete generated source without method bodies,
 		// including the owner, toolchain, arguments and environment identity.
 		Request->SetStringField(TEXT("script_context"), Draft->Context);
 		Request->SetBoolField(TEXT("script_delta"), bPartial);
-		if (!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptTemplateWarm")))
+		if (Options.bPrewarmTemplates)
 			Request->SetBoolField(TEXT("script_template_warm"), true);
 	}
 }
@@ -229,7 +230,7 @@ bool FClingScriptArtifact::Plan(const FString& Source, const TSharedRef<FJsonObj
 	// Only an already accepted full image can supply the constructor. Its
 	// inputs must pass the same check as every method, including on rollback.
 	if (Base.ClassImage && Edit->ConstructorBegin >= 0 && Edit->ConstructorEnd > Edit->ConstructorBegin &&
-		Edit->ConstructorEnd <= Source.Len() && FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+		Edit->ConstructorEnd <= Source.Len() && bEditProtocol && FClingScriptCompileOptions::Get().bReuseConstructor)
 	{
 		Draft->ClassImage = Base.ClassImage;
 		Images.AddUnique(Draft->ClassImage);
@@ -271,6 +272,11 @@ void FClingScriptArtifact::AcceptPlan(const TSharedRef<FJsonObject>& Request, vo
 		*Owner, Changed.IsEmpty() ? 0 : 1, Draft->Active.Num() - (Changed.IsEmpty() ? 0 : 1), *Changed, Draft->ClassImage.IsValid());
 }
 
+bool FClingScriptArtifact::ReusesConstructor() const
+{
+	return bPartial && Draft && Draft->ClassImage;
+}
+
 void* FClingScriptArtifact::MethodImage(const TCHAR* Symbol) const
 {
 	if (!bPartial || !Draft) return nullptr;
@@ -282,7 +288,7 @@ void* FClingScriptArtifact::MethodImage(const TCHAR* Symbol) const
 
 bool FClingScriptArtifact::MatchesConstructor(const TArray<uint32>& ClassLayout, const TArray<uint32>& MethodLayout) const
 {
-	if (!bPartial || !Draft || !Draft->ClassImage) return true;
+	if (!ReusesConstructor()) return true;
 	// Keep fresh layout queries in every delta. Compare the complete layout
 	// (including inherited fields and call frame) before publishing the binding.
 	auto Matches = [&](const TCHAR* Symbol, const TArray<uint32>& Layout)
@@ -392,14 +398,27 @@ bool FClingScriptArtifact::ReadTicket(const TSharedRef<FJsonObject>& Request, FS
 
 bool FClingScriptArtifact::Reserve(const FString& Dll)
 {
+	return ReserveImages(MakeArrayView(&Dll, 1));
+}
+
+bool FClingScriptArtifact::ReserveImages(TConstArrayView<FString> Images)
+{
 	// Modules remain loaded for escaped delegates. Never re-run static
 	// initialization on one of those images, even if an asset is unloaded.
 	static FCriticalSection Mutex;
 	static TSet<FString> Loaded;
 	FScopeLock Lock(&Mutex);
-	bool bExists = false;
-	Loaded.Add(FPaths::GetCleanFilename(Dll), &bExists);
-	return !bExists;
+	// Reserve the whole set or none of it. A conflict in the last unit
+	// must not consume the first unit's otherwise usable receipt.
+	TSet<FString> Names;
+	for (const FString& Dll : Images)
+	{
+		FString Name = FPaths::GetCleanFilename(Dll);
+		if (Name.IsEmpty() || Names.Contains(Name) || Loaded.Contains(Name)) return false;
+		Names.Add(MoveTemp(Name));
+	}
+	Loaded.Append(Names);
+	return !Names.IsEmpty();
 }
 
 void FClingScriptArtifact::Record(const TSharedPtr<FJsonObject>& Fields, const FString& Dll, const FGuid& Session, void* Handle)

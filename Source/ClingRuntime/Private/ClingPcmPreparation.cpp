@@ -7,6 +7,7 @@
 #include "ClingFileScriptCompiler.h"
 #include "ClingFileScriptWorkspace.h"
 #include "ClingNativePcm.h"
+#include "ClingScriptCompileOptions.h"
 #include "ClingPythonRuntime.h"
 #include "HAL/PlatformMisc.h"
 #include "Dom/JsonObject.h"
@@ -175,8 +176,7 @@ EOffer StartupOffer()
 	const auto Candidates = ClingPython::Candidates(ClingPython::ConfiguredPath(),
 		FPaths::ConvertRelativePathToFull(FPaths::EngineDir()), FPlatformMisc::GetEnvironmentVariable(TEXT("PATH")));
 	if (!Candidates.ContainsByPredicate(ClingPython::IsExecutable)) return EOffer::Python;
-	const FString Cache = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
-		TEXT("UECling/NativeEditor/Win64_Editor/cache"));
+	const FString Cache = FClingScriptCompileOptions::Get().EditorCacheDirectory();
 	return ClingNativePcm::HasCachedSurface(Cache, ClingNativePcm::UseFastDebugInfo()) ? EOffer::None : EOffer::Prebuild;
 }
 
@@ -218,8 +218,7 @@ void PrimeEditorIndex()
 	ClingFileScripts::FNotebookEnvironment Files;
 	ClingFileScripts::GetNotebookEnvironment(Files);
 	if (ClingNativePcm::SelectDefault(Files, Reason) != ClingNativePcm::ESource::Native) return;
-	const FString Cache = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
-		TEXT("UECling/NativeEditor/Win64_Editor/cache"));
+	const FString Cache = FClingScriptCompileOptions::Get().EditorCacheDirectory();
 	const bool bFast = ClingNativePcm::UseFastDebugInfo();
 	IndexTask = Async(EAsyncExecution::Thread, [Receipts, Cache, bFast]
 	{

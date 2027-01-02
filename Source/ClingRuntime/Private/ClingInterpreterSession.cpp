@@ -1,4 +1,5 @@
 #include "ClingInterpreterSession.h"
+#include "ClingScriptCompileOptions.h"
 #include "ClingCompileTrace.h"
 
 #include "Async/Future.h"
@@ -300,7 +301,10 @@ struct FClingInterpreterSession::FExternal final : FState
 		const FString PCH = Environment.Identity.IsEmpty() && Settings.bEnabled ? Settings.GetPCHBinaryPath(true) : FString();
 		OutputDirectory = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UECling/NotebookSessions") /
 			Id.ToString(EGuidFormats::Digits));
-		if (FParse::Param(FCommandLine::Get(), TEXT("UEClingExperimentalMemoryLink")))
+		// The optional Notebook linker cannot publish or restore script DLLs.
+		// This includes the short-lived verifiers without a source argument.
+		if (!Script && FCString::Strcmp(Consumer, TEXT("Script Blueprint")) != 0 &&
+			FParse::Param(FCommandLine::Get(), TEXT("UEClingExperimentalMemoryLink")))
 		{
 			static const FNotebookObjectLinker Bridge;
 			if (!Bridge.Link || !Bridge.Find)
@@ -311,7 +315,7 @@ struct FClingInterpreterSession::FExternal final : FState
 			ObjectLinker = &Bridge;
 		}
 		const bool bWarmEdit = Script && Script->Edit && !Script->bRestoreAccepted &&
-			FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")) &&
+			FClingScriptCompileOptions::Get().bPreloadModules &&
 			Script->Edit->MayNeedCompiler(Script->Code);
 		if (!Worker.Open(Settings.ProfileName, PCH, Arguments, OutputDirectory, OutError, Environment.Libraries,
 			Environment.Identity, ObjectLinker != nullptr, Consumer,
@@ -319,8 +323,8 @@ struct FClingInterpreterSession::FExternal final : FState
 		if (Script && !ObjectLinker && PCH.IsEmpty())
 		{
 			ScriptArtifact = FClingScriptArtifact::Create(*Script, Environment.Identity, Arguments, Worker.GetAllocationLibrary());
-			if (ScriptArtifact && Script->bRestoreAccepted &&
-				FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")))
+			if (ScriptArtifact) ScriptArtifact->bEditProtocol = Worker.SupportsScriptEdits();
+			if (ScriptArtifact && Script->bRestoreAccepted && FClingScriptCompileOptions::Get().bBatchDLLs)
 			{
 				GroupEnvironment = MakeUnique<ClingFileScripts::FNotebookEnvironment>(Environment);
 				GroupArguments = Arguments;
@@ -538,6 +542,11 @@ private:
 				if (Verified.bSuccess && Verified.Fields && Verified.Fields->TryGetBoolField(TEXT("match"), bMatch) && bMatch)
 				{
 					ScriptArtifact->AcceptPlan(Request, LatestArtifact);
+					int32 Paths = 0;
+					if (Verified.Fields->TryGetNumberField(TEXT("script_parallel_paths"), Paths) && Paths > 0)
+						CompilerDetail += FString::Printf(TEXT("\nChecked %d input paths in parallel."), Paths);
+					if (ScriptArtifact->ReusesConstructor())
+						CompilerDetail += TEXT("\nReused the verified class constructor.");
 					if (LatestArtifact)
 					{
 						Generation = 1;
@@ -552,6 +561,8 @@ private:
 				{
 					FString Reason;
 					if (Verified.Fields) Verified.Fields->TryGetStringField(TEXT("reason"), Reason);
+					CompilerDetail += TEXT("\nBuilding the complete script. Input check: ") +
+						(Reason.IsEmpty() ? FString(TEXT("unavailable")) : Reason);
 					UE_LOG(LogTemp, Display, TEXT("UECling SBP method reuse miss asset=%s reason=%s"),
 						*ScriptArtifact->Owner, *Reason);
 				}
@@ -590,6 +601,17 @@ private:
 		{
 			bArtifactFailed = true;
 			return {false, {}, TEXT("The Notebook compiler returned a mismatched artifact generation.")};
+		}
+		if (ScriptArtifact)
+		{
+			int32 Count = 0;
+			bool bRetry = false;
+			if (Reply.Fields->TryGetNumberField(TEXT("script_warm_hits"), Count) && Count > 0)
+				CompilerDetail += FString::Printf(TEXT("\nReused %d preloaded modules."), Count);
+			if (Reply.Fields->TryGetNumberField(TEXT("script_template_hits"), Count) && Count > 0)
+				CompilerDetail += FString::Printf(TEXT("\nReused %d prewarmed definitions."), Count);
+			if (Reply.Fields->TryGetBoolField(TEXT("script_template_fallback"), bRetry) && bRetry)
+				CompilerDetail += TEXT("\nInitialization changed. Compiled with the regular frontend.");
 		}
 		// The timeline stamps the marker before appending it to Saved. Slow
 		// storage can extend this interval without the linker being involved.
@@ -885,6 +907,8 @@ FClingInterpreterSession FClingInterpreterSession::CreateImpl(EClingInterpreterB
 					if (!Selection.IsEmpty()) Reason += TEXT(" ") + Selection;
 				}
 				Label = FString::Printf(TEXT("PCM × %d"), Environment.Modules.Num());
+				if (Environment.bStandardGraphFallback)
+					Reason += TEXT(" The selected PCM layout was incompatible. Using the verified Standard layout for this service.");
 				if (!Environment.ImportStatus.IsEmpty())
 					Reason += FString::Printf(TEXT(" SBP PCM %s (%s)."), *Environment.ImportStatus, *Environment.ImportModules);
 				else if (bTextImports)

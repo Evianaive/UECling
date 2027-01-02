@@ -7,10 +7,7 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 	return false;
 #else
 	check(IsInGameThread());
-	if (Sources.Num() < 2 || Sources.Num() > 8 ||
-		!FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")) ||
-		FParse::Param(FCommandLine::Get(), TEXT("UEClingExperimentalMemoryLink")) ||
-		FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptDLLCache"))) return false;
+	if (Sources.Num() < 2 || Sources.Num() > 8 || !FClingScriptCompileOptions::Get().bBatchDLLs) return false;
 	const auto& Head = Sources[0];
 	TSet<FString> Owners;
 	for (const auto& Source : Sources)
@@ -20,7 +17,8 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		if (!Source.bRestoreAccepted || Source.CacheOwner.IsEmpty() || Owners.Contains(Source.CacheOwner) ||
 			Source.Classes.Num() != 1 || !Source.NativeIncludes.Equals(Head.NativeIncludes, ESearchCase::CaseSensitive) ||
 			Source.Classes[0].NativePath != Head.Classes[0].NativePath ||
-			Source.Classes[0].BaseHeader != Head.Classes[0].BaseHeader) return false;
+			Source.Classes[0].BaseHeader != Head.Classes[0].BaseHeader ||
+			!ClingNativePcm::SameContainerHints(Source, Head)) return false;
 		Owners.Add(Source.CacheOwner);
 	}
 
@@ -31,7 +29,7 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		false, TEXT("Script Blueprint"), &Trace, &Head, false);
 	if (!Sessions[0].IsValid()) return false;
 	auto& First = *static_cast<FExternal*>(Sessions[0].State.Get());
-	if (!First.GroupEnvironment || !First.ScriptArtifact) return false;
+	if (!First.GroupEnvironment || !First.ScriptArtifact || !First.Worker.SupportsScriptEdits()) return false;
 	TArray<FExternal*> Units;
 	TArray<FString> Names;
 	FString Group;
@@ -56,20 +54,26 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		Group += Unit.ScriptArtifact->Key;
 		Units.Add(&Unit);
 	}
-	for (auto* Unit : Units) Unit->ScriptArtifact->JoinGroup(Group);
+	TArray<TSharedPtr<FClingScriptArtifact>> Singles;
+	for (auto* Unit : Units)
+	{
+		Singles.Add(Unit->ScriptArtifact);
+		Unit->ScriptArtifact = MakeShared<FClingScriptArtifact>(*Unit->ScriptArtifact);
+		Unit->ScriptArtifact->JoinGroup(Group);
+	}
 
 	// No mixed generations. Every receipt must identify the exact same image
 	// and all manifests must still match, including the other members' inputs.
 	Trace.Step(TEXT("Check shared Script Blueprint DLL"));
 	FString Dll;
-	auto Verify = [&](const TArray<TSharedPtr<FJsonValue>>& List, const TCHAR* Layer)
+	auto Verify = [&](FExternal& Verifier, const TArray<TSharedPtr<FJsonValue>>& List, const TCHAR* Layer)
 	{
 		if (List.IsEmpty()) return false;
 		auto Query = MakeShared<FJsonObject>();
 		if (List.Num() == 1) Query = List[0]->AsObject().ToSharedRef();
 		else Query->SetArrayField(TEXT("members"), List);
 		const double Begin = FPlatformTime::Seconds();
-		const auto Reply = First.Send(TEXT("check_script_inputs"), Query);
+		const auto Reply = Verifier.Send(TEXT("check_script_inputs"), Query);
 		if (!Reply.bSuccess || !Reply.Fields) return false;
 		FString Reason;
 		int32 Count = 0;
@@ -88,7 +92,34 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		if (!Unit->ScriptArtifact->Read(Query, Dll)) break;
 		Members.Add(MakeShared<FJsonValueObject>(Query));
 	}
-	const bool bReuse = Members.Num() == Units.Num() && Verify(Members, TEXT("dll")) && FClingScriptArtifact::Reserve(Dll);
+	const bool bSharedHit = Members.Num() == Units.Num() && Verify(First, Members, TEXT("dll")) && FClingScriptArtifact::Reserve(Dll);
+	// A set of standalone DLLs from normal editing is already executable.
+	// Validate the common inputs once. Do not recompile to change packaging.
+	TArray<FString> Images;
+	TArray<TSharedPtr<FJsonValue>> Tickets;
+	bool bStandalone = false;
+	if (!bSharedHit)
+	{
+		for (const auto& Single : Singles)
+		{
+			auto Ticket = MakeShared<FJsonObject>();
+			FString Path;
+			if (!Single->Read(Ticket, Path)) continue;
+			Images.Add(MoveTemp(Path));
+			Tickets.Add(MakeShared<FJsonValueObject>(Ticket));
+		}
+		bStandalone = Tickets.Num() == Units.Num() && Verify(First, Tickets, TEXT("standalone")) &&
+			FClingScriptArtifact::ReserveImages(Images);
+		if (bStandalone)
+		{
+			for (int32 I = 0; I < Units.Num(); ++I)
+			{
+				Units[I]->ScriptArtifact = Singles[I];
+				Units[I]->ExportPrefix.Reset();
+			}
+		}
+	}
+	const bool bReuse = bSharedHit || bStandalone;
 	TArray<TSharedPtr<FJsonObject>> Records;
 	TArray<FGuid> ProofSessions;
 	int32 Compiled = 0;
@@ -142,11 +173,21 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 		}
 		// A changed input in one unit must not invalidate verified peers.
 		// The fast, all-matching case hashes common PCM files only once.
-		if (!Members.IsEmpty() && !Verify(Members, TEXT("obj")))
+		if (!Members.IsEmpty() && !Verify(First, Members, TEXT("obj")))
 		{
 			for (auto& Record : Records)
-				if (Record && (Members.Num() == 1 || !Verify({MakeShared<FJsonValueObject>(Record)}, TEXT("obj"))))
+				if (Record && (Members.Num() == 1 || !Verify(First, {MakeShared<FJsonValueObject>(Record)}, TEXT("obj"))))
 					Record.Reset();
+		}
+
+		int32 ValidObjects = 0;
+		for (const auto& Record : Records) if (Record) ++ValidObjects;
+		if (Tickets.Num() > ValidObjects)
+		{
+			// Only a scheduling hint. Individual restore revalidates every
+			// receipt and can compile a missing or stale member on its own.
+			Error = TEXT("More standalone DLLs than verified scoped objects.");
+			return false;
 		}
 
 		Trace.Step(TEXT("Compile missing Script Blueprint objects"));
@@ -162,12 +203,13 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 			Request->SetStringField(TEXT("script_key"), Unit.ScriptArtifact->InputKey());
 			Request->SetStringField(TEXT("code"), Sources[I].Code);
 			auto Reply = Unit.Send(TEXT("process"), Request);
-			FString Prefix;
+			FString Prefix, Proof;
 			TArray<FString> Link;
 			int32 Generation = 0;
 			if (!Reply.bSuccess || !Reply.Fields || !Reply.Fields->TryGetNumberField(TEXT("generation"), Generation) ||
 				Generation != 1 || !Reply.Fields->TryGetStringField(TEXT("script_prefix"), Prefix) ||
 				!Prefix.Equals(Unit.ExportPrefix, ESearchCase::CaseSensitive) ||
+				!Reply.Fields->TryGetStringField(TEXT("script_proof"), Proof) || Proof.IsEmpty() ||
 				!Reply.Fields->TryGetStringArrayField(TEXT("arguments"), Link))
 			{
 				Error = Reply.Error.IsEmpty() ? TEXT("This Worker cannot isolate Script Blueprint definitions.") : Reply.Error;
@@ -199,33 +241,66 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 			Error = Linked.Error;
 			return false;
 		}
+		// Dependencies may change while later siblings are being compiled.
+		// A clone with a pending link cannot validate a different session.
+		// Check all proofs against one fresh view before any initializer runs.
+		Trace.Step(TEXT("Recheck shared Script Blueprint inputs"));
+		Members.Reset();
+		for (int32 I = 0; I < Units.Num(); ++I)
+		{
+			auto Query = MakeShared<FJsonObject>();
+			Query->SetStringField(TEXT("previous"), ProofSessions[I].ToString(EGuidFormats::Digits));
+			Query->SetStringField(TEXT("script_key"), Units[I]->ScriptArtifact->InputKey());
+			Query->SetStringField(TEXT("script_proof"), Records[I]->GetStringField(TEXT("script_proof")));
+			Members.Add(MakeShared<FJsonValueObject>(Query));
+		}
+		FExternal Verifier;
+		if (!Verifier.Open(TEXT("Default"), First.GroupArguments, Error, *First.GroupEnvironment,
+			TEXT("Script Blueprint"), nullptr) || !Verify(Verifier, Members, TEXT("publish")))
+		{
+			if (Error.IsEmpty()) Error = TEXT("The inputs changed during shared compilation.");
+			return false;
+		}
 		// Disposable clones will never compile a next cell. Their import
 		// libraries are not interchangeable, so do not commit a Notebook chain.
 		if (!FClingScriptArtifact::Reserve(Dll)) return false;
 	}
 
-	Trace.Step(bReuse ? TEXT("Reuse shared Script Blueprint DLL") : TEXT("Load shared Script Blueprint DLL"));
-	void* Handle = FPlatformProcess::GetDllHandle(*Dll);
-	if (!Handle)
+	Trace.Step(bStandalone ? TEXT("Reuse verified Script Blueprint DLLs") :
+		bReuse ? TEXT("Reuse shared Script Blueprint DLL") : TEXT("Load shared Script Blueprint DLL"));
+	if (!bStandalone) Images = {Dll};
+	TArray<void*> Handles;
+	bool bActivated = false;
+	ON_SCOPE_EXIT
 	{
-		if (bReuse) First.ScriptArtifact->Invalidate();
-		Error = TEXT("Could not load the shared Script Blueprint DLL.");
-		return false;
+		if (!bActivated)
+			for (void* Handle : Handles) FPlatformProcess::FreeDllHandle(Handle);
+	};
+	for (int32 I = 0; I < Images.Num(); ++I)
+	{
+		void* Handle = FPlatformProcess::GetDllHandle(*Images[I]);
+		if (!Handle)
+		{
+			if (bReuse) Units[I]->ScriptArtifact->Invalidate();
+			Error = TEXT("Could not load a Script Blueprint DLL.");
+			return false;
+		}
+		Handles.Add(Handle);
 	}
 	using FInit = void (*)();
 	TArray<FInit> Initializers;
 	for (int32 I = 0; I < Units.Num(); ++I)
 	{
 		auto& Unit = *Units[I];
+		void* Handle = Handles[bStandalone ? I : 0];
 		auto Find = [&](const TCHAR* Name) { return FPlatformProcess::GetDllExport(Handle, *(Unit.ExportPrefix + Name)); };
 		auto Initialize = reinterpret_cast<FInit>(Find(TEXT("UEClingNotebookInitialize")));
 		if (!Initialize || !Find(TEXT("UEClingNotebookFinalize")) || !Find(TEXT("UEClingConstruct_V1")) ||
 			!Find(TEXT("UEClingClassLayout_V1")) || !Find(TEXT("UEClingMethodLayout_V4")) ||
 			(!Sources[I].Classes[0].Virtuals.IsEmpty() && !Find(TEXT("UEClingBindVirtuals_V1"))))
 		{
-			FPlatformProcess::FreeDllHandle(Handle);
-			if (bReuse) First.ScriptArtifact->Invalidate();
-			Error = TEXT("The shared DLL does not provide all scoped Script Blueprint entries.");
+			if (bReuse) Unit.ScriptArtifact->Invalidate();
+			Error = TEXT("A Script Blueprint DLL does not provide all required entries.");
 			return false;
 		}
 		Initializers.Add(Initialize);
@@ -233,18 +308,28 @@ bool FClingInterpreterSession::CompileGroup(TConstArrayView<FClingMethodSource> 
 
 	// No retry after crossing this boundary. Each script still undergoes
 	// normal frame, layout, class, constructor and virtual binding checks.
-	Trace.Step(TEXT("Initialize scoped Script Blueprint entries"));
+	bActivated = true;
+	Trace.Step(TEXT("Initialize verified Script Blueprint entries"));
 	for (int32 I = 0; I < Units.Num(); ++I)
 	{
 		auto& Unit = *Units[I];
 		Initializers[I]();
-		Unit.LatestArtifact = Handle;
+		Unit.LatestArtifact = Handles[bStandalone ? I : 0];
 		Unit.Generation = 1;
+		if (bStandalone)
+		{
+			const auto Ticket = Tickets[I]->AsObject();
+			Unit.ScriptArtifact->Capture(Ticket->GetStringField(TEXT("script_proof")),
+				Ticket->GetStringField(TEXT("previous")), Unit.LatestArtifact);
+			Unit.CompilerDetail += TEXT("\nReused a verified Script Blueprint DLL (batch validation).");
+			continue;
+		}
 		Unit.CompilerDetail += TEXT("\nShared Script Blueprint DLL: ") + FPaths::GetCleanFilename(Dll);
 		if (!bReuse) Unit.ScriptArtifact->Record(Records[I], Dll, ProofSessions[I]);
 	}
 	UE_LOG(LogTemp, Display, TEXT("UECling SBP group %s count=%d objects=%d links=%d reused_obj=%d file=%s"),
-		bReuse ? TEXT("hit") : TEXT("built"), Units.Num(), Compiled, bReuse ? 0 : 1, Records.Num() - Compiled, *Dll);
+		bStandalone ? TEXT("standalone") : bReuse ? TEXT("hit") : TEXT("built"), Units.Num(), Compiled,
+		bReuse ? 0 : 1, Records.Num() - Compiled, bStandalone ? TEXT("individual") : *Dll);
 	return true;
 #endif
 }

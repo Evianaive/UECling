@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 
 #include "Asset/ClingScriptBlueprintFactory.h"
+#include "ClingScriptCompileOptions.h"
 #include "Asset/ClingScriptDocument.h"
 #include "ClingScriptBlueprint.h"
 #include "Editor.h"
@@ -74,21 +75,28 @@ struct FCheckPlay final : IAutomationLatentCommand
 				return true;
 			}
 			FString Image;
-			const bool bShared = FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")) &&
-				!FParse::Param(FCommandLine::Get(), TEXT("UEClingNoScriptDLLCache"));
+			const bool bBatch = FClingScriptCompileOptions::Get().bBatchDLLs;
+			const bool bExpectSingles = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupExpectStandalone"));
+			const bool bExpectBatch = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupExpectBatch"));
+			const bool bExpectShared = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupExpectShared"));
+			int32 Joined = 0;
 			const bool bChanged = FParse::Param(FCommandLine::Get(), TEXT("ClingGroupChanged"));
 			for (int32 I = Assets.Num() - 1; I >= 0; --I)
 			{
 				auto& Asset = *Assets[I];
 				FString Path;
 				const bool bScoped = Asset.GetCompilerDetail().Split(TEXT("Shared Script Blueprint DLL: "), nullptr, &Path);
-				if (bShared)
+				if (bExpectBatch) Test.TestTrue(TEXT("Validated standalone images together"),
+					Asset.GetCompilerDetail().Contains(TEXT("batch validation")));
+				if (bScoped)
 				{
-					Test.TestTrue(TEXT("Joined one image"), bScoped && !Path.IsEmpty());
+					++Joined;
+					Test.TestTrue(TEXT("Joined one image"), !Path.IsEmpty());
 					if (Image.IsEmpty()) Image = Path;
 					Test.TestEqual(TEXT("Same image for each SBP"), Path, Image);
 				}
-				else Test.TestFalse(TEXT("Standalone by default"), bScoped);
+				if (bExpectShared) Test.TestTrue(TEXT("Used a scoped image"), bScoped);
+				if (!bBatch || bExpectSingles || bExpectBatch) Test.TestFalse(TEXT("Used individual images"), bScoped);
 				const int32 Base = I * 100 + (bChanged && I == Assets.Num() - 1 ? 10000 : 0);
 				if (Asset.HasCompiledMethod()) Verify(*World, I, Base + 6);
 				else Test.AddError(TEXT("Missing binding after PIE"));
@@ -97,6 +105,7 @@ struct FCheckPlay final : IAutomationLatentCommand
 				(FPlatformTime::Seconds() - Begin) * 1000., *Image);
 			bEnding = true;
 			Deadline = FPlatformTime::Seconds() + 45.;
+			Test.TestTrue(TEXT("Never activate only part of a shared image"), Joined == 0 || Joined == Assets.Num());
 			GEditor->RequestEndPlayMap();
 			return false;
 		}
@@ -139,7 +148,7 @@ bool FClingScriptGroupTest::RunTest(const FString&)
 	if (!FParse::Param(FCommandLine::Get(), TEXT("ClingScriptMethodTest")) ||
 		!FParse::Value(FCommandLine::Get(), TEXT("ClingGroupFixture="), Root))
 	{
-		AddInfo(TEXT("Use an isolated /Game/ClingGroup_... fixture. Save once with -ClingGroupSeed, then reopen with -UEClingBatchScriptDLLs."));
+		AddInfo(TEXT("Use an isolated /Game/ClingGroup_... fixture. Save once with -ClingGroupSeed, then reopen with -ClingGroupExpectBatch. Use -ClingGroupExpectShared when cold, or -UEClingNoBatchScriptDLLs as a control."));
 		return true;
 	}
 	int32 Count = 8;

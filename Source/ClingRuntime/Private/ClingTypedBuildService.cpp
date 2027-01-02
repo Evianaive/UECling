@@ -3,6 +3,7 @@
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingPythonRuntime.h"
 #include "ClingSetting.h"
+#include "ClingScriptCompileOptions.h"
 #include "HAL/PlatformMisc.h"
 #include "ClingFileScriptWorkspace.h"
 #include "HAL/FileManager.h"
@@ -60,7 +61,7 @@ FString FClingTypedBuildService::Options(bool bFast) const
 	FString Args = bFast ? TEXT(" --fast-debug") : TEXT(" --full-debug");
 	if (Queue == EQueue::NativeEditor)
 	{
-		Args += TEXT(" --native-editor-pcm");
+		Args += TEXT(" --native-editor-pcm --editor-pcm-graph=") + FClingScriptCompileOptions::Get().EditorGraph;
 		if (Settings->bLazyModuleHeaderLookup) Args += TEXT(" --lazy-headers");
 		return Args;
 	}

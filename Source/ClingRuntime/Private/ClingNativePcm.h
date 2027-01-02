@@ -24,6 +24,7 @@ struct FEnvironment
 	TArray<FString> Modules;
 	// Optional, diagnostic only. The list of validated pins is authoritative.
 	FString ImportStatus, ImportModules;
+	bool bStandardGraphFallback = false;
 	// Completion signal only. Always ask the service to revalidate before binding.
 	FString ImportResult;
 	// Only the currently adopted script package can supply these declarations.
@@ -35,6 +36,7 @@ bool UseFastDebugInfo();
 /** Describe only the dependencies of this SBP translation unit. An adopted
  *  environment is copied so resolving extra modules cannot mutate the package. */
 FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted, bool bTextImports = false);
+bool SameContainerHints(const FClingMethodSource& A, const FClingMethodSource& B);
 void PreferTextFor(const FString& Identity);
 
 // A preview never creates a file, takes the build lock or launches a Worker.

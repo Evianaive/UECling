@@ -797,6 +797,7 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
             if native_editor:
                 from NativeEditorEnvironment import prime_editor_index, run_editor_job, SurfaceCache
                 from ScriptPcm import Pool
+                standard_only = False
                 surface = SurfaceCache()
                 stack.callback(surface.close)
                 promotions = Pool(project, session)
@@ -832,7 +833,7 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                     # or reply that could be mistaken for an accepted build.
                     start = time.monotonic()
                     try:
-                        count = prime_editor_index(project, engine_dir, native_search)
+                        count = prime_editor_index(project, engine_dir, native_search, standard_only=standard_only)
                         outcome = dict(candidates=count)
                     except Exception as error:
                         outcome = dict(skipped=str(error)[-512:])
@@ -845,9 +846,10 @@ def serve(project, session, owner, fast, engine_dir=None, scripts=None, *, nativ
                 if native_editor:
                     if (session / f"{job}.json").exists():
                         raise ValueError("Reused Editor PCM request")
-                    run_editor_job(project, session, job, engine_dir=engine_dir, fast_debug=fast,
-                                   lazy_headers=lazy_headers, search=native_search, binaries=binaries,
-                                   progress=JobProgress(session, job + "."), promotions=promotions, reuse=surface)
+                    standard_only = run_editor_job(
+                        project, session, job, engine_dir=engine_dir, fast_debug=fast, lazy_headers=lazy_headers,
+                        search=native_search, binaries=binaries, progress=JobProgress(session, job + "."),
+                        promotions=promotions, reuse=surface, standard_only=standard_only)
                     continue
                 if (root / job / "result.json").exists():
                     raise ValueError("Reused build request")
@@ -876,11 +878,16 @@ def service_options(argv=None):
     cli.add_argument("--reload-struct-methods", action="store_true")
     cli.add_argument("--prewarm-definitions", action="store_true")
     cli.add_argument("--native-editor-pcm", action="store_true")
+    cli.add_argument("--editor-pcm-graph", choices=("off", "direct", "observed"))
     cli.add_argument("--lazy-headers", action="store_true")
     return cli.parse_args(argv)
 
 
 def configure_service(args, environment):
+    # Resolved once by the Editor, including safe mode. Never pass this to
+    # the file builder. Standalone invocations can still use the environment.
+    if args.native_editor_pcm and args.editor_pcm_graph is not None:
+        environment["UECLING_EDITOR_PCM_GRAPH"] = args.editor_pcm_graph
     # Apply project settings to this service and its children only. Explicit
     # diagnostic or opt-out overrides inherited from the Editor take priority.
     if args.resident_uht:

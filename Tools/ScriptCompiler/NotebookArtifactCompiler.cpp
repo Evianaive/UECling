@@ -431,6 +431,8 @@ struct NotebookArtifactCompiler::State
         Object Reply{{"ok", true}, {"match", Reason == "hit"}, {"reason", Reason.str()},
             {"input_count", static_cast<int64_t>(Count)}, {"binary_usn_hits", static_cast<int64_t>(BinaryHits)}};
         Batch.report(Reply);
+        if (Candidate)
+            Reply["script_warm_verified"] = Candidate->Warm.Verified;
         return Reply;
     }
 
@@ -711,6 +713,8 @@ Object NotebookArtifactCompiler::Run(const Object& Request)
     if (Operation == "create")
     {
         auto Result = Compiler->Create(Request);
+        if (Compiler->Inputs.Active && Result.getBoolean("ok").value_or(false))
+            Result["script_edit_revision"] = static_cast<int64_t>(UEClingIPC::ScriptEditRevision);
         const auto* Plan = Request.getObject("script_warm_plan");
         if (!Plan || !Result.getBoolean("ok").value_or(false) || !Compiler->Inputs.Active)
             return Result;

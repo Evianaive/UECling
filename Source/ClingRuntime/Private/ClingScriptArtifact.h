@@ -36,6 +36,7 @@ struct FClingScriptArtifact
 	void DescribeEdit(const TSharedRef<class FJsonObject>& Request) const;
 	bool Plan(const FString& Source, const TSharedRef<class FJsonObject>& Check);
 	void AcceptPlan(const TSharedRef<class FJsonObject>& Request, void*& Existing);
+	bool ReusesConstructor() const;
 	void* MethodImage(const TCHAR* Symbol) const;
 	bool MatchesConstructor(const TArray<uint32>& ClassLayout, const TArray<uint32>& MethodLayout) const;
 	TSharedPtr<const FClingScriptVersion> Version;
@@ -43,9 +44,11 @@ struct FClingScriptArtifact
 	void Publish(const FString& Asset);
 	void Invalidate() const;
 	static bool Reserve(const FString& Dll);
+	static bool ReserveImages(TConstArrayView<FString> Images);
 
 	FString Owner, Key;
 	bool bRestore = false;
+	bool bEditProtocol = false;
 
 private:
 	bool ReadTicket(const TSharedRef<class FJsonObject>& Request, FString& File, FGuid* ObjectSession) const;

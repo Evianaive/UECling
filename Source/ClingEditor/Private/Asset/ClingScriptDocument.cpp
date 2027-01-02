@@ -1,4 +1,5 @@
 #include "Asset/ClingScriptDocument.h"
+#include "ClingScriptCompileOptions.h"
 #include "Asset/ClingScriptInstanceState.h"
 #include "Asset/ClingScriptCatalog.h"
 #include "Asset/ClingScriptDefaults.h"
@@ -775,11 +776,11 @@ void FClingScriptDocument::BeforePlay(bool)
 		if (It->bNativeMethod && !It->HasCompiledMethod() && It->IsAsset() && !It->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad))
 			Pending.Emplace(*It);
 	}
-	// Opt-in experiment. Never load an asset to fill a group. Only sibling
+	// Never load an asset to fill a group. Only sibling
 	// scripts on the same native base with identical native inputs qualify.
 	// Restore groups before dependent assets can request them recursively.
 	TSet<FString> Handled;
-	if (Pending.Num() > 1 && FParse::Param(FCommandLine::Get(), TEXT("UEClingBatchScriptDLLs")))
+	if (Pending.Num() > 1 && FClingScriptCompileOptions::Get().bBatchDLLs)
 	{
 		TMap<FString, TArray<FClingMethodSource>> Groups;
 		TMap<FString, UClingScriptBlueprint*> ByPath;

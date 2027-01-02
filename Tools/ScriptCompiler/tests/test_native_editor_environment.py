@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -67,6 +68,81 @@ class EditorEnvironment(unittest.TestCase):
         with patch.dict(os.environ, {"UECLING_EDITOR_PCM_GRAPH": "all"}):
             with self.assertRaises(ValueError):
                 native.graph_mode()
+
+    def test_editor_layout_never_configures_a_file_service(self):
+        base = ["demo.uproject", "session", "123", "--editor-pcm-graph=direct"]
+        env = {}
+        configure_service(service_options(base), env)
+        self.assertEqual(env, {})
+        configure_service(service_options(base + ["--native-editor-pcm"]), env)
+        self.assertEqual(env, {"UECLING_EDITOR_PCM_GRAPH": "direct"})
+        configure_service(service_options(base[:-1] + ["--native-editor-pcm", "--editor-pcm-graph=off"]), env)
+        self.assertEqual(env, {"UECLING_EDITOR_PCM_GRAPH": "off"})
+
+    def test_graph_stage_only_wraps_optional_graph_errors(self):
+        with self.assertRaisesRegex(native.GraphUnavailable, "observed"):
+            with native.graph_stage("observed"):
+                raise ValueError("cyclic module dependency")
+        for scope, failure in ((None, ValueError("standard")), ("direct", PermissionError("disk")),
+                               ("observed", TimeoutError("timeout"))):
+            with self.assertRaises(type(failure)):
+                with native.graph_stage(scope):
+                    raise failure
+
+    def test_changed_graph_discards_all_partial_inputs_and_pins_verified_fallback(self):
+        search = NativeSearch()
+        search.begin()
+        search.records["Core"] = "original"
+        search.cursors["D:"] = 12
+        project = self.root / "game.uproject"
+        attempts = []
+        common = dict(engine_dir=None, fast_debug=True, lazy_headers=False, search=search,
+                      binaries=SimpleNamespace(bytes_reused=0))
+
+        def prepare(*_, standard_only, **options):
+            attempts.append(standard_only)
+            if not standard_only:
+                search.begin()
+                search.records["Core"] = "broken"
+                search.cursors["D:"] = 19
+                raise native.GraphUnavailable("observed rejected")
+            self.assertEqual(search.cursors["D:"], 12)
+            self.assertEqual(search.records, {"Core": "original"})
+            return dict(arguments=["-Dverified"])
+
+        with patch.object(native, "prepare", side_effect=prepare):
+            fallback = native.run_editor_job(project, self.root, "a", **common)
+            self.assertTrue(fallback)
+            self.assertTrue(native.run_editor_job(project, self.root, "b", standard_only=fallback, **common))
+        self.assertEqual(attempts, [False, True, True])
+        for tag in ["a", "b"]:
+            result = json.loads((self.root / f"{tag}.json").read_bytes())
+            self.assertTrue(result["editor_graph_fallback"])
+            self.assertEqual(result["arguments"], ["-Dverified"])
+
+    def test_worker_timeout_or_launch_error_never_spends_a_second_timeout(self):
+        for cause in (PermissionError("worker"), subprocess.TimeoutExpired("worker", 180)):
+            with self.assertRaisesRegex(ValueError, "log path"):
+                with native.graph_stage("direct"):
+                    raise ValueError("Worker failed, see log path") from cause
+
+    def test_graph_retry_refuses_adopted_package_and_does_not_hide_second_failure(self):
+        project = self.root / "game.uproject"
+        folder = self.root / "session"
+        folder.mkdir()
+        (self.root / "a.imports.json").write_text('{"adopted":{}}', encoding="utf-8")
+        common = dict(engine_dir=None, fast_debug=True, lazy_headers=False, search=NativeSearch(),
+                      binaries=SimpleNamespace(bytes_reused=0))
+        failures = [native.GraphUnavailable("adopted"), native.GraphUnavailable("layout"), ValueError("also failed")]
+        with patch.object(native, "prepare", side_effect=failures) as prepare:
+            self.assertFalse(native.run_editor_job(project, folder, "a", **common))
+            self.assertEqual(prepare.call_count, 1)
+            self.assertFalse(native.run_editor_job(project, folder, "b", **common))
+            self.assertEqual(prepare.call_count, 3)
+        failure = json.loads((folder / "b.json").read_bytes())
+        self.assertIn("layout", failure["error"])
+        self.assertIn("also failed", failure["error"])
+        self.assertNotIn("arguments", failure)
 
     def test_runtime_and_driver_require_identical_editor_modules(self):
         code = (TOOLS.parents[1] / "Source/ClingRuntime/Private/ClingInterpreterWorker.cpp").read_text(encoding="utf-8-sig")

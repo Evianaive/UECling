@@ -2,7 +2,7 @@
 
 适用范围为 Win64、UE 5.9 的脚本资产集成分支。下表列出插件初始化值，项目已有的 INI、手写编译计划和启动参数可能覆盖它们。旧的 `2026.12.24.1` 包没有统一目录选项和函数体页改动。
 
-如需区分默认能力、R2 已有选项和开发分支的 SBP 预热开关，请看[实验功能与分组验收](ExperimentalFeatures.zh-CN.md)。
+[编译策略与验收](ExperimentalFeatures.zh-CN.md)列出了开发分支和 R2 的区别、兼容范围与对照方法。
 
 ## 改变文件脚本目录
 
@@ -57,7 +57,26 @@ ScriptSourceDirectory=Gameplay/Abilities
 
 会话收到一套只读的模块绑定。日志中 `using native Editor environment` 表示使用独立环境，`using adopted file environment` 表示使用文件脚本环境。`prepare_ms` 只计服务内准备，`bytes_reused` 是本次免于重复读取的字节数。准备失败时会报告错误，修复输入后可重试。没有 Editor 目标导出时仍使用原配置。启动参数 `-UEClingLegacyPCH` 可关闭独立准备，已接收的兼容文件环境仍优先。自定义的命名 PCH、嵌入式解释器和 UBT 自身的 PCH 不受此开关影响。
 
-Win64 上反复修改同一个 Script Blueprint 时，可用 `-UEClingWarmScriptModules` 后台预读模块，或用 `-UEClingScriptCheckJobs=4` 并行复核输入。两项实验默认关闭，要求配套的 Runtime、脚本工具和 Worker。内存代价和命中条件见[缓存分层说明](CacheLayers.zh-CN.md)。
+### Editor Compiler
+
+**Editor PCM Layout** 在高级设置中，影响 Win64 独立的原生编辑器环境，供 SBP 和 Notebook 共同使用。默认 **Standard** 先提供基础模块，再按需补充。**Direct** 从直接入口开始，**Observed** 按基础入口实际经过的头文件展开。两种布局均保留完整的循环依赖组，各自使用新的缓存目录。兼容的文件脚本环境仍优先，已采用的模块图保持原样。详见[模块图](HeaderModuleGraph.zh-CN.md)。
+
+### Script Blueprints
+
+在 **Project Settings → Plugins → Cling** 修改设置，重启编辑器后生效。这里的默认值适用于当前 Win64 开发分支。已发布的 R2 没有这些默认策略。脚本工具随插件源码一起更新，并使用配套的 `UEClingScriptCompiler.exe`。旧 Worker 未提供新协议时，仍可走普通编译、原有单方法增量和逐项验证。
+
+| 设置 | 默认 | 使用条件 | 本次启动关闭 |
+| --- | --- | --- | --- |
+| Input Check Jobs | 0 自动 | 默认最多 4 个任务，用户可填 1 到 8，最多使用物理核心数的一半。只借用空闲的链接 Worker，忙时回到串行 | `-UEClingScriptCheckJobs=1` |
+| Preload Imported Modules | 开 | 在一次成功编译后提前读取用到的 PCM。可用物理内存和可用提交量中较小的一项低于 2 GiB 时停止保留额外热父，2 至 8 GiB 保留一个，至少 8 GiB 保留至多两个 | `-UEClingNoWarmScriptModules` |
+| Prewarm Template Definitions | 开 | 依赖模块预读，只提前实例化受支持的定义。输入不匹配时正常解析 | `-UEClingNoScriptTemplateWarm` |
+| Prepare Container Operations | 开 | 为支持的容器准备模板 PCM 和配套 OBJ，包括部分构造和析构。已有模板可能需要重新生成 | `-UEClingNoScriptContainerWarm` |
+| Reuse Verified Class Constructor | 开 | 方法体变化时核对已有 DLL 的输入和新旧布局，再采用已接受的构造入口 | `-UEClingNoScriptConstructorReuse` |
+| Group Compatible Scripts Before Play | 开 | PIE 前只处理已加载的独立兄弟资产。优先使用已验证 DLL，必要时才合并链接 | `-UEClingNoBatchScriptDLLs` |
+
+排查问题时可用 `-UEClingSafeScriptCompile` 一次关闭本表的优化，并使用标准独立 PCM 布局。它保留原有的普通热父、方法增量和独立 DLL 缓存。`-UEClingNoScriptMethodReuse` 可用于关闭方法增量，`-UEClingNoScriptDLLCache` 同时禁用基于产物的优化。显式命令行 `-UEClingScriptCheckJobs=0` 为兼容旧参数仍表示串行。项目设置的 0 表示自动。
+
+老的 `-UEClingWarmScriptModules` 和 `-UEClingBatchScriptDLLs` 仍可强制开启相应功能。关闭参数优先。`-UEClingExperimentalMemoryLink` 只用于 Notebook 等非 SBP 会话。运行时在 Output Log 查 `SBP compiler policy` 核对请求的策略，在编译详情和[缓存日志](CacheLayers.zh-CN.md)核对实际命中。
 
 ### 预编译头配置
 

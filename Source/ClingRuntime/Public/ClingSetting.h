@@ -128,6 +128,15 @@ struct FModuleCompileInfo
 	TArray<FRuntimeDependencies> RuntimeDependencies;
 };
 
+/** Layout of the independent Win64 Editor PCM cache. Adopted file packages keep their original module map. */
+UENUM()
+enum class EClingEditorPcmGraph : uint8
+{
+	Standard UMETA(DisplayName = "Standard + On-Demand Modules"),
+	Direct UMETA(DisplayName = "Direct Headers + On-Demand Modules"),
+	Observed UMETA(DisplayName = "Observed Dependencies + On-Demand Modules")
+};
+
 UCLASS(Config=Cling, DefaultConfig)
 class CLINGRUNTIME_API UClingSetting : public UDeveloperSettings
 {
@@ -186,6 +195,34 @@ public:
 	/** Prepare at most one file parent in the background. Reuse declarations and earlier function bodies only when the source prefix and dependencies match. */
 	UPROPERTY(EditAnywhere, Config, Category = "Script Files", meta = (ConfigRestartRequired = true, DisplayName = "Prewarm Script Definitions (Experimental)"))
 	bool bPrewarmScriptDefinitions = false;
+
+	/** Shared by Script Blueprints and Notebook. Direct and Observed require a separate first build. An incompatible graph falls back to Standard. */
+	UPROPERTY(EditAnywhere, Config, Category = "Editor Compiler", AdvancedDisplay, meta = (ConfigRestartRequired = true, DisplayName = "Editor PCM Layout"))
+	EClingEditorPcmGraph EditorPcmGraph = EClingEditorPcmGraph::Standard;
+
+	/** Use an idle linker to recheck large batches. 0 selects up to four jobs, 1 forces serial verification. Limited to half the physical cores. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, ClampMin = "0", ClampMax = "8", DisplayName = "Input Check Jobs"))
+	int32 ScriptInputCheckJobs = 0;
+
+	/** Retain up to two recently edited scripts per compiler profile when memory allows. A cold edit never waits for the prefetch. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, DisplayName = "Preload Imported Modules"))
+	bool bPreloadScriptModules = true;
+
+	/** Replay a verified include prefix and selected template instantiations. Unsupported scripts use normal parsing. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, EditCondition = "bPreloadScriptModules", DisplayName = "Prewarm Template Definitions"))
+	bool bPrewarmScriptTemplates = true;
+
+	/** Prepare supported container operations in the optional template PCM after its module dependencies are ready. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, DisplayName = "Prepare Container Operations"))
+	bool bPrepareScriptContainers = true;
+
+	/** Keep the accepted constructor for a method-only edit after checking its inputs and both layouts. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, DisplayName = "Reuse Verified Class Constructor"))
+	bool bReuseScriptConstructor = true;
+
+	/** Restore compatible, already loaded, independent siblings together before PIE. Never loads extra assets. */
+	UPROPERTY(EditAnywhere, Config, Category = "Script Blueprints", meta = (ConfigRestartRequired = true, DisplayName = "Group Compatible Scripts Before Play"))
+	bool bBatchScriptDLLs = true;
 
 	UPROPERTY(EditAnywhere,Config,DisplayName="-Winvalid-offsetof (Enable warning when using offsetof macro on non-standard-layout (non-POD) types, which is undefined behavior per C++ standard)")
 	bool bEnableInvalidOffsetOf{false};

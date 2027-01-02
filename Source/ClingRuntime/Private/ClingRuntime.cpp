@@ -17,6 +17,7 @@
 #include "Engine/Engine.h"
 #include "CppInterOp/CppInterOp.h"
 #include "ClingSetting.h"
+#include "ClingScriptCompileOptions.h"
 #include "ClingFileScriptCompiler.h"
 #include "ClingScriptLifecycle.h"
 #include "ClingInterpreterWorker.h"
@@ -50,6 +51,12 @@ void FClingRuntimeModule::StartupModule()
 {
 	FLogRedirector::RedirectToUELog();
 	UClingSetting* Setting = GetMutableDefault<UClingSetting>();
+#if WITH_EDITOR && PLATFORM_WINDOWS
+	const auto& ScriptOptions = FClingScriptCompileOptions::Get();
+	UE_LOG(LogCling, Display, TEXT("SBP compiler policy check_jobs=%d modules=%d templates=%d containers=%d constructor=%d groups=%d editor_graph=%s"),
+		ScriptOptions.CheckJobs, ScriptOptions.bPreloadModules, ScriptOptions.bPrewarmTemplates,
+		ScriptOptions.bPrepareContainers, ScriptOptions.bReuseConstructor, ScriptOptions.bBatchDLLs, *ScriptOptions.EditorGraph);
+#endif
 	bScriptCacheConfigured = ClingScriptCache::HasActiveIndex();
 	bDeferCompilerStartup = bScriptCacheConfigured || !FParse::Param(FCommandLine::Get(), TEXT("UEClingEagerEmbeddedCompiler")) ||
 		FParse::Param(FCommandLine::Get(), TEXT("UEClingDeferStartup"));

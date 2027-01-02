@@ -2370,6 +2370,7 @@ bool PrepareNativeEditorEnvironment(FNotebookEnvironment& Out, FString& OutError
 	}
 	Result->TryGetStringField(TEXT("script_pcm"), Next.ImportStatus);
 	Result->TryGetStringField(TEXT("script_pcm_modules"), Next.ImportModules);
+	Result->TryGetBoolField(TEXT("editor_graph_fallback"), Next.bStandardGraphFallback);
 	FString ImportId;
 	FGuid ImportGuid;
 	FString Templates;

@@ -1,4 +1,5 @@
 #include "ClingInterpreterWorker.h"
+#include "ClingScriptCompileOptions.h"
 
 #include "Interfaces/IPluginManager.h"
 #include "Misc/Paths.h"
@@ -14,6 +15,7 @@ FString FindClingCompilerWorker()
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformMemory.h"
 #include "HAL/PlatformTime.h"
 #include "ClingAllocationProvider.h"
 #include "Misc/CommandLine.h"
@@ -161,8 +163,10 @@ struct FClingInterpreterWorker::FProcess
 		int32 Paths = 0;
 		if (bCheck && Result.Fields && Result.Fields->TryGetNumberField(TEXT("script_parallel_paths"), Paths))
 		{
-			UE_LOG(LogTemp, Display, TEXT("UECling SBP checked operation=%s parallel_paths=%d fallback=%d"),
-				Operation, Paths, Result.Fields->GetBoolField(TEXT("script_check_failed")));
+			bool bFallback = false;
+			Result.Fields->TryGetBoolField(TEXT("script_check_failed"), bFallback);
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP checked operation=%s parallel_paths=%d fallback=%d jobs=%d"),
+				Operation, Paths, bFallback, CheckJobs);
 		}
 		return Result;
 	}
@@ -287,7 +291,17 @@ struct FClingInterpreterWorker::FProcess
 		if (bWaitingForModules)
 		{
 			const DWORD Signal = Channel.WaitForReply(Handle.Get(), 0);
-			if (Signal == WAIT_TIMEOUT) return false;
+			if (Signal == WAIT_TIMEOUT)
+			{
+				if (FPlatformTime::Seconds() - QueuedAt > 90.0)
+				{
+					// Do not wait on a speculative process in the foreground.
+					Channel.RequestStop();
+					bWaitingForModules = false;
+					UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch timed out asset=%s"), *Owner);
+				}
+				return false;
+			}
 			bWaitingForModules = false;
 			const FClingWorkerReply Reply = Receive(Signal);
 			int32 Count = 0;
@@ -296,24 +310,77 @@ struct FClingInterpreterWorker::FProcess
 			bool bSkipped = false;
 			if (bModulesReady && Reply.Fields->TryGetBoolField(TEXT("script_template_skipped"), bSkipped) && bSkipped)
 				UE_LOG(LogTemp, Display, TEXT("UECling SBP template prefetch skipped, using modules only asset=%s"), *Owner);
-			UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u ready=%d asset=%s"),
-				Pid, Count, *Owner);
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u ready=%d asset=%s %s"),
+				Pid, Count, *Owner, *Reply.Error);
 		}
 		return bModulesReady && FPlatformProcess::IsProcRunning(Handle);
+	}
+
+	using FEditParents = TArray<TSharedPtr<FProcess, ESPMode::ThreadSafe>>;
+
+	// Most recently edited first. Drop references outside TemplatesMutex:
+	// an in-flight clone may still own a retired parent.
+	int32 LimitEdits(FEditParents& Retired, const FString& Preferred)
+	{
+		const auto Memory = FPlatformMemory::GetStats();
+		const int32 Limit = FClingScriptCompileOptions::EditParentLimit(Memory.AvailablePhysical, Memory.AvailableVirtual);
+		if (EditTemplates.Num() == 2 && EditTemplates[1]->Owner == Preferred)
+			EditTemplates.Swap(0, 1);
+		while (EditTemplates.Num() > Limit)
+			Retired.Add(EditTemplates.Pop(EAllowShrinking::No));
+		return Limit;
 	}
 
 	void LearnModules(const TSharedPtr<FJsonObject>& Plan, bool bDelta)
 	{
 		FString Context;
 		if (!Plan || !Plan->TryGetStringField(TEXT("context"), Context) || Context.Len() != 64) return;
+		FEditParents Retired;
 		FScopeLock Lock(&TemplatesMutex);
 		const auto Primary = SourceTemplate.Pin();
 		if (!Primary || !Primary->InitArguments || !Primary->IsRunning()) return;
-		auto& Spare = Primary->EditTemplate;
-		// Bound speculative work to one active asset per profile. A passive
-		// load of a different asset must not evict the one being edited.
-		if (Spare && (Spare->EditContext == Context || (!bDelta && Spare->Owner != Owner))) return;
+		auto& Parents = Primary->EditTemplates;
+		const int32 Limit = Primary->LimitEdits(Retired, Owner);
+		if (!Limit)
+		{
+			UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch skipped reason=memory asset=%s"), *Owner);
+			return;
+		}
+		const auto Spare = !Parents.IsEmpty() && Parents[0]->Owner == Owner ? Parents[0] : nullptr;
+		// Full builds can fill a free slot, but only an active edit can
+		// displace an unrelated script. Do not cancel an in-flight warmup.
+		if (!Spare && Parents.Num() >= Limit)
+		{
+			if (!bDelta) return;
+			if (Parents.Last()->bWaitingForModules) Parents.Last()->ReadyForEdit();
+			if (Parents.Last()->bWaitingForModules) return;
+		}
+		if (Spare)
+		{
+			if (Spare->bWaitingForModules)
+			{
+				Spare->ReadyForEdit();
+				if (Spare->bWaitingForModules) return;
+			}
+			// A header can change without changing the class context. Only
+			// the child that actually checked this parent may replace it.
+			if (Spare->EditContext == Context)
+			{
+				if (Spare->bModulesReady && Spare->IsRunning())
+				{
+					if (!bStaleParent || Spare != ParentTemplate) return;
+					// A partial input proof may never cover the full prefix.
+					// Retry once immediately, then let regular edits proceed
+					// without repeatedly launching the same incompatible plan.
+					if (FPlatformTime::Seconds() < Spare->RecheckAfter) return;
+				}
+				else if (FPlatformTime::Seconds() - Spare->QueuedAt < 60.0) return;
+			}
+		}
 		const auto Candidate = MakeShared<FProcess, ESPMode::ThreadSafe>();
+		Candidate->QueuedAt = FPlatformTime::Seconds();
+		if (Spare && Spare->EditContext == Context)
+			Candidate->RecheckAfter = Candidate->QueuedAt + 60.0;
 		Candidate->Owner = Owner;
 		Candidate->EditContext = Context;
 		const auto Init = MakeShared<FJsonObject>();
@@ -327,9 +394,15 @@ struct FClingInterpreterWorker::FProcess
 		}
 		// Remember failed attempts too, so one unsupported input cannot
 		// cause an unbounded sequence of Worker launches.
-		Spare = Candidate;
-		UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u queued=%d asset=%s %s"),
-			Spare->Pid, Spare->bWaitingForModules, *Owner, *Error);
+		if (Spare)
+		{
+			Retired.Add(MoveTemp(Parents[0]));
+			Parents.RemoveAt(0, 1, EAllowShrinking::No);
+		}
+		else if (Parents.Num() == Limit) Retired.Add(Parents.Pop(EAllowShrinking::No));
+		Parents.Insert(Candidate, 0);
+		UE_LOG(LogTemp, Display, TEXT("UECling SBP module prefetch PID %u queued=%d asset=%s slots=%d/%d %s"),
+			Candidate->Pid, Candidate->bWaitingForModules, *Owner, Parents.Num(), Limit, *Error);
 	}
 
 	bool IsRunning()
@@ -361,9 +434,13 @@ struct FClingInterpreterWorker::FProcess
 	TArray<FString> Identity;
 	TSharedPtr<FProcess, ESPMode::ThreadSafe> ParentTemplate;
 	TSharedPtr<FJsonObject> InitArguments;
-	TSharedPtr<FProcess, ESPMode::ThreadSafe> EditTemplate;
+	FEditParents EditTemplates;
 	TWeakPtr<FProcess, ESPMode::ThreadSafe> SourceTemplate;
 	FString Owner, EditContext;
+	double QueuedAt = 0;
+	double RecheckAfter = 0;
+	bool bScriptEditProtocol = false;
+	bool bStaleParent = false;
 	bool bWaitingForModules = false;
 	bool bModulesReady = false;
 	FCriticalSection WireMutex;
@@ -447,6 +524,8 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	const FString& OutputDirectory, FString& OutError, const TArray<FString>& Imports, const FString& EnvironmentId, bool bMemoryLink,
 	const TCHAR* Consumer, const FString& ScriptOwner)
 {
+	bScriptEdits = false;
+	const auto& Options = FClingScriptCompileOptions::Get();
 	const FString Worker = FindClingCompilerWorker();
 	if (!FPaths::FileExists(Worker))
 	{
@@ -478,6 +557,7 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	Identity.Append(Arguments);
 	FString CloneError;
 	TSharedPtr<FProcess, ESPMode::ThreadSafe> Template, Primary;
+	FProcess::FEditParents Retired;
 	{
 		FScopeLock Lock(&FProcess::TemplatesMutex);
 		auto& Found = FProcess::Templates.FindOrAdd(Profile);
@@ -492,8 +572,15 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 				if (Reply.bSuccess)
 				{
 					NewTemplate->Identity = MoveTemp(Identity);
-					if (Init->GetBoolField(TEXT("record_script_inputs")) &&
-						FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+					int32 Revision = 0;
+					NewTemplate->bScriptEditProtocol = Reply.Fields &&
+						Reply.Fields->TryGetNumberField(TEXT("script_edit_revision"), Revision) &&
+						Revision == UEClingIPC::ScriptEditRevision;
+					if (Init->GetBoolField(TEXT("record_script_inputs")) && !NewTemplate->bScriptEditProtocol)
+					{
+						UE_LOG(LogTemp, Display, TEXT("UECling SBP edit extensions unavailable Worker revision=%d. Using normal method compilation and serial checks."), Revision);
+					}
+					if (Options.bPreloadModules && NewTemplate->bScriptEditProtocol && Init->GetBoolField(TEXT("record_script_inputs")))
 					{
 						NewTemplate->InitArguments = Init;
 					}
@@ -509,14 +596,17 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 			}
 		}
 		Template = Found;
+		if (Found && !bMemoryLink && Attach->GetBoolField(TEXT("script_blueprint")))
+			bScriptEdits = Found->bScriptEditProtocol;
 		if (Found && Found->InitArguments && !bMemoryLink && !ScriptOwner.IsEmpty() &&
 			Attach->GetBoolField(TEXT("script_blueprint")))
 		{
 			Primary = Found;
-			if (Found->EditTemplate && Found->EditTemplate->Owner == ScriptOwner &&
-				Found->EditTemplate->ReadyForEdit())
+			auto& Parents = Found->EditTemplates;
+			if (!Parents.IsEmpty()) Found->LimitEdits(Retired, ScriptOwner);
+			if (!Parents.IsEmpty() && Parents[0]->Owner == ScriptOwner && Parents[0]->ReadyForEdit())
 			{
-				Template = Found->EditTemplate;
+				Template = Parents[0];
 			}
 		}
 	}
@@ -524,14 +614,8 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 	{
 		const double CloneStart = FPlatformTime::Seconds();
 		Process = MakeUnique<FProcess>();
-		if (!bMemoryLink && Init->GetBoolField(TEXT("record_script_inputs")) && Attach->GetBoolField(TEXT("script_blueprint")))
-		{
-			int32 Jobs = 0;
-			if (FParse::Value(FCommandLine::Get(), TEXT("UEClingScriptCheckJobs="), Jobs) && Jobs >= 2)
-			{
-				Process->CheckJobs = FMath::Min3(Jobs, 8, FMath::Max(1, FPlatformMisc::NumberOfCores() / 2));
-			}
-		}
+		if (bScriptEdits && Init->GetBoolField(TEXT("record_script_inputs")))
+			Process->CheckJobs = Options.CheckJobs;
 		if (Process->Prepare(CloneError))
 		{
 			const auto Clone = MakeShared<FJsonObject>();
@@ -571,6 +655,7 @@ bool FClingInterpreterWorker::Open(FName Profile, const FString& PCH, const TArr
 		}
 	}
 	UE_LOG(LogTemp, Display, TEXT("%s compiler starting an independent Worker after clone unavailable: %s"), Consumer, *CloneError);
+	bScriptEdits = false;
 	Process = MakeUnique<FProcess>();
 	if (!Process->Start(Worker, TEXT("--notebook-shared-interpreter"), OutError))
 	{
@@ -594,6 +679,12 @@ FClingWorkerReply FClingInterpreterWorker::Send(const TCHAR* Operation, const TS
 	FScopeLock Lock(&Mutex);
 	if (!Process) return {nullptr, TEXT("The interpreter Worker is unavailable.")};
 	auto Reply = Process->Send(Operation, Request);
+	if (Reply.bSuccess && Reply.Fields && !Process->Owner.IsEmpty() && FCString::Strcmp(Operation, TEXT("check_script_inputs")) == 0)
+	{
+		bool bVerified = true;
+		if (Reply.Fields->TryGetBoolField(TEXT("script_warm_verified"), bVerified))
+			Process->bStaleParent = !bVerified;
+	}
 	if (!Process->Owner.IsEmpty() && Reply.bSuccess && Reply.Fields && Request->HasField(TEXT("script_context")))
 	{
 		const TSharedPtr<FJsonObject>* Plan = nullptr;

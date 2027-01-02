@@ -370,7 +370,7 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
                             'inline bool HasOther(const TArray<double, Other>& a) { return a.begin() != a.end(); }\n')
         obj = self.low / 'UObject' / 'Object.h'
         obj.parent.mkdir()
-        obj.write_text('#pragma once\n')
+        obj.write_text('#pragma once\n#define HEADER_BONUS 0\n')
         if prefix_init:
             # Header-side initialization must be retained exactly once even
             # when the header and the method are parsed in separate PTUs.
@@ -411,6 +411,8 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
         context = '7' * 64
         if prefix_init:
             body = body.replace('return result + 2;', 'return result + 2 + 100 * Initialized;')
+        elif templates:
+            body = body.replace('int result = 0;', 'int result = HEADER_BONUS;')
 
         def create(**fields):
             parent = self.enterContext(Session())
@@ -429,6 +431,7 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
 
         ordinary, opened = create()
         self.assertTrue(opened['ok'], opened)
+        self.assertEqual(opened['script_edit_revision'], 1, opened)
         first, tag = child(ordinary)
         result = first.send('process', script_key=KEY, code=prefix + body, script_context=context,
                             script_template_warm=templates)
@@ -518,6 +521,8 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
                 worker.close()
                 if templates and case in ('same', 'full'):
                     self.assert_linked_probe(reply, base + 6, initialized + 6)
+        if templates and not prefix_init and not in_pcm:
+            self.check_relearn_after_header_edit(create, child, warm, proof, prefix + body, obj, context, base)
         # A lookup that starts finding a different file must not be hidden by
         # a module loaded in the parent. Failed verification clears any hit.
         shadow = self.high / 'CoreMinimal.h'
@@ -534,6 +539,41 @@ static_assert(sizeof(TArray<int>) == 2*sizeof(int));
             self.assertFalse(create(script_warm_plan=dict(plan, modules=list(reversed(plan['modules']))))[1]['ok'])
         self.assertFalse(create(script_warm_plan=dict(plan, modules=['Missing']))[1]['ok'])
         self.assertFalse(create(script_warm_plan=dict(plan, modules=[module, module]))[1]['ok'])
+
+    def check_relearn_after_header_edit(self, create, child, warm, proof, code, header, context, base):
+        # Neither the generated source nor the method context changes. The
+        # previous prefix must be discarded even when the new DLL is valid.
+        original, stat = header.read_bytes(), header.stat()
+        try:
+            header.write_bytes(original.replace(b'BONUS 0', b'BONUS 7'))
+            os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            worker, generation = child(warm)
+            miss = worker.send('check_script_inputs', **proof)
+            self.assertFalse(miss['match'], miss)
+            self.assertFalse(miss['script_warm_verified'], miss)
+            full = worker.send('process', code=code, script_key=KEY, script_context=context,
+                               script_template_warm=True, script_delta=False)
+            worker.close()
+            self.assertTrue(full['ok'], full)
+            self.assertNotIn('script_warm_hits', full)
+            self.assert_linked_probe(full, base + 7, base + 7)
+            updated = dict(previous=generation, script_key=KEY, script_proof=full['script_proof'])
+            fresh, ready = create(script_warm_plan=full['script_warm_plan'])
+            self.assertGreater(ready.get('script_templates_ready', 0), 0, ready)
+            for parent, expected in ((warm, False), (fresh, True)):
+                worker, _ = child(parent)
+                checked = worker.send('check_script_inputs', **updated)
+                self.assertTrue(checked['match'], checked)
+                self.assertEqual(checked['script_warm_verified'], expected, checked)
+                reply = worker.send('process', code=code.replace('+ 2;', '+ 3;'), script_key='7' * 64,
+                                    script_context=context, script_template_warm=True, script_delta=True)
+                worker.close()
+                self.assertTrue(reply['ok'], reply)
+                self.assertEqual('script_template_hits' in reply, expected)
+                self.assert_linked_probe(reply, base + 8, base + 8)
+        finally:
+            header.write_bytes(original)
+            os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     def check_new_specialization(self, child, warm, proof, prefix, body, context, base):
         # One parent, three edits. First use a new specialization and an

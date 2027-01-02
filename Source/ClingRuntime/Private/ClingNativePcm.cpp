@@ -1,4 +1,5 @@
 #include "ClingNativePcm.h"
+#include "ClingScriptCompileOptions.h"
 
 #if WITH_EDITOR && PLATFORM_WINDOWS
 #include "ClingInterpreterWorker.h"
@@ -87,6 +88,17 @@ static TArray<TSharedPtr<FJsonValue>> ContainerHints(const FClingMethodSource& S
 	return Hints;
 }
 
+bool SameContainerHints(const FClingMethodSource& A, const FClingMethodSource& B)
+{
+	if (&A == &B) return true;
+	const auto Left = ContainerHints(A);
+	const auto Right = ContainerHints(B);
+	if (Left.Num() != Right.Num()) return false;
+	for (int32 I = 0; I < Left.Num(); ++I)
+		if (!Left[I]->AsString().Equals(Right[I]->AsString(), ESearchCase::CaseSensitive)) return false;
+	return true;
+}
+
 FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adopted, bool bTextImports)
 {
 	if (!Source) return {};
@@ -121,7 +133,7 @@ FString ScriptRequest(const FClingMethodSource* Source, const FEnvironment& Adop
 		if (!Hints.IsEmpty())
 		{
 			Request->SetArrayField(TEXT("containers"), MoveTemp(Hints));
-			if (FParse::Param(FCommandLine::Get(), TEXT("UEClingWarmScriptModules")))
+			if (FClingScriptCompileOptions::Get().bPrepareContainers)
 			{
 				Request->SetBoolField(TEXT("warm_container_lifetime"), true);
 			}

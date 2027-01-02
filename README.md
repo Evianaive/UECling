@@ -192,7 +192,7 @@ UECling 通过 [SClingCodeEditor](Source/ClingEditor/Private/SlateWidgets/ClingC
 
 ## 调整文件脚本的编译选项
 
-若在排查 Script Blueprint 的编译速度，请先核对[实验功能、适用版本和验收步骤](Tools/ScriptCompiler/ExperimentalFeatures.zh-CN.md)。下表的文件脚本设置不控制 SBP 的模块预读和模板预热。
+**开发分支的 Win64 Script Blueprint** 默认按需预读、复用已核验的构造入口并在 PIE 前批量恢复。请使用这一版的插件源码、脚本工具与 Worker。已发布的 R2 包仍按原有行为运行。在 **Project Settings → Plugins → Cling → Script Blueprints** 可逐项关闭。用 `-UEClingSafeScriptCompile` 可在一次启动中恢复保守策略。见[设置与兼容范围](Tools/ScriptCompiler/Settings.zh-CN.md#script-blueprints)和[复测方法](Tools/ScriptCompiler/ExperimentalFeatures.zh-CN.md)。下表的文件脚本设置单独生效。
 
 打开 **Project Settings → Plugins → Cling → Script Files**。以下选项面向插件自动管理的 Win64 Editor 文件脚本。除延迟查询外，修改后重启 Editor。另见[脚本目录、设置默认值与异机工具链排查](Tools/ScriptCompiler/Settings.zh-CN.md)。
 
