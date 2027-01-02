@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 REPO = "https://github.com/Evianaive/UECling"
@@ -21,6 +21,15 @@ SDK_NOTES = TOOLCHAIN + "README-clangCppInterOp.txt"
 BIN = TOOLCHAIN + "bin/RelWithDebInfo/"
 CLICE = "Plugins/UECppEditor/Binaries/ThirdParty/clice/bin/clice.exe"
 
+# Fixed display order, regardless of how the author groups the input.
+SECTIONS = {
+    "added": ("Added", "新增"),
+    "fixed": ("Fixed", "修复"),
+    "changed": ("Changed", "变更"),
+    "removed": ("Removed", "移除"),
+    "performance": ("Performance", "性能"),
+}
+
 
 def require(ok, message):
     if not ok:
@@ -31,6 +40,13 @@ def line(s, key):
     require(isinstance(s, str) and s == s.strip() and s and len(s.splitlines()) == 1, f"Invalid {key}")
     require(not re.search(r"<\s*/?\s*(?:details|summary|script|iframe)\b", s, re.I), f"Unexpected HTML in {key}")
     return s
+
+
+def bilingual(item, key):
+    require(isinstance(item, dict) and set(item) == {"en", "zh"}, f"Expected en and zh for {key}")
+    for locale, value in item.items():
+        line(value, f"{key}.{locale}")
+        require("/releases/download/" not in value, "Keep attachment links in GitHub Assets")
 
 
 def validate(spec):
@@ -50,19 +66,25 @@ def validate(spec):
         require(re.fullmatch(r"\d+\.\d+(\.\d+)?", ue), "Invalid UE version")
         base, bundle = package_names(ue)
         require({base, SDK, SUMS} <= set(names) <= {base, bundle, SDK, SUMS}, "Missing, mismatched or unlisted packages")
-    for locale in ("en", "zh"):
-        note = spec[locale]
-        for key in ("summary", "scope") + (() if archives else ("upgrade",)):
-            line(note[key], locale + "." + key)
-        changes = note.get("changes", [])
-        require(isinstance(changes, list) and (archives or changes), "Describe the changes")
-        for item in changes:
-            line(item, "change")
+    changes = spec.get("changes")
+    require(isinstance(changes, dict), "Group bilingual changes by category as shown in example.json")
+    require(not changes.keys() - SECTIONS.keys(), "Unknown change category")
+    for key, items in changes.items():
+        require(isinstance(items, list), f"Expected a list for {key}")
+        for i, item in enumerate(items):
+            bilingual(item, f"{key}[{i}]")
+    require(any(changes.values()), "Describe at least one change")
+    if "measurement" in spec:
+        require(changes.get("performance"), "Measurement needs a performance entry")
+        bilingual(spec["measurement"], "measurement")
+    if "upgrade" in spec:
+        bilingual(spec["upgrade"], "upgrade")
     for link in spec.get("links", []):
-        line(link["label"], "link label")
+        require(not re.search(r"[\[\]]", line(link["label"], "link label")), "Invalid link label")
         url = urlsplit(line(link["url"], "link target"))
         require(url.scheme == "https" and url.netloc == "github.com" and
                 not re.search(r"[\s()<>]", link["url"]), "Links must use HTTPS on github.com")
+        require("/releases/download/" not in url.path, "Keep attachment links in GitHub Assets")
 
 
 def package_names(ue):
@@ -158,66 +180,29 @@ def verify_packages(spec, root):
 
 
 def render(spec):
-    """Return (release title, Markdown body). Keep all links pinned to the chosen tag."""
+    """Render only what changed. GitHub lists the verified files under Assets."""
     validate(spec)
-    tag = spec["tag"]
-    assets = spec["assets"]
-    en, zh = spec["en"], spec["zh"]
-    title = "UECling " + spec["version"]
-    archive = spec["stage"] == "Archive"
-    source = f"{REPO}/tree/{tag}"
 
-    def asset(name, label=None):
-        require(name in assets, f"Missing attachment {name}")
-        return f"[{label or name}]({REPO}/releases/download/{tag}/{quote(name)})"
+    def sections(locale):
+        blocks = []
+        for key, labels in SECTIONS.items():
+            items = spec["changes"].get(key)
+            if items:
+                heading = labels[0 if locale == "en" else 1]
+                blocks.append(f"### {heading}")
+                blocks.append("\n".join("- " + item[locale] for item in items))
+        if "measurement" in spec:
+            blocks.append(f"*{spec['measurement'][locale]}*")
+        if "upgrade" in spec:
+            label = "Upgrade" if locale == "en" else "升级提示"
+            blocks.append(f"> **{label}**  \n> {spec['upgrade'][locale]}")
+        return blocks
 
-    def bullets(note):
-        return "\n".join("- " + item for item in note.get("changes", []))
-
-    if archive:
-        engine = "Cling demo" if assets == [DEMO] else "CppInterOp / clang-repl"
-        caption = f"Earlier release · {engine} · LLVM {spec['llvm']}"
-    else:
-        base, bundle = package_names(spec["ue"])
-        caption = f"{spec['stage']} · UE {spec['ue']} · Win64 Development Editor · LLVM {spec['llvm']}"
-    body = [f"**{caption}**", en["summary"], "## Downloads"]
-    chinese = [zh["summary"]]
-    if archive:
-        name = assets[0]
-        body += [f"{asset(name)} · [Tagged source]({source})",
-                 "Use this file with the matching tag. This archive predates the current installation bundles.",
-                 f"**SHA-256** `{spec['sha256']}`"]
-        chinese += ["这是历史版本。请按对应标签的说明使用上方附件，安装方式与当前完整包不同。"]
-    else:
-        rows = ["| Package | Use it for | Extract to |", "| --- | --- | --- |",
-                f"| {asset(base, 'UECling')} | Built-in editor and SDK | `<Project>/Plugins/` |"]
-        if bundle in assets:
-            rows.append(f"| {asset(bundle, 'UECling + UECppEditor + clice')} | C++ completion and navigation, with SDK | `<Project>/` |")
-        rows.append(f"| {asset(SDK, 'Compiler SDK only')} | [Matching source checkout]({source}) | Folder containing `UECling.uplugin` |")
-        body += ["Choose **one ZIP**. GitHub's source archives require the matching SDK.", "\n".join(rows),
-                 f"Before extracting, compare the ZIP hash with {asset(SUMS)}. In PowerShell, run `Get-FileHash .\\*.zip -Algorithm SHA256`.",
-                 "## Installation and upgrades",
-                 "Save your work, close Unreal Editor and back up the project. Extract into a clean plugin directory as shown above. "
-                 "Enable the plugin and build your project's **Win64 Development Editor** target.",
-                 en["upgrade"]]
-        chinese += ["**安装与升级**", "上方 ZIP 任选一个。内置编辑器版解压到工程的 `Plugins/`。"
-                    + ("组合包解压到 `.uproject` 所在目录。" if bundle in assets else "")
-                    + "已检出同一标签源码的用户只需将 SDK 解压到 `UECling.uplugin` 所在目录。"
-                    "先核对 SHA-256，保存工作并关闭编辑器，备份后安装到干净目录。启用插件并在本机编译项目的 **Win64 Development Editor** 目标。",
-                    zh["upgrade"]]
-    if en.get("changes"):
-        body += ["## What's changed", bullets(en)]
-    if zh.get("changes"):
-        chinese += ["**主要变化**", bullets(zh)]
-    body += ["## Compatibility", en["scope"]]
-    chinese += ["**适用范围**", zh["scope"]]
-    links = [f"[{item['label']}]({item['url']})" for item in spec.get("links", [])]
-    if not archive:
-        links.insert(0, f"[Source at `{tag}`]({source})")
-    if links:
-        body.append(" · ".join(links))
-    body += ["<details>\n<summary>中文说明</summary>", *chinese, "</details>"]
-    return title, "\n\n".join(body) + "\n"
+    body = sections("en")
+    body += ["<details>\n<summary>中文说明</summary>", *sections("zh"), "</details>"]
+    if spec.get("links"):
+        body.append(" · ".join(f"[{link['label']}]({link['url']})" for link in spec["links"]))
+    return spec["version"], "\n\n".join(body) + "\n"
 
 
 def main():
@@ -231,8 +216,8 @@ def main():
     if args.packages:
         verify_packages(spec, args.packages)
     args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "title.txt").write_text(title + "\n", encoding="utf-8")
-    (args.output / "body.md").write_text(body, encoding="utf-8")
+    (args.output / "title.txt").write_text(title + "\n", encoding="utf-8", newline="\n")
+    (args.output / "body.md").write_text(body, encoding="utf-8", newline="\n")
     print(title)
     print("Verified local packages." if args.packages else "Draft only. Package files were not checked.")
 

@@ -271,7 +271,7 @@ cmake --build build/ScriptCompiler --config RelWithDebInfo --parallel 4 `
 
 ## 准备发布说明
 
-维护者可以用[英文优先的双语模板和本地校验工具](Tools/Release/README.md)生成 GitHub Release 草稿。它可核对安装包、SDK、校验文件和可选的 UECppEditor 组合包，所有操作都在本地完成。
+维护者可用[双语变更日志模板](Tools/Release/README.md)生成 GitHub Release 草稿。标题只写版本号，正文按类别列出变化，中文折叠。工具可在本地核对安装包、SDK、校验文件和可选的 UECppEditor 组合包。
 
 ## 授权范围
 

@@ -1,43 +1,49 @@
 {
   "tag": "ue59-llvm22-script-assets-20270101-r2",
+  "version": "2027.01.01 R2",
+  "stage": "Preview",
+  "ue": "5.9",
+  "llvm": "22.1.1",
   "assets": [
     "clangCppInterOp.zip",
     "SHA256SUMS.txt",
     "UECling-UE5.9-Win64.zip",
     "UECling-UECppEditor-clice-UE5.9-Win64.zip"
   ],
-  "stage": "Preview",
-  "version": "2027.01.01 R2",
-  "ue": "5.9",
-  "llvm": "22.1.1",
-  "en": {
-    "summary": "Script Blueprints spend less time rechecking headers and libraries when you edit a method.",
-    "scope": "571 tool tests and 101 Unreal checks passed. The bundle ran on UE 5.9. The base plugin also ran on UE 5.8.4 with normal shared PCH settings. The 5.8.4 `-NoPCH` build still has missing includes. First-time module preparation is separate and can take over a minute.",
-    "changes": [
-      "The compiler reuses verified include paths and still detects new headers that change which file gets included.",
-      "The Worker reuses checks for `.pcm` and `.lib` files within a request. It checks file identity and NTFS change records, then falls back to reading the file or rebuilding when needed.",
-      "In one three-method PCG example with 15 modules ready, a new body took **1.84 s** median, down from 2.27 s. Restoring a previous body took **406 ms**, down from 573 ms. Each version had 12 new edits and 4 restores, timed through the updated call."
+  "changes": {
+    "changed": [
+      {
+        "en": "The compiler reuses verified include paths and still detects new headers that take precedence.",
+        "zh": "编译器复用已验证的头文件搜索路径，仍会检查是否新增了优先级更高的头文件。"
+      },
+      {
+        "en": "The Worker skips repeated checks of unchanged `.pcm` and `.lib` files within a request when the NTFS journal covers the interval.",
+        "zh": "NTFS 更改记录连续时，Worker 在同一请求内跳过对未变更 `.pcm` 和 `.lib` 文件的重复校验。"
+      }
     ],
-    "upgrade": "**From the January 1 preview**, update the plugin source, Python tools and SDK together. Only `UEClingScriptCompiler.exe` changed among the compiled tools. The first compile may rebuild the module cache."
+    "performance": [
+      {
+        "en": "Editing one of three PCG methods took **1.84 s**, down from 2.27 s.",
+        "zh": "修改 PCG 脚本蓝图的三个方法之一，耗时从 2.27 秒降至 **1.84 秒**。"
+      },
+      {
+        "en": "Restoring a previous method body took **406 ms**, down from 573 ms.",
+        "zh": "恢复已编译的方法体从 573 毫秒降至 **406 毫秒**。"
+      }
+    ]
   },
-  "zh": {
-    "summary": "连续修改 Script Blueprint 方法时，编译器减少了对头文件和导入库的重复检查。",
-    "scope": "通过 571 项工具测试和 101 项 UE 检查。组合包验证于 UE 5.9，内置编辑器版也在 5.8.4 默认共享 PCH 设置下通过。5.8.4 的 `-NoPCH` 构建仍缺少部分头文件。首次准备模块可能超过一分钟，未计入上述数据。",
-    "changes": [
-      "复用已核验的头文件搜索路径，同时检查是否出现优先级更高的新头文件。",
-      "Worker 在同一请求内复用已验证的 PCM 和导入库结果，复核文件身份与 NTFS 更改记录。证据不足时读取文件或重建。",
-      "同一份含三个方法的 PCG 脚本，15 份模块就绪后，从编译到调用新结果的中位数由 2.27 秒降到 **1.84 秒**，切回旧正文由 573 毫秒降到 **406 毫秒**。每版分别测了 12 次新修改和 4 次恢复。"
-    ],
-    "upgrade": "从 1 月 1 日初版升级时，请一起更新插件源码、Python 工具和 SDK。二进制工具中只有 `UEClingScriptCompiler.exe` 发生变化。首次编译可能要重建模块缓存。"
+  "upgrade": {
+    "en": "From the January 1 preview, update the plugin, Python tools and SDK together. The SDK includes a new `UEClingScriptCompiler.exe`.",
+    "zh": "从 1 月 1 日初版升级时，请同步更新插件、Python 工具和 SDK。本次更换了 `UEClingScriptCompiler.exe`。"
   },
   "links": [
-    {
-      "label": "Clang fix and regression test",
-      "url": "https://github.com/Evianaive/UECling/blob/a0993636cf7e4414f3081209283b1f0962474ed5/Tools/ScriptCompiler/patches/llvm22-ms-inheritance-redecl.patch"
-    },
     {
       "label": "Full changelog",
       "url": "https://github.com/Evianaive/UECling/compare/ue59-llvm22-script-assets-20270101...ue59-llvm22-script-assets-20270101-r2"
     }
-  ]
+  ],
+  "measurement": {
+    "en": "UE 5.9, 15 PCMs ready. Median time from compile request to the updated result across 12 edits and 4 restores per version, measured separately.",
+    "zh": "UE 5.9，预先准备好 15 份 PCM。每版测 12 次新修改和 4 次恢复，分别取从请求编译到调用新结果的中位数。"
+  }
 }
